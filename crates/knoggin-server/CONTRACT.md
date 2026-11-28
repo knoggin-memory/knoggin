@@ -146,7 +146,7 @@ let router = broker::broker_router(BrokerConfig {
     link_ttl: Duration::from_secs(s.storage.link_ttl_seconds),
     memory_limit_bytes: s.containers.memory_limit_bytes(),
     upload_bytes_per_hour: s.upload_bytes_per_hour(),
-    one_host: one_host.then(|| "https://router:8443".into()), // the fleet tests: their router URL
+    one_host,                 // bool: links are blob-route paths each container sends to its router
     peers: peers.clone(),
     on_parked,                // Arc<dyn Fn(ContainerCaller) -> BoxFuture<Result<(), BrokerError>>>
     ask_park,                 // Arc<dyn Fn(Slot, ParkReason) -> BoxFuture<()>>: Fleet::ask_park

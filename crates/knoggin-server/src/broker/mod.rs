@@ -97,9 +97,9 @@ pub struct BrokerConfig {
     pub memory_limit_bytes: u64,
     /// `limits.upload_bytes_per_hour` (`RouterSettings::upload_bytes_per_hour`).
     pub upload_bytes_per_hour: u64,
-    /// With `one_host`: the router's address as containers reach it (`https://router:8443`
-    /// in a deployment). Links then point at the blob route there, and the route is on.
-    pub one_host: Option<String>,
+    /// One host: links are paths of the blob route, which each container sends to the
+    /// router address it was started with, and the route is on.
+    pub one_host: bool,
     /// The per-address counts that the listener's `admit` also uses.
     pub peers: Arc<PeerLimits>,
     /// What `parked` runs.
@@ -137,18 +137,14 @@ impl Broker {
     }
 
     /// A signed request as the container gets it: on one host the bucket's address and
-    /// path are replaced by the blob route on the router; the signed query stays.
+    /// path are replaced by the path of the blob route, which the container sends to its
+    /// own router address; the signed query stays.
     fn link_for(&self, key: &str, signed: SignedRequest) -> (String, BTreeMap<String, String>) {
-        let url = match &self.config.one_host {
-            Some(router) => {
-                let query = signed.url.split_once('?').map_or("", |(_, q)| q);
-                format!(
-                    "{}{}{key}?{query}",
-                    router.trim_end_matches('/'),
-                    paths::BLOB_PREFIX
-                )
-            }
-            None => signed.url,
+        let url = if self.config.one_host {
+            let query = signed.url.split_once('?').map_or("", |(_, q)| q);
+            format!("{}{key}?{query}", paths::BLOB_PREFIX)
+        } else {
+            signed.url
         };
         (url, signed.headers.into_iter().collect())
     }
@@ -281,7 +277,7 @@ pub fn broker_router(config: BrokerConfig) -> Result<Router, LinkError> {
         .route(paths::SNAPSHOTS, post(snapshots))
         .route(paths::COMMIT, post(commit))
         .route(paths::PARKED, post(parked));
-    if broker.config.one_host.is_some() {
+    if broker.config.one_host {
         router = router.route(&format!("{}{{*key}}", paths::BLOB_PREFIX), any(blob::blob));
     }
     Ok(router

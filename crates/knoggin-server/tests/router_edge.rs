@@ -473,13 +473,9 @@ async fn the_snapshot_list_labels_with_thin() {
 async fn a_public_route_sent_to_the_internal_listener_gets_404() {
     let a = app(wide(), wide()).await;
     let settings = settings(&["192.0.2.10/32"], "10.201.0.0/16");
-    let broker = knoggin_server::router::broker(
-        &a.fleet,
-        Arc::new(test_provider()),
-        &settings,
-        Some("https://127.0.0.1:1".into()),
-    )
-    .unwrap();
+    let broker =
+        knoggin_server::router::broker(&a.fleet, Arc::new(test_provider()), &settings, true)
+            .unwrap();
     for path in ["/v1/tags", "/v1/%2e%2e/internal/v1/park", "/healthz"] {
         let r = broker
             .clone()

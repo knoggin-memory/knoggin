@@ -130,10 +130,18 @@ impl Fake {
             .map(|n| n.name.clone())
     }
 
-    fn join(&mut self, net: &str, ctr: &str, aliases: Vec<String>) {
+    /// As Docker: the address asked for, else the next one that is free.
+    fn join(&mut self, net: &str, ctr: &str, aliases: Vec<String>, asked: Option<String>) {
         let n = self.networks.get_mut(net).unwrap();
         let base: Ipv4Addr = n.subnet.split('/').next().unwrap().parse().unwrap();
-        let ip = Ipv4Addr::from(u32::from(base) + 2 + n.members.len() as u32).to_string();
+        let taken: Vec<String> = n.members.values().map(|m| m.0.clone()).collect();
+        let ip = asked.unwrap_or_else(|| {
+            (2..)
+                .map(|i| Ipv4Addr::from(u32::from(base) + i).to_string())
+                .find(|ip| !taken.contains(ip))
+                .unwrap()
+        });
+        assert!(!taken.contains(&ip), "{ip} is taken on {net}");
         n.members.insert(ctr.to_owned(), (ip.clone(), aliases));
         self.containers
             .get_mut(ctr)
@@ -273,7 +281,7 @@ async fn docker(
                 .as_str()
                 .map(str::to_owned);
             if let Some(net) = net.and_then(|n| f.find_net(&n)) {
-                f.join(&net, &id, Vec::new());
+                f.join(&net, &id, Vec::new(), None);
             }
             let c = f.containers.get_mut(&id).unwrap();
             c.status = "running";
@@ -339,7 +347,10 @@ async fn docker(
             };
             let aliases = serde_json::from_value(body["EndpointConfig"]["Aliases"].clone())
                 .unwrap_or_default();
-            f.join(&net, &ctr, aliases);
+            let asked = body["EndpointConfig"]["IPAMConfig"]["IPv4Address"]
+                .as_str()
+                .map(str::to_owned);
+            f.join(&net, &ctr, aliases, asked);
             StatusCode::OK.into_response()
         }
         ("POST", ["networks", net, "disconnect"]) => {
@@ -570,7 +581,12 @@ async fn the_launcher_service_creates_lists_stops_attaches_and_tidies_only_its_o
             net.labels,
             labels(&[("knoggin.role", "user"), ("knoggin.deployment", PROJECT)])
         );
-        assert_eq!(net.members["router-ctr"].1, ["router"]);
+        // The router at the range's second host, which the container is told.
+        assert_eq!(
+            net.members["router-ctr"],
+            ("10.201.0.10".to_owned(), vec!["router".to_owned()])
+        );
+        assert_ne!(address.ip().to_string(), "10.201.0.10");
         let c = &f.containers[&handle];
         let b = &c.body;
         assert_eq!(b["Image"], IMAGE, "the launcher's own image");
@@ -594,7 +610,7 @@ async fn the_launcher_service_creates_lists_stops_attaches_and_tidies_only_its_o
                 format!("KNOGGIN_LAUNCH_SECRET={}", "ab".repeat(32)),
                 "KNOGGIN_LOG__LEVEL=debug".to_owned(),
                 format!("KNOGGIN_ROUTER_CERT_SHA256={}", "cd".repeat(32)),
-                "KNOGGIN_ROUTER_URL=https://router:8443".to_owned(),
+                "KNOGGIN_ROUTER_URL=https://10.201.0.10:8443".to_owned(),
                 "KNOGGIN_TEST_MODE=1".to_owned(),
             ]
         );
@@ -701,7 +717,11 @@ async fn the_launcher_service_creates_lists_stops_attaches_and_tidies_only_its_o
     assert_eq!(code, 204);
     {
         let f = r.fake.lock().unwrap();
-        assert_eq!(f.networks[&orphan].members["router-ctr"].1, ["router"]);
+        // At the same fixed address its containers were given.
+        assert_eq!(
+            f.networks[&orphan].members["router-ctr"],
+            ("10.201.0.18".to_owned(), vec!["router".to_owned()])
+        );
         assert!(f.networks["kn-other-x"].members.is_empty());
     }
 
@@ -835,7 +855,8 @@ async fn docker_launcher_drives_the_service() {
         // travels.
         let f = r.fake.lock().unwrap();
         let env = f.containers[&handle.0].body["Env"].to_string();
-        assert!(env.contains("KNOGGIN_ROUTER_URL=https://router:8443"));
+        assert!(env.contains("KNOGGIN_ROUTER_URL=https://10.201."));
+        assert!(!env.contains("https://router"));
         assert!(!env.contains("ignored.example"));
         assert!(env.contains("KNOGGIN_LOG__LEVEL=warn"));
     }

@@ -285,10 +285,9 @@ async fn open_picks_the_snapshot_the_rules_name() {
     let link = answer.snapshot.unwrap();
     assert_eq!((link.generation, link.sequence, link.size_bytes), (g, 3, 5));
     assert_eq!(answer.next_sequence, 4);
-    assert!(
-        link.url
-            .starts_with(&format!("{}{}", rig.router_url, paths::BLOB_PREFIX))
-    );
+    // A path of the blob route, with no host: each container sends it to its own router
+    // address.
+    assert!(link.url.starts_with(paths::BLOB_PREFIX), "{}", link.url);
     let after = format!(r#"{{"after":{{"generation":{g},"sequence":3}}}}"#);
     let (_, body) = open(&rig, id, a, &after).await;
     let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
@@ -403,7 +402,8 @@ async fn upload_link(
     (status, bytes)
 }
 
-/// Sends a signed request over the link with `id`'s identity, as a container does.
+/// Sends a signed request over the link with `id`'s identity, as a container does: a link
+/// of the blob route goes to the router.
 async fn send_link(
     rig: &Rig,
     id: Uuid,
@@ -413,6 +413,11 @@ async fn send_link(
     headers: &std::collections::BTreeMap<String, String>,
     body: &[u8],
 ) -> (StatusCode, Bytes) {
+    let url = if url.starts_with(paths::BLOB_PREFIX) {
+        format!("{}{url}", rig.router_url)
+    } else {
+        url.to_owned()
+    };
     let mut req = http::Request::builder()
         .method(method)
         .uri(url)
@@ -623,9 +628,9 @@ async fn the_blob_route_forwards_only_the_callers_own_objects_and_signed_headers
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (path, query) = link.url.split_once('?').unwrap();
-    let prefix = format!("{}{}", rig.router_url, paths::BLOB_PREFIX);
+    let prefix = paths::BLOB_PREFIX;
     let at = |p: &str, q: &str| format!("{prefix}{p}?{q}");
-    let raw = path.strip_prefix(&prefix).unwrap();
+    let raw = path.strip_prefix(prefix).unwrap();
     for (bad, why) in [
         (
             at(&raw.replace("/snap/", "/snap/../snap/"), query),
@@ -690,7 +695,7 @@ async fn the_blob_route_forwards_only_the_callers_own_objects_and_signed_headers
         (status, code(&body).0.as_str()),
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     );
-    let mut chunked = http::Request::put(&up.url)
+    let mut chunked = http::Request::put(format!("{}{}", rig.router_url, up.url))
         .header("if-none-match", "*")
         .body(Body::from_stream(futures_util::stream::once(async {
             Ok::<_, std::io::Error>(Bytes::from_static(b"12345"))
@@ -707,7 +712,7 @@ async fn the_blob_route_forwards_only_the_callers_own_objects_and_signed_headers
     let mut over = up.headers.clone();
     over.insert("content-length".into(), (u64::MAX / 4).to_string());
     let pending = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
-    let mut req = http::Request::put(&up.url)
+    let mut req = http::Request::put(format!("{}{}", rig.router_url, up.url))
         .body(Body::from_stream(pending))
         .unwrap();
     for (n, v) in &over {

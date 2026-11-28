@@ -305,7 +305,8 @@ pub struct InternalSettings {
     #[serde(default = "default_internal_bind")]
     pub bind: SocketAddr,
     /// `internal.router_url`: how containers reach the router on AWS. On one host the
-    /// launcher always gives `https://router:8443` and this is ignored.
+    /// launcher gives each container the router's address on its own network, and this is
+    /// ignored.
     #[serde(default)]
     pub router_url: Option<String>,
     /// `internal.secret`.

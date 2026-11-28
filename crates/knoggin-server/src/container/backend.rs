@@ -204,9 +204,10 @@ impl Link {
 
     /// Whether a link points at the router (one host): then it goes over the pinned link
     /// with the container's identity, else straight to the bucket.
+    /// The blob route's links are paths: they go to this container's own router address,
+    /// never to a host a link could name.
     fn via_router(&self, url: &str) -> bool {
-        url.strip_prefix(&self.router_url)
-            .is_some_and(|rest| rest.starts_with(paths::BLOB_PREFIX))
+        url.starts_with(paths::BLOB_PREFIX)
     }
 
     /// Sends a signed request exactly as given, with `body`. Returns the status (a success
@@ -230,8 +231,9 @@ impl Link {
         };
         if self.via_router(url) {
             let body = body.map_or_else(Body::empty, Body::from_stream);
+            let url = format!("{}{url}", self.router_url);
             let mut req = self
-                .request(slot, method, url, body)
+                .request(slot, method, &url, body)
                 .ok_or(BackendError::Internal)?;
             for (name, value) in headers {
                 let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| unavailable())?;

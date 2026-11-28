@@ -18,8 +18,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bollard::Docker;
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig,
-    HostConfigLogConfig, Ipam, IpamConfig, NetworkConnectRequest, NetworkCreateRequest,
+    ContainerCreateBody, ContainerInspectResponse, EndpointIpamConfig, EndpointSettings,
+    HostConfig, HostConfigLogConfig, Ipam, IpamConfig, NetworkConnectRequest, NetworkCreateRequest,
     NetworkDisconnectRequest, NetworkingConfig, ResourcesUlimits, RestartPolicy,
     RestartPolicyNameEnum,
 };
@@ -53,8 +53,9 @@ pub const COMPOSE_PROJECT: &str = "com.docker.compose.project";
 /// Docker Compose's service label, which finds the router's container.
 pub const COMPOSE_SERVICE: &str = "com.docker.compose.service";
 
-/// The address a container reaches the router at on its own network.
-const ROUTER_URL: &str = "https://router:8443";
+/// The port of the router's internal listener, which a container calls on its own
+/// network.
+const ROUTER_PORT: u16 = 8443;
 /// The port a user container listens on.
 const CONTAINER_PORT: u16 = 8443;
 /// The stop timeout, here and in the container's own setting.
@@ -448,16 +449,19 @@ impl LauncherService {
             .router_cert_sha256
             .parse()
             .map_err(|_| ApiError::invalid_argument("routerCertSha256", "not a pin"))?;
+        let _one = self.create.lock().await;
+        let range = self.free_range().await?;
+        let router_ip =
+            router_address(&range).ok_or_else(|| unavailable("no network range is free"))?;
+        // The router's address, not its name: a container then needs no name lookup, which
+        // a sandboxed runtime (gVisor) cannot do through Docker's embedded DNS.
         let env = ContainerEnv {
             container_id: id,
             launch_secret,
-            router_url: ROUTER_URL.into(),
+            router_url: format!("https://{router_ip}:{ROUTER_PORT}"),
             router_cert_sha256,
             log_level,
         };
-
-        let _one = self.create.lock().await;
-        let range = self.free_range().await?;
         let router = self.router_container().await?;
         let name = self.network_name(&id.to_string());
         let network = NetworkCreateRequest {
@@ -483,16 +487,10 @@ impl LauncherService {
             .map_err(|_| unavailable("a network could not be created"))?;
         // A failure from here on leaves a labelled network without a container, which the
         // tidy-up removes after a minute.
-        timed(self.docker.connect_network(
-            &name,
-            NetworkConnectRequest {
-                container: router.clone(),
-                endpoint_config: Some(EndpointSettings {
-                    aliases: Some(vec!["router".into()]),
-                    ..Default::default()
-                }),
-            },
-        ))
+        timed(
+            self.docker
+                .connect_network(&name, router_endpoint(&router, router_ip)),
+        )
         .await
         .map_err(|_| unavailable("the router could not join a network"))?;
         let created = timed(self.docker.create_container(
@@ -652,16 +650,19 @@ impl LauncherService {
             if !self.is_ours(&n.labels.unwrap_or_default()) || joined.contains(&name) {
                 continue;
             }
-            timed(self.docker.connect_network(
-                &name,
-                NetworkConnectRequest {
-                    container: router.clone(),
-                    endpoint_config: Some(EndpointSettings {
-                        aliases: Some(vec!["router".into()]),
-                        ..Default::default()
-                    }),
-                },
-            ))
+            // Back at the address its containers were given.
+            let ip = n
+                .ipam
+                .as_ref()
+                .and_then(|i| i.config.as_ref())
+                .and_then(|c| c.first())
+                .and_then(|c| c.subnet.as_deref()?.parse::<Cidr>().ok())
+                .and_then(|range| router_address(&range))
+                .ok_or_else(|| unavailable("a network has no range"))?;
+            timed(
+                self.docker
+                    .connect_network(&name, router_endpoint(&router, ip)),
+            )
             .await
             .map_err(|_| unavailable("the router could not join a network"))?;
         }
@@ -821,6 +822,32 @@ fn address_on(inspect: &ContainerInspectResponse, network: &str) -> Option<Ipv4A
         .ok()
 }
 
+/// The router's address on a user network: the second host of its range (the first is the
+/// bridge's gateway). It is fixed, so that a router that joins again after a restart is
+/// where its containers were told it is.
+fn router_address(range: &Cidr) -> Option<Ipv4Addr> {
+    let (net, prefix) = range
+        .to_string()
+        .split_once('/')
+        .and_then(|(a, p)| Some((a.parse::<Ipv4Addr>().ok()?, p.parse::<u32>().ok()?)))?;
+    (prefix <= 29).then(|| Ipv4Addr::from(u32::from(net).saturating_add(2)))
+}
+
+/// The router's endpoint on a user network: its fixed address, and the name `router`.
+fn router_endpoint(router: &str, ip: Ipv4Addr) -> NetworkConnectRequest {
+    NetworkConnectRequest {
+        container: router.to_owned(),
+        endpoint_config: Some(EndpointSettings {
+            aliases: Some(vec!["router".into()]),
+            ipam_config: Some(EndpointIpamConfig {
+                ipv4_address: Some(ip.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
 /// The lowest /29 inside `within` that overlaps none of `used`.
 fn free_range(within: &Cidr, used: &[Cidr]) -> Option<Cidr> {
     let base = match within.to_string().split_once('/') {
@@ -932,6 +959,14 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_router_takes_the_second_host_of_a_range() {
+        let range: Cidr = "10.201.0.8/29".parse().unwrap();
+        assert_eq!(router_address(&range), Some(Ipv4Addr::new(10, 201, 0, 10)));
+        let tiny: Cidr = "10.201.0.0/30".parse().unwrap();
+        assert_eq!(router_address(&tiny), None);
+    }
 
     #[test]
     fn the_lowest_free_range_is_taken() {
