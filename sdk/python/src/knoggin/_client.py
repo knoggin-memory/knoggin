@@ -17,7 +17,7 @@ import httpx
 from pydantic import BaseModel
 
 from . import _ops, _transport, typed
-from ._config import UNSET, _Unset, resolve, with_options
+from ._config import UNSET, Settings, _Unset, resolve, with_options
 from ._transport import (
     Attempt,
     Op,
@@ -154,10 +154,20 @@ class Client(_Runner):
         timeout: float = 30.0,
         max_retries: int = 2,
     ) -> None:
-        self._settings = resolve(base_url, api_key, namespace, timeout, max_retries, socket_path)
-        self._wire = wire(self._settings)
+        self._open(resolve(base_url, api_key, namespace, timeout, max_retries, socket_path))
+
+    @classmethod
+    def _of(cls, settings: Settings) -> Self:
+        """A client of exactly these settings, which reads nothing from the environment."""
+        client = cls.__new__(cls)
+        client._open(settings)
+        return client
+
+    def _open(self, settings: Settings) -> None:
+        self._settings = settings
+        self._wire = wire(settings)
         try:
-            self._http = httpx.Client(transport=self._wire.transport, **client_args(self._settings))
+            self._http = httpx.Client(transport=self._wire.transport, **client_args(settings))
         except (ImportError, ValueError) as e:
             raise proxy_error(e) from None
         self._attach()

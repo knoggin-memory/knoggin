@@ -122,7 +122,8 @@ Handler = Callable[[httpx.Request], httpx.Response]
 """A test double: one in-memory server that answers every request a client sends."""
 
 doubles: list[Handler] = []
-"""The fakes open now; the last one serves the clients made while it is open."""
+"""The fakes open now, for the whole process (threads and async tasks alike, as a framework may make a
+client on a worker thread); the last one serves the clients made while it is open."""
 _blocked = False
 BLOCKED = (
     "A real Knoggin client was made outside knoggin.testing.fake(), and block_real_clients() forbids that. "
@@ -256,6 +257,9 @@ class _AsyncPeerChecked(httpcore.AsyncNetworkBackend):
 
 
 def before_send(settings: Settings) -> None:
+    if _blocked:
+        # A real client made before block_real_clients(): it must not reach a real Knoggin either.
+        raise ConfigurationError(BLOCKED)
     if settings.base_url is None:
         check_socket(settings)
 

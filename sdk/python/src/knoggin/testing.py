@@ -23,8 +23,15 @@ from collections.abc import Generator, Sequence
 from . import _transport
 from ._async_client import AsyncClient
 from ._client import Client
+from ._config import Settings, knoggin_home
 from ._fake import STATUS, FakeServer, Json, Refused
+from .errors import CODE_CLASSES
 from .models import Memory, Recalled
+
+# The fake's own clients read nothing from the environment: no KNOGGIN_* address, key or namespace.
+_OWN = Settings(
+    base_url="http://localhost", api_key=None, namespace=None, timeout=30.0, max_retries=2, home=knoggin_home()
+)
 
 __all__ = ["FakeMemory", "block_real_clients", "fake"]
 
@@ -38,16 +45,16 @@ class FakeMemory:
         """Every memory saved inside the block, in order: stores, batch stores and supersedes."""
         self.recalls: list[Recalled] = []
         """Every recall answered inside the block, in order."""
-        server.on_store.append(lambda m: self.stored.append(Memory.model_validate(FakeServer.view(m))))
+        server.on_store.append(lambda m: self.stored.append(Memory.model_validate(server.view(m))))
         server.on_recall.append(
             lambda answer, query, namespace: self.recalls.append(
                 Recalled.model_validate({**answer, "query": query, "namespace": namespace})
             )
         )
-        self.client = Client()
-        """A ready client of this fake."""
-        self.async_client = AsyncClient()
-        """A ready async client of this fake."""
+        self.client = Client._of(_OWN)
+        """A ready client of this fake. It ignores the `KNOGGIN_*` variables."""
+        self.async_client = AsyncClient._of(_OWN)
+        """A ready async client of this fake. It ignores the `KNOGGIN_*` variables."""
 
     def seed(
         self,
@@ -58,25 +65,44 @@ class FakeMemory:
         tags: Sequence[str] = (),
         entities: Sequence[str] = (),
     ) -> Memory:
-        """Saves a memory that a later recall can find. It is not counted in `stored`. A missing namespace is made."""
+        """Saves a memory that a later recall can find. It is not counted in `stored`. A missing namespace is made.
+
+        What a server would refuse raises the SDK's error for it, for example `InvalidRequestError` for an
+        empty summary.
+        """
         server = self._server
         with server.lock:
-            if namespace.lower() not in server.namespaces:
-                server.add_namespace(namespace)
             hooks, server.on_store = server.on_store, []
             try:
+                if namespace.lower() not in server.namespaces:
+                    if not isinstance(namespace, str) or not namespace:  # pyright: ignore[reportUnnecessaryIsInstance]
+                        raise Refused("invalid_argument", "namespace must not be empty", field="namespace")
+                    server.add_namespace(namespace)
                 item: Json = {"summary": summary, "fullText": full_text, "tags": list(tags), "entities": list(entities)}
                 m = server.new_memory(item, namespace)
+            except Refused as e:
+                raise CODE_CLASSES[e.code](e.message, code=e.code, field=e.field, status=STATUS[e.code]) from None
             finally:
                 server.on_store = hooks
-        return Memory.model_validate(FakeServer.view(m))
+            return Memory.model_validate(server.view(m))
 
-    def fail_next(self, code: str, message: str = "Failed by the test", *, retry_after: int | None = None) -> None:
-        """Makes the next request fail with this API error code, for example `rate_limited` or `unavailable`."""
+    def fail_next(
+        self,
+        code: str,
+        message: str = "Failed by the test",
+        *,
+        reason: str | None = None,
+        retry_after: int | None = None,
+    ) -> None:
+        """Makes the next request fail with this API error code, for example `not_found` or `store_locked`.
+
+        The client retries `rate_limited`, `unavailable`, `upgrading` and `timeout` as it would against a
+        server, so one such failure is followed by the retry; queue one per attempt to see it raised.
+        """
         if code not in STATUS:
             raise ValueError(f"{code!r} is not an API error code; one of: {', '.join(sorted(STATUS))}")
         with self._server.lock:
-            self._server.failures.append(Refused(code, message, retry_after=retry_after))
+            self._server.failures.append(Refused(code, message, reason=reason, retry_after=retry_after))
 
 
 @contextlib.contextmanager
@@ -84,7 +110,8 @@ def fake(*, read_only: bool = False) -> Generator[FakeMemory]:
     """An in-memory Knoggin for the `with` block: every client made inside it talks to the fake.
 
     With `read_only`, it behaves like a read-only key: every write is refused with `permission_denied`.
-    Fakes nest; the innermost one serves the clients made inside it.
+    Fakes nest; the innermost one serves the clients made inside it. An open fake serves the whole
+    process, threads and async tasks alike, so run tests that open fakes one at a time.
     """
     server = FakeServer(read_only=read_only)
     _transport.doubles.append(server.handle)
@@ -99,5 +126,6 @@ def fake(*, read_only: bool = False) -> Generator[FakeMemory]:
 
 
 def block_real_clients() -> None:
-    """From now on, in this process, a client made outside `fake()` raises `ConfigurationError`."""
+    """From now on, in this process, a client made outside `fake()` raises `ConfigurationError`: when it is
+    made, or, for a client made earlier, before it sends anything."""
     _transport.block()
