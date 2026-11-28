@@ -431,6 +431,8 @@ pub enum Behaviour {
     Unauthorized,
     /// Answers 503 with `Knoggin-Internal-Status: parking`.
     Parking,
+    /// Answers 429 `rate_limited` with `Retry-After: 7`.
+    RateLimited,
     /// Never answers.
     Hang,
     /// Its `status` never answers either.
@@ -688,6 +690,15 @@ async fn store_route(State(s): State<Stub>, request: Request) -> Response {
                 headers::INTERNAL_STATUS,
                 HeaderValue::from_static(api::paths::PARKING),
             );
+            r
+        }
+        Behaviour::RateLimited => {
+            let mut r = json(
+                StatusCode::TOO_MANY_REQUESTS,
+                &serde_json::json!({"error": {"code": "rate_limited", "message": "slow down"}}),
+            );
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("7"));
             r
         }
         Behaviour::Hang | Behaviour::Dead | Behaviour::BigStatus | Behaviour::DripStatus => {

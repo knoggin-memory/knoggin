@@ -22,7 +22,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use knoggin_core::UserId;
 use knoggin_http::ctx::headers;
-use knoggin_http::error::Relayed;
+use knoggin_http::error::{Code, Relayed};
 use knoggin_http::{ApiError, RequestContext};
 use knoggin_state::record::{LeaseState, StopReason};
 use tokio::time::Instant;
@@ -257,7 +257,8 @@ impl Forwarder {
             } else {
                 self.fleet
                     .acquire(user, deadline.saturating_duration_since(Instant::now()))
-                    .await?
+                    .await
+                    .map_err(|e| if resent { unknown_after_resend(e) } else { e })?
             };
             let (Some(id), Some(peer)) = (
                 lease.value.container_id,
@@ -284,6 +285,15 @@ impl Forwarder {
                 .body(payload.take())
                 .map_err(|_| ApiError::internal())?;
             match self.send(id, peer, request, silence, timeout).await {
+                Sent::Answer(response)
+                    if resent && response.status() == StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    let after = response
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()?.parse().ok());
+                    return Err(ApiError::unavailable(after.unwrap_or(2)));
+                }
                 Sent::Answer(response) => {
                     let parking = response.status() == StatusCode::SERVICE_UNAVAILABLE
                         && response
@@ -644,6 +654,17 @@ fn watched(
     }))
 }
 
+/// After a resend the first try may have been applied, so an answer that says a request was
+/// refused before it started (`rate_limited`, `upgrading`) becomes `unavailable`, whose
+/// outcome is unknown, with the same `Retry-After`. A container's `rate_limited` on the
+/// resend is turned the same way where it is relayed.
+fn unknown_after_resend(e: ApiError) -> ApiError {
+    match e.code {
+        Code::RateLimited | Code::Upgrading => ApiError::unavailable(e.retry_after.unwrap_or(2)),
+        _ => e,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use knoggin_core::StoreId;
@@ -664,6 +685,22 @@ mod tests {
             default_namespace: Some("work".into()),
             client: None,
         }
+    }
+
+    #[test]
+    fn a_refusal_after_a_resend_is_an_unknown_outcome() {
+        for code in [Code::RateLimited, Code::Upgrading] {
+            let e = unknown_after_resend(ApiError::new(code, "x").with_retry_after(7));
+            assert_eq!(
+                (e.code, e.retry_after),
+                (Code::Unavailable, Some(7)),
+                "{code:?}"
+            );
+        }
+        let e = unknown_after_resend(ApiError::new(Code::RateLimited, "x"));
+        assert_eq!((e.code, e.retry_after), (Code::Unavailable, Some(2)));
+        let e = unknown_after_resend(ApiError::new(Code::NotFound, "x"));
+        assert_eq!((e.code, e.retry_after), (Code::NotFound, None));
     }
 
     #[test]
