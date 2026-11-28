@@ -979,7 +979,7 @@ async fn each_callback_error_code() {
 
 #[tokio::test]
 async fn users_are_made_by_web_sign_in_and_by_tokens_with_a_verified_email() {
-    // Without an allow-list.
+    // With open sign-up, so any verified email may get a user.
     let s = S::new(Role::Server, |o| o.email_claim = Some("work_email".into())).await;
     let before = s.user_count().await;
     s.sign_in("alice").await.unwrap();
