@@ -76,15 +76,15 @@ pub enum ServiceError {
     /// Its own container could not be inspected, or carries no Compose project.
     #[error("the launcher cannot read its own container: {0}")]
     OwnContainer(String),
-    /// Docker could not say which runtimes it has.
+    /// Docker could not say which runtimes it has, and `containers.runtime` names one.
     #[error("the launcher cannot read Docker's runtimes: {0}")]
     DockerInfo(String),
     /// `containers.runtime` names a runtime this Docker daemon does not have.
     #[error(
-        "containers.runtime = \"{name}\" is not a runtime of this Docker daemon (it has: {}). \
+        "containers.runtime = \"{name}\" is not a runtime of this Docker daemon ({}). \
          Install gVisor (https://gvisor.dev/docs/user_guide/install/) and run \"runsc install\", \
          or remove the setting to use Docker's default runtime.",
-        have.join(", ")
+        listed(have)
     )]
     Runtime {
         /// The runtime the setting names.
@@ -92,6 +92,15 @@ pub enum ServiceError {
         /// The runtimes Docker has, sorted.
         have: Vec<String>,
     },
+}
+
+/// `it has: a, b`, or that Docker lists none.
+fn listed(have: &[String]) -> String {
+    if have.is_empty() {
+        "Docker lists no runtimes".to_owned()
+    } else {
+        format!("it has: {}", have.join(", "))
+    }
 }
 
 /// The launcher's settings as the service runs with them.
@@ -202,12 +211,22 @@ impl LauncherService {
             .image
             .filter(|i| !i.is_empty())
             .ok_or_else(|| ServiceError::OwnContainer("no image ID".into()))?;
-        let info = timed(docker.info())
-            .await
-            .map_err(|e| ServiceError::DockerInfo(e.to_string()))?;
+        let info = timed(docker.info()).await;
+        // Only a named runtime makes Docker's answer necessary.
         let runtime = if config.runtime.is_empty() {
-            info.default_runtime.unwrap_or_default()
+            match info {
+                Ok(info) => info.default_runtime.filter(|r| !r.is_empty()),
+                Err(e) => {
+                    tracing::warn!(
+                        kind = "launcher",
+                        error = %e,
+                        "Docker did not say which runtimes it has"
+                    );
+                    None
+                }
+            }
         } else {
+            let info = info.map_err(|e| ServiceError::DockerInfo(e.to_string()))?;
             let mut have: Vec<String> = info.runtimes.unwrap_or_default().into_keys().collect();
             if !have.contains(&config.runtime) {
                 have.sort();
@@ -216,12 +235,18 @@ impl LauncherService {
                     have,
                 });
             }
-            config.runtime.clone()
+            Some(config.runtime.clone())
         };
-        tracing::info!(
-            kind = "launcher",
-            "user containers use the runtime \"{runtime}\""
-        );
+        match runtime {
+            Some(name) => tracing::info!(
+                kind = "launcher",
+                "user containers use the runtime \"{name}\""
+            ),
+            None => tracing::info!(
+                kind = "launcher",
+                "user containers use Docker's default runtime"
+            ),
+        }
         Ok(Arc::new(Self {
             docker,
             config,
