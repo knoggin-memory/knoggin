@@ -144,15 +144,16 @@ async fn admin_selftest_on_dynamodb_and_kms() {
         .endpoint_url(&endpoint)
         .build();
     let kms = knoggin_server::kms::KmsKeyProvider::new(&sdk, &arn);
-    knoggin_state::DynamoDb::open(
-        aws_sdk_dynamodb::config::Builder::from(&sdk),
-        "knoggin-state",
-        knoggin_state::system_clock(),
-        &kms,
-        true,
-    )
-    .await
-    .unwrap();
+    let open = |create: bool| {
+        knoggin_state::DynamoDb::open(
+            aws_sdk_dynamodb::config::Builder::from(&sdk),
+            "knoggin-state",
+            knoggin_state::system_clock(),
+            &kms,
+            create,
+        )
+    };
+    open(true).await.unwrap();
 
     let (o, home) = selftest(home, config_path).await;
     drop(home);
@@ -176,6 +177,13 @@ async fn admin_selftest_on_dynamodb_and_kms() {
     .await;
     assert_eq!(item["Item"]["version"]["N"], "1");
     assert!(item["Item"]["doc"]["B"].is_string(), "{item}");
+    // Opened with the state key, the record says schema version 1.
+    let db = open(false).await.unwrap();
+    let schema = knoggin_state::StateDb::get(&db, "meta", "schema")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schema.doc["version"], 1);
 
     container.rm().await.unwrap();
 }

@@ -129,7 +129,9 @@ services:
       timeout: 5s
       retries: 30
 
-  # A nightly pg_dump at 03:00 UTC to ./backups, one file per weekday.
+  # A nightly pg_dump at 03:00 UTC to ./backups, one file per weekday. The table has row
+  # policies, which let this login read every row; pg_dump refuses such a table unless
+  # --enable-row-security applies them.
   backup:
     <<: *hardened
     image: postgres:18.7-trixie@sha256:c699303802144847d238196173655dbbecf7a96aeca1565f2b02eb671a1f0b6b
@@ -144,7 +146,7 @@ services:
         while :; do
           sleep $$(( (27 * 3600 - $$(date -u +%s) % 86400) % 86400 + 1 ))
           day=$$(date -u +%A | tr 'A-Z' 'a-z')
-          if pg_dump --dbname="$$(cat /run/secrets/postgres_url_backup)" --file="/backups/knoggin-$$day.sql.part"; then
+          if pg_dump --enable-row-security --dbname="$$(cat /run/secrets/postgres_url_backup)" --file="/backups/knoggin-$$day.sql.part"; then
             mv "/backups/knoggin-$$day.sql.part" "/backups/knoggin-$$day.sql"
           else
             echo "backup failed" >&2

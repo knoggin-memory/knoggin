@@ -309,6 +309,8 @@ mod tests {
         let doc = serde_json::json!({ "user_id": "u", "email": "marker@example.com" });
         let sealed = seal_item(&k, "session#a", "-", Some(1_000), &doc).unwrap();
         assert_eq!(sealed[0], 1);
+        let plain_len = serde_json::to_vec(&doc).unwrap().len();
+        assert_eq!(sealed.len(), 1 + NONCE_LEN + plain_len + TAG_LEN);
         assert!(!sealed.windows(6).any(|w| w == b"marker"));
         assert_ne!(
             sealed,

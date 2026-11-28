@@ -421,15 +421,23 @@ async fn isolation_on_the_one_host_stack() {
     // Last, since it leaves rows that do not open: whoever writes the database directly
     // cannot take over.
     if deployed.is_none() {
-        state_writer_cannot_take_over(&s, &a, &ax, &[&ax_key, &ay_key]).await;
+        state_writer_cannot_take_over(&s, &a, &admin, &ax, &ax_key).await;
     }
 }
 
 /// As the database superuser, who can write any row but holds no key: replay a session under
-/// a cookie of their own, copy another user's record over A's, repoint the sign-in index,
-/// re-aim every API key and put a deletion mark on A's app. Each request is refused, and the
-/// next lifecycle run stops with an error and deletes no snapshot.
-async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, ax: &str, keys: &[&Cred]) {
+/// a cookie of their own, copy the admin's record over A's, repoint the sign-in index,
+/// re-aim every API key and put a deletion mark on A's app. Each forgery is undone before
+/// the next, so each request is refused for its own forgery, with `internal`: the item does
+/// not open. With the mark in place the lifecycle run stops with an error and deletes no
+/// snapshot.
+async fn state_writer_cannot_take_over(
+    s: &Stack,
+    a: &stack::User,
+    admin: &stack::User,
+    ax: &str,
+    ax_key: &Cred,
+) {
     let sql = |statement: &str| {
         let out = s.compose(&[
             "exec",
@@ -448,6 +456,21 @@ async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, ax: &str, key
         ]);
         assert!(out.status.success(), "{statement}: {}", text(&out));
         String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    // Puts the rows whose `pk` matches `like` back as they were saved.
+    let restore = |like: &str| {
+        sql(&format!(
+            "UPDATE knoggin_state AS k SET doc = o.doc, expires_ms = o.expires_ms \
+             FROM knoggin_test_saved AS o WHERE k.pk = o.pk AND k.sk = o.sk AND k.pk LIKE '{like}'"
+        ));
+    };
+    let refused = |answer: Answer, what: &str| {
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (500, "internal"),
+            "{what}: {}",
+            answer.body
+        );
     };
     let snapshots = |store: &str| {
         let out = s.knoggin(&["admin", "snapshots", "--store", store, "--json"]);
@@ -468,6 +491,11 @@ async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, ax: &str, key
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
+    // Each of A's credentials works before any forgery.
+    for cred in [&a.session, &a.token, ax_key] {
+        assert_eq!(memories(s, cred).await.status, 200);
+    }
+    sql("CREATE TABLE knoggin_test_saved AS SELECT * FROM knoggin_state");
 
     // 1. A's session replayed under a cookie the writer chose.
     let forged = "forged-session-cookie-value";
@@ -478,55 +506,42 @@ async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, ax: &str, key
         hex(forged),
         hex(a_cookie)
     ));
-    not_success(
-        &s.call(
-            Method::GET,
-            "/v1/memories",
-            &Cred::Session(forged.into()),
-            &[],
-            None,
-        )
-        .await,
+    refused(
+        memories(s, &Cred::Session(forged.into())).await,
         "replayed session",
     );
-
-    // 2. Another user's record (the admin's) over A's: the issuer, admin mark and all.
-    sql("CREATE TABLE knoggin_test_saved AS SELECT * FROM knoggin_state");
     sql(&format!(
-        "UPDATE knoggin_state SET doc = (SELECT doc FROM knoggin_state WHERE pk LIKE 'user#%' \
-         AND pk <> 'user#{0}' ORDER BY pk LIMIT 1) WHERE pk = 'user#{0}'",
-        a.id
+        "DELETE FROM knoggin_state WHERE pk = 'session#{}'",
+        hex(forged)
     ));
-    not_success(
-        &s.call(Method::GET, "/v1/users", &a.session, &[], None)
-            .await,
-        "user record copied",
-    );
 
-    // 3. The sign-in index: every `sub#` row given the first one's document, so each
-    //    subject points where the writer chose.
+    // 2. The admin's record copied over A's: its issuer, subject and all.
+    sql(&format!(
+        "UPDATE knoggin_state SET doc = (SELECT doc FROM knoggin_state WHERE pk = 'user#{}') \
+         WHERE pk = 'user#{}'",
+        admin.id, a.id
+    ));
+    refused(memories(s, &a.session).await, "user record copied");
+    restore(&format!("user#{}", a.id));
+    assert_eq!(memories(s, &a.session).await.status, 200);
+
+    // 3. The sign-in index repointed: every `sub#` row given another one's document.
     sql(
-        "UPDATE knoggin_state SET doc = (SELECT doc FROM knoggin_state WHERE pk LIKE 'sub#%' \
-         ORDER BY pk LIMIT 1) WHERE pk LIKE 'sub#%' AND pk <> (SELECT min(pk) FROM \
-         knoggin_state WHERE pk LIKE 'sub#%')",
+        "UPDATE knoggin_state AS k SET doc = (SELECT doc FROM knoggin_test_saved AS o \
+         WHERE o.pk LIKE 'sub#%' AND o.pk <> k.pk ORDER BY o.pk LIMIT 1) WHERE k.pk LIKE 'sub#%'",
     );
-    not_success(
-        &s.call(Method::GET, "/v1/memories", &a.token, &[], None)
-            .await,
-        "sign-in index repointed",
-    );
+    refused(memories(s, &a.token).await, "sign-in index repointed");
+    restore("sub#%");
+    assert_eq!(memories(s, &a.token).await.status, 200);
 
     // 4. Every API key re-aimed: each `key#` row given another key's document.
     sql(
         "UPDATE knoggin_state AS k SET doc = (SELECT doc FROM knoggin_test_saved AS o \
          WHERE o.pk LIKE 'key#%' AND o.pk <> k.pk ORDER BY o.pk LIMIT 1) WHERE k.pk LIKE 'key#%'",
     );
-    for key in keys {
-        not_success(
-            &s.call(Method::GET, "/v1/memories", key, &[], None).await,
-            "key re-aimed",
-        );
-    }
+    refused(memories(s, ax_key).await, "key re-aimed");
+    restore("key#%");
+    assert_eq!(memories(s, ax_key).await.status, 200);
 
     // 5. A deletion mark on A's app: its store record replaced by another user's (B's
     //    stores were marked deleted above).
@@ -536,6 +551,7 @@ async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, ax: &str, key
          WHERE pk = 'user-stores#{0}' AND sk = '{1}'",
         a.id, ax
     ));
+    refused(memories(s, ax_key).await, "deletion mark");
     let run = s.compose(&["run", "--rm", "--no-deps", "lifecycle", "lifecycle"]);
     assert!(
         !run.status.success(),
@@ -547,14 +563,15 @@ async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, ax: &str, key
         "{}",
         text(&run)
     );
-
     // Put A's app record back as it was: every snapshot is still there.
-    sql(&format!(
-        "UPDATE knoggin_state AS k SET doc = o.doc FROM knoggin_test_saved AS o \
-         WHERE k.pk = o.pk AND k.sk = o.sk AND k.pk = 'user-stores#{}'",
-        a.id
-    ));
+    restore(&format!("user-stores#{}", a.id));
+    assert_eq!(memories(s, ax_key).await.status, 200);
     assert_eq!(snapshots(ax), before);
+}
+
+/// `GET /v1/memories` with `cred`.
+async fn memories(s: &Stack, cred: &Cred) -> Answer {
+    s.call(Method::GET, "/v1/memories", cred, &[], None).await
 }
 
 /// Network isolation and parking on the local stack, through Docker: the probes from inside A's
@@ -1059,16 +1076,26 @@ async fn second_stack_leaves_this_one_alone(s: &Stack, mine: &[&stack::UserConta
 /// Sealed at rest: the bucket and a dump of the state database hold no marker and no
 /// key secret, and no `doc` value in the dump parses as JSON.
 fn at_rest_checks(s: &Stack, markers: &[String], secrets: &[String]) {
-    let dump = s.compose(&[
-        "exec",
-        "-T",
-        "db",
-        "pg_dump",
-        "-U",
-        "postgres",
-        "--data-only",
-        "knoggin",
-    ]);
+    // The dump as the nightly backup makes it: the backup login, which reads every row
+    // through the table's row policies. Without `--enable-row-security` pg_dump refuses.
+    let backup = |flags: &str| {
+        s.compose(&[
+            "exec",
+            "-T",
+            "backup",
+            "sh",
+            "-c",
+            &format!("pg_dump {flags} --dbname=\"$(cat /run/secrets/postgres_url_backup)\""),
+        ])
+    };
+    let refused = backup("");
+    assert!(!refused.status.success(), "a dump without row security");
+    assert!(
+        text(&refused).contains("row-level security"),
+        "{}",
+        text(&refused)
+    );
+    let dump = backup("--enable-row-security");
     assert!(dump.status.success(), "pg_dump: {}", text(&dump));
     let dump = String::from_utf8_lossy(&dump.stdout).into_owned();
     let mut rows = 0;

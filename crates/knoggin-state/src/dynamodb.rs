@@ -77,7 +77,7 @@ impl fmt::Debug for DynamoDb {
 
 impl DynamoDb {
     /// Opens the table: reads the state key record and unwraps it with `keys`. With
-    /// `create`, an empty table (no state key, no schema record, no user) gets a new key.
+    /// `create`, an empty table (no state key, nothing in `meta`, no user) gets a new key.
     /// A missing record over existing data is `StateKeyMissing`, with or without `create`.
     /// `conf` comes from the shared AWS config (with its dated behaviour version); this sets
     /// the time limits of every call.
@@ -506,31 +506,26 @@ async fn read_state_key(client: &Client, table: &str) -> Result<Option<WrappedKe
     }
 }
 
-/// Whether the table holds the schema record or any user.
+/// Whether the table holds anything sealed: any item of the `meta` partition (the schema
+/// record, the field key) or any user.
 async fn has_data(client: &Client, table: &str) -> Result<bool, StateError> {
-    let schema = client
-        .get_item()
-        .table_name(table)
-        .set_key(Some(DynamoDb::key(keys::META, keys::SCHEMA)))
-        .consistent_read(true)
-        .send()
-        .await
-        .map_err(|e| sdk_err(&e))?;
-    if schema.item().is_some() {
-        return Ok(true);
+    for pk in [keys::META, keys::USERS] {
+        let (condition, values) = query_condition(pk, "");
+        let found = client
+            .query()
+            .table_name(table)
+            .key_condition_expression(condition)
+            .set_expression_attribute_values(Some(values))
+            .consistent_read(true)
+            .limit(1)
+            .send()
+            .await
+            .map_err(|e| sdk_err(&e))?;
+        if !found.items().is_empty() {
+            return Ok(true);
+        }
     }
-    let (condition, values) = query_condition(keys::USERS, "");
-    let users = client
-        .query()
-        .table_name(table)
-        .key_condition_expression(condition)
-        .set_expression_attribute_values(Some(values))
-        .consistent_read(true)
-        .limit(1)
-        .send()
-        .await
-        .map_err(|e| sdk_err(&e))?;
-    Ok(!users.items().is_empty())
+    Ok(false)
 }
 
 /// A failed condition, or a write that met a transaction on the same item, is `Conflict`:
@@ -1220,11 +1215,21 @@ mod tests {
         mock.mount(server).await;
     }
 
-    async fn users_answer(server: &MockServer, items: Value) {
+    /// A query of partition `pk` answers `items`.
+    async fn partition_answers(server: &MockServer, pk: &str, items: Value) {
         Mock::given(header("x-amz-target", "DynamoDB_20120810.Query"))
+            .and(body_partial_json(
+                json!({ "ExpressionAttributeValues": { ":pk": { "S": pk } } }),
+            ))
             .respond_with(answer(200, json!({ "Items": items })))
             .mount(server)
             .await;
+    }
+
+    /// Neither `meta` nor `users` holds anything.
+    async fn empty_partitions(server: &MockServer) {
+        partition_answers(server, "meta", json!([])).await;
+        partition_answers(server, "users", json!([])).await;
     }
 
     async fn open(server: &MockServer, create: bool) -> Result<DynamoDb, StateError> {
@@ -1244,54 +1249,34 @@ mod tests {
 
     #[tokio::test]
     async fn open_refuses_a_missing_state_key_over_existing_data() {
-        // The schema record exists.
-        let server = MockServer::start().await;
-        get_answers(&server, STATE_KEY, None, None).await;
-        get_answers(
-            &server,
-            "meta",
-            Some(json!({ "pk": { "S": "meta" } })),
-            None,
-        )
-        .await;
-        users_answer(&server, json!([])).await;
-        assert!(matches!(
-            open(&server, true).await,
-            Err(StateError::StateKeyMissing)
-        ));
-        assert!(!targets(&sent(&server).await).contains(&"DynamoDB_20120810.UpdateItem"));
-        // A user exists.
-        let server = MockServer::start().await;
-        get_answers(&server, STATE_KEY, None, None).await;
-        get_answers(&server, "meta", None, None).await;
-        users_answer(
-            &server,
-            json!([{ "pk": { "S": "users" }, "sk": { "S": "u" } }]),
-        )
-        .await;
-        assert!(matches!(
-            open(&server, true).await,
-            Err(StateError::StateKeyMissing)
-        ));
-        let calls = sent(&server).await;
-        assert!(!targets(&calls).contains(&"DynamoDB_20120810.UpdateItem"));
-        let query = calls
-            .iter()
-            .find(|(t, _)| t == "DynamoDB_20120810.Query")
-            .unwrap();
-        assert_eq!(
-            query.1["ExpressionAttributeValues"][":pk"],
-            json!({ "S": "users" })
-        );
-        assert_eq!(query.1["Limit"], 1);
+        // Any one sealed item is enough: the schema record, the field key alone, or a user.
+        for (pk, sk) in [("meta", "schema"), ("meta", "field-key"), ("users", "u")] {
+            let server = MockServer::start().await;
+            get_answers(&server, STATE_KEY, None, None).await;
+            let found = json!([{ "pk": { "S": pk }, "sk": { "S": sk } }]);
+            let other = if pk == "meta" { "users" } else { "meta" };
+            partition_answers(&server, pk, found).await;
+            partition_answers(&server, other, json!([])).await;
+            assert!(
+                matches!(open(&server, true).await, Err(StateError::StateKeyMissing)),
+                "{pk} {sk}"
+            );
+            let calls = sent(&server).await;
+            assert!(!targets(&calls).contains(&"DynamoDB_20120810.UpdateItem"));
+            for (target, body) in &calls {
+                if target == "DynamoDB_20120810.Query" {
+                    assert_eq!(body["Limit"], 1);
+                    assert_eq!(body["ConsistentRead"], true);
+                }
+            }
+        }
     }
 
     #[tokio::test]
     async fn open_makes_a_state_key_on_an_empty_table_once() {
         let server = MockServer::start().await;
         get_answers(&server, STATE_KEY, None, None).await;
-        get_answers(&server, "meta", None, None).await;
-        users_answer(&server, json!([])).await;
+        empty_partitions(&server).await;
         Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
             .respond_with(answer(200, json!({})))
             .mount(&server)
@@ -1335,8 +1320,7 @@ mod tests {
         let server = MockServer::start().await;
         get_answers(&server, STATE_KEY, None, Some(1)).await;
         get_answers(&server, STATE_KEY, Some(record), None).await;
-        get_answers(&server, "meta", None, None).await;
-        users_answer(&server, json!([])).await;
+        empty_partitions(&server).await;
         Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
             .respond_with(answer(
                 400,
@@ -1371,8 +1355,7 @@ mod tests {
     async fn open_without_create_never_makes_a_key() {
         let server = MockServer::start().await;
         get_answers(&server, STATE_KEY, None, None).await;
-        get_answers(&server, "meta", None, None).await;
-        users_answer(&server, json!([])).await;
+        empty_partitions(&server).await;
         assert!(matches!(
             open(&server, false).await,
             Err(StateError::StateKeyMissing)

@@ -1910,6 +1910,31 @@ async fn a_key_whose_listing_copy_is_gone_stops_working() {
 
 #[tokio::test]
 async fn a_key_whose_copies_disagree_stops_working() {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let refusals = || {
+        String::from_utf8(sink.0.lock().unwrap().clone())
+            .unwrap()
+            .matches("key_copies_disagree")
+            .count()
+    };
     let env = EdgeEnv::new().await;
     let app = env.app("notes").await;
     // Each change is made to the `key#` copy alone, as a forged or older copy would be.
@@ -1947,20 +1972,28 @@ async fn a_key_whose_copies_disagree_stops_working() {
             change(&mut by_hash.doc, app);
             raw_put(&env, by_hash).await;
         }
+        let logged = refusals();
         let r = env
             .bearer(fixed(), &secret, Method::GET, "/v1/namespaces", None)
             .await;
         assert_eq!(r.error(), Code::Unauthenticated, "{what}");
+        assert_eq!(
+            refusals(),
+            logged + 1,
+            "{what}: logged as key_copies_disagree"
+        );
     }
     // The listing copy changed instead, or its hash pointed at another key.
     let (secret, key) = env.key(env.personal, json!(["memory:read"]), 90).await;
     let (_, mut listing) = key_items(&env, env.personal, uuid(&key["id"])).await;
     listing.doc["hash"] = json!("00".repeat(32));
     raw_put(&env, listing).await;
+    let logged = refusals();
     let r = env
         .bearer(fixed(), &secret, Method::GET, "/v1/namespaces", None)
         .await;
     assert_eq!(r.error(), Code::Unauthenticated);
+    assert_eq!(refusals(), logged + 1);
 }
 
 #[tokio::test]
