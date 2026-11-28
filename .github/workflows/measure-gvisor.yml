@@ -66,6 +66,7 @@ jobs:
       - name: Memory limit probe
         if: always()
         run: |
+          set -o pipefail
           busybox=$(sed -n 's/^busybox = "\(.*\)"$/\1/p' tests/images.toml)
           for runtime in runc runsc; do
             name="kn-oom-probe-$runtime"
@@ -74,7 +75,7 @@ jobs:
               --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 \
               --user 65532:65532 --network none "$busybox" \
               dd if=/dev/zero of=/dev/null bs=256M count=1 || true
-            docker inspect --format "$runtime: OOMKilled={{.State.OOMKilled}} exit={{.State.ExitCode}}" "$name" \
+            docker inspect --format "$runtime: runtime={{.HostConfig.Runtime}} OOMKilled={{.State.OOMKilled}} exit={{.State.ExitCode}}" "$name" \
               | tee -a "$RUNNER_TEMP/oom.log"
             docker rm -f "$name" >/dev/null
           done
