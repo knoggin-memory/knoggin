@@ -56,7 +56,8 @@ const KEY_AND_PREFIX: &str = "pk = :pk AND begins_with(sk, :prefix)";
 /// The partition of the state key record, the one unsealed item.
 const STATE_KEY: &str = "state-key";
 /// Writing the state key record: only where none exists.
-const SET_STATE_KEY: &str = "SET wrapped = :wrapped, kek_id = :kek";
+/// `wrapped` is one of DynamoDB's reserved words, so it is named through `#wrapped`.
+const SET_STATE_KEY: &str = "SET #wrapped = :wrapped, kek_id = :kek";
 const IF_NO_STATE_KEY: &str = "attribute_not_exists(pk)";
 
 /// The state database on DynamoDB.
@@ -474,6 +475,7 @@ async fn state_key(
             .table_name(table)
             .set_key(Some(DynamoDb::key(STATE_KEY, keys::ONE)))
             .update_expression(SET_STATE_KEY)
+            .expression_attribute_names("#wrapped", "wrapped")
             .condition_expression(IF_NO_STATE_KEY)
             .expression_attribute_values(":wrapped", AttributeValue::B(Blob::new(wrapped.blob)))
             .expression_attribute_values(":kek", AttributeValue::S(wrapped.kek_id))
@@ -1300,7 +1302,14 @@ mod tests {
             b["Key"],
             json!({ "pk": { "S": STATE_KEY }, "sk": { "S": "-" } })
         );
-        assert_eq!(b["UpdateExpression"], SET_STATE_KEY);
+        assert_eq!(
+            b["UpdateExpression"],
+            "SET #wrapped = :wrapped, kek_id = :kek"
+        );
+        assert_eq!(
+            b["ExpressionAttributeNames"],
+            json!({ "#wrapped": "wrapped" })
+        );
         assert_eq!(b["ConditionExpression"], IF_NO_STATE_KEY);
         let kek = b["ExpressionAttributeValues"][":kek"]["S"]
             .as_str()

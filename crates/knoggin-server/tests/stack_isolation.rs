@@ -421,7 +421,7 @@ async fn isolation_on_the_one_host_stack() {
     // Last, since it leaves rows that do not open: whoever writes the database directly
     // cannot take over.
     if deployed.is_none() {
-        state_writer_cannot_take_over(&s, &a, &admin, &ax, &ax_key).await;
+        state_writer_cannot_take_over(&s, &a, &admin, &ax).await;
     }
 }
 
@@ -431,13 +431,10 @@ async fn isolation_on_the_one_host_stack() {
 /// the next, so each request is refused for its own forgery, with `internal`: the item does
 /// not open. With the mark in place the lifecycle run stops with an error and deletes no
 /// snapshot.
-async fn state_writer_cannot_take_over(
-    s: &Stack,
-    a: &stack::User,
-    admin: &stack::User,
-    ax: &str,
-    ax_key: &Cred,
-) {
+async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, admin: &stack::User, ax: &str) {
+    // A new key for A's app: the one made at the start was revoked above.
+    let (_, ax_key) = s.key(a, ax, &format!("keyw{}", suffix())).await;
+    let ax_key = &ax_key;
     let sql = |statement: &str| {
         let out = s.compose(&[
             "exec",
