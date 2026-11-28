@@ -1227,6 +1227,12 @@ async fn a_container_that_stops_answering_status_is_marked_gone_and_a_get_is_sen
 /// A write whose first container went silent after taking it, sent once more to a new
 /// container that answers as `next` does.
 async fn resent_write(next: Behaviour) -> (Response, usize) {
+    resent(next, idempotent_write()).await
+}
+
+/// `request`, whose first container went silent, sent once more to a container that answers
+/// as `next` does.
+async fn resent(next: Behaviour, request: Request) -> (Response, usize) {
     let w = World::new().await;
     let f = w.fleet(BUILD, true, |_| {});
     let u = user();
@@ -1236,7 +1242,7 @@ async fn resent_write(next: Behaviour) -> (Response, usize) {
     *control.behaviour.lock().unwrap() = next;
     w.launcher
         .set_runner(stub_runner(BUILD, true, control.clone()));
-    let r = send(&f, u, idempotent_write()).await;
+    let r = send(&f, u, request).await;
     let c = w.containers().get(first).await.unwrap().unwrap().value;
     assert_eq!(c.state, ContainerState::Gone);
     let resends = control.seen.lock().unwrap().len();
@@ -1269,6 +1275,38 @@ async fn a_refusal_of_a_write_sent_once_more_answers_unavailable() {
             "{next:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_read_sent_once_more_is_answered_as_it_is() {
+    // A read changes nothing, so its refusal is the truth.
+    for (next, status, code) in [
+        (Behaviour::NotFound, StatusCode::NOT_FOUND, "not_found"),
+        (
+            Behaviour::RateLimited,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+        ),
+    ] {
+        let get = Request::get("/v1/tags").body(Body::empty()).unwrap();
+        let (r, resends) = resent(next, get).await;
+        assert_eq!(resends, 1, "{next:?}: sent once more");
+        assert_eq!(r.status(), status, "{next:?}");
+        assert_eq!(body_json(r).await["error"]["code"], code, "{next:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_answer_to_a_write_sent_once_more_keeps_its_reason() {
+    let (r, resends) = resent_write(Behaviour::NotSaved).await;
+    assert_eq!(resends, 1);
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers().get(header::RETRY_AFTER).unwrap(), "3");
+    let v = body_json(r).await;
+    assert_eq!(
+        (v["error"]["code"].as_str(), v["error"]["reason"].as_str()),
+        (Some("unavailable"), Some("not_saved"))
+    );
 }
 
 #[tokio::test]

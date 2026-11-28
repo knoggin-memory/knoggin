@@ -248,6 +248,8 @@ impl Forwarder {
             self.timing.silence
         };
         let mut resent = false;
+        // A write sent once more may have been applied the first time; a read changes nothing.
+        let write = method != Method::GET && method != Method::HEAD;
         loop {
             let lease = if kind == Kind::Events {
                 match self.fleet.leases.get(user).await.map_err(db_error)? {
@@ -258,7 +260,13 @@ impl Forwarder {
                 self.fleet
                     .acquire(user, deadline.saturating_duration_since(Instant::now()))
                     .await
-                    .map_err(|e| if resent { unknown_after_resend(e) } else { e })?
+                    .map_err(|e| {
+                        if resent && write {
+                            unknown_after_resend(e)
+                        } else {
+                            e
+                        }
+                    })?
             };
             let (Some(id), Some(peer)) = (
                 lease.value.container_id,
@@ -285,7 +293,7 @@ impl Forwarder {
                 .body(payload.take())
                 .map_err(|_| ApiError::internal())?;
             match self.send(id, peer, request, silence, timeout).await {
-                Sent::Answer(response) if resent && !known_after_resend(&response) => {
+                Sent::Answer(response) if resent && write && !known_after_resend(&response) => {
                     let after = response
                         .headers()
                         .get(header::RETRY_AFTER)
@@ -652,28 +660,26 @@ fn watched(
     }))
 }
 
-/// After a resend the first try may have been applied, and a refusal of the resend (a rate
-/// limit, an upgrade, a full or locked store) does not say whether it was. So every refusal
-/// but `invalid_argument`, which no try could pass, becomes `unavailable`, whose outcome is
-/// unknown, with the same `Retry-After`. A first try's answers are relayed as they are.
+/// After a write was sent once more, the first try may have been applied, and a refusal of
+/// the resend (a rate limit, an upgrade, a full or locked store) does not say whether it was.
+/// So every refusal but `invalid_argument`, which no try could pass, becomes `unavailable`,
+/// whose outcome is unknown, with the same `Retry-After`. An answer that is `unavailable`
+/// already keeps its reason. A read's refusals, and a first try's, are relayed as they are.
 fn unknown_after_resend(e: ApiError) -> ApiError {
     match e.code {
-        Code::InvalidArgument => e,
+        Code::InvalidArgument | Code::Unavailable => e,
         _ => ApiError::unavailable(e.retry_after.unwrap_or(2)),
     }
 }
 
-/// Whether a container's answer to a resend may be relayed as it is: a success, a 400
-/// `invalid_argument`, or a parking container, which the loop waits out.
+/// Whether a container's answer to a resent write may be relayed as it is: a success, a 400
+/// `invalid_argument`, or a 503, which a container sends only as `unavailable` (with its
+/// reason) or as "parking", which the loop waits out. `upgrading` comes from the router only.
 fn known_after_resend(response: &http::Response<Incoming>) -> bool {
     let status = response.status();
     status.is_success()
         || status == StatusCode::BAD_REQUEST
-        || (status == StatusCode::SERVICE_UNAVAILABLE
-            && response
-                .headers()
-                .get(headers::INTERNAL_STATUS)
-                .is_some_and(|v| v == paths::PARKING))
+        || status == StatusCode::SERVICE_UNAVAILABLE
 }
 
 #[cfg(test)]
@@ -718,6 +724,12 @@ mod tests {
         assert_eq!((e.code, e.retry_after), (Code::Unavailable, Some(2)));
         let e = unknown_after_resend(ApiError::new(Code::InvalidArgument, "x"));
         assert_eq!((e.code, e.retry_after), (Code::InvalidArgument, None));
+        let paused = ApiError::unavailable(60).with_reason("crashed");
+        let e = unknown_after_resend(paused);
+        assert_eq!(
+            (e.code, e.reason, e.retry_after),
+            (Code::Unavailable, Some("crashed"), Some(60))
+        );
     }
 
     #[test]

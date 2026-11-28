@@ -437,6 +437,10 @@ pub enum Behaviour {
     StorageFull,
     /// Answers 400 `invalid_argument`.
     Invalid,
+    /// Answers 404 `not_found`.
+    NotFound,
+    /// Answers 503 `unavailable` with reason `not_saved` and `Retry-After: 3`.
+    NotSaved,
     /// Never answers.
     Hang,
     /// Its `status` never answers either.
@@ -709,6 +713,19 @@ async fn store_route(State(s): State<Stub>, request: Request) -> Response {
             StatusCode::INSUFFICIENT_STORAGE,
             &serde_json::json!({"error": {"code": "resource_exhausted", "reason": "quota", "message": "full"}}),
         ),
+        Behaviour::NotFound => json(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({"error": {"code": "not_found", "message": "no"}}),
+        ),
+        Behaviour::NotSaved => {
+            let mut r = json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &serde_json::json!({"error": {"code": "unavailable", "reason": "not_saved", "message": "try again"}}),
+            );
+            r.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("3"));
+            r
+        }
         Behaviour::Invalid => json(
             StatusCode::BAD_REQUEST,
             &serde_json::json!({"error": {"code": "invalid_argument", "message": "no"}}),
