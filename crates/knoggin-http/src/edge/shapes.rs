@@ -237,6 +237,30 @@ pub(crate) struct SessionCredential {
     #[schema(value_type = Vec<String>)]
     pub(crate) permissions: Vec<&'static str>,
     pub(crate) store_id: Option<StoreId>,
+    /// An API key only: when it stops working.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) expires_at: Option<Timestamp>,
+    /// An API key only: the app its store is, or `null` for a personal store.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) app: Option<Option<SessionApp>>,
+    /// An API key only: `true` when the app is shared and the person who made the key is
+    /// no longer its owner or an admin of it. Apps are not shared yet, so `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) maker_left: Option<bool>,
+}
+
+/// The app an API key's store is.
+#[derive(Clone, Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename = "SessionApp")]
+pub(crate) struct SessionApp {
+    /// The app's name.
+    pub(crate) name: String,
+    /// Whether the app is shared with other people. Apps are not shared yet, so `false`.
+    pub(crate) shared: bool,
 }
 
 /// `GET /v1/session`.

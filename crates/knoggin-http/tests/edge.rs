@@ -1833,3 +1833,49 @@ async fn a_retried_account_deletion_parks_what_the_first_try_marked() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_session_tells_a_key_its_expiry_and_its_app() {
+    let env = EdgeEnv::new().await;
+    // A key of the personal store: `app` is null.
+    let (secret, key) = env.key(env.personal, json!(["memory:read"]), 30).await;
+    let s = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/session", None)
+        .await;
+    let c = &s.json["credential"];
+    assert_eq!(c["kind"], "api_key");
+    assert_eq!(c["expiresAt"], key["expiresAt"]);
+    assert!(c["expiresAt"].is_string());
+    assert_eq!(c["app"], Value::Null);
+    assert!(
+        c.as_object().unwrap().contains_key("app"),
+        "present, and null"
+    );
+    assert_eq!(c["makerLeft"], false);
+    // A key of an app: its name, not shared.
+    let app = env
+        .local(
+            Method::POST,
+            "/v1/stores",
+            Some(json!({ "name": "Research" })),
+        )
+        .await;
+    assert_eq!(app.status, StatusCode::CREATED, "{}", app.json);
+    let store = knoggin_core::StoreId::from_uuid(uuid(&app.json["id"]));
+    let (secret, key) = env
+        .key(store, json!(["memory:read", "memory:write"]), 90)
+        .await;
+    let s = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/session", None)
+        .await;
+    let c = &s.json["credential"];
+    assert_eq!(c["expiresAt"], key["expiresAt"]);
+    assert_eq!(c["app"], json!({ "name": "Research", "shared": false }));
+    assert_eq!(c["makerLeft"], false);
+    // Other credentials leave the three fields out.
+    let s = env.local(Method::GET, "/v1/session", None).await;
+    let c = s.json["credential"].as_object().unwrap();
+    for field in ["expiresAt", "app", "makerLeft"] {
+        assert!(!c.contains_key(field), "{field}");
+    }
+}
