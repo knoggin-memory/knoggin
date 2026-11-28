@@ -92,6 +92,11 @@ pub(crate) fn check_settings(config: &Config, test_mode: bool) -> anyhow::Result
             );
         }
     }
+    if config.auth.open_sign_up {
+        bail!(
+            "the daemon refuses auth.open_sign_up: anyone with an account at the provider could read your memories"
+        );
+    }
     if config.auth_mode() == AuthMode::Oauth {
         if config.auth.allowed_emails.is_empty() {
             bail!("with auth.mode = \"oauth\" the daemon needs auth.allowed_emails");
@@ -388,6 +393,7 @@ fn oauth_config(config: &Config, role: Role) -> anyhow::Result<Option<OauthConfi
         admin_subjects: a.admin_subjects.clone(),
         allowed_emails: a.allowed_emails.clone(),
         allowed_email_domains: a.allowed_email_domains.clone(),
+        open_sign_up: a.open_sign_up,
         email_claim: a.email_claim.clone(),
         session_max_days: a.session_max_days,
         session_idle_hours: a.session_idle_hours,

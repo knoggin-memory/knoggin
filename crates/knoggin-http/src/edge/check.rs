@@ -455,12 +455,12 @@ impl EdgeState {
                 _ => {}
             }
         }
-        // On a server, the allow-list on the stored verified email, which a token with a
-        // verified email has just refreshed.
+        // On a server, unless sign-up is open, the allow-list on the stored verified email,
+        // which a token with a verified email has just refreshed.
         if !local_role
             && let Some(o) = oauth
             && user.value.issuer != LOCAL_IDENTITY
-            && o.config.allow_list_set()
+            && !o.config.open_sign_up
             && !stored_verified(&user.value).is_some_and(|e| o.config.allowed(e))
         {
             return Err(not_allowed());

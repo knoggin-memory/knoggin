@@ -407,6 +407,19 @@ fn start_up_refuses_unsafe_settings_folders_and_key_files() {
             .with("KNOGGIN_AUTH__ALLOWED_EMAIL_DOMAINS", "example.com"),
     );
     assert!(e.contains("allowed_email_domains"), "{e}");
+    // Open sign-up, in either sign-in mode.
+    for mode in ["none", "oauth"] {
+        let e = refused(
+            &Home::new()
+                .with("KNOGGIN_AUTH__MODE", mode)
+                .with("KNOGGIN_AUTH__OPEN_SIGN_UP", "true")
+                .with("KNOGGIN_AUTH__ALLOWED_EMAILS", "me@example.com"),
+        );
+        assert!(
+            e.contains("the daemon refuses auth.open_sign_up: anyone with an account at the provider could read your memories"),
+            "{mode}: {e}"
+        );
+    }
     let e = refused(
         &Home::new()
             .with("KNOGGIN_AUTH__MODE", "oauth")

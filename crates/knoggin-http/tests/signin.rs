@@ -50,6 +50,14 @@ fn forged(header: Value, claims: &Value) -> String {
     format!("{}.{}.c2ln", part(&header), part(claims))
 }
 
+/// As the router's start-up rule requires, never an allow-list and open sign-up together:
+/// a list a test sets closes sign-up.
+fn settle(o: &mut OauthConfig) {
+    if o.allow_list_set() {
+        o.open_sign_up = false;
+    }
+}
+
 /// The edge with sign-in on, in one role, beside a test issuer.
 struct S {
     e: EdgeEnv,
@@ -90,11 +98,14 @@ impl S {
                 Role::Server => vec![],
             },
             allowed_email_domains: vec![],
+            // A server here lets everyone the issuer admits in, unless a test sets a list.
+            open_sign_up: role == Role::Server,
             email_claim: None,
             session_max_days: 7,
             session_idle_hours: 24,
         };
         f(&mut oauth);
+        settle(&mut oauth);
         let mut config = None;
         let e = EdgeEnv::with(|c| {
             c.role = role;
@@ -124,6 +135,7 @@ impl S {
     async fn reconfigure(&mut self, f: impl FnOnce(&mut OauthConfig)) {
         let mut config = self.config.clone();
         f(config.oauth.as_mut().unwrap());
+        settle(config.oauth.as_mut().unwrap());
         let e = &self.e;
         let edge = EdgeState::new(
             config.clone(),
@@ -1422,4 +1434,35 @@ async fn browser_checks_on_the_router() {
     .await;
     assert_eq!(r.error(), Code::PermissionDenied);
     assert!(!r.headers.contains_key("access-control-allow-origin"));
+}
+
+#[tokio::test]
+async fn with_open_sign_up_a_stranger_gets_a_user_on_the_web_and_through_a_token() {
+    let s = S::new(Role::Server, |o| o.open_sign_up = true).await;
+    let before = s.user_count().await;
+    // On the web, without any list.
+    let cookie = s.sign_in("stranger").await.unwrap();
+    let r = s.cookie(&cookie, Method::GET, "/v1/session", None).await;
+    assert_eq!(r.json["signedIn"], true, "{}", r.json);
+    // Through an agent's token, with an address in a domain nobody listed.
+    let mut c = s.issuer.claims("zed", &format!("{PUBLIC}/mcp"));
+    c["email"] = json!("zed@elsewhere.example");
+    let r = s
+        .token(&s.issuer.mint(&c), Method::GET, "/v1/namespaces", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(s.user_count().await, before + 2);
+}
+
+#[tokio::test]
+async fn without_a_list_or_open_sign_up_nobody_gets_in() {
+    // The router refuses to start like this; the edge refuses everyone all the same.
+    let s = S::new(Role::Server, |o| o.open_sign_up = false).await;
+    let before = s.user_count().await;
+    assert_eq!(s.sign_in("alice").await.unwrap_err(), "not_allowed");
+    let r = s
+        .token(&s.access("dave"), Method::GET, "/v1/namespaces", None)
+        .await;
+    assert_eq!(r.error(), Code::PermissionDenied);
+    assert_eq!(s.user_count().await, before);
 }

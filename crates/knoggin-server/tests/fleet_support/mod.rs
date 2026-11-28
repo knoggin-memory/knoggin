@@ -245,7 +245,9 @@ impl Deployment {
                     admin_emails: vec!["admin@test.example".into()],
                     admin_subjects: vec![],
                     allowed_emails: vec![],
-                    allowed_email_domains: vec![],
+                    // The test issuer gives every subject `<subject>@test.example`.
+                    allowed_email_domains: vec!["test.example".into()],
+                    open_sign_up: false,
                     email_claim: None,
                     session_max_days: 7,
                     session_idle_hours: 24,

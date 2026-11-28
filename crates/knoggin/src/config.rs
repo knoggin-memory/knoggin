@@ -247,6 +247,7 @@ pub(crate) struct Auth {
     pub(crate) admin_subjects: Vec<String>,
     pub(crate) allowed_emails: Vec<String>,
     pub(crate) allowed_email_domains: Vec<String>,
+    pub(crate) open_sign_up: bool,
     pub(crate) email_claim: Option<String>,
     pub(crate) session_max_days: u32,
     pub(crate) session_idle_hours: u32,
@@ -278,6 +279,7 @@ impl Default for Auth {
             admin_subjects: Vec::new(),
             allowed_emails: Vec::new(),
             allowed_email_domains: Vec::new(),
+            open_sign_up: false,
             email_claim: None,
             session_max_days: 7,
             session_idle_hours: 24,
@@ -597,6 +599,7 @@ const KEYS: &[(&str, Kind)] = {
         ("auth.admin_subjects", List),
         ("auth.allowed_emails", List),
         ("auth.allowed_email_domains", List),
+        ("auth.open_sign_up", Bool),
         ("auth.email_claim", Str),
         ("auth.session_max_days", Int),
         ("auth.session_idle_hours", Int),
@@ -1122,6 +1125,18 @@ mod tests {
         );
         let c = load(d.path(), "[storage]\nrouter_may_delete = true\n", &[], &f).unwrap();
         assert!(c.storage.router_may_delete);
+    }
+
+    #[test]
+    fn open_sign_up_is_off_unless_set() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Flags::default();
+        assert!(!load(d.path(), "", &[], &f).unwrap().auth.open_sign_up);
+        let c = load(d.path(), "[auth]\nopen_sign_up = true\n", &[], &f).unwrap();
+        assert!(c.auth.open_sign_up);
+        let vars = [("KNOGGIN_AUTH__OPEN_SIGN_UP", "true")];
+        assert!(load(d.path(), "", &vars, &f).unwrap().auth.open_sign_up);
+        assert!(load(d.path(), "", &[("KNOGGIN_AUTH__OPEN_SIGN_UP", "maybe")], &f).is_err());
     }
 
     #[test]

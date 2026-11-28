@@ -11,6 +11,8 @@ provider_name = "Test issuer"
 web_client_id = "knoggin-web"
 web_client_secret_file = "/run/secrets/web_client_secret"
 admin_emails = ["admin@test.example"]
+# The test issuer gives every subject `<subject>@test.example`.
+allowed_email_domains = ["test.example"]
 
 [log]
 level = "debug"

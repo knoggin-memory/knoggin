@@ -307,15 +307,15 @@ async fn finish_sign_in(
     Ok((value, safe_return_to(Some(&login.return_to))))
 }
 
-/// The user rules of a web sign-in: the allow-list on the ID token's verified email,
-/// then the user of that identity (on a local install the one user).
+/// The user rules of a web sign-in: unless sign-up is open, the allow-list on the ID
+/// token's verified email; then the user of that identity (on a local install the one user).
 async fn sign_in_user(
     edge: &EdgeState,
     o: &Provider,
     id: &Identity,
 ) -> Result<knoggin_core::UserId, Failed> {
     let inner = edge.inner();
-    if o.config.allow_list_set() {
+    if !o.config.open_sign_up {
         let email = id.verified_email().ok_or("email_unverified")?;
         if !o.config.allowed(email) {
             return Err("not_allowed".into());
