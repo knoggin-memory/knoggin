@@ -461,6 +461,8 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
             (
                 Some(d.clone()),
                 d,
+                // Named in each launch; the launcher service gives every container the
+                // router's address on the container's own network instead.
                 Some("https://router:8443".to_owned()),
                 String::new(),
             )

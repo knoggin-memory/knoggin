@@ -489,7 +489,7 @@ impl LauncherService {
         // tidy-up removes after a minute.
         timed(
             self.docker
-                .connect_network(&name, router_endpoint(&router, router_ip)),
+                .connect_network(&name, router_endpoint(&router, Some(router_ip))),
         )
         .await
         .map_err(|_| unavailable("the router could not join a network"))?;
@@ -650,21 +650,38 @@ impl LauncherService {
             if !self.is_ours(&n.labels.unwrap_or_default()) || joined.contains(&name) {
                 continue;
             }
-            // Back at the address its containers were given.
+            // Back at the address its containers were given: the first IPv4 range's.
             let ip = n
                 .ipam
                 .as_ref()
                 .and_then(|i| i.config.as_ref())
-                .and_then(|c| c.first())
-                .and_then(|c| c.subnet.as_deref()?.parse::<Cidr>().ok())
-                .and_then(|range| router_address(&range))
-                .ok_or_else(|| unavailable("a network has no range"))?;
-            timed(
-                self.docker
-                    .connect_network(&name, router_endpoint(&router, ip)),
-            )
-            .await
-            .map_err(|_| unavailable("the router could not join a network"))?;
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.subnet.as_deref()?.parse::<Cidr>().ok())
+                .find_map(|range| router_address(&range));
+            let at_address = match ip {
+                Some(ip) => timed(
+                    self.docker
+                        .connect_network(&name, router_endpoint(&router, Some(ip))),
+                )
+                .await
+                .is_ok(),
+                None => false,
+            };
+            if !at_address {
+                // That address is taken (a network made by an older build, or joined by
+                // hand): the router joins anyway, and the containers there reach it by name.
+                tracing::warn!(
+                    kind = "docker",
+                    "the router joined a user network without its fixed address"
+                );
+                timed(
+                    self.docker
+                        .connect_network(&name, router_endpoint(&router, None)),
+                )
+                .await
+                .map_err(|_| unavailable("the router could not join a network"))?;
+            }
         }
         Ok(())
     }
@@ -822,9 +839,11 @@ fn address_on(inspect: &ContainerInspectResponse, network: &str) -> Option<Ipv4A
         .ok()
 }
 
-/// The router's address on a user network: the second host of its range (the first is the
-/// bridge's gateway). It is fixed, so that a router that joins again after a restart is
-/// where its containers were told it is.
+/// The router's address on a user network: the second host of its range. An internal
+/// network whose gateway is isolated reserves no gateway address, so any other host may
+/// be a container's; the router joins before the network's container, at this fixed
+/// address, so that a router that joins again after a restart is where its containers
+/// were told it is. `None` for a range that is not IPv4 or is smaller than a /29.
 fn router_address(range: &Cidr) -> Option<Ipv4Addr> {
     let (net, prefix) = range
         .to_string()
@@ -833,13 +852,14 @@ fn router_address(range: &Cidr) -> Option<Ipv4Addr> {
     (prefix <= 29).then(|| Ipv4Addr::from(u32::from(net).saturating_add(2)))
 }
 
-/// The router's endpoint on a user network: its fixed address, and the name `router`.
-fn router_endpoint(router: &str, ip: Ipv4Addr) -> NetworkConnectRequest {
+/// The router's endpoint on a user network: the name `router`, and its fixed address
+/// when one is given.
+fn router_endpoint(router: &str, ip: Option<Ipv4Addr>) -> NetworkConnectRequest {
     NetworkConnectRequest {
         container: router.to_owned(),
         endpoint_config: Some(EndpointSettings {
             aliases: Some(vec!["router".into()]),
-            ipam_config: Some(EndpointIpamConfig {
+            ipam_config: ip.map(|ip| EndpointIpamConfig {
                 ipv4_address: Some(ip.to_string()),
                 ..Default::default()
             }),

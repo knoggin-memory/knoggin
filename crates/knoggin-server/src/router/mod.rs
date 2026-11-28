@@ -299,8 +299,9 @@ pub struct RouterStart {
     pub edge: EdgeConfig,
     /// The router's settings.
     pub settings: RouterSettings,
-    /// One host (`launcher.kind = "docker"`): the router's address as containers reach it,
-    /// `https://router:8443`. `None` on AWS, where containers use `internal.router_url`.
+    /// One host (`launcher.kind = "docker"`): the router URL a launch names, which the
+    /// launcher service replaces with the router's address on each container's own network.
+    /// `None` on AWS, where containers use `internal.router_url`.
     pub one_host: Option<String>,
     /// This build.
     pub build: BuildInfo,

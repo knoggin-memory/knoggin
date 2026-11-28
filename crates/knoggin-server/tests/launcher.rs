@@ -350,6 +350,12 @@ async fn docker(
             let asked = body["EndpointConfig"]["IPAMConfig"]["IPv4Address"]
                 .as_str()
                 .map(str::to_owned);
+            // As Docker: an address another endpoint holds is refused.
+            if let Some(ip) = &asked
+                && f.networks[&net].members.values().any(|m| &m.0 == ip)
+            {
+                return status(StatusCode::FORBIDDEN, "Address already in use");
+            }
             f.join(&net, &ctr, aliases, asked);
             StatusCode::OK.into_response()
         }
@@ -1058,4 +1064,26 @@ async fn a_named_runtime_needs_docker_to_list_its_runtimes() {
             .contains("is not a runtime of this Docker daemon (Docker lists no runtimes)."),
         "{e}"
     );
+}
+
+/// A user network where the router's fixed address is already taken (made by an older
+/// build, or joined by hand): `attach` joins the router anyway, by name, and the router
+/// starts.
+#[tokio::test]
+async fn attach_joins_a_network_whose_fixed_address_is_taken() {
+    let r = rig().await;
+    let net = format!("kn-{PROJECT}-{}", Uuid::now_v7());
+    {
+        let mut f = r.fake.lock().unwrap();
+        let ours = labels(&[("knoggin.role", "user"), ("knoggin.deployment", PROJECT)]);
+        f.add_net(&net, ours.clone(), "10.201.0.24/29");
+        f.add("old-user", ours, "running", 0);
+        f.join(&net, "old-user", Vec::new(), Some("10.201.0.26".into()));
+    }
+    let (code, _) = r.call(Method::POST, "/v1/attach", TOKEN, None).await;
+    assert_eq!(code, 204);
+    let f = r.fake.lock().unwrap();
+    let (ip, aliases) = &f.networks[&net].members["router-ctr"];
+    assert_ne!(ip, "10.201.0.26");
+    assert_eq!(aliases, &["router"]);
 }
