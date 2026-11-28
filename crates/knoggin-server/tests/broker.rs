@@ -1323,3 +1323,40 @@ async fn a_dead_holder_does_not_block() {
     let holder = rig.stores.get(a.store).await.unwrap().unwrap().value.holder;
     assert_eq!(holder.map(|h| h.slot), Some(a.slot()));
 }
+
+/// After a router restart the store's holder names the user's own slot at the generation
+/// of the container that parked during the stop. The slot's new claim opens it at once,
+/// asks no one to park, and becomes the holder.
+#[tokio::test]
+async fn a_new_claim_of_the_same_slot_takes_over_from_its_older_generation() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let before = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(
+        open_as(&rig, before, a.slot(), a.store).await.0,
+        StatusCode::OK
+    );
+    // The old container parks; the slot is claimed again, by a new container.
+    let mut lease = rig.lease_of(a.slot()).await;
+    lease.set_state(LeaseState::Parked, rig.clock.now());
+    rig.leases.put(a.slot(), &lease, Cond::Any).await.unwrap();
+    let after = warm_lease(&rig, a.slot(), g + 1).await;
+    assert_eq!(
+        open_as(&rig, after, a.slot(), a.store).await.0,
+        StatusCode::OK
+    );
+    assert!(
+        rig.asked.lock().unwrap().is_empty(),
+        "no one was asked to park"
+    );
+    assert_eq!(rig.lease_of(a.slot()).await.park_requested(), None);
+    let holder = rig.stores.get(a.store).await.unwrap().unwrap().value.holder;
+    assert_eq!(
+        holder,
+        Some(knoggin_state::record::Holder {
+            slot: a.slot(),
+            generation: g + 1
+        })
+    );
+}

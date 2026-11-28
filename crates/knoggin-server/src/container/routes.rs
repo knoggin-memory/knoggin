@@ -189,6 +189,10 @@ async fn claim(State(s): S, body: Body) -> Response {
         extra.host.shutdown();
         return ApiError::new(Code::Conflict, "The container is claimed").into_response();
     }
+    // The idle time counts from the claim, not from the container's start: a container
+    // that waited in the pool longer than `idleSeconds` must not park before the request
+    // it was claimed for arrives.
+    crate::lock(&s.activity).last = tokio::time::Instant::now();
     s.set_phase(Phase::Claimed);
     s.wake.notify_one();
     tracing::info!(

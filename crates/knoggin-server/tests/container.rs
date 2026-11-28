@@ -1096,3 +1096,23 @@ async fn a_forwarded_request_for_another_slot_is_refused() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(u.save(a, "mine").await, StatusCode::CREATED);
 }
+
+/// A container that waited in the pool longer than `idleSeconds` is not idle the moment it
+/// is claimed: its idle time starts at the claim, so the request it was claimed for finds
+/// it serving.
+#[tokio::test]
+async fn a_container_claimed_after_a_long_wait_in_the_pool_serves_before_it_idles() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let mut c = rig.container(quick()).await;
+    // Longer in the pool than the claim's idle time of 1 second.
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    assert_eq!(c.claim(a.slot(), g, settings(1, GIB)).await, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(c.status().await.state, ContainerPhase::Claimed);
+    assert_eq!(c.save(a, "first request").await, StatusCode::CREATED);
+    // With nothing more to do it parks by itself, idle seconds after its last request.
+    assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
+}
