@@ -30,6 +30,10 @@ Admin commands run in the router: `docker compose exec router knoggin admin self
 Upgrade with `docker compose pull && docker compose up -d`: everyone is parked, and users
 see `unavailable` for about a minute.
 
+To sandbox user containers with gVisor, install it on the host and set
+`containers.runtime = "runsc"` (see `docs/deploy-one-host.md`). The default is Docker's
+own runtime.
+
 ## What is on the disk
 
 - Knoggin seals every record in Postgres, so the database volume and the dumps in

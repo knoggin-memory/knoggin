@@ -823,6 +823,16 @@ fn container_description(s: &Stack, c: &stack::UserContainer) {
         "no published port"
     );
     assert_eq!(h["RestartPolicy"]["Name"], "no");
+    // The runtime the stack was started with (`KNOGGIN_TEST_RUNTIME`), else Docker's default.
+    let runtime = std::env::var("KNOGGIN_TEST_RUNTIME")
+        .ok()
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| {
+            docker_ok(&["info", "--format", "{{.DefaultRuntime}}"])
+                .trim()
+                .to_owned()
+        });
+    assert_eq!(h["Runtime"], runtime.as_str(), "the container runtime");
     assert_eq!(
         v["NetworkSettings"]["Networks"].as_object().unwrap().len(),
         1,

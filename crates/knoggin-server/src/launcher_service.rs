@@ -76,6 +76,22 @@ pub enum ServiceError {
     /// Its own container could not be inspected, or carries no Compose project.
     #[error("the launcher cannot read its own container: {0}")]
     OwnContainer(String),
+    /// Docker could not say which runtimes it has.
+    #[error("the launcher cannot read Docker's runtimes: {0}")]
+    DockerInfo(String),
+    /// `containers.runtime` names a runtime this Docker daemon does not have.
+    #[error(
+        "containers.runtime = \"{name}\" is not a runtime of this Docker daemon (it has: {}). \
+         Install gVisor (https://gvisor.dev/docs/user_guide/install/) and run \"runsc install\", \
+         or remove the setting to use Docker's default runtime.",
+        have.join(", ")
+    )]
+    Runtime {
+        /// The runtime the setting names.
+        name: String,
+        /// The runtimes Docker has, sorted.
+        have: Vec<String>,
+    },
 }
 
 /// The launcher's settings as the service runs with them.
@@ -87,6 +103,8 @@ pub struct ServiceConfig {
     pub user_net: Cidr,
     /// `containers.memory_mib`.
     pub memory_mib: u64,
+    /// `containers.runtime`: empty names no runtime, so Docker uses its default.
+    pub runtime: String,
     /// Test mode: passed on to the containers as `KNOGGIN_TEST_MODE=1`.
     pub test_mode: bool,
 }
@@ -165,7 +183,8 @@ fn is_hex64(text: &str) -> bool {
 
 impl LauncherService {
     /// Starts the service: inspects its own container (`own`, the ID Docker set as its
-    /// hostname) for its Compose project and image.
+    /// hostname) for its Compose project and image, and checks that Docker has the runtime
+    /// `containers.runtime` names.
     pub async fn start(
         docker: Docker,
         own: &str,
@@ -183,6 +202,26 @@ impl LauncherService {
             .image
             .filter(|i| !i.is_empty())
             .ok_or_else(|| ServiceError::OwnContainer("no image ID".into()))?;
+        let info = timed(docker.info())
+            .await
+            .map_err(|e| ServiceError::DockerInfo(e.to_string()))?;
+        let runtime = if config.runtime.is_empty() {
+            info.default_runtime.unwrap_or_default()
+        } else {
+            let mut have: Vec<String> = info.runtimes.unwrap_or_default().into_keys().collect();
+            if !have.contains(&config.runtime) {
+                have.sort();
+                return Err(ServiceError::Runtime {
+                    name: config.runtime.clone(),
+                    have,
+                });
+            }
+            config.runtime.clone()
+        };
+        tracing::info!(
+            kind = "launcher",
+            "user containers use the runtime \"{runtime}\""
+        );
         Ok(Arc::new(Self {
             docker,
             config,
@@ -343,6 +382,7 @@ impl LauncherService {
                     ])),
                 }),
                 network_mode: Some(network.to_owned()),
+                runtime: Some(self.config.runtime.clone()).filter(|r| !r.is_empty()),
                 auto_remove: Some(false),
                 privileged: Some(false),
                 ..Default::default()
@@ -805,7 +845,8 @@ async fn attach(State(s): State<Arc<LauncherService>>) -> Answer {
 
 /// `knoggin launcher`: serves the four calls on `launcher.bind` and tidies up every few
 /// seconds until `stop`. `own` is the launcher's own container ID (its hostname). Returns
-/// the exit code: 1 when it cannot read its own container or bind its port.
+/// the exit code: 1 when it cannot read its own container, Docker lacks the runtime
+/// `containers.runtime` names, or it cannot bind its port.
 pub async fn run(
     settings: LauncherServiceSettings,
     test_mode: bool,
@@ -817,6 +858,7 @@ pub async fn run(
         token: settings.token,
         user_net: settings.user_net_cidr,
         memory_mib: settings.memory_mib,
+        runtime: settings.runtime,
         test_mode,
     };
     let service = match LauncherService::start(docker, own, config).await {

@@ -525,6 +525,7 @@ pub(crate) struct Containers {
     pub(crate) max_lifetime_hours: u64,
     pub(crate) claim_wait_ms: u64,
     pub(crate) max_per_user: u32,
+    pub(crate) runtime: String,
 }
 
 impl Default for Containers {
@@ -538,6 +539,7 @@ impl Default for Containers {
             max_lifetime_hours: 24,
             claim_wait_ms: 20_000,
             max_per_user: 6,
+            runtime: String::new(),
         }
     }
 }
@@ -654,6 +656,7 @@ const KEYS: &[(&str, Kind)] = {
         ("containers.max_lifetime_hours", Int),
         ("containers.claim_wait_ms", Int),
         ("containers.max_per_user", Int),
+        ("containers.runtime", Str),
         ("internal.bind", Str),
         ("internal.router_url", Str),
         ("internal.secret_file", Str),
@@ -909,6 +912,23 @@ impl Config {
                  smallest bound is 2, the user's own container and one app"
             );
         }
+        let runtime = &self.containers.runtime;
+        if !runtime.is_empty() {
+            if runtime.len() > 64
+                || !runtime
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                bail!(
+                    "containers.runtime: {runtime:?} is not a runtime name (1 to 64 of A-Z, a-z, 0-9, '.', '_' and '-')"
+                );
+            }
+            if self.launcher.kind == Some(LauncherKind::Ecs) {
+                bail!(
+                    "containers.runtime has no effect on ECS; choose user_compute in the AWS module instead"
+                );
+            }
+        }
         if let Some(bind) = self.metrics.bind.as_deref().filter(|b| !b.is_empty()) {
             bind.parse::<SocketAddr>()
                 .map_err(|_| anyhow!("metrics.bind: {bind:?} is not an address and port"))?;
@@ -1137,6 +1157,49 @@ mod tests {
         let vars = [("KNOGGIN_AUTH__OPEN_SIGN_UP", "true")];
         assert!(load(d.path(), "", &vars, &f).unwrap().auth.open_sign_up);
         assert!(load(d.path(), "", &[("KNOGGIN_AUTH__OPEN_SIGN_UP", "maybe")], &f).is_err());
+    }
+
+    #[test]
+    fn the_container_runtime_is_empty_unless_set_and_refused_on_ecs() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Flags::default();
+        assert_eq!(load(d.path(), "", &[], &f).unwrap().containers.runtime, "");
+        let vars = [("KNOGGIN_CONTAINERS__RUNTIME", "")];
+        assert_eq!(
+            load(d.path(), "", &vars, &f).unwrap().containers.runtime,
+            ""
+        );
+        let vars = [("KNOGGIN_CONTAINERS__RUNTIME", "runsc")];
+        let c = load(d.path(), "", &vars, &f).unwrap();
+        assert_eq!(c.containers.runtime, "runsc");
+        let c = load(
+            d.path(),
+            "[containers]\nruntime = \"kata-qemu.v2_x\"\n",
+            &[],
+            &f,
+        )
+        .unwrap();
+        assert_eq!(c.containers.runtime, "kata-qemu.v2_x");
+        let long = "a".repeat(65);
+        for bad in ["run sc", "runsc;rm", "rünsc", "a/b", long.as_str()] {
+            let e = load(d.path(), "", &[("KNOGGIN_CONTAINERS__RUNTIME", bad)], &f).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("is not a runtime name"),
+                "{bad}: {e:#}"
+            );
+        }
+        let max = "a".repeat(64);
+        let vars = [("KNOGGIN_CONTAINERS__RUNTIME", max.as_str())];
+        assert!(load(d.path(), "", &vars, &f).is_ok());
+        let ecs = "[launcher]\nkind = \"ecs\"\n[containers]\nruntime = \"runsc\"\n";
+        let e = load(d.path(), ecs, &[], &f).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(
+                "containers.runtime has no effect on ECS; choose user_compute in the AWS module instead"
+            ),
+            "{e:#}"
+        );
+        assert!(load(d.path(), "[launcher]\nkind = \"ecs\"\n", &[], &f).is_ok());
     }
 
     #[test]

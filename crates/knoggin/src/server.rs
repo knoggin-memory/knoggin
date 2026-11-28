@@ -630,6 +630,7 @@ pub(crate) async fn launcher(config: &Config, env: &Env) -> anyhow::Result<u8> {
         token: SecretText::new(token.expose()),
         user_net_cidr: cidr("containers.user_net_cidr", &config.containers.user_net_cidr)?,
         memory_mib: config.containers.memory_mib,
+        runtime: config.containers.runtime.clone(),
     };
     // Docker sets a container's hostname to its ID.
     let own = std::fs::read_to_string("/etc/hostname")

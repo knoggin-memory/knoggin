@@ -105,6 +105,19 @@ docker compose start router
 
 It writes the new key set to `secrets/master_key` and wraps every store's key again. Copy the new file away from the host. Rotation does not help against a key that has already leaked; see [Security](security.md).
 
+## Sandbox user containers with gVisor (optional)
+
+By default user containers run on Docker's default runtime, so they share the host's kernel: a container that breaks out through a kernel flaw reaches the host and the other containers on it. [gVisor](https://gvisor.dev) puts a kernel of its own, running in user space, between each user container and the host, so a breakout must first get through gVisor. The router, the database and the other services keep Docker's default runtime.
+
+1. Install gVisor on the host ([install guide](https://gvisor.dev/docs/user_guide/install/)), then register it with Docker: `sudo runsc install && sudo systemctl restart docker`.
+2. In `config.toml`, under `[containers]`, set `runtime = "runsc"`.
+3. `docker compose up -d --force-recreate launcher router`.
+4. Check a user container: `docker inspect --format '{{.HostConfig.Runtime}}' <a user container>` prints `runsc`.
+
+If Docker does not have the runtime the setting names, the launcher does not start and its log names the runtimes Docker has; the router then does not start either. Remove the setting to go back to Docker's default.
+
+What it costs: every system call of a user container goes through gVisor, so work that calls the kernel often (embedding, writing snapshots, network traffic) is slower, and each container uses some more memory. gVisor needs a Linux host: Docker Desktop and OrbStack cannot run it.
+
 ## Networks, metrics and logs
 
 - The five networks take their ranges from `KNOGGIN_NET_PREFIX` (default `10.200`). A second stack on the same host needs another prefix.

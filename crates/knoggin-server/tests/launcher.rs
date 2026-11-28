@@ -26,7 +26,7 @@ use knoggin_server::launcher::{
     ContainerEnv, ContainerSpec, DockerLauncher, EndReason, LaunchError, LaunchHandle, Launcher,
     LogLevel, RunState,
 };
-use knoggin_server::launcher_service::{LauncherService, ServiceConfig};
+use knoggin_server::launcher_service::{LauncherService, ServiceConfig, ServiceError};
 use knoggin_server::link::{CertPin, InternalSecret};
 use knoggin_server::settings::SecretText;
 use serde_json::{Value, json};
@@ -70,6 +70,8 @@ struct Fake {
     next: u32,
     /// Every container start fails.
     fail_start: bool,
+    /// The runtimes `/info` lists; the first is the default.
+    runtimes: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -206,6 +208,15 @@ async fn docker(
     }
     let now = "2026-11-26T12:00:00Z".to_owned();
     match (method.as_str(), parts.as_slice()) {
+        ("GET", ["info"]) => {
+            let runtimes: serde_json::Map<String, Value> = f
+                .runtimes
+                .iter()
+                .map(|r| (r.clone(), json!({ "path": r })))
+                .collect();
+            axum::Json(json!({ "Runtimes": runtimes, "DefaultRuntime": f.runtimes.first() }))
+                .into_response()
+        }
         ("GET", ["containers", "json"]) => {
             let all = query.get("all").is_some_and(|a| a == "true" || a == "1");
             let want = wanted(&query);
@@ -375,8 +386,18 @@ async fn serve(router: Router) -> SocketAddr {
 }
 
 async fn rig() -> Rig {
+    rig_with("", &["runc", "io.containerd.runc.v2"])
+        .await
+        .unwrap()
+}
+
+/// A rig whose launcher names `runtime` and whose Docker has `runtimes`.
+async fn rig_with(runtime: &str, runtimes: &[&str]) -> Result<Rig, ServiceError> {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-    let mut f = Fake::default();
+    let mut f = Fake {
+        runtimes: runtimes.iter().map(|r| (*r).to_owned()).collect(),
+        ..Fake::default()
+    };
     f.add(
         "launcher-host",
         labels(&[
@@ -428,18 +449,18 @@ async fn rig() -> Rig {
             token: SecretText::new(TOKEN),
             user_net: "10.201.0.0/16".parse().unwrap(),
             memory_mib: MEMORY_MIB,
+            runtime: runtime.to_owned(),
             test_mode: true,
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let addr = serve(service.router()).await;
-    Rig {
+    Ok(Rig {
         fake,
         service,
         url: format!("http://{addr}"),
         http: reqwest::Client::new(),
-    }
+    })
 }
 
 impl Rig {
@@ -603,6 +624,7 @@ async fn the_launcher_service_creates_lists_stops_attaches_and_tidies_only_its_o
             "Devices",
             "PidMode",
             "VolumesFrom",
+            "Runtime",
         ] {
             assert!(h[never].is_null(), "{never} is set");
         }
@@ -891,4 +913,32 @@ async fn a_tidy_while_the_router_is_stopped_takes_it_off_the_network_first() {
         !f.containers["router-ctr"].networks.contains_key(&net),
         "the stopped router still names the removed network, so it cannot start again"
     );
+}
+
+#[tokio::test]
+async fn a_runtime_docker_does_not_have_stops_the_launcher() {
+    let Err(e) = rig_with("runsc", &["runc", "io.containerd.runc.v2"]).await else {
+        panic!("the launcher started without the runtime");
+    };
+    assert!(matches!(e, ServiceError::Runtime { .. }), "{e:?}");
+    assert_eq!(
+        e.to_string(),
+        "containers.runtime = \"runsc\" is not a runtime of this Docker daemon (it has: \
+         io.containerd.runc.v2, runc). Install gVisor \
+         (https://gvisor.dev/docs/user_guide/install/) and run \"runsc install\", or remove \
+         the setting to use Docker's default runtime."
+    );
+}
+
+#[tokio::test]
+async fn a_named_runtime_is_set_on_user_containers() {
+    let r = rig_with("runsc", &["runc", "runsc"]).await.unwrap();
+    let id = Uuid::now_v7();
+    let (code, created) = r
+        .call(Method::POST, "/v1/containers", TOKEN, Some(create_body(id)))
+        .await;
+    assert_eq!(code, 200, "{created}");
+    let handle = created["handle"].as_str().unwrap();
+    let f = r.fake.lock().unwrap();
+    assert_eq!(f.containers[handle].body["HostConfig"]["Runtime"], "runsc");
 }

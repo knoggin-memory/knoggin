@@ -230,6 +230,10 @@ pub struct LauncherServiceSettings {
     /// `containers.memory_mib`: the memory limit of every user container.
     #[serde(default = "default_memory_mib")]
     pub memory_mib: u64,
+    /// `containers.runtime`: the Docker runtime of user containers; empty is Docker's
+    /// default.
+    #[serde(default)]
+    pub runtime: String,
 }
 
 fn default_launcher_bind() -> SocketAddr {
