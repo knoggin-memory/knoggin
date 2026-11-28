@@ -22,7 +22,7 @@ use http_body_util::{BodyExt, Limited};
 use hyper::body::Incoming;
 use knoggin_core::UserId;
 use knoggin_http::ctx::headers;
-use knoggin_http::error::Relayed;
+use knoggin_http::error::{Code, Relayed};
 use knoggin_http::{ApiError, RequestContext};
 use knoggin_state::record::{LeaseState, StopReason};
 use tokio::time::Instant;
@@ -248,6 +248,8 @@ impl Forwarder {
             self.timing.silence
         };
         let mut resent = false;
+        // A write sent once more may have been applied the first time; a read changes nothing.
+        let write = method != Method::GET && method != Method::HEAD;
         loop {
             let lease = if kind == Kind::Events {
                 match self.fleet.leases.get(user).await.map_err(db_error)? {
@@ -257,7 +259,14 @@ impl Forwarder {
             } else {
                 self.fleet
                     .acquire(user, deadline.saturating_duration_since(Instant::now()))
-                    .await?
+                    .await
+                    .map_err(|e| {
+                        if resent && write {
+                            unknown_after_resend(e)
+                        } else {
+                            e
+                        }
+                    })?
             };
             let (Some(id), Some(peer)) = (
                 lease.value.container_id,
@@ -284,6 +293,13 @@ impl Forwarder {
                 .body(payload.take())
                 .map_err(|_| ApiError::internal())?;
             match self.send(id, peer, request, silence, timeout).await {
+                Sent::Answer(response) if resent && write && !known_after_resend(&response) => {
+                    let after = response
+                        .headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()?.parse().ok());
+                    return Err(ApiError::unavailable(after.unwrap_or(2)));
+                }
                 Sent::Answer(response) => {
                     let parking = response.status() == StatusCode::SERVICE_UNAVAILABLE
                         && response
@@ -644,6 +660,28 @@ fn watched(
     }))
 }
 
+/// After a write was sent once more, the first try may have been applied, and a refusal of
+/// the resend (a rate limit, an upgrade, a full or locked store) does not say whether it was.
+/// So every refusal but `invalid_argument`, which no try could pass, becomes `unavailable`,
+/// whose outcome is unknown, with the same `Retry-After`. An answer that is `unavailable`
+/// already keeps its reason. A read's refusals, and a first try's, are relayed as they are.
+fn unknown_after_resend(e: ApiError) -> ApiError {
+    match e.code {
+        Code::InvalidArgument | Code::Unavailable => e,
+        _ => ApiError::unavailable(e.retry_after.unwrap_or(2)),
+    }
+}
+
+/// Whether a container's answer to a resent write may be relayed as it is: a success, a 400
+/// `invalid_argument`, or a 503, which a container sends only as `unavailable` (with its
+/// reason) or as "parking", which the loop waits out. `upgrading` comes from the router only.
+fn known_after_resend(response: &http::Response<Incoming>) -> bool {
+    let status = response.status();
+    status.is_success()
+        || status == StatusCode::BAD_REQUEST
+        || status == StatusCode::SERVICE_UNAVAILABLE
+}
+
 #[cfg(test)]
 mod tests {
     use knoggin_core::StoreId;
@@ -664,6 +702,34 @@ mod tests {
             default_namespace: Some("work".into()),
             client: None,
         }
+    }
+
+    #[test]
+    fn a_refusal_after_a_resend_is_an_unknown_outcome() {
+        for code in [
+            Code::RateLimited,
+            Code::Upgrading,
+            Code::ResourceExhausted,
+            Code::StoreLocked,
+            Code::NotFound,
+        ] {
+            let e = unknown_after_resend(ApiError::new(code, "x").with_retry_after(7));
+            assert_eq!(
+                (e.code, e.retry_after),
+                (Code::Unavailable, Some(7)),
+                "{code:?}"
+            );
+        }
+        let e = unknown_after_resend(ApiError::new(Code::RateLimited, "x"));
+        assert_eq!((e.code, e.retry_after), (Code::Unavailable, Some(2)));
+        let e = unknown_after_resend(ApiError::new(Code::InvalidArgument, "x"));
+        assert_eq!((e.code, e.retry_after), (Code::InvalidArgument, None));
+        let paused = ApiError::unavailable(60).with_reason("crashed");
+        let e = unknown_after_resend(paused);
+        assert_eq!(
+            (e.code, e.reason, e.retry_after),
+            (Code::Unavailable, Some("crashed"), Some(60))
+        );
     }
 
     #[test]

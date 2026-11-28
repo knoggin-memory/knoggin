@@ -25,7 +25,7 @@ from .models import (
     NamespacePolicy,
     NamespaceStats,
     NewMemory,
-    RecallResult,
+    Recalled,
     Reinforced,
     SimilarHit,
     StoredMemory,
@@ -93,6 +93,7 @@ def supersede(
     id: str,
     summary: str,
     *,
+    namespace: str | None = None,
     full_text: str | None = None,
     tags: Strings = (),
     entities: Strings = (),
@@ -100,7 +101,7 @@ def supersede(
     emotions: Strings = (),
     check_duplicates: bool = False,
 ) -> Op[StoredMemory]:
-    """Saves a corrected memory that replaces `id` in recall."""
+    """Saves a corrected memory that replaces `id` in recall. With `namespace`, `id` must be in it."""
     return Op(
         "POST",
         f"/v1/memories/{_seg(id)}/supersede",
@@ -113,6 +114,7 @@ def supersede(
             topics=tuple(topics),
             emotions=tuple(emotions),
             checkDuplicates=check_duplicates or None,
+            namespace=namespace,
         ),
         write=True,
     )
@@ -133,7 +135,7 @@ def recall(
     time_range: tuple[datetime, datetime] | None = None,
     detail: Literal["compact", "full"] = "compact",
     record_access: bool | None = None,
-) -> Op[RecallResult]:
+) -> Op[Recalled]:
     """Finds memories by meaning. `time_range` is a pair of time-zone-aware datetimes (start, end)."""
     start = end = None
     if time_range is not None:
@@ -143,7 +145,7 @@ def recall(
     return Op(
         "POST",
         "/v1/recall",
-        RecallResult.model_validate,
+        lambda d: Recalled.model_validate({**d, "query": query, "namespace": namespace}),
         json=body(
             query=query,
             namespace=namespace,
@@ -163,13 +165,15 @@ def recall(
     )
 
 
-def get(id: str, *, record_access: bool | None = None, include_history: bool = False) -> Op[Memory]:
-    """One memory with its full text."""
+def get(
+    id: str, *, namespace: str | None = None, record_access: bool | None = None, include_history: bool = False
+) -> Op[Memory]:
+    """One memory with its full text. With `namespace`, it must be in it."""
     return Op(
         "GET",
         f"/v1/memories/{_seg(id)}",
         Memory.model_validate,
-        query(recordAccess=record_access, includeHistory=include_history or None),
+        query(namespace=namespace, recordAccess=record_access, includeHistory=include_history or None),
     )
 
 
@@ -202,25 +206,31 @@ def list_page(
     )
 
 
-def reinforce(id: str, quality: int = 3) -> Op[Reinforced]:
-    """Strengthens a memory: quality 1 (forgot) to 4 (easy)."""
+def reinforce(id: str, quality: int = 3, *, namespace: str | None = None) -> Op[Reinforced]:
+    """Strengthens a memory: quality 1 (forgot) to 4 (easy). With `namespace`, it must be in it."""
     return Op(
-        "POST", f"/v1/memories/{_seg(id)}/reinforce", Reinforced.model_validate, json={"quality": quality}, write=True
+        "POST",
+        f"/v1/memories/{_seg(id)}/reinforce",
+        Reinforced.model_validate,
+        json=body(quality=quality, namespace=namespace),
+        write=True,
     )
 
 
-def forget(id: str) -> Op[Forgotten]:
-    """Erases one memory from the live store. `deleted` is False when there was no such memory."""
-    return Op("DELETE", f"/v1/memories/{_seg(id)}", Forgotten.model_validate, write=True)
+def forget(id: str, *, namespace: str | None = None) -> Op[Forgotten]:
+    """Erases one memory from the live store. `deleted` is False when there was no such memory, or with
+    `namespace`, none in it."""
+    return Op("DELETE", f"/v1/memories/{_seg(id)}", Forgotten.model_validate, query(namespace=namespace), write=True)
 
 
-def forget_many(ids: Strings, *, dry_run: bool = False) -> Op[ForgetManyResult]:
-    """Erases 1 to 100 memories. A dry run removes nothing and reports which IDs exist."""
+def forget_many(ids: Strings, *, namespace: str | None = None, dry_run: bool = False) -> Op[ForgetManyResult]:
+    """Erases 1 to 100 memories. A dry run removes nothing and reports which IDs exist. With `namespace`,
+    an ID outside it counts as unknown."""
     return Op(
         "POST",
         "/v1/memories/forget",
         ForgetManyResult.model_validate,
-        json=body(ids=tuple(ids), dryRun=dry_run or None),
+        json=body(ids=tuple(ids), namespace=namespace, dryRun=dry_run or None),
         write=True,
     )
 
@@ -236,13 +246,16 @@ def move(ids: Strings, destination_namespace: str, *, source_namespace: str | No
     )
 
 
-def similar(id: str, *, limit: int | None = 10, min_score: float | None = None) -> Op[list[SimilarHit]]:
-    """The memories closest in meaning to `id`, without their full text."""
+def similar(
+    id: str, *, namespace: str | None = None, limit: int | None = 10, min_score: float | None = None
+) -> Op[list[SimilarHit]]:
+    """The memories closest in meaning to `id`, without their full text. With `namespace`, `id` must be in it,
+    and the hits are from it."""
     return Op(
         "POST",
         f"/v1/memories/{_seg(id)}/similar",
         lambda d: [SimilarHit.model_validate(h) for h in items(d)],
-        json=body(limit=limit, minScore=min_score),
+        json=body(namespace=namespace, limit=limit, minScore=min_score),
     )
 
 

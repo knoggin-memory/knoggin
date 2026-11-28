@@ -20,7 +20,7 @@ client = Client()  # the local daemon, over its Unix socket; no key needed
 # client = Client(base_url="https://memory.example.com", api_key="knoggin_live_...")
 
 saved = client.memories.store("Maya prefers window seats", tags=["travel"], entities=["Maya"])
-for hit in client.memories.recall("Which seat does Maya like?").memories:
+for hit in client.memories.recall("Which seat does Maya like?"):
     print(hit.summary)
 ```
 
@@ -34,10 +34,11 @@ for hit in client.memories.recall("Which seat does Maya like?").memories:
 | `base_url` | `KNOGGIN_BASE_URL` | None: the local daemon at `<KNOGGIN_HOME or ~/.knoggin>/run/daemon.sock` |
 | `api_key` | `KNOGGIN_API_KEY` | None |
 | `namespace` | `KNOGGIN_NAMESPACE` | None; sent as `Knoggin-Namespace` |
+| `socket_path` | | None; a key-only local socket of another OS account, which needs `api_key` |
 | `timeout` | | 30 seconds |
 | `max_retries` | | 2 |
 
-Arguments win over the environment. The client never sends an API key over plain `http` to a host that is
+Arguments win over the environment, and every one after `api_key` is passed by name. The client never sends an API key over plain `http` to a host that is
 not a loopback address, and never looks for a local daemon on a TCP port: with no daemon running it raises
 `ConfigurationError` with the hint `knoggin start`.
 
@@ -45,7 +46,8 @@ Errors are subclasses of `KnogginError`, which carries `code`, `message`, `field
 and `status`. Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and
 `timeout` are retried, honouring `Retry-After`. Every write except an import carries one idempotency key
 for all its attempts, so a retry cannot apply it twice. A write that ends without an outcome raises
-`WriteOutcomeUnknown`.
+`WriteOutcomeUnknown`. Knoggin answers `rate_limited` and `upgrading` only before it starts on a request, so a
+write refused with one of them was not applied and raises that error.
 
 ## Typed memories
 

@@ -21,10 +21,17 @@ client = Client(base_url="https://memory.example.com", api_key=os.environ["KNOGG
 | `base_url` | `KNOGGIN_BASE_URL` | None: the local daemon's socket, `<KNOGGIN_HOME or ~/.knoggin>/run/daemon.sock` |
 | `api_key` | `KNOGGIN_API_KEY` | None. Over the socket a key selects that key's app store |
 | `namespace` | `KNOGGIN_NAMESPACE` | None: the server's default namespace |
+| `socket_path` | | None. A key-only local socket that another OS account serves; needs `api_key` |
 | `timeout` | | 30 seconds |
 | `max_retries` | | 2 |
 
-Arguments win over the environment. Two rules hold before anything is sent:
+Arguments win over the environment. Every argument after `api_key` is passed by name. `client.with_options(namespace=..., timeout=..., max_retries=...)` gives a copy with other settings that shares the client's connections.
+
+With `socket_path`, the client checks before it sends anything that every folder from `/` down to the socket is owned by root or by the socket's owner and that group and others cannot write to it, that the path holds no link, and on each connection that the process behind the socket runs as the socket's owner. A failed check raises `ConfigurationError`.
+
+An `https` address of another host follows `HTTPS_PROXY` and the other proxy settings. A plain `http` address, any loopback address and the local socket never go through a proxy, whatever the environment or the system says, so a key never reaches a proxy in the clear.
+
+Two rules hold before anything is sent:
 
 - **The local daemon is reached only over its socket.** If it is not running, the client raises `ConfigurationError` with the hint `knoggin start`. It never looks for it on a TCP port.
 - **A key never travels in the clear.** The client refuses to send a key over plain `http` to anything but `localhost`, `127.0.0.0/8` or `[::1]`.
@@ -39,7 +46,7 @@ saved = client.memories.store(
     entities=["Maya"],
 )
 
-for hit in client.memories.recall("Which seat does Maya like?").memories:
+for hit in client.memories.recall("Which seat does Maya like?"):
     print(hit.date, hit.summary)
 
 context = client.context(topic="trip planning")   # what an agent loads at the start of a task
@@ -55,13 +62,13 @@ client.memories.forget(saved.id)                  # cannot be undone
 
 There are no admin or account methods: the SDK is for memories. Apps and keys are managed in the web UI or with the `knoggin` command ([Apps and API keys](apps-and-keys.md)).
 
-A recall returns 25 memories by default, the best 5 with full text. Pass `limit` and `full_text_count` to change that. `list` follows the pages for you.
+A recall returns a `Recalled`: iterate over it for the hits, `len()` counts them, and `ids` lists their IDs. It returns 25 memories by default, the best 5 with full text. Pass `limit` and `full_text_count` to change that. `get`, `forget`, `forget_many`, `supersede`, `reinforce` and `similar` take `namespace=`: the server then answers `not_found` for a memory in any other namespace. `list` follows the pages for you.
 
 ## Errors and retries
 
-Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError`, `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.
+Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError` (with the narrower `StorageFull` and `SnapshotLimit`, picked by `reason`), `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.
 
-Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout` are retried with back-off, honouring `Retry-After`. Every write but an import carries one idempotency key for all its attempts, so a retry is never applied twice. A write that ends without a known outcome raises `WriteOutcomeUnknown`. An import is sent once; sending the same file again is safe, because lines already there are skipped.
+Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout` are retried with back-off, honouring `Retry-After`. Every write but an import carries one idempotency key for all its attempts, so a retry is never applied twice. A write that ends without a known outcome raises `WriteOutcomeUnknown`. Knoggin answers `rate_limited` and `upgrading` only before it starts on a request (a server that had to send a request again to a new container answers every refusal but `invalid_argument` with `unavailable` instead, because the first try may have been applied), so a write refused with one of those two was not applied and ends with the last error; after `unavailable`, `timeout` or no answer its outcome is unknown. An import is sent once; sending the same file again is safe, because lines already there are skipped.
 
 ## Typed memories
 

@@ -11,13 +11,16 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import metadata
+from pathlib import Path
 from typing import Any, Generic, TypeVar, cast
 
+import httpcore
 import httpx
 
-from ._config import NOT_RUNNING, Settings, check_socket
+from ._config import NOT_RUNNING, Settings, check_key_socket, check_socket, is_loopback, peer_uid
 from .errors import (
     CODE_CLASSES,
+    REASON_CLASSES,
     ConfigurationError,
     KnogginConnectionError,
     KnogginError,
@@ -26,12 +29,18 @@ from .errors import (
     ServerError,
     WriteOutcomeUnknown,
 )
+from .models import Recalled
 
 T = TypeVar("T")
 
 VERSION = metadata.version("knoggin")
 
 RETRIED_CODES = frozenset({"rate_limited", "unavailable", "upgrading", "timeout"})
+# Of those, the two codes Knoggin answers only before it starts on a request, so a write refused with one
+# was not applied. A router that sent a request once more after a lost container answers every refusal
+# but `invalid_argument` with `unavailable` instead, because the first try may have been applied.
+# `unavailable` and `timeout` leave a write unknown.
+REFUSED_BEFORE_START = frozenset({"rate_limited", "upgrading"})
 BACKOFF_START = 0.5
 
 # Replaced in tests, so that retries do not wait.
@@ -69,22 +78,130 @@ def body(**values: Any) -> dict[str, Any]:
 
 
 def headers(settings: Settings) -> dict[str, str]:
+    """The headers of every request of a client. The namespace goes per request, so `with_options` can change it."""
     h = {"User-Agent": f"knoggin-python/{VERSION}", "Accept": "application/json"}
     if settings.api_key:
         h["Authorization"] = f"Bearer {settings.api_key}"
-    if settings.namespace:
-        h["Knoggin-Namespace"] = settings.namespace
     return h
 
 
+def request_headers(settings: Settings) -> dict[str, str]:
+    return {"Knoggin-Namespace": settings.namespace} if settings.namespace else {}
+
+
 def client_args(settings: Settings) -> dict[str, Any]:
-    """The arguments of `httpx.Client` and `httpx.AsyncClient`, without the transport."""
+    """The arguments of `httpx.Client` and `httpx.AsyncClient`, with the transport of `transport`."""
     return {
         "base_url": settings.base_url or "http://localhost",
         "headers": headers(settings),
         "timeout": settings.timeout,
         "follow_redirects": False,
     }
+
+
+# The one seam between a client and the wire. Each client asks here once, when it is made.
+# Only an https address of another host uses httpx's own transport (None), which honours
+# HTTPS_PROXY and the other proxy settings. A plain http address (which may carry a key only
+# to loopback), any loopback address, the local daemon and the key-only socket get a transport
+# of their own: httpx then uses no proxy for them, whatever the environment or the system says.
+
+# httpx's own default pool size, which a pool made here keeps.
+_LIMITS: dict[str, Any] = {"max_connections": 100, "max_keepalive_connections": 20, "keepalive_expiry": 5.0}
+
+
+def _direct(settings: Settings) -> bool:
+    if settings.base_url is None:
+        return True
+    url = httpx.URL(settings.base_url)
+    return url.scheme == "http" or is_loopback(url.host)
+
+
+def transport(settings: Settings) -> httpx.BaseTransport | None:
+    if not _direct(settings):
+        return None
+    if settings.base_url is not None:
+        return httpx.HTTPTransport()
+    t = httpx.HTTPTransport(uds=str(settings.socket))
+    if settings.socket_path is not None:
+        # httpx takes no network backend, so its pool is made again with one.
+        if type(t._pool) is not httpcore.ConnectionPool:
+            raise ConfigurationError("socket_path does not work with this version of httpx")
+        t._pool = httpcore.ConnectionPool(uds=str(settings.socket), network_backend=_PeerChecked(), **_LIMITS)
+    return t
+
+
+def async_transport(settings: Settings) -> httpx.AsyncBaseTransport | None:
+    if not _direct(settings):
+        return None
+    if settings.base_url is not None:
+        return httpx.AsyncHTTPTransport()
+    t = httpx.AsyncHTTPTransport(uds=str(settings.socket))
+    if settings.socket_path is not None:
+        if type(t._pool) is not httpcore.AsyncConnectionPool:
+            raise ConfigurationError("socket_path does not work with this version of httpx")
+        t._pool = httpcore.AsyncConnectionPool(uds=str(settings.socket), network_backend=_AsyncPeerChecked(), **_LIMITS)
+    return t
+
+
+def proxy_error(e: ImportError | ValueError) -> ConfigurationError:
+    """httpx refuses the proxy that the environment or the system names when it builds its client."""
+    return ConfigurationError(f"The proxy settings cannot be used: {e}")
+
+
+def check_peer(stream: httpcore.NetworkStream | httpcore.AsyncNetworkStream, path: str) -> None:
+    """The process that accepted the connection runs as the socket's owner. Closes nothing: the caller does."""
+    owner = check_key_socket(Path(path))
+    if peer_uid(stream.get_extra_info("socket")) != owner:
+        raise ConfigurationError(f"The process behind {path} does not run as the socket's owner")
+
+
+class _PeerChecked(httpcore.NetworkBackend):
+    """Unix sockets only, each checked for its peer right after it connects."""
+
+    def __init__(self) -> None:
+        self._inner = httpcore.SyncBackend()
+
+    def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options: Any = None
+    ) -> httpcore.NetworkStream:
+        stream = self._inner.connect_unix_socket(path, timeout, socket_options)
+        try:
+            check_peer(stream, path)
+        except BaseException:
+            stream.close()
+            raise
+        return stream
+
+    def connect_tcp(self, *args: Any, **kwargs: Any) -> httpcore.NetworkStream:
+        raise ConfigurationError("socket_path reaches Knoggin over its Unix socket only")
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
+class _AsyncPeerChecked(httpcore.AsyncNetworkBackend):
+    """`_PeerChecked` for `AsyncClient`."""
+
+    def __init__(self) -> None:
+        # httpcore names AnyIOBackend at its top level through a fallback that type checkers read.
+        self._inner = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+
+    async def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options: Any = None
+    ) -> httpcore.AsyncNetworkStream:
+        stream = await self._inner.connect_unix_socket(path, timeout, socket_options)
+        try:
+            check_peer(stream, path)
+        except BaseException:
+            await stream.aclose()
+            raise
+        return stream
+
+    async def connect_tcp(self, *args: Any, **kwargs: Any) -> httpcore.AsyncNetworkStream:
+        raise ConfigurationError("socket_path reaches Knoggin over its Unix socket only")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
 
 
 def before_send(settings: Settings) -> None:
@@ -103,12 +220,15 @@ def api_error(response: httpx.Response) -> KnogginError:
         pass
     code = err.get("code") if isinstance(err.get("code"), str) else None
     message = str(err.get("message") or f"HTTP {response.status_code}")
-    cls = CODE_CLASSES.get(code or "", ServerError if response.status_code >= 500 else KnogginError)
+    reason = err.get("reason") if isinstance(err.get("reason"), str) else None
+    cls = REASON_CLASSES.get((code or "", reason or "")) or CODE_CLASSES.get(
+        code or "", ServerError if response.status_code >= 500 else KnogginError
+    )
     e = cls(
         message,
         code=code,
         field=err.get("field"),
-        reason=err.get("reason"),
+        reason=reason,
         request_id=err.get("requestId") or response.headers.get("Knoggin-Request-Id"),
         status=response.status_code,
     )
@@ -154,7 +274,8 @@ class Attempt:
     number: int = 0
     last: KnogginError | None = None
     unanswered: bool = False
-    """Whether an attempt got no answer, or only a retryable error, so a write may have been applied."""
+    """Whether an attempt got no answer, or a retryable error that a server may give after it started on the
+    request (`unavailable`, `timeout`), so a write may have been applied."""
 
     def request_headers(self) -> dict[str, str]:
         h: dict[str, str] = {}
@@ -170,7 +291,7 @@ class Attempt:
         assert error is not None
         self.last = error
         retryable = isinstance(error, KnogginConnectionError | KnogginTimeoutError) or error.code in RETRIED_CODES
-        self.unanswered |= retryable
+        self.unanswered |= retryable and error.code not in REFUSED_BEFORE_START
         if not retryable or self.number >= self.max_retries:
             return False, 0.0
         self.number += 1
@@ -201,9 +322,16 @@ class Attempt:
         return last
 
 
-def parse(op: Op[T], response: httpx.Response) -> T:
+def parse(op: Op[T], response: httpx.Response, settings: Settings) -> T:
     note_expiry(response)
-    return op.parse(response.json() if response.content else None)
+    result = op.parse(response.json() if response.content else None)
+    if isinstance(result, Recalled):
+        # The namespace the recall asked for: its own argument, else the client's default.
+        update = {"namespace": result.namespace or settings.namespace}
+        if request_id := response.headers.get("Knoggin-Request-Id"):
+            update["request_id"] = request_id
+        return cast(T, result.model_copy(update=update))
+    return result
 
 
 def items(data: Mapping[str, Any]) -> list[Any]:

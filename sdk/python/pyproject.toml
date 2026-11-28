@@ -20,7 +20,9 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Typing :: Typed",
 ]
-dependencies = ["httpx>=0.28", "pydantic>=2"]
+# httpcore comes with httpx; the key-only socket transport uses it directly, through one private
+# attribute of httpx's transport, so httpx stays below 1.
+dependencies = ["httpx>=0.28,<1", "httpcore>=1", "pydantic>=2"]
 
 [project.urls]
 Homepage = "https://github.com/knoggin-memory/knoggin"

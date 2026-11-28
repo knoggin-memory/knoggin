@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import copy as _copy
 import functools
 import os
 from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
@@ -17,8 +18,21 @@ import httpx
 from pydantic import BaseModel
 
 from . import _ops, _transport, typed
-from ._config import resolve
-from ._transport import Attempt, Op, api_error, before_send, client_args, no_answer, note_expiry, parse, query
+from ._config import UNSET, _Unset, resolve, with_options
+from ._transport import (
+    Attempt,
+    Op,
+    api_error,
+    async_transport,
+    before_send,
+    client_args,
+    no_answer,
+    note_expiry,
+    parse,
+    proxy_error,
+    query,
+    request_headers,
+)
 from .errors import WriteOutcomeUnknown
 from .models import ImportResult, Memory, TagCount
 
@@ -135,23 +149,44 @@ class AsyncClient(_Runner):
     """The asynchronous Knoggin client. Without `base_url` it talks to the local daemon over its Unix socket.
 
     Arguments win over the environment variables `KNOGGIN_BASE_URL`, `KNOGGIN_API_KEY` and
-    `KNOGGIN_NAMESPACE`. `namespace` is the default namespace of every request.
+    `KNOGGIN_NAMESPACE`. `namespace` is the default namespace of every request. `socket_path` is a
+    key-only local socket that another OS account serves; it needs `api_key`.
     """
 
     def __init__(
         self,
         base_url: str | None = None,
         api_key: str | None = None,
+        *,
         namespace: str | None = None,
+        socket_path: str | os.PathLike[str] | None = None,
         timeout: float = 30.0,
         max_retries: int = 2,
     ) -> None:
-        self._settings = resolve(base_url, api_key, namespace, timeout, max_retries)
-        uds = None if self._settings.base_url else str(self._settings.socket)
-        self._http = httpx.AsyncClient(transport=httpx.AsyncHTTPTransport(uds=uds), **client_args(self._settings))
+        self._settings = resolve(base_url, api_key, namespace, timeout, max_retries, socket_path)
+        try:
+            self._http = httpx.AsyncClient(transport=async_transport(self._settings), **client_args(self._settings))
+        except (ImportError, ValueError) as e:
+            raise proxy_error(e) from None
+        self._attach()
+
+    def _attach(self) -> None:
         self.memories = AsyncMemories(self)
         self.namespaces = AsyncNamespaces(self)
         self.tags = AsyncTags(self)
+
+    def with_options(
+        self,
+        *,
+        namespace: str | _Unset | None = UNSET,
+        timeout: float | _Unset = UNSET,
+        max_retries: int | _Unset = UNSET,
+    ) -> Self:
+        """A copy with other settings. It shares this client's connection pool, so it is cheap, and closing either closes both."""
+        copy = _copy.copy(self)
+        copy._settings = with_options(self._settings, namespace, timeout, max_retries)
+        copy._attach()
+        return copy
 
     context = _call(_ops.context)
 
@@ -165,7 +200,9 @@ class AsyncClient(_Runner):
                 while True:
                     before_send(self._settings)
                     try:
-                        async with self._http.stream("GET", "/v1/export", timeout=self._long_timeout()) as r:
+                        async with self._http.stream(
+                            "GET", "/v1/export", headers=request_headers(self._settings), timeout=self._long_timeout()
+                        ) as r:
                             if r.is_success:
                                 note_expiry(r)
                                 f.seek(0)
@@ -195,7 +232,7 @@ class AsyncClient(_Runner):
                     "/v1/import",
                     params=query(onConflict=on_conflict),
                     content=_chunks(f),
-                    headers={"Content-Type": "application/x-ndjson"},
+                    headers={**request_headers(self._settings), "Content-Type": "application/x-ndjson"},
                     timeout=self._long_timeout(),
                 )
             except httpx.TransportError as e:
@@ -204,7 +241,7 @@ class AsyncClient(_Runner):
                     raise err from None  # no connection was made, so nothing was sent
                 raise WriteOutcomeUnknown(f"The import may or may not have been applied: {err.message}") from err
         if r.is_success:
-            return parse(Op("POST", "/v1/import", ImportResult.model_validate), r)
+            return parse(Op("POST", "/v1/import", ImportResult.model_validate), r, self._settings)
         note_expiry(r)
         raise api_error(r)
 
@@ -224,14 +261,16 @@ class AsyncClient(_Runner):
         attempt = Attempt(op, self._settings.max_retries)
         while True:
             before_send(self._settings)
-            headers = attempt.request_headers()
+            headers = {**request_headers(self._settings), **attempt.request_headers()}
             try:
-                r = await self._http.request(op.method, op.path, params=op.params, json=op.json, headers=headers)
+                r = await self._http.request(
+                    op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=self._settings.timeout
+                )
             except httpx.TransportError as e:
                 again, wait = attempt.outcome(None, no_answer(e, self._settings))
             else:
                 if r.is_success:
-                    return parse(op, r)
+                    return parse(op, r, self._settings)
                 again, wait = attempt.outcome(r, None)
             if not again:
                 raise attempt.failure()
