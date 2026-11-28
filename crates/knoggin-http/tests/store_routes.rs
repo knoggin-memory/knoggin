@@ -231,7 +231,9 @@ async fn shapes_of_the_main_answers() {
     let ns = env
         .call(Some(&ctx), Method::GET, "/v1/namespaces", None, &[])
         .await;
-    assert!(ns.json.get("nextCursor").is_none());
+    // Without `limit` the whole list: a page that says no page follows.
+    assert!(ns.json["items"].is_array());
+    assert_eq!(ns.json.get("nextCursor"), Some(&Value::Null));
     let c = env
         .call(Some(&ctx), Method::GET, "/v1/context", None, &[])
         .await;
@@ -1613,4 +1615,307 @@ async fn an_import_that_stops_sending_is_ended_after_60_seconds() {
         waited >= std::time::Duration::from_secs(60) && waited < std::time::Duration::from_secs(61),
         "{waited:?}"
     );
+}
+
+/// Waits until every memory has its vector, for the routes that need one.
+async fn embedded(env: &Env) {
+    let ctx = env.t.ctx(RW);
+    for _ in 0..500 {
+        let c = env
+            .call(Some(&ctx), Method::GET, "/v1/context", None, &[])
+            .await;
+        if c.json["embedding"]["pending"] == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the embeddings did not land");
+}
+
+async fn call_in(
+    env: &Env,
+    method: Method,
+    path: String,
+    body: Value,
+    ns: Option<&str>,
+) -> support::Resp {
+    let mut ctx = env.t.ctx(RW);
+    ctx.default_namespace = ns.map(str::to_owned);
+    env.call(Some(&ctx), method, &path, Some(body), &[]).await
+}
+
+#[tokio::test]
+async fn a_namespace_check_on_by_id_calls_answers_like_an_unknown_id() {
+    let env = Env::new(true).await;
+    let ctx = env.t.ctx(RW);
+    env.call(
+        Some(&ctx),
+        Method::POST,
+        "/v1/namespaces",
+        Some(json!({ "name": "work" })),
+        &[],
+    )
+    .await;
+    let a = save(&env, json!({ "summary": "Maya prefers window seats" })).await;
+    let b = save(
+        &env,
+        json!({ "summary": "Maya books window seats", "namespace": "work" }),
+    )
+    .await;
+    let (a, b) = (a["id"].as_str().unwrap(), b["id"].as_str().unwrap());
+    embedded(&env).await;
+    let unknown = "0193a1f2-7c3e-7b1a-9f00-2b6f3c1d9e99";
+    for (path, body) in [
+        (
+            "/v1/memories/{}/supersede".to_owned(),
+            json!({ "summary": "corrected" }),
+        ),
+        (
+            "/v1/memories/{}/reinforce".to_owned(),
+            json!({ "quality": 3 }),
+        ),
+        ("/v1/memories/{}/similar".to_owned(), json!({ "limit": 3 })),
+    ] {
+        let at = |id: &str| path.replace("{}", id);
+        // Another namespace: exactly the answer of an unknown ID.
+        let mut other = body.clone();
+        other["namespace"] = json!("work");
+        let wrong = call_in(&env, Method::POST, at(a), other, None).await;
+        let missing = call_in(&env, Method::POST, at(unknown), body.clone(), None).await;
+        assert_eq!(
+            wrong.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            wrong.json
+        );
+        assert_eq!(
+            (
+                wrong.json["error"]["code"].clone(),
+                wrong.json["error"].get("field")
+            ),
+            (
+                missing.json["error"]["code"].clone(),
+                missing.json["error"].get("field")
+            ),
+            "{path}"
+        );
+        // Never filled in from the header: the memory in `default` is found although the
+        // request's default namespace is `work`.
+        let plain = call_in(&env, Method::POST, at(a), body.clone(), Some("work")).await;
+        assert!(plain.status.is_success(), "{path}: {}", plain.json);
+        // Its own namespace, in any letter case.
+        let mut own = body.clone();
+        own["namespace"] = json!("WORK");
+        let r = call_in(&env, Method::POST, at(b), own, None).await;
+        assert!(r.status.is_success(), "{path}: {}", r.json);
+    }
+    // forget-many: an ID outside the namespace is reported as not found and kept.
+    let r = call_in(
+        &env,
+        Method::POST,
+        "/v1/memories/forget".into(),
+        json!({ "ids": [a, b], "namespace": "work" }),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["deleted"], 1);
+    assert_eq!(r.json["results"][0]["deleted"], false);
+    let still = env
+        .call(
+            Some(&ctx),
+            Method::GET,
+            &format!("/v1/memories/{a}"),
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(still.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_save_may_create_its_namespace_when_asked() {
+    let env = Env::new(true).await;
+    let mut asking = env.t.ctx(RW);
+    asking.create_namespace = true;
+    let plain = env.t.ctx(RW);
+    let names = || async {
+        let r = env
+            .call(Some(&plain), Method::GET, "/v1/namespaces", None, &[])
+            .await;
+        r.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // Without the switch: `not_found` naming the field.
+    let r = env
+        .call(
+            Some(&plain),
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "s", "namespace": "u-1" })),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        (r.error(), r.json["error"]["field"].as_str()),
+        (Code::NotFound, Some("namespace"))
+    );
+    // A bad name, or a read-only credential: refused, nothing created.
+    let r = env
+        .call(
+            Some(&asking),
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "s", "namespace": "a b" })),
+            &[],
+        )
+        .await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    let mut reader = env.t.ctx(RO);
+    reader.create_namespace = true;
+    let r = env
+        .call(
+            Some(&reader),
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "s", "namespace": "u-1" })),
+            &[],
+        )
+        .await;
+    assert_eq!(r.error(), Code::PermissionDenied);
+    assert_eq!(names().await, ["default"]);
+    // With it: created and saved in one write.
+    let r = env
+        .call(
+            Some(&asking),
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "s", "namespace": "u-1" })),
+            &[],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["namespace"], "u-1");
+    // A batch with several new namespaces creates each once.
+    let r = env
+        .call(
+            Some(&asking),
+            Method::POST,
+            "/v1/memories/batch",
+            Some(json!({ "memories": [
+                { "summary": "a", "namespace": "u-2" },
+                { "summary": "b", "namespace": "u-3" },
+                { "summary": "c", "namespace": "U-2" },
+            ]})),
+            &[],
+        )
+        .await;
+    assert_eq!(
+        (r.json["stored"].as_u64(), r.json["errors"].as_u64()),
+        (Some(3), Some(0)),
+        "{}",
+        r.json
+    );
+    assert_eq!(names().await, ["default", "u-1", "u-2", "u-3"]);
+}
+
+#[tokio::test]
+async fn an_unknown_namespace_is_not_found_with_its_field() {
+    let env = Env::new(true).await;
+    let mut ctx = env.t.ctx(RW);
+    ctx.default_namespace = Some("nowhere".into());
+    for (method, path, body) in [
+        (Method::POST, "/v1/recall", Some(json!({ "query": "q" }))),
+        (Method::GET, "/v1/memories", None),
+        (Method::GET, "/v1/context", None),
+        (Method::GET, "/v1/tags", None),
+        (Method::GET, "/v1/namespaces/nowhere/stats", None),
+        (
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "s" })),
+        ),
+    ] {
+        let r = env.call(Some(&ctx), method, path, body, &[]).await;
+        assert_eq!(
+            (r.error(), r.json["error"]["field"].as_str()),
+            (Code::NotFound, Some("namespace")),
+            "{path}: {}",
+            r.json
+        );
+    }
+    // An unknown memory is not_found without a field.
+    let r = env
+        .call(
+            Some(&env.t.ctx(RW)),
+            Method::GET,
+            "/v1/memories/0193a1f2-7c3e-7b1a-9f00-2b6f3c1d9e99",
+            None,
+            &[],
+        )
+        .await;
+    assert_eq!(r.error(), Code::NotFound);
+    assert!(r.json["error"].get("field").is_none(), "{}", r.json);
+}
+
+#[tokio::test]
+async fn the_namespace_list_pages_by_name_and_context_can_leave_it_out() {
+    let env = Env::new(true).await;
+    let ctx = env.t.ctx(RW);
+    for name in ["u-b", "u-a", "U-c", "work"] {
+        env.call(
+            Some(&ctx),
+            Method::POST,
+            "/v1/namespaces",
+            Some(json!({ "name": name })),
+            &[],
+        )
+        .await;
+    }
+    let get = |path: String| {
+        let env = &env;
+        let ctx = ctx.clone();
+        async move { env.call(Some(&ctx), Method::GET, &path, None, &[]).await }
+    };
+    let names = |r: &support::Resp| {
+        r.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    // No limit: the whole list, by name, as before.
+    let all = get("/v1/namespaces".into()).await;
+    assert_eq!(names(&all), ["U-c", "default", "u-a", "u-b", "work"]);
+    assert_eq!(all.json["nextCursor"], Value::Null);
+    // A prefix, ignoring case, in pages of two.
+    let mut seen = Vec::new();
+    let mut path = "/v1/namespaces?prefix=u-&limit=2".to_owned();
+    loop {
+        let r = get(path.clone()).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert!(names(&r).len() <= 2);
+        seen.extend(names(&r));
+        match r.json["nextCursor"].as_str() {
+            Some(c) => path = format!("/v1/namespaces?prefix=u-&limit=2&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(seen, ["U-c", "u-a", "u-b"]);
+    for bad in ["limit=0", "limit=201", "cursor=%25%25"] {
+        let r = get(format!("/v1/namespaces?{bad}")).await;
+        assert_eq!(r.error(), Code::InvalidArgument, "{bad}: {}", r.json);
+    }
+    // Context: the list by default, none with `namespaces=false`.
+    let with = get("/v1/context".into()).await;
+    assert_eq!(with.json["namespaces"].as_array().unwrap().len(), 5);
+    let without = get("/v1/context?namespaces=false".into()).await;
+    assert_eq!(without.status, StatusCode::OK, "{}", without.json);
+    assert_eq!(without.json["namespaces"], json!([]));
+    assert_eq!(without.json["defaultNamespace"], "default");
 }

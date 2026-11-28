@@ -13,10 +13,10 @@ use knoggin_core::model::{AccessKind, Labels, Phase, tag_terms};
 use knoggin_core::ops::{
     AccessHit, BatchResult, Context, CreateNamespace, DeleteNamespace, DuplicateCheck, FindSimilar,
     ForgetManyResult, ForgetMemories, ForgetMemory, Forgotten, GetContext, GetMemory, Idempotent,
-    Items, ListMemories, ListTags, MemoryView, MoveMemories, Moved, NamespaceDeleted,
-    NamespaceStats, NamespaceStatsResult, NamespaceView, Page, Recall, RecallResponse,
-    ReinforceMemory, Reinforced, SimilarResult, StoreMemories, StoreMemory, StoredMemory,
-    SupersedeMemory, TagCount, UpdatePolicy, WriteContext,
+    Items, ListMemories, ListNamespaces, ListTags, MemoryView, MoveMemories, Moved,
+    NamespaceDeleted, NamespaceStats, NamespaceStatsResult, NamespaceView, Page, Recall,
+    RecallResponse, ReinforceMemory, Reinforced, SimilarResult, StoreMemories, StoreMemory,
+    StoredMemory, SupersedeMemory, TagCount, UpdatePolicy, WriteContext,
 };
 use knoggin_core::{EngineError, MemoryId, Store, Timestamp};
 use serde::Serialize;
@@ -581,7 +581,19 @@ impl StoreHost {
             .0)
     }
 
-    /// `GET /v1/namespaces`, by name.
+    /// `GET /v1/namespaces`: by name, every one or one page.
+    pub async fn list_namespaces_page(
+        &self,
+        ctx: &RequestContext,
+        req: ListNamespaces,
+    ) -> Result<Page<NamespaceView>, ApiError> {
+        Ok(self
+            .read(ctx, move |s, _| s.list_namespaces_page(&req))
+            .await?
+            .0)
+    }
+
+    /// The `list_namespaces` tool: every namespace, by name.
     pub async fn list_namespaces(
         &self,
         ctx: &RequestContext,

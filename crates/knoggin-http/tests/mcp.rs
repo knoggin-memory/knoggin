@@ -1188,11 +1188,24 @@ async fn every_tool_success_bounds_and_errors() {
             Code::InvalidArgument,
             Some("summary"),
         ),
+        // `namespace` is a check only: a memory outside it is not found, like an unknown ID.
         (
             "supersede_memory",
-            json!({ "id": missing, "summary": "s", "namespace": "default" }),
-            Code::InvalidArgument,
-            Some("namespace"),
+            json!({ "id": one, "summary": "s", "namespace": "nope" }),
+            Code::NotFound,
+            None,
+        ),
+        (
+            "reinforce_memory",
+            json!({ "id": one, "namespace": "nope" }),
+            Code::NotFound,
+            None,
+        ),
+        (
+            "find_similar_memories",
+            json!({ "id": one, "namespace": "nope" }),
+            Code::NotFound,
+            None,
         ),
         (
             "reinforce_memory",

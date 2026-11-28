@@ -16,7 +16,7 @@ use crate::model::limits::{
 };
 use crate::ops::{
     ContextResult, Detail, EmbeddingCounts, EmbeddingProgress, FindSimilar, GetContext, GetMemory,
-    Items, ListMemories, ListTags, MemoryView, NamespaceCount, NamespaceStats,
+    Items, ListMemories, ListNamespaces, ListTags, MemoryView, NamespaceCount, NamespaceStats,
     NamespaceStatsResult, NamespaceView, Page, PhaseCounts, Recall, RecallResponse, SimilarHit,
     SimilarResult, TagCount,
 };
@@ -119,6 +119,7 @@ impl Store {
         let memory = self
             .memories
             .get(&req.id)
+            .filter(|m| self.namespace_matches(req.namespace.as_deref(), m))
             .ok_or_else(|| not_found_memory(req.id))?;
         let vector = self
             .vectors
@@ -192,6 +193,34 @@ impl Store {
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// The namespaces by name, for `GET /v1/namespaces`: those that start with `prefix`
+    /// (ignoring ASCII case) after `cursor`, all of them or one page of `limit`.
+    pub fn list_namespaces_page(
+        &self,
+        req: &ListNamespaces,
+    ) -> Result<Page<NamespaceView>, EngineError> {
+        let limit = req
+            .limit
+            .map(|l| check_limit("limit", l, MAX_PAGE_LIMIT))
+            .transpose()?;
+        let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
+        let prefix = req.prefix.as_deref().unwrap_or("").to_ascii_lowercase();
+        let found: Vec<NamespaceView> = self
+            .list_namespaces()
+            .into_iter()
+            .filter(|n| n.name.to_ascii_lowercase().starts_with(&prefix))
+            .filter(|n| after.as_ref().is_none_or(|a| n.name > *a))
+            .collect();
+        let (items, next) = match limit {
+            Some(limit) => page(found, limit, |n| encode_cursor(&n.name)),
+            None => (found, None),
+        };
+        Ok(Page {
+            items,
+            next_cursor: next,
+        })
     }
 
     /// One page of a namespace's plain tags with their counts, by count descending,
@@ -338,14 +367,17 @@ impl Store {
         let summary = self.summary();
         Ok(ContextResult {
             default_namespace: ns.name.clone(),
-            namespaces: self
-                .list_namespaces()
-                .into_iter()
-                .map(|n| NamespaceCount {
-                    name: n.name,
-                    memory_count: n.memory_count,
-                })
-                .collect(),
+            namespaces: if req.namespaces {
+                self.list_namespaces()
+                    .into_iter()
+                    .map(|n| NamespaceCount {
+                        name: n.name,
+                        memory_count: n.memory_count,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             memories,
             embedding: EmbeddingProgress {
                 pending: summary.pending_embeddings,

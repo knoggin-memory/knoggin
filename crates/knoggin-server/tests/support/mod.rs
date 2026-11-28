@@ -541,6 +541,7 @@ impl Container {
             },
             default_namespace: None,
             client: None,
+            create_namespace: false,
         };
         write_router_call(req.headers_mut(), &self.launch.router_token());
         ctx.write_internal_headers(req.headers_mut()).unwrap();

@@ -127,6 +127,8 @@ pub(crate) struct GetContextArgs {
     /// How many memories, 1 to 25 (default 10).
     #[schema(minimum = 1, maximum = 25)]
     limit: Option<u32>,
+    /// Include the list of namespaces (default true).
+    namespaces: Option<bool>,
 }
 
 impl From<GetContextArgs> for GetContext {
@@ -135,6 +137,7 @@ impl From<GetContextArgs> for GetContext {
             topic: a.topic,
             namespace: a.namespace,
             limit: a.limit.unwrap_or(DEFAULT_CONTEXT_LIMIT),
+            namespaces: a.namespaces.unwrap_or(true),
         }
     }
 }
@@ -238,6 +241,9 @@ pub(crate) struct FindSimilarArgs {
     min_score: Option<f32>,
     /// Record that the results were retrieved (default true).
     record_access: Option<bool>,
+    /// Only if the memory is in this namespace: otherwise it counts as not found. No check
+    /// when not given.
+    namespace: Option<String>,
 }
 
 impl From<FindSimilarArgs> for FindSimilar {
@@ -247,6 +253,7 @@ impl From<FindSimilarArgs> for FindSimilar {
             limit: a.limit.unwrap_or(DEFAULT_SIMILAR_LIMIT),
             min_score: a.min_score,
             record_access: a.record_access.unwrap_or(true),
+            namespace: a.namespace,
         }
     }
 }
@@ -455,6 +462,9 @@ pub(crate) struct SupersedeArgs {
     emotions: Option<Vec<String>>,
     /// Report existing memories that closely resemble the new version (default false).
     check_duplicates: Option<bool>,
+    /// Only if the memory is in this namespace: otherwise it counts as not found. No check
+    /// when not given.
+    namespace: Option<String>,
     /// 1 to 128 printable ASCII characters; a retry with the same key runs only once.
     idempotency_key: Option<String>,
 }
@@ -471,6 +481,7 @@ impl SupersedeArgs {
             emotions: self.emotions.unwrap_or_default(),
             check_duplicates: self.check_duplicates.unwrap_or(false),
             created_at: None,
+            namespace: self.namespace,
         };
         (req, self.idempotency_key)
     }
@@ -485,6 +496,9 @@ pub(crate) struct ReinforceArgs {
     /// 3 or 4 if it was useful, 1 or 2 if not (default 3).
     #[schema(minimum = 1, maximum = 4)]
     quality: Option<u8>,
+    /// Only if the memory is in this namespace: otherwise it counts as not found. No check
+    /// when not given.
+    namespace: Option<String>,
     /// 1 to 128 printable ASCII characters; a retry with the same key runs only once.
     idempotency_key: Option<String>,
 }
@@ -494,6 +508,7 @@ impl ReinforceArgs {
         let req = ReinforceMemory {
             id: self.id,
             quality: self.quality.unwrap_or(DEFAULT_QUALITY),
+            namespace: self.namespace,
         };
         (req, self.idempotency_key)
     }
@@ -606,6 +621,9 @@ pub(crate) struct ForgetManyArgs {
     ids: Vec<MemoryId>,
     /// Remove nothing and report which IDs exist (default false).
     dry_run: Option<bool>,
+    /// Only the memories in this namespace: an ID in another counts as not found and is
+    /// kept. No check when not given.
+    namespace: Option<String>,
     /// 1 to 128 printable ASCII characters; a retry with the same key runs only once.
     idempotency_key: Option<String>,
 }
@@ -615,6 +633,7 @@ impl ForgetManyArgs {
         let req = ForgetMemories {
             ids: self.ids,
             dry_run: self.dry_run.unwrap_or(false),
+            namespace: self.namespace,
         };
         (req, self.idempotency_key)
     }

@@ -200,7 +200,7 @@ impl Store {
     pub(crate) fn resolve_namespace(&self, name: Option<&str>) -> Result<&Namespace, EngineError> {
         let name = name.unwrap_or(DEFAULT_NAMESPACE);
         self.namespace_by_name(name)
-            .ok_or_else(|| EngineError::NotFound(format!("namespace '{name}' not found")))
+            .ok_or_else(|| EngineError::NamespaceNotFound(format!("namespace '{name}' not found")))
     }
 
     /// Runs one recall at `now`. `query_vector` is the embedded query, or `None` when

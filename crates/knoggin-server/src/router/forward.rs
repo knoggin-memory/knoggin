@@ -719,6 +719,7 @@ mod tests {
             },
             default_namespace: Some("work".into()),
             client: None,
+            create_namespace: false,
         }
     }
 

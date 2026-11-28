@@ -263,6 +263,7 @@ fn ctx() -> WriteContext {
     WriteContext {
         saved_by: "local".into(),
         client: Some("fixture-client".into()),
+        create_namespace: false,
     }
 }
 
@@ -372,6 +373,7 @@ fn full() -> Store {
     let key_ctx = WriteContext {
         saved_by: "api_key:key1".into(),
         client: None,
+        create_namespace: false,
     };
     let req: StoreMemory = serde_json::from_value(json!({
         "summary": "Launch the rocket engine test", "fullText": "Engine test on Friday at the launch site",

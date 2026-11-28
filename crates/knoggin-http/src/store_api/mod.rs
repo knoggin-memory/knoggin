@@ -19,8 +19,8 @@ use http::{HeaderValue, StatusCode, header};
 use knoggin_core::model::NamespacePolicy;
 use knoggin_core::ops::{
     CreateNamespace, DeleteNamespace, FindSimilar, ForgetMemories, ForgetMemory, GetContext,
-    GetMemory, ListMemories, ListTags, MoveMemories, NamespaceStats, Recall, ReinforceMemory,
-    StoreMemories, StoreMemory, SupersedeMemory, UpdatePolicy,
+    GetMemory, ListMemories, ListNamespaces, ListTags, MoveMemories, NamespaceStats, Recall,
+    ReinforceMemory, StoreMemories, StoreMemory, SupersedeMemory, UpdatePolicy,
 };
 use knoggin_core::transfer::OnConflict;
 use serde::Serialize;
@@ -287,14 +287,20 @@ async fn context(State(host): Host, Ctx(ctx): Ctx, mut q: QueryMap) -> Answer {
         limit: q
             .number("limit")?
             .unwrap_or(knoggin_core::model::limits::DEFAULT_CONTEXT_LIMIT),
+        namespaces: q.flag("namespaces", true)?,
     };
     q.finish()?;
     ok(&host.context(&ctx, req).await?)
 }
 
-async fn namespaces(State(host): Host, Ctx(ctx): Ctx, q: QueryMap) -> Answer {
+async fn namespaces(State(host): Host, Ctx(ctx): Ctx, mut q: QueryMap) -> Answer {
+    let req = ListNamespaces {
+        prefix: q.text("prefix")?,
+        limit: q.number("limit")?,
+        cursor: q.text("cursor")?,
+    };
     q.finish()?;
-    ok(&host.list_namespaces(&ctx).await?)
+    ok(&host.list_namespaces_page(&ctx, req).await?)
 }
 
 async fn create_namespace(

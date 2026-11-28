@@ -39,11 +39,7 @@ impl Store {
             ..NamespacePolicy::default()
         };
         policy.validate()?;
-        if self
-            .namespaces
-            .values()
-            .any(|n| n.name.eq_ignore_ascii_case(&req.name))
-        {
+        if self.namespace_by_name(&req.name).is_some() {
             return Err(EngineError::AlreadyExists(format!(
                 "namespace '{}' already exists",
                 req.name
@@ -62,6 +58,25 @@ impl Store {
         self.insert_namespace(namespace);
         self.note_client_write(ctx, now);
         Ok(view)
+    }
+
+    /// Adds a namespace with the default policy for a save that may create its namespace.
+    /// The caller has checked the name and that no namespace has it.
+    pub(crate) fn add_namespace(
+        &mut self,
+        name: String,
+        now: Timestamp,
+    ) -> Result<crate::NamespaceId, EngineError> {
+        let id = self
+            .allocate_namespace_id()
+            .ok_or_else(|| EngineError::invalid("namespace", "no namespace IDs are left"))?;
+        self.insert_namespace(Namespace {
+            id,
+            name,
+            created_at: now,
+            policy: NamespacePolicy::default(),
+        });
+        Ok(id)
     }
 
     /// Replaces a namespace's policy. A dry run changes nothing and reports what the
@@ -352,5 +367,76 @@ mod tests {
             s.namespace_by_name("again").unwrap().id,
             crate::NamespaceId::new(4)
         );
+    }
+
+    /// The answer of the name index, compared with a walk over every namespace: exact,
+    /// then ignoring ASCII case.
+    fn walked(s: &Store, name: &str) -> Option<crate::NamespaceId> {
+        s.namespaces
+            .values()
+            .find(|n| n.name == name)
+            .or_else(|| {
+                s.namespaces
+                    .values()
+                    .find(|n| n.name.eq_ignore_ascii_case(name))
+            })
+            .map(|n| n.id)
+    }
+
+    fn agrees(s: &Store, probes: &[String]) {
+        for name in probes {
+            assert_eq!(
+                s.namespace_by_name(name).map(|n| n.id),
+                walked(s, name),
+                "{name}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_name_index_answers_like_a_walk(
+            ops in proptest::collection::vec((proptest::bool::ANY, "[aAbB]{1,3}"), 1..40)
+        ) {
+            let mut s = store();
+            let mut probes: Vec<String> = vec!["default".into(), "DEFAULT".into()];
+            for (create_it, name) in ops {
+                if create_it {
+                    let _ = create(&mut s, json!({ "name": name }));
+                } else {
+                    let _ = delete(&mut s, &name, true, false);
+                }
+                probes.push(name.clone());
+                probes.push(name.to_ascii_uppercase());
+                agrees(&s, &probes);
+            }
+            // After a snapshot load the index is built again from the namespaces.
+            let loaded = Store::decode(
+                crate::snapshot::WRITE_CONTENT_FORMAT,
+                &s.encode(),
+            )
+            .unwrap();
+            agrees(&loaded, &probes);
+            proptest::prop_assert_eq!(loaded.names.len(), loaded.namespaces.len());
+            // After an import into a fresh store the index holds the imported names.
+            let mut fresh = store();
+            let mut after = None;
+            loop {
+                let page = s.export_page(after, 100, t(T0));
+                for record in page.records {
+                    if !matches!(record, crate::transfer::TransferRecord::Header(_)) {
+                        fresh
+                            .import_record(record, crate::transfer::OnConflict::Skip, t(T0))
+                            .unwrap();
+                    }
+                }
+                match page.next {
+                    Some(c) => after = Some(c),
+                    None => break,
+                }
+            }
+            agrees(&fresh, &probes);
+            proptest::prop_assert_eq!(fresh.names.len(), fresh.namespaces.len());
+        }
     }
 }

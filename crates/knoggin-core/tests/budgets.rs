@@ -589,6 +589,7 @@ fn measure(n: usize, seed: u64, budgets: [Option<f64>; 4]) -> Vec<Row> {
     let ctx = WriteContext {
         saved_by: "local".into(),
         client: None,
+        create_namespace: false,
     };
 
     // Saves, without a vector.

@@ -74,8 +74,11 @@ pub struct WriteContext {
     pub saved_by: String,
     /// The MCP client's name, at most 64 bytes.
     pub client: Option<String>,
+    /// A save that names a namespace that does not exist creates it (the request header
+    /// `Knoggin-Create-Namespace: true`), in the same write. Only saves read it.
+    pub create_namespace: bool,
 }
-safe_debug!(WriteContext: saved_by);
+safe_debug!(WriteContext: saved_by, create_namespace);
 
 /// One hit to record as accessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +489,10 @@ pub struct SupersedeMemory {
     /// An earlier creation time.
     #[serde(default)]
     pub created_at: Option<Timestamp>,
+    /// A check only: never filled in; a memory in another namespace is `not_found`, like
+    /// an unknown ID.
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 safe_debug!(SupersedeMemory: id, check_duplicates, created_at; len tags, entities, topics, emotions);
 
@@ -651,6 +658,10 @@ pub struct ReinforceMemory {
     /// 1 (forgot) to 4 (easy).
     #[serde(default = "default_quality")]
     pub quality: u8,
+    /// A check only: never filled in; a memory in another namespace is `not_found`, like
+    /// an unknown ID.
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 /// The answer of a reinforcement.
@@ -700,6 +711,10 @@ pub struct ForgetMemories {
     /// Report which IDs exist and remove nothing.
     #[serde(default)]
     pub dry_run: bool,
+    /// A check only: never filled in; an ID in another namespace is reported as not
+    /// found, like an unknown ID, and nothing of it is deleted.
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 /// One entry of a batch forget, in request order.
@@ -831,6 +846,18 @@ pub struct ListTags {
 }
 safe_debug!(ListTags: limit);
 
+/// `GET /v1/namespaces`: every namespace by name, or one page of them.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct ListNamespaces {
+    /// Only names that start with this, ignoring ASCII case.
+    pub prefix: Option<String>,
+    /// 1 to 200: one page of this many. Without it, every namespace after `cursor`.
+    pub limit: Option<u32>,
+    /// From the previous page.
+    pub cursor: Option<String>,
+}
+safe_debug!(ListNamespaces: limit);
+
 /// `GET /v1/namespaces/{name}/stats` and the `namespace_stats` tool.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -935,6 +962,10 @@ pub struct FindSimilar {
     /// The host records the hits as `associative` afterwards.
     #[serde(default = "default_true")]
     pub record_access: bool,
+    /// A check only: never filled in; a memory in another namespace is `not_found`, like
+    /// an unknown ID. The hits come from that namespace, which is the memory's own.
+    #[serde(default)]
+    pub namespace: Option<String>,
 }
 
 /// One similar memory (without `fullText`).
@@ -1242,6 +1273,10 @@ pub struct GetContext {
     /// 1 to 25.
     #[serde(default = "default_context_limit")]
     pub limit: u32,
+    /// `false`: the answer's `namespaces` list is empty, so a client pinned to one
+    /// namespace does not learn the names of the others.
+    #[serde(default = "default_true")]
+    pub namespaces: bool,
 }
 safe_debug!(GetContext: limit);
 
