@@ -1038,12 +1038,12 @@ async fn an_isolated_container_opens_only_its_app() {
     let slot = Slot::Store(x);
     let id = warm_lease(&rig, slot, rig.generation()).await;
     assert_eq!(open_as(&rig, id, slot, x).await.0, StatusCode::OK);
-    for store in [a.store, normal, y] {
+    for (case, store) in [a.store, normal, y].into_iter().enumerate() {
         let (status, body) = open_as(&rig, id, slot, store).await;
         assert_eq!(
             (status, code(&body).0.as_str()),
             (StatusCode::NOT_FOUND, "not_found"),
-            "{store}"
+            "store {case}"
         );
     }
 }

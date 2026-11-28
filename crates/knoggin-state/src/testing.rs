@@ -1394,14 +1394,17 @@ async fn leases_are_kept_per_slot(db: &Arc<dyn StateDb>, clock: &TestClock) {
     assert_eq!(its.to_string(), format!("store:{store}"));
     assert_eq!(mine.to_string().parse::<Slot>().unwrap(), mine);
     assert_eq!(its.to_string().parse::<Slot>().unwrap(), its);
-    for bad in [
+    for (case, bad) in [
         String::new(),
         user.to_string(),
         format!("app:{store}"),
         format!("user:{}", user.uuid().simple()),
         format!("store:{store}x"),
-    ] {
-        assert!(bad.parse::<Slot>().is_err(), "{bad}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(bad.parse::<Slot>().is_err(), "case {case}");
     }
     assert_eq!(
         serde_json::to_value(mine).unwrap(),
