@@ -19,6 +19,9 @@ locals {
   ]
   log_actions = ["logs:CreateLogStream", "logs:PutLogEvents"]
 
+  # The partitions no role may delete in: meta and the wrapped state key.
+  meta_and_state_key = { "ForAnyValue:StringEquals" = { "dynamodb:LeadingKeys" = ["meta", "state-key"] } }
+
   # The service roles accept only calls made for this account.
   trust = merge(
     { for k, service in { tasks = "ecs-tasks.amazonaws.com", scheduler = "scheduler.amazonaws.com" } : k => jsonencode({
@@ -150,10 +153,19 @@ resource "aws_iam_role_policy" "router" {
       },
       {
         # No PutItem: the code never calls it. A transaction needs no action of its own.
+        # Scan is for the walk that seals every item again when the master key rotates.
         Sid      = "State"
         Effect   = "Allow"
-        Action   = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"]
+        Action   = ["dynamodb:GetItem", "dynamodb:Query", "dynamodb:Scan", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:ConditionCheckItem"]
         Resource = aws_dynamodb_table.state.arn
+      },
+      {
+        # The schema, field key and rollout records, and the wrapped state key, stay.
+        Sid       = "KeepMetaAndStateKey"
+        Effect    = "Deny"
+        Action    = "dynamodb:DeleteItem"
+        Resource  = aws_dynamodb_table.state.arn
+        Condition = local.meta_and_state_key
       },
       ], [
       # On Fargate, RunTask hands ECS the user task's execution role.
@@ -187,7 +199,8 @@ resource "aws_iam_role_policy" "router_execution" {
 
 # Lifecycle: list and delete objects; read and delete records, never change or create
 # one, and never delete in the partition meta (the field key, the schema and the rollout
-# record). No KMS.
+# record) or the state key. Its one KMS right opens the state key, which seals the
+# records; it can open no store's key.
 resource "aws_iam_role" "lifecycle" {
   name_prefix        = "${var.name}-lifecycle-"
   assume_role_policy = local.trust.tasks
@@ -212,7 +225,14 @@ resource "aws_iam_role_policy" "lifecycle" {
         Effect    = "Deny"
         Action    = "dynamodb:DeleteItem"
         Resource  = aws_dynamodb_table.state.arn
-        Condition = { "ForAnyValue:StringEquals" = { "dynamodb:LeadingKeys" = ["meta"] } }
+        Condition = local.meta_and_state_key
+      },
+      {
+        Sid       = "OpenStateKey"
+        Effect    = "Allow"
+        Action    = "kms:Decrypt"
+        Resource  = aws_kms_key.master.arn
+        Condition = local.kms_state_key_context
       },
     ]
   })

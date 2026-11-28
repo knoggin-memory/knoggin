@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # The lifecycle task: one Fargate task every 10 minutes. It thins snapshots
-# and erases deleted stores and users. It holds no key.
+# and erases deleted stores and users. It can open the state key, to read
+# records, and no store's key.
 
 resource "aws_ecs_task_definition" "lifecycle" {
   family                   = "${var.name}-lifecycle"
@@ -31,6 +32,9 @@ resource "aws_ecs_task_definition" "lifecycle" {
       KNOGGIN_STORAGE__BUCKET       = aws_s3_bucket.snapshots.bucket
       KNOGGIN_STORAGE__REGION       = var.region
       KNOGGIN_RETENTION__DAYS       = tostring(var.retention_days)
+      # To open the state database's items with the state key.
+      KNOGGIN_KEYS__PROVIDER   = "kms"
+      KNOGGIN_KEYS__KMS_KEY_ID = aws_kms_key.master.arn
     } : { name = k, value = v }]
     logConfiguration = {
       logDriver = "awslogs"
