@@ -11,13 +11,16 @@ import warnings
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import metadata
+from pathlib import Path
 from typing import Any, Generic, TypeVar, cast
 
+import httpcore
 import httpx
 
-from ._config import NOT_RUNNING, Settings, check_socket
+from ._config import NOT_RUNNING, Settings, check_key_socket, check_socket, peer_uid
 from .errors import (
     CODE_CLASSES,
+    REASON_CLASSES,
     ConfigurationError,
     KnogginConnectionError,
     KnogginError,
@@ -26,6 +29,7 @@ from .errors import (
     ServerError,
     WriteOutcomeUnknown,
 )
+from .models import Recalled
 
 T = TypeVar("T")
 
@@ -71,22 +75,108 @@ def body(**values: Any) -> dict[str, Any]:
 
 
 def headers(settings: Settings) -> dict[str, str]:
+    """The headers of every request of a client. The namespace goes per request, so `with_options` can change it."""
     h = {"User-Agent": f"knoggin-python/{VERSION}", "Accept": "application/json"}
     if settings.api_key:
         h["Authorization"] = f"Bearer {settings.api_key}"
-    if settings.namespace:
-        h["Knoggin-Namespace"] = settings.namespace
     return h
 
 
+def request_headers(settings: Settings) -> dict[str, str]:
+    return {"Knoggin-Namespace": settings.namespace} if settings.namespace else {}
+
+
 def client_args(settings: Settings) -> dict[str, Any]:
-    """The arguments of `httpx.Client` and `httpx.AsyncClient`, without the transport."""
+    """The arguments of `httpx.Client` and `httpx.AsyncClient`, with the transport of `transport`."""
+    local = settings.base_url is None
     return {
         "base_url": settings.base_url or "http://localhost",
         "headers": headers(settings),
         "timeout": settings.timeout,
         "follow_redirects": False,
+        # A server address honours HTTPS_PROXY and the other proxy variables; the local socket never does.
+        "trust_env": not local,
     }
+
+
+# The one seam between a client and the wire. A server address uses httpx's own transport
+# (None), which honours the proxy variables; the local daemon and the key-only socket use a
+# Unix socket transport. Each client asks here once, when it is made.
+
+
+def transport(settings: Settings) -> httpx.BaseTransport | None:
+    if settings.base_url is not None:
+        return None
+    t = httpx.HTTPTransport(uds=str(settings.socket))
+    if settings.socket_path is not None:
+        # httpx has no argument for a network backend, so the pool is made again with one.
+        t._pool = httpcore.ConnectionPool(uds=str(settings.socket), network_backend=_PeerChecked())
+    return t
+
+
+def async_transport(settings: Settings) -> httpx.AsyncBaseTransport | None:
+    if settings.base_url is not None:
+        return None
+    t = httpx.AsyncHTTPTransport(uds=str(settings.socket))
+    if settings.socket_path is not None:
+        t._pool = httpcore.AsyncConnectionPool(uds=str(settings.socket), network_backend=_AsyncPeerChecked())
+    return t
+
+
+def check_peer(stream: httpcore.NetworkStream | httpcore.AsyncNetworkStream, path: str) -> None:
+    """The process that accepted the connection runs as the socket's owner. Closes nothing: the caller does."""
+    owner = check_key_socket(Path(path))
+    if peer_uid(stream.get_extra_info("socket")) != owner:
+        raise ConfigurationError(f"The process behind {path} does not run as the socket's owner")
+
+
+class _PeerChecked(httpcore.NetworkBackend):
+    """Unix sockets only, each checked for its peer right after it connects."""
+
+    def __init__(self) -> None:
+        self._inner = httpcore.SyncBackend()
+
+    def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options: Any = None
+    ) -> httpcore.NetworkStream:
+        stream = self._inner.connect_unix_socket(path, timeout, socket_options)
+        try:
+            check_peer(stream, path)
+        except BaseException:
+            stream.close()
+            raise
+        return stream
+
+    def connect_tcp(self, *args: Any, **kwargs: Any) -> httpcore.NetworkStream:
+        raise ConfigurationError("socket_path reaches Knoggin over its Unix socket only")
+
+    def sleep(self, seconds: float) -> None:
+        self._inner.sleep(seconds)
+
+
+class _AsyncPeerChecked(httpcore.AsyncNetworkBackend):
+    """`_PeerChecked` for `AsyncClient`."""
+
+    def __init__(self) -> None:
+        # httpcore names AnyIOBackend at its top level through a fallback that type checkers read.
+        self._inner = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+
+    async def connect_unix_socket(
+        self, path: str, timeout: float | None = None, socket_options: Any = None
+    ) -> httpcore.AsyncNetworkStream:
+        stream = await self._inner.connect_unix_socket(path, timeout, socket_options)
+        try:
+            check_peer(stream, path)
+        except BaseException:
+            await stream.aclose()
+            raise
+        return stream
+
+    async def connect_tcp(self, *args: Any, **kwargs: Any) -> httpcore.AsyncNetworkStream:
+        raise ConfigurationError("socket_path reaches Knoggin over its Unix socket only")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
 
 
 def before_send(settings: Settings) -> None:
@@ -105,12 +195,15 @@ def api_error(response: httpx.Response) -> KnogginError:
         pass
     code = err.get("code") if isinstance(err.get("code"), str) else None
     message = str(err.get("message") or f"HTTP {response.status_code}")
-    cls = CODE_CLASSES.get(code or "", ServerError if response.status_code >= 500 else KnogginError)
+    reason = err.get("reason") if isinstance(err.get("reason"), str) else None
+    cls = REASON_CLASSES.get((code or "", reason or "")) or CODE_CLASSES.get(
+        code or "", ServerError if response.status_code >= 500 else KnogginError
+    )
     e = cls(
         message,
         code=code,
         field=err.get("field"),
-        reason=err.get("reason"),
+        reason=reason,
         request_id=err.get("requestId") or response.headers.get("Knoggin-Request-Id"),
         status=response.status_code,
     )
@@ -206,7 +299,10 @@ class Attempt:
 
 def parse(op: Op[T], response: httpx.Response) -> T:
     note_expiry(response)
-    return op.parse(response.json() if response.content else None)
+    result = op.parse(response.json() if response.content else None)
+    if isinstance(result, Recalled) and (request_id := response.headers.get("Knoggin-Request-Id")):
+        return cast(T, result.model_copy(update={"request_id": request_id}))
+    return result
 
 
 def items(data: Mapping[str, Any]) -> list[Any]:

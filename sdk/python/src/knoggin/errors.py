@@ -5,9 +5,11 @@ from __future__ import annotations
 
 __all__ = [
     "CODE_CLASSES",
+    "REASON_CLASSES",
     "AuthenticationError",
     "ConfigurationError",
     "ConflictError",
+    "IngestError",
     "InvalidRequestError",
     "KnogginConnectionError",
     "KnogginError",
@@ -15,7 +17,10 @@ __all__ = [
     "NotFoundError",
     "PermissionDeniedError",
     "RateLimitedError",
+    "RestoreFailed",
     "ServerError",
+    "SnapshotLimit",
+    "StorageFull",
     "StoreUnavailableError",
     "WriteOutcomeUnknown",
 ]
@@ -95,7 +100,15 @@ class RateLimitedError(KnogginError):
 
 
 class StoreUnavailableError(KnogginError):
-    """`store_locked`, `store_deleting`, `resource_exhausted`."""
+    """`store_locked`, `store_deleting`, `resource_exhausted`. `reason` tells the cases apart."""
+
+
+class StorageFull(StoreUnavailableError):
+    """`resource_exhausted` with reason `quota`: the store has used its storage allowance."""
+
+
+class SnapshotLimit(StoreUnavailableError):
+    """`resource_exhausted` with reason `snapshot_limit`: the store holds as many snapshots as it may."""
 
 
 class ServerError(KnogginError):
@@ -104,6 +117,18 @@ class ServerError(KnogginError):
 
 class WriteOutcomeUnknown(KnogginError):
     """A write got no answer, or only retryable errors, after all retries. It may or may not have been applied."""
+
+
+class RestoreFailed(KnogginError):
+    """A restore that was waited for ended in a state other than `done`. `reason` says which."""
+
+
+class IngestError(KnogginError):
+    """The model's answer was not the expected JSON, twice. `raw` is its last answer."""
+
+    def __init__(self, message: str, *, raw: str) -> None:
+        super().__init__(message)
+        self.raw = raw
 
 
 CODE_CLASSES: dict[str, type[KnogginError]] = {
@@ -126,3 +151,9 @@ CODE_CLASSES: dict[str, type[KnogginError]] = {
     "timeout": ServerError,
 }
 """Every code of the API's closed list, and the class it raises."""
+
+REASON_CLASSES: dict[tuple[str, str], type[KnogginError]] = {
+    ("resource_exhausted", "quota"): StorageFull,
+    ("resource_exhausted", "snapshot_limit"): SnapshotLimit,
+}
+"""A narrower class for some code and reason pairs. Each is a subclass of the code's class."""

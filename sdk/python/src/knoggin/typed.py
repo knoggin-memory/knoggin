@@ -13,7 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from . import _ops
 from ._transport import Op
-from .models import RecallResult, StoredMemory
+from .models import Recalled, StoredMemory
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -36,13 +36,13 @@ def store_model(obj: BaseModel, *, summary: str | None = None, **kwargs: Any) ->
     return _ops.store(summary or f"{type(obj).__name__} {text[:200]}", full_text=text, tags=tags, **kwargs)
 
 
-def recall_models_op(query: str, as_: type[BaseModel], **kwargs: Any) -> Op[RecallResult]:
+def recall_models_op(query: str, as_: type[BaseModel], **kwargs: Any) -> Op[Recalled]:
     limit = kwargs.pop("limit", 25)
     tags = _with_tag(kwargs.pop("tags", ()), type_tag(as_))
     return _ops.recall(query, limit=limit, full_text_count=limit, tags=tags, **kwargs)
 
 
-def parse_models(result: RecallResult, as_: type[M]) -> list[M]:
+def parse_models(result: Recalled, as_: type[M]) -> list[M]:
     """Each hit's full text parsed into `as_`; a hit that does not validate is skipped and logged at debug level."""
     out: list[M] = []
     for hit in result.memories:

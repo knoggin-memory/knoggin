@@ -19,8 +19,12 @@ SCHEMAS: dict[str, Any] = OPENAPI["components"]["schemas"]
 # Models whose name is not a schema's, and the schemas they stand for.
 OTHER_NAMES = {
     "NewMemory": ["StoreMemoryItem"],
-    "RecallResult": ["CompactRecall", "FullRecall"],
+    "Recalled": ["CompactRecall", "FullRecall"],
 }
+# Fields the SDK adds from the request it sent; the server's answer does not carry them.
+SDK_FIELDS = {"Recalled": {"query", "namespace", "requestId"}}
+# Fields the server always sends that a model may leave out, and why: `Recalled()` is an empty answer.
+OPTIONAL_HERE = {"Recalled": {"memories", "count"}}
 
 MODELS = [
     cls
@@ -54,7 +58,8 @@ def test_every_model_has_a_schema() -> None:
 @pytest.mark.parametrize("model", MODELS, ids=[m.__name__ for m in MODELS])
 def test_fields_match_the_schema(model: type[BaseModel]) -> None:
     fields = {f.alias or name: f for name, f in model.model_fields.items()}
-    model_required = {a for a, f in fields.items() if f.is_required()}
+    fields = {a: f for a, f in fields.items() if a not in SDK_FIELDS.get(model.__name__, set())}
+    model_required = {a for a, f in fields.items() if f.is_required()} | OPTIONAL_HERE.get(model.__name__, set())
     for schema_name in OTHER_NAMES.get(model.__name__, [model.__name__]):
         props, required = properties(SCHEMAS[schema_name])
         assert set(fields) == set(props), f"{model.__name__} vs {schema_name}"

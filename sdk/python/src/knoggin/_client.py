@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import builtins
+import copy as _copy
 import functools
 import os
 from collections.abc import Callable, Iterator, Sequence
@@ -16,8 +17,20 @@ import httpx
 from pydantic import BaseModel
 
 from . import _ops, _transport, typed
-from ._config import resolve
-from ._transport import Attempt, Op, api_error, before_send, client_args, no_answer, note_expiry, parse, query
+from ._config import UNSET, _Unset, resolve, with_options
+from ._transport import (
+    Attempt,
+    Op,
+    api_error,
+    before_send,
+    client_args,
+    no_answer,
+    note_expiry,
+    parse,
+    query,
+    request_headers,
+    transport,
+)
 from .errors import WriteOutcomeUnknown
 from .models import ImportResult, Memory, TagCount
 
@@ -127,23 +140,41 @@ class Client(_Runner):
     """A Knoggin client. Without `base_url` it talks to the local daemon over its Unix socket.
 
     Arguments win over the environment variables `KNOGGIN_BASE_URL`, `KNOGGIN_API_KEY` and
-    `KNOGGIN_NAMESPACE`. `namespace` is the default namespace of every request.
+    `KNOGGIN_NAMESPACE`. `namespace` is the default namespace of every request. `socket_path` is a
+    key-only local socket that another OS account serves; it needs `api_key`.
     """
 
     def __init__(
         self,
         base_url: str | None = None,
         api_key: str | None = None,
+        *,
         namespace: str | None = None,
+        socket_path: str | os.PathLike[str] | None = None,
         timeout: float = 30.0,
         max_retries: int = 2,
     ) -> None:
-        self._settings = resolve(base_url, api_key, namespace, timeout, max_retries)
-        uds = None if self._settings.base_url else str(self._settings.socket)
-        self._http = httpx.Client(transport=httpx.HTTPTransport(uds=uds), **client_args(self._settings))
+        self._settings = resolve(base_url, api_key, namespace, timeout, max_retries, socket_path)
+        self._http = httpx.Client(transport=transport(self._settings), **client_args(self._settings))
+        self._attach()
+
+    def _attach(self) -> None:
         self.memories = Memories(self)
         self.namespaces = Namespaces(self)
         self.tags = Tags(self)
+
+    def with_options(
+        self,
+        *,
+        namespace: str | _Unset | None = UNSET,
+        timeout: float | _Unset = UNSET,
+        max_retries: int | _Unset = UNSET,
+    ) -> Self:
+        """A copy with other settings. It shares this client's connection pool, so it is cheap, and closing either closes both."""
+        copy = _copy.copy(self)
+        copy._settings = with_options(self._settings, namespace, timeout, max_retries)
+        copy._attach()
+        return copy
 
     context = _call(_ops.context)
 
@@ -157,7 +188,9 @@ class Client(_Runner):
                 while True:
                     before_send(self._settings)
                     try:
-                        with self._http.stream("GET", "/v1/export", timeout=self._long_timeout()) as r:
+                        with self._http.stream(
+                            "GET", "/v1/export", headers=request_headers(self._settings), timeout=self._long_timeout()
+                        ) as r:
                             if r.is_success:
                                 note_expiry(r)
                                 f.seek(0)
@@ -185,7 +218,7 @@ class Client(_Runner):
                     "/v1/import",
                     params=query(onConflict=on_conflict),
                     content=iter(lambda: f.read(65536), b""),
-                    headers={"Content-Type": "application/x-ndjson"},
+                    headers={**request_headers(self._settings), "Content-Type": "application/x-ndjson"},
                     timeout=self._long_timeout(),
                 )
             except httpx.TransportError as e:
@@ -215,9 +248,11 @@ class Client(_Runner):
         attempt = Attempt(op, self._settings.max_retries)
         while True:
             before_send(self._settings)
-            headers = attempt.request_headers()
+            headers = {**request_headers(self._settings), **attempt.request_headers()}
             try:
-                r = self._http.request(op.method, op.path, params=op.params, json=op.json, headers=headers)
+                r = self._http.request(
+                    op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=self._settings.timeout
+                )
             except httpx.TransportError as e:
                 again, wait = attempt.outcome(None, no_answer(e, self._settings))
             else:

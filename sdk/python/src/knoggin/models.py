@@ -7,6 +7,7 @@ Unknown fields in an answer are ignored, so a newer server does not break an old
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from datetime import datetime
 from typing import Any, Literal
 
@@ -41,7 +42,7 @@ __all__ = [
     "NewMemory",
     "PhaseCounts",
     "PhaseThresholds",
-    "RecallResult",
+    "Recalled",
     "Reinforced",
     "Related",
     "SimilarHit",
@@ -172,12 +173,37 @@ class FullHit(Memory):
     explanation: dict[str, Any] | None = None
 
 
-class RecallResult(_Model):
-    """The answer of a recall (schemas `CompactRecall` and `FullRecall`): `memories` holds the form `detail` asked for."""
+class Recalled(_Model):
+    """What a recall found (schemas `CompactRecall` and `FullRecall`): `memories` holds the form `detail` asked for.
 
-    memories: list[CompactHit] | list[FullHit]
-    count: int
+    It reads like the list of its hits: iterate over it, index it, take its `len()`, test its truth.
+    `Recalled()` is an empty answer. `query` and `namespace` are what the recall asked for, and
+    `request_id` is the server's ID of the request.
+    """
+
+    memories: list[CompactHit] | list[FullHit] = []
+    count: int = 0
+    query: str = ""
+    namespace: str | None = None
+    request_id: str | None = None
     degraded: Literal["model_unavailable"] | None = None
+
+    @property
+    def ids(self) -> list[str]:
+        """The IDs of the hits, in order."""
+        return [m.id for m in self.memories]
+
+    def __iter__(self) -> Iterator[CompactHit | FullHit]:  # type: ignore[override]  # pyright: ignore[reportIncompatibleMethodOverride]
+        return iter(self.memories)
+
+    def __len__(self) -> int:
+        return len(self.memories)
+
+    def __getitem__(self, index: int) -> CompactHit | FullHit:
+        return self.memories[index]
+
+    def __bool__(self) -> bool:
+        return bool(self.memories)
 
 
 class ModelState(_Model):

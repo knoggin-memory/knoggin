@@ -1390,6 +1390,7 @@ name = "knoggin"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpcore" },
     { name = "httpx" },
     { name = "pydantic" },
 ]
@@ -1439,6 +1440,7 @@ pydantic-ai = [
 [package.metadata]
 requires-dist = [
     { name = "google-adk", marker = "extra == 'google-adk'", specifier = ">=2.15" },
+    { name = "httpcore", specifier = ">=1" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "langchain", marker = "extra == 'langchain'", specifier = ">=1.5" },
     { name = "litellm", marker = "extra == 'litellm'", specifier = ">=1.110" },

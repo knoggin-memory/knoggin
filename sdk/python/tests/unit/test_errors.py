@@ -29,6 +29,8 @@ from knoggin import (
     PermissionDeniedError,
     RateLimitedError,
     ServerError,
+    SnapshotLimit,
+    StorageFull,
     StoreUnavailableError,
     WriteOutcomeUnknown,
     _transport,
@@ -230,6 +232,26 @@ def test_a_write_refused_before_the_server_started_on_it_is_not_unknown(
             asyncio.run(AsyncClient(base_url=BASE).namespaces.delete("w"))
     assert type(caught.value) is cls
     assert route.call_count == len(answers)
+
+
+@pytest.mark.parametrize(
+    ("reason", "cls"),
+    [
+        ("quota", StorageFull),
+        ("snapshot_limit", SnapshotLimit),
+        (None, StoreUnavailableError),
+        ("other", StoreUnavailableError),
+    ],
+)
+def test_resource_exhausted_picks_its_class_by_reason(
+    api: respx.MockRouter, reason: str | None, cls: type[KnogginError]
+) -> None:
+    extra = {"reason": reason} if reason else {}
+    api.post("/v1/memories").respond(507, json=error("resource_exhausted", **extra))
+    with pytest.raises(StoreUnavailableError) as caught:
+        Client(base_url=BASE).memories.store("x")
+    assert type(caught.value) is cls
+    assert (caught.value.code, caught.value.reason) == ("resource_exhausted", reason)
 
 
 def test_key_expiry_warns_once_per_process(api: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:

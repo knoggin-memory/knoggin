@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import socket
 import stat
+import struct
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import httpx
@@ -25,13 +27,33 @@ class Settings:
     timeout: float
     max_retries: int
     home: Path
+    socket_path: Path | None = None
+    """The key-only local socket, when given. Without it and without `base_url`: the daemon's own socket."""
 
     @property
     def socket(self) -> Path:
-        return self.home / "run" / "daemon.sock"
+        return self.socket_path or self.home / "run" / "daemon.sock"
 
     def __repr__(self) -> str:  # never print the key
         return f"Settings(base_url={self.base_url!r}, api_key={'set' if self.api_key else None}, namespace={self.namespace!r})"
+
+
+class _Unset:
+    """The default of an option of `with_options` that keeps its value."""
+
+
+UNSET = _Unset()
+
+
+def with_options(
+    settings: Settings, namespace: str | _Unset | None, timeout: float | _Unset, max_retries: int | _Unset
+) -> Settings:
+    return replace(
+        settings,
+        namespace=settings.namespace if isinstance(namespace, _Unset) else namespace or None,
+        timeout=settings.timeout if isinstance(timeout, _Unset) else timeout,
+        max_retries=settings.max_retries if isinstance(max_retries, _Unset) else max_retries,
+    )
 
 
 def resolve(
@@ -40,8 +62,17 @@ def resolve(
     namespace: str | None,
     timeout: float,
     max_retries: int,
+    socket_path: str | os.PathLike[str] | None = None,
 ) -> Settings:
-    base_url = base_url or os.environ.get("KNOGGIN_BASE_URL") or None
+    if socket_path is not None:
+        if not api_key and not os.environ.get("KNOGGIN_API_KEY"):
+            raise ConfigurationError("socket_path is the key-only local socket: it needs api_key or KNOGGIN_API_KEY")
+        if base_url:
+            raise ConfigurationError("Give base_url or socket_path, not both")
+        if not Path(socket_path).is_absolute():
+            raise ConfigurationError("socket_path must be an absolute path")
+    else:
+        base_url = base_url or os.environ.get("KNOGGIN_BASE_URL") or None
     settings = Settings(
         base_url=base_url.rstrip("/") if base_url else None,
         api_key=api_key or os.environ.get("KNOGGIN_API_KEY") or None,
@@ -49,6 +80,7 @@ def resolve(
         timeout=timeout,
         max_retries=max_retries,
         home=knoggin_home(),
+        socket_path=Path(socket_path) if socket_path is not None else None,
     )
     if settings.base_url is None:
         if sys.platform == "win32":
@@ -91,6 +123,9 @@ def check_url(url: str, api_key: str | None) -> None:
 
 def check_socket(settings: Settings) -> None:
     """The local daemon: `<home>` and `<home>/run` must be this user's and not writable by others, and the socket must exist."""
+    if settings.socket_path is not None:
+        check_key_socket(settings.socket_path)
+        return
     for path in (settings.home, settings.home / "run"):
         try:
             st = path.lstat()
@@ -100,3 +135,41 @@ def check_socket(settings: Settings) -> None:
             raise ConfigurationError(f"{path} must be a folder of this user that group and others cannot write")
     if not settings.socket.exists():
         raise ConfigurationError(NOT_RUNNING)
+
+
+def check_key_socket(path: Path) -> int:
+    """The key-only local socket of another OS account. Returns its owner's user ID, which the peer must have.
+
+    Every folder from `/` down to the socket's own is owned by root or by the socket's owner and is not
+    writable by group or others, so nobody else can put another socket in its place. The path holds no
+    link: give the real path. The file is a socket, and its owner owns its folder.
+    """
+    try:
+        sock = path.lstat()
+    except FileNotFoundError:
+        raise ConfigurationError(f"No Knoggin socket at {path}") from None
+    if not stat.S_ISSOCK(sock.st_mode):
+        raise ConfigurationError(f"{path} is not a socket")
+    for folder in reversed(path.parents):
+        st = folder.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise ConfigurationError(f"socket_path passes through the link {folder}: give the real path")
+        if st.st_uid not in (0, sock.st_uid) or st.st_mode & 0o022:
+            raise ConfigurationError(
+                f"{folder} must be owned by root or by the socket's owner, and not writable by group or others"
+            )
+    if path.parent.lstat().st_uid != sock.st_uid:
+        raise ConfigurationError(f"The socket {path} and its folder must have the same owner")
+    return sock.st_uid
+
+
+def peer_uid(sock: socket.socket) -> int:
+    """The user ID of the process at the other end of a connected Unix socket."""
+    if sys.platform == "linux":
+        _, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        return int(uid)
+    if sys.platform == "darwin":
+        # LOCAL_PEERCRED (1) at level SOL_LOCAL (0) gives a `struct xucred`: version, then the user ID.
+        _, uid = struct.unpack("Ii", sock.getsockopt(0, 1, struct.calcsize("Ii") + 4 + 16 * 4)[:8])
+        return int(uid)
+    raise ConfigurationError(f"socket_path is not supported on {sys.platform}")
