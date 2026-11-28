@@ -15,7 +15,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import httpx
@@ -55,7 +55,7 @@ MEMORY_ID = r"(?P<id>[^/]+)"
 NAMESPACE = r"(?P<name>[^/]+)"
 EXPORT_FORMAT = "knoggin-export"
 LABELS = {"tags": 64, "entities": 32, "topics": 32, "emotions": 32}
-LABEL_BYTES = 121  # entities, topics and emotions
+LABEL_BYTES = {"entities": 121, "topics": 122, "emotions": 120}  # each 128 bytes less its label prefix
 
 
 class Refused(Exception):
@@ -115,6 +115,49 @@ def check_int(value: object, field: str, low: int, high: int, default: int) -> i
     return number
 
 
+def check_created_at(value: object) -> None:
+    """A `createdAt` a client gives lies between 1970-01-01 and one day from now. A time that is not one,
+    or before 1970, is refused as the body, the way a server's parser refuses it."""
+    try:
+        at = parse_time(str(value))
+    except ValueError:
+        raise invalid("not an RFC 3339 time", "body") from None
+    if at < datetime(1970, 1, 1, tzinfo=UTC):
+        raise invalid("time is outside 1970-01-01 to 9999-12-31", "body")
+    if at > datetime.now(UTC) + timedelta(days=1):
+        raise invalid("createdAt must be between 1970-01-01 and one day from now", "createdAt")
+
+
+def check_policy(policy: Json) -> Json:
+    """The documented ranges of a decay policy."""
+
+    def number(field: str) -> float:
+        value = policy.get(field)
+        if not isinstance(value, int | float) or isinstance(value, bool):
+            raise invalid(f"{field} must be a number", field)
+        return float(value)
+
+    if not 0.01 <= number("initialStability") <= 36500:
+        raise invalid("initialStability must be 0.01 to 36,500 days", "initialStability")
+    if not 1 <= number("defaultDifficulty") <= 10:
+        raise invalid("defaultDifficulty must be 1 to 10", "defaultDifficulty")
+    if not number("permastoreThreshold") > 0:
+        raise invalid("permastoreThreshold must be greater than 0", "permastoreThreshold")
+    multiplier = policy.get("decayRateMultiplier")
+    if multiplier is not None and (not isinstance(multiplier, int | float) or multiplier < 0):
+        raise invalid("decayRateMultiplier must be at least 0", "decayRateMultiplier")
+    phases = policy.get("phaseThresholds")
+    keys = ("ghostToDelete", "summaryToGhost", "fullToSummary")
+    if not isinstance(phases, dict) or not all(isinstance(cast(Json, phases).get(k), int | float) for k in keys):
+        raise invalid("phaseThresholds needs fullToSummary, summaryToGhost and ghostToDelete", "phaseThresholds")
+    g, s, f = (float(cast(Json, phases)[k]) for k in keys)
+    if not 0 < g < s < f < 1:
+        raise invalid(
+            "phaseThresholds must hold 0 < ghostToDelete < summaryToGhost < fullToSummary < 1", "phaseThresholds"
+        )
+    return policy
+
+
 def check_labels(item: Json) -> Json:
     """Tags, entities, topics and emotions within the documented limits; tags lower-cased."""
     out: Json = {}
@@ -130,8 +173,8 @@ def check_labels(item: Json) -> Json:
                 value = value.lower()
                 if not TAG.fullmatch(value):
                     raise invalid(f"tags[{i}] is invalid: 1 to 128 bytes of a-z 0-9 / _ . : -", field)
-            elif len(value.encode()) > LABEL_BYTES:
-                raise invalid(f"{field}[{i}] exceeds {LABEL_BYTES} bytes", field)
+            elif len(value.encode()) > LABEL_BYTES[field]:
+                raise invalid(f"{field}[{i}] exceeds {LABEL_BYTES[field]} bytes", field)
             clean.append(value)
         out[field] = clean
     return out
@@ -208,9 +251,10 @@ class FakeServer:
             if write and self.read_only:
                 raise Refused("permission_denied", "This key can only read")
             key = request.headers.get("Idempotency-Key") if write else None
+            # The namespace as the request names it: a server compares the key's request as sent.
             namespace = request.headers.get("Knoggin-Namespace") or "default"
             fingerprint = b"\n".join(
-                [request.method.encode(), path.encode(), request.url.query, namespace.lower().encode(), request.content]
+                [request.method.encode(), path.encode(), request.url.query, namespace.encode(), request.content]
             )
             if key and key in self.replies:
                 sent, answer = self.replies[key]
@@ -275,7 +319,7 @@ class FakeServer:
     def new_memory(self, item: Json, namespace: str) -> Json:
         """Checks an item and saves it; nothing is saved when a check fails."""
         summary = item.get("summary")
-        if not isinstance(summary, str) or not summary.strip() or len(summary.encode()) > 2000:
+        if not isinstance(summary, str) or not 1 <= len(summary.encode()) <= 2000:
             raise invalid("summary must be 1 to 2,000 bytes", "summary")
         full_text = item.get("fullText")
         if full_text is not None and (not isinstance(full_text, str) or not 1 <= len(full_text.encode()) <= 65536):
@@ -290,7 +334,7 @@ class FakeServer:
                 raise Refused("not_found", f"parent memory {parent} not found in the namespace")
         created = item.get("createdAt")
         if created is not None:
-            parse_time(created)
+            check_created_at(created)
         self.seq += 1
         m: Json = {
             "id": str(uuid.uuid4()),
@@ -592,7 +636,12 @@ class FakeServer:
             raise invalid("name must be 1 to 64 bytes of ASCII letters, digits, - and _", "name")
         if name.lower() in self.namespaces:
             raise Refused("already_exists", f"The namespace {name} exists", field="name")
-        policy = {k: body[k] for k in ("initialStability", "decayRateMultiplier") if body.get(k) is not None}
+        policy = check_policy(
+            {
+                **DEFAULT_POLICY,
+                **{k: body[k] for k in ("initialStability", "decayRateMultiplier") if body.get(k) is not None},
+            }
+        )
         return 201, self.namespace_view(self.add_namespace(name, policy))
 
     def namespaces_stats(self, r: Request, name: str) -> tuple[int, Json]:
@@ -615,7 +664,7 @@ class FakeServer:
 
     def namespaces_policy(self, r: Request, name: str) -> tuple[int, Json]:
         ns = self.namespace(name)
-        policy = {**DEFAULT_POLICY, **r.json()}
+        policy = check_policy(r.json())
         if r.query("dryRun") == "true":
             return 200, self.namespace_view(ns, wouldChange={"fullToSummary": 0, "summaryToGhost": 0, "deleted": 0})
         ns["policy"] = policy

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -273,3 +274,87 @@ def test_an_import_refuses_a_file_without_the_export_header() -> None:
             (3, "invalid_argument"),
             (4, "invalid_argument"),
         ]
+
+
+@pytest.mark.parametrize(
+    ("item", "status", "field"),
+    [
+        ({"summary": "   "}, 201, None),  # only an empty summary is refused
+        ({"summary": ""}, 400, "summary"),
+        ({"summary": "s", "entities": ["e" * 121]}, 201, None),
+        ({"summary": "s", "entities": ["e" * 122]}, 400, "entities"),
+        ({"summary": "s", "topics": ["t" * 122]}, 201, None),
+        ({"summary": "s", "topics": ["t" * 123]}, 400, "topics"),
+        ({"summary": "s", "emotions": ["m" * 120]}, 201, None),
+        ({"summary": "s", "emotions": ["m" * 121]}, 400, "emotions"),
+        ({"summary": "s", "createdAt": "1970-01-01T00:00:00Z"}, 201, None),
+        ({"summary": "s", "createdAt": "1969-12-31T23:59:59Z"}, 400, "body"),
+        ({"summary": "s", "createdAt": "nope"}, 400, "body"),
+        ({"summary": "s", "createdAt": "2099-01-01T00:00:00Z"}, 400, "createdAt"),
+    ],
+)
+def test_a_store_at_the_edge_of_each_limit(item: dict[str, Any], status: int, field: str | None) -> None:
+    with fake() as memory:
+        r = raw(memory, "POST", "/v1/memories", json=item)
+        assert r.status_code == status, r.text
+        if field:
+            assert error_of(r) == (400, "invalid_argument", field)
+
+
+def test_a_store_dated_up_to_a_day_ahead_is_kept() -> None:
+    with fake() as memory:
+        soon = (datetime.now(UTC) + timedelta(hours=23)).isoformat()
+        assert raw(memory, "POST", "/v1/memories", json={"summary": "s", "createdAt": soon}).status_code == 201
+
+
+POLICY = {
+    "initialStability": 3.7145,
+    "defaultDifficulty": 5.0,
+    "phaseThresholds": {"fullToSummary": 0.7, "summaryToGhost": 0.3, "ghostToDelete": 0.05},
+    "permastoreThreshold": 1500.0,
+    "decayRateMultiplier": None,
+}
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [
+        ({"initialStability": 0.001}, "initialStability"),
+        ({"initialStability": 36501}, "initialStability"),
+        ({"defaultDifficulty": 11}, "defaultDifficulty"),
+        ({"permastoreThreshold": 0}, "permastoreThreshold"),
+        ({"decayRateMultiplier": -1}, "decayRateMultiplier"),
+        ({"phaseThresholds": {"fullToSummary": 0.2, "summaryToGhost": 0.3, "ghostToDelete": 0.05}}, "phaseThresholds"),
+    ],
+)
+def test_a_policy_outside_its_ranges_is_refused(change: dict[str, Any], field: str) -> None:
+    with fake() as memory:
+        r = raw(memory, "PUT", "/v1/namespaces/default/policy", json={**POLICY, **change})
+        assert error_of(r) == (400, "invalid_argument", field)
+        assert raw(memory, "PUT", "/v1/namespaces/default/policy", json=POLICY).status_code == 200
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [({"initialStability": -1}, "initialStability"), ({"decayRateMultiplier": -1}, "decayRateMultiplier")],
+)
+def test_a_new_namespace_s_policy_is_checked(change: dict[str, Any], field: str) -> None:
+    with fake() as memory:
+        r = raw(memory, "POST", "/v1/namespaces", json={"name": "n", **change})
+        assert error_of(r) == (400, "invalid_argument", field)
+        assert "n" not in {n.name for n in memory.client.namespaces.list()}
+
+
+def test_an_idempotency_key_compares_the_namespace_as_sent() -> None:
+    # A server compares the request as sent: the same namespace in another letter case is another request.
+    with fake() as memory:
+        memory.client.namespaces.create("Work")
+        body = {"summary": "dup"}
+        first = raw(
+            memory, "POST", "/v1/memories", json=body, headers={"Idempotency-Key": "k", "Knoggin-Namespace": "work"}
+        )
+        again = raw(
+            memory, "POST", "/v1/memories", json=body, headers={"Idempotency-Key": "k", "Knoggin-Namespace": "WORK"}
+        )
+        assert first.status_code == 201
+        assert error_of(again) == (409, "idempotency_conflict", None)
