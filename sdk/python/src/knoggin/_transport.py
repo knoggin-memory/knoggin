@@ -32,6 +32,8 @@ T = TypeVar("T")
 VERSION = metadata.version("knoggin")
 
 RETRIED_CODES = frozenset({"rate_limited", "unavailable", "upgrading", "timeout"})
+# Of those, the codes a server answers before it starts on a request: a write refused with one was not applied.
+REFUSED_BEFORE_START = frozenset({"rate_limited", "upgrading"})
 BACKOFF_START = 0.5
 
 # Replaced in tests, so that retries do not wait.
@@ -154,7 +156,8 @@ class Attempt:
     number: int = 0
     last: KnogginError | None = None
     unanswered: bool = False
-    """Whether an attempt got no answer, or only a retryable error, so a write may have been applied."""
+    """Whether an attempt got no answer, or a retryable error that a server may give after it started on the
+    request (`unavailable`, `timeout`), so a write may have been applied."""
 
     def request_headers(self) -> dict[str, str]:
         h: dict[str, str] = {}
@@ -170,7 +173,7 @@ class Attempt:
         assert error is not None
         self.last = error
         retryable = isinstance(error, KnogginConnectionError | KnogginTimeoutError) or error.code in RETRIED_CODES
-        self.unanswered |= retryable
+        self.unanswered |= retryable and error.code not in REFUSED_BEFORE_START
         if not retryable or self.number >= self.max_retries:
             return False, 0.0
         self.number += 1

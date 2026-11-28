@@ -199,6 +199,39 @@ def test_a_write_refused_for_good_is_not_unknown(api: respx.MockRouter) -> None:
         Client(base_url=BASE).memories.store("x")
 
 
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize(
+    ("answers", "cls"),
+    [
+        # A namespace delete whose first try was rate limited, and whose retry found it not empty: the
+        # first try was refused before the server started on it, so the outcome is known.
+        (
+            [
+                httpx.Response(429, json=error("rate_limited"), headers={"Retry-After": "0"}),
+                httpx.Response(409, json=error("namespace_not_empty")),
+            ],
+            ConflictError,
+        ),
+        (
+            [httpx.Response(503, json=error("upgrading")), httpx.Response(400, json=error("invalid_argument"))],
+            InvalidRequestError,
+        ),
+        ([httpx.Response(429, json=error("rate_limited"))] * 3, RateLimitedError),
+    ],
+)
+def test_a_write_refused_before_the_server_started_on_it_is_not_unknown(
+    api: respx.MockRouter, answers: list[Any], cls: type[KnogginError], kind: str
+) -> None:
+    route = api.delete("/v1/namespaces/w").mock(side_effect=answers)
+    with pytest.raises(KnogginError) as caught:
+        if kind == "sync":
+            Client(base_url=BASE).namespaces.delete("w")
+        else:
+            asyncio.run(AsyncClient(base_url=BASE).namespaces.delete("w"))
+    assert type(caught.value) is cls
+    assert route.call_count == len(answers)
+
+
 def test_key_expiry_warns_once_per_process(api: respx.MockRouter, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_transport, "_expiry_warned", False)
     api.get("/v1/namespaces").respond(json={"items": []}, headers={"Knoggin-Key-Expires": "2026-12-01T00:00:00.000Z"})
