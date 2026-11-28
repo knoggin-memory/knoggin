@@ -458,8 +458,15 @@ async fn state_key(
         if let Some(wrapped) = read_state_key(client, table).await? {
             return Ok(keys.unwrap(KeyScope::ITEMS, &wrapped).await?);
         }
-        if !create || has_data(client, table).await? {
+        if !create {
             return Err(StateError::StateKeyMissing);
+        }
+        if has_data(client, table).await? {
+            // Another router may have made the key, and written data, since the read above.
+            return match read_state_key(client, table).await? {
+                Some(wrapped) => Ok(keys.unwrap(KeyScope::ITEMS, &wrapped).await?),
+                None => Err(StateError::StateKeyMissing),
+            };
         }
         let (key, wrapped) = keys.generate(KeyScope::ITEMS).await?;
         let written = client
@@ -1349,6 +1356,38 @@ mod tests {
             open(&server, true).await,
             Err(StateError::Key(knoggin_crypto::KeyError::Unwrap))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_router_that_meets_another_routers_data_reads_its_key_again() {
+        // Router B reads no state key; router A then makes one and writes the schema record;
+        // B sees the data and must take A's key, not refuse.
+        let (key, wrapped) = test_provider().generate(KeyScope::ITEMS).await.unwrap();
+        let record = json!({
+            "pk": { "S": STATE_KEY }, "sk": { "S": "-" },
+            "wrapped": { "B": STANDARD.encode(&wrapped.blob) },
+            "kek_id": { "S": wrapped.kek_id },
+        });
+        let server = MockServer::start().await;
+        get_answers(&server, STATE_KEY, None, Some(1)).await;
+        get_answers(&server, STATE_KEY, Some(record), None).await;
+        partition_answers(
+            &server,
+            "meta",
+            json!([{ "pk": { "S": "meta" }, "sk": { "S": "schema" } }]),
+        )
+        .await;
+        partition_answers(&server, "users", json!([])).await;
+        let db = open(&server, true).await.unwrap();
+        assert_eq!(db.item_key.expose(), key.derive(ITEM_KEY_INFO).expose());
+        let calls = sent(&server).await;
+        assert!(!targets(&calls).contains(&"DynamoDB_20120810.UpdateItem"));
+        let reads: Vec<_> = calls
+            .iter()
+            .filter(|(t, b)| t == "DynamoDB_20120810.GetItem" && b["Key"]["pk"]["S"] == STATE_KEY)
+            .collect();
+        assert_eq!(reads.len(), 2);
+        assert!(reads.iter().all(|(_, b)| b["ConsistentRead"] == true));
     }
 
     #[tokio::test]
