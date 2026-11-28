@@ -895,7 +895,8 @@ fn sign_in_markers(basic: bool) {
     );
 
     // Access tokens: good, of another person, and broken.
-    let mut claims = issuer.claims(SUB, &format!("{public}/mcp"));
+    // The REST API's audience, which opens both MCP addresses too.
+    let mut claims = issuer.claims(SUB, &public);
     claims["name"] = json!(NAME);
     let token = issuer.mint(&claims);
     let auth = format!("Bearer {token}");
@@ -935,7 +936,7 @@ fn sign_in_markers(basic: bool) {
         ),
     );
     want(&r, 200, "token MCP");
-    let mut other = issuer.claims("mkrstrangerq22", &format!("{public}/mcp"));
+    let mut other = issuer.claims("mkrstrangerq22", &public);
     other["name"] = json!(NAME);
     let stranger = format!("Bearer {}", issuer.mint(&other));
     want(

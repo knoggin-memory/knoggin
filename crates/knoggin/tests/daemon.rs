@@ -643,3 +643,35 @@ fn sign_in_discovery_at_start() {
     assert!(r.headers.contains(&format!("{}/authorize?", issuer.url())));
     assert_eq!(d.stop(), 0);
 }
+
+/// With sign-in on, the daemon takes an access token only at the address it names, or a
+/// narrower one: a token for `/mcp/plugin` does not open the REST API.
+#[test]
+fn a_plugin_token_does_not_open_the_rest_api_of_the_daemon() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let issuer = rt
+        .block_on(knoggin_http::testing::issuer::TestIssuer::start(true))
+        .unwrap();
+    let (home, port) = oauth_home(issuer.url());
+    let mut d = home.daemon();
+    eventually("discovery works", || {
+        home.tcp("GET", "/auth/login", &[], None).status == 303
+    });
+    let public = format!("http://127.0.0.1:{port}");
+    let token = |aud: &str| format!("Bearer {}", issuer.mint(&issuer.claims("alice", aud)));
+    let plugin = token(&format!("{public}/mcp/plugin"));
+    let r = home.tcp("GET", "/v1/namespaces", &[("Authorization", &plugin)], None);
+    assert_eq!(r.status, 401, "{}", r.text());
+    assert!(
+        r.headers.contains(&format!(
+            "resource_metadata=\"{public}/.well-known/oauth-protected-resource\""
+        )),
+        "{}",
+        r.headers
+    );
+    // The same person with the REST API's audience gets in.
+    let root = token(&public);
+    let r = home.tcp("GET", "/v1/namespaces", &[("Authorization", &root)], None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+}

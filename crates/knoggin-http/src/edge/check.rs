@@ -22,7 +22,7 @@ use knoggin_state::{NewStore, NewUser, StateError, Versioned};
 use uuid::Uuid;
 
 use super::limits::{Cap, CredentialKey};
-use super::oauth::{Identity, Provider, Refusal, email_matches};
+use super::oauth::{Identity, Provider, Refusal, Resource, email_matches};
 use super::{Arrival, AuthMode, EdgeState, Role};
 use crate::ctx::{
     CredentialKind, CredentialRef, Permissions, RequestContext, headers, namespace_header,
@@ -170,6 +170,8 @@ struct Presented {
     bare_write: bool,
     /// The router's client address, for the bucket per address.
     client: Option<super::ClientAddr>,
+    /// The address the request went to: which audiences an access token may name.
+    resource: Resource,
 }
 
 /// The value of the cookie `name`, from every `Cookie` header.
@@ -198,6 +200,7 @@ impl Presented {
                 .map(Sensitive::new);
         }
         p.client = request.extensions().get::<super::ClientAddr>().copied();
+        p.resource = Resource::of(request.uri().path());
         p.bare_write = method != Method::GET
             && method != Method::HEAD
             && map.get("x-knoggin-ui").is_none_or(|v| v != "1");
@@ -229,6 +232,7 @@ impl Presented {
             cookie: None,
             bare_write: false,
             client: None,
+            resource: Resource::Rest,
         }
     }
 }
@@ -378,7 +382,11 @@ impl EdgeState {
             } else {
                 // Step 7. Mode `none` has nothing to check such a value against.
                 let o = oauth.ok_or_else(unauthenticated)?;
-                token = Some(o.check_access(value).await.map_err(token_refused)?);
+                token = Some(
+                    o.check_access(value, p.resource)
+                        .await
+                        .map_err(token_refused)?,
+                );
                 Credential::Oauth(hash_secret(value))
             }
         } else if p.arrival == Arrival::Socket {

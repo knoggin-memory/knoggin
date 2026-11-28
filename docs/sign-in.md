@@ -38,7 +38,16 @@ admin_subjects = ["user_01..."]             # who is an admin
 allowed_email_domains = ["example.com"]     # or allowed_emails; who may use Knoggin at all
 ```
 
-At the provider, register a **web application** (a confidential client) for the web UI, with the redirect address `<public_url>/auth/callback`. Its ID and secret go in the config. Access tokens must name this server as their audience: `<public_url>/mcp`, `<public_url>/mcp/plugin` or `<public_url>`, or a value you add to `auth.audiences`.
+At the provider, register a **web application** (a confidential client) for the web UI, with the redirect address `<public_url>/auth/callback`. Its ID and secret go in the config. An access token must name the address it is used at, or a broader one, as its audience. The REST API is the broadest, then `/mcp`, then `/mcp/plugin`:
+
+| The token's audience | Opens |
+| --- | --- |
+| `<public_url>/mcp/plugin` | `/mcp/plugin` |
+| `<public_url>/mcp` | `/mcp` and `/mcp/plugin` |
+| a value in `auth.audiences` | `/mcp` and `/mcp/plugin` |
+| `<public_url>` | the REST API, `/mcp` and `/mcp/plugin` |
+
+A token refused for its audience gets `401 invalid_token`, with the metadata address of the address it was used at.
 
 **Who may use it.** Only people whose provider-verified email is in `auth.allowed_emails`, or whose domain is in `auth.allowed_email_domains`, may use Knoggin. A domain matches exactly; a subdomain does not. A domain list is only as strict as the domain: a public mail domain lets in everyone who has an address there, which is open sign-up by another name. The lists are checked on every request, so a change takes effect at once. With both lists empty the router does not start, unless you set `auth.open_sign_up = true`: then everyone your provider admits gets an account and a container, and the router warns about it at every start. `auth.open_sign_up` and a list cannot both be set, and the local daemon refuses `auth.open_sign_up`.
 
@@ -51,7 +60,7 @@ At the provider, register a **web application** (a confidential client) for the 
 WorkOS AuthKit is the first provider Knoggin was written and tested against. In the WorkOS dashboard:
 
 1. Use an environment of its own for Knoggin. Under **Connect**, **Configuration**, turn on client ID metadata documents, so that agents can register themselves. Turn on dynamic client registration too if older agents must connect.
-2. Add the resource indicators `<public_url>/mcp` and `<public_url>/mcp/plugin`, and make the first the default.
+2. Add the resource indicators `<public_url>/mcp`, `<public_url>/mcp/plugin` and, only if you want the REST API with sign-in tokens, `<public_url>`. Make `<public_url>/mcp` the default.
 3. Create a confidential OAuth application for the web UI, with the redirect address `<public_url>/auth/callback`. Its client ID goes in `auth.web_client_id`, its secret in `auth.web_client_secret`.
 4. Turn off open sign-up at WorkOS and invite people, and set Knoggin's allow-list. Only with `auth.open_sign_up = true` in Knoggin does everyone WorkOS admits get an account.
 5. Set `auth.issuer` to the environment's AuthKit address, such as `https://example-name-12.authkit.app`, and `auth.provider_name` to what the button should say.

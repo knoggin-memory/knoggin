@@ -33,7 +33,7 @@ const LEEWAY: u64 = 60;
 pub struct OauthConfig {
     /// `auth.issuer`.
     pub issuer: String,
-    /// `auth.audiences`, accepted beside `<public_url>/mcp`, `/mcp/plugin` and `<public_url>`.
+    /// `auth.audiences`: more audiences the two MCP addresses accept, never the REST API.
     pub audiences: Vec<String>,
     /// `auth.provider_name`.
     pub provider_name: String,
@@ -174,6 +174,35 @@ pub(crate) enum Refusal {
     Invalid(&'static str),
     /// The provider or its keys cannot be used now.
     Unavailable,
+}
+
+/// The address a request went to, for the audience its token must name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Resource {
+    /// The REST API and everything else that is not under `/mcp`.
+    Rest,
+    /// `/mcp` and below, but not `/mcp/plugin`.
+    Mcp,
+    /// `/mcp/plugin` and below.
+    Plugin,
+}
+
+impl Resource {
+    /// `/mcp/plugin` and below is Plugin, `/mcp` and below is Mcp, everything else is Rest.
+    /// Whole path segments: `/mcp/pluginx` is Mcp, `/mcpx` is Rest.
+    pub(crate) fn of(path: &str) -> Self {
+        let under = |base: &str| {
+            path.strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        };
+        if under("/mcp/plugin") {
+            Self::Plugin
+        } else if under("/mcp") {
+            Self::Mcp
+        } else {
+            Self::Rest
+        }
+    }
 }
 
 /// Who a token names.
@@ -371,7 +400,10 @@ impl Provider {
         v.iss = Some(HashSet::from([self.config.issuer.clone()]));
         v.sub = None;
         let claims = jsonwebtoken::decode::<Value>(token, &key, &v)
-            .map_err(|_| Refusal::Invalid("claims"))?
+            .map_err(|e| match e.kind() {
+                jsonwebtoken::errors::ErrorKind::InvalidAudience => Refusal::Invalid("aud"),
+                _ => Refusal::Invalid("claims"),
+            })?
             .claims;
         // `iss` is the one string, not a list that holds it.
         if claims.get("iss").and_then(Value::as_str) != Some(self.config.issuer.as_str()) {
@@ -383,13 +415,30 @@ impl Provider {
         Ok(claims)
     }
 
-    /// An agent's access token: the checks of `verify`, then the two below.
-    pub(crate) async fn check_access(&self, token: &str) -> Result<Identity, Refusal> {
+    /// The audiences a token may name at `at`: its own address, or a broader one. The REST
+    /// API is the broadest (`<public_url>`), then `/mcp`, then `/mcp/plugin`. The extra
+    /// audiences of `auth.audiences` open the two MCP addresses only.
+    fn audiences(&self, at: Resource) -> HashSet<String> {
         let p = &self.public_url;
-        let mut audiences: HashSet<String> =
-            [format!("{p}/mcp"), format!("{p}/mcp/plugin"), p.clone()].into();
-        audiences.extend(self.config.audiences.iter().cloned());
-        let claims = self.verify(token, audiences).await?;
+        let mut a = HashSet::from([p.clone()]);
+        if at != Resource::Rest {
+            a.insert(format!("{p}/mcp"));
+            a.extend(self.config.audiences.iter().cloned());
+        }
+        if at == Resource::Plugin {
+            a.insert(format!("{p}/mcp/plugin"));
+        }
+        a
+    }
+
+    /// An agent's access token at the address `at`: the checks of `verify` with the
+    /// audiences of `at`, then the two below.
+    pub(crate) async fn check_access(
+        &self,
+        token: &str,
+        at: Resource,
+    ) -> Result<Identity, Refusal> {
+        let claims = self.verify(token, self.audiences(at)).await?;
         // An ID token from the web sign-in is refused: these are its signs.
         let aud_has_client = match claims.get("aud") {
             Some(Value::String(a)) => *a == self.config.web_client_id,
@@ -962,6 +1011,48 @@ mod tests {
         assert!(first.await.unwrap());
         assert!(second.await.unwrap());
         assert_eq!(hits.load(Ordering::SeqCst), 2, "one fetch for both");
+    }
+
+    #[test]
+    fn the_address_of_a_path_is_matched_by_whole_segments() {
+        for (path, at) in [
+            ("/mcp", Resource::Mcp),
+            ("/mcp/", Resource::Mcp),
+            ("/mcp/x", Resource::Mcp),
+            ("/mcp/plugin", Resource::Plugin),
+            ("/mcp/plugin/", Resource::Plugin),
+            ("/mcp/pluginx", Resource::Mcp),
+            ("/mcpx", Resource::Rest),
+            ("/v1/export", Resource::Rest),
+            ("/healthz", Resource::Rest),
+            ("/", Resource::Rest),
+        ] {
+            assert_eq!(Resource::of(path), at, "{path}");
+        }
+    }
+
+    #[test]
+    fn each_address_accepts_its_own_audience_or_a_broader_one() {
+        let clock: Clock = Arc::new(|| 0);
+        let mut config = oauth_config("https://idp.example");
+        config.audiences = vec!["urn:extra".into()];
+        let p = Provider::new(config, "https://m.example/".into(), false, clock).unwrap();
+        let set =
+            |items: &[&str]| -> HashSet<String> { items.iter().map(|i| (*i).to_owned()).collect() };
+        assert_eq!(p.audiences(Resource::Rest), set(&["https://m.example"]));
+        assert_eq!(
+            p.audiences(Resource::Mcp),
+            set(&["https://m.example", "https://m.example/mcp", "urn:extra"])
+        );
+        assert_eq!(
+            p.audiences(Resource::Plugin),
+            set(&[
+                "https://m.example",
+                "https://m.example/mcp",
+                "https://m.example/mcp/plugin",
+                "urn:extra"
+            ])
+        );
     }
 
     #[test]

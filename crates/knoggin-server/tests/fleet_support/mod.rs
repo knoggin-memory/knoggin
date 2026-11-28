@@ -454,7 +454,7 @@ impl Deployment {
     /// An access token of person `sub` for the router at `url`.
     pub fn token(&self, url: &str, sub: &str) -> String {
         let i = self.issuer.as_ref().unwrap();
-        i.mint(&i.claims(sub, &format!("{url}/mcp")))
+        i.mint(&i.claims(sub, url))
     }
 
     /// The user's record ID once it exists.

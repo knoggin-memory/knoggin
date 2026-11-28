@@ -9,7 +9,7 @@ An agent reaches Knoggin over MCP in one of two ways:
 
 ## Three things that apply to every agent
 
-**Two tool sets.** `/mcp` (and `knoggin mcp`) offers all 18 tools, and records each recall so that memories you use fade more slowly. `/mcp/plugin` (and `knoggin mcp --tool-set plugin`) offers 10 tools, and its recall tools change nothing; the plugins use it.
+**Two tool sets.** `/mcp` (and `knoggin mcp`) offers all 18 tools, and records each recall so that memories you use fade more slowly. `/mcp/plugin` (and `knoggin mcp --tool-set plugin`) offers 10 tools, and its recall tools change nothing; the plugins use it. On a server, an agent signs in for the address it connects to: a sign-in for `/mcp/plugin` works there only, one for `/mcp` works at both MCP addresses, and neither opens the REST API ([Sign-in](sign-in.md)).
 
 **An app's store.** To give an agent its own store, make an app and a key for it ([Apps and API keys](apps-and-keys.md)), and set `KNOGGIN_API_KEY` to that key in the agent's environment. The key selects the app's store.
 
