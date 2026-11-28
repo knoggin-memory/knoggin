@@ -46,7 +46,8 @@ Errors are subclasses of `KnogginError`, which carries `code`, `message`, `field
 and `status`. Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and
 `timeout` are retried, honouring `Retry-After`. Every write except an import carries one idempotency key
 for all its attempts, so a retry cannot apply it twice. A write that ends without an outcome raises
-`WriteOutcomeUnknown`; one refused with `rate_limited` or `upgrading` was not applied and raises that error.
+`WriteOutcomeUnknown`. Knoggin answers `rate_limited` and `upgrading` only before it starts on a request, so a
+write refused with one of them was not applied and raises that error.
 
 ## Typed memories
 

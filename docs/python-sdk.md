@@ -29,6 +29,8 @@ Arguments win over the environment. Every argument after `api_key` is passed by 
 
 With `socket_path`, the client checks before it sends anything that every folder from `/` down to the socket is owned by root or by the socket's owner and that group and others cannot write to it, that the path holds no link, and on each connection that the process behind the socket runs as the socket's owner. A failed check raises `ConfigurationError`.
 
+An `https` address of another host follows `HTTPS_PROXY` and the other proxy settings. A plain `http` address, any loopback address and the local socket never go through a proxy, whatever the environment or the system says, so a key never reaches a proxy in the clear.
+
 Two rules hold before anything is sent:
 
 - **The local daemon is reached only over its socket.** If it is not running, the client raises `ConfigurationError` with the hint `knoggin start`. It never looks for it on a TCP port.
@@ -66,7 +68,7 @@ A recall returns a `Recalled`: iterate over it for the hits, `len()` counts them
 
 Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError` (with the narrower `StorageFull` and `SnapshotLimit`, picked by `reason`), `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.
 
-Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout` are retried with back-off, honouring `Retry-After`. Every write but an import carries one idempotency key for all its attempts, so a retry is never applied twice. A write that ends without a known outcome raises `WriteOutcomeUnknown`; a write refused with `rate_limited` or `upgrading` was not applied, so it ends with the last error instead. An import is sent once; sending the same file again is safe, because lines already there are skipped.
+Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout` are retried with back-off, honouring `Retry-After`. Every write but an import carries one idempotency key for all its attempts, so a retry is never applied twice. A write that ends without a known outcome raises `WriteOutcomeUnknown`. Knoggin answers `rate_limited` and `upgrading` only before it starts on a request (a server that had to send a request to a new container answers `unavailable` instead), so a write refused with one of those two was not applied and ends with the last error; after `unavailable`, `timeout` or no answer its outcome is unknown. An import is sent once; sending the same file again is safe, because lines already there are skipped.
 
 ## Typed memories
 

@@ -17,7 +17,7 @@ from typing import Any, Generic, TypeVar, cast
 import httpcore
 import httpx
 
-from ._config import NOT_RUNNING, Settings, check_key_socket, check_socket, peer_uid
+from ._config import NOT_RUNNING, Settings, check_key_socket, check_socket, is_loopback, peer_uid
 from .errors import (
     CODE_CLASSES,
     REASON_CLASSES,
@@ -36,7 +36,9 @@ T = TypeVar("T")
 VERSION = metadata.version("knoggin")
 
 RETRIED_CODES = frozenset({"rate_limited", "unavailable", "upgrading", "timeout"})
-# Of those, the codes a server answers before it starts on a request: a write refused with one was not applied.
+# Of those, the two codes Knoggin answers only before it starts on a request, so a write refused with one
+# was not applied. A router that sent a request once more after a lost container answers `unavailable`
+# instead, because the first try may have been applied. `unavailable` and `timeout` leave a write unknown.
 REFUSED_BEFORE_START = frozenset({"rate_limited", "upgrading"})
 BACKOFF_START = 0.5
 
@@ -88,39 +90,61 @@ def request_headers(settings: Settings) -> dict[str, str]:
 
 def client_args(settings: Settings) -> dict[str, Any]:
     """The arguments of `httpx.Client` and `httpx.AsyncClient`, with the transport of `transport`."""
-    local = settings.base_url is None
     return {
         "base_url": settings.base_url or "http://localhost",
         "headers": headers(settings),
         "timeout": settings.timeout,
         "follow_redirects": False,
-        # A server address honours HTTPS_PROXY and the other proxy variables; the local socket never does.
-        "trust_env": not local,
     }
 
 
-# The one seam between a client and the wire. A server address uses httpx's own transport
-# (None), which honours the proxy variables; the local daemon and the key-only socket use a
-# Unix socket transport. Each client asks here once, when it is made.
+# The one seam between a client and the wire. Each client asks here once, when it is made.
+# Only an https address of another host uses httpx's own transport (None), which honours
+# HTTPS_PROXY and the other proxy settings. A plain http address (which may carry a key only
+# to loopback), any loopback address, the local daemon and the key-only socket get a transport
+# of their own: httpx then uses no proxy for them, whatever the environment or the system says.
+
+# httpx's own default pool size, which a pool made here keeps.
+_LIMITS: dict[str, Any] = {"max_connections": 100, "max_keepalive_connections": 20, "keepalive_expiry": 5.0}
+
+
+def _direct(settings: Settings) -> bool:
+    if settings.base_url is None:
+        return True
+    url = httpx.URL(settings.base_url)
+    return url.scheme == "http" or is_loopback(url.host)
 
 
 def transport(settings: Settings) -> httpx.BaseTransport | None:
-    if settings.base_url is not None:
+    if not _direct(settings):
         return None
+    if settings.base_url is not None:
+        return httpx.HTTPTransport()
     t = httpx.HTTPTransport(uds=str(settings.socket))
     if settings.socket_path is not None:
-        # httpx has no argument for a network backend, so the pool is made again with one.
-        t._pool = httpcore.ConnectionPool(uds=str(settings.socket), network_backend=_PeerChecked())
+        # httpx takes no network backend, so its pool is made again with one.
+        if type(t._pool) is not httpcore.ConnectionPool:
+            raise ConfigurationError("socket_path does not work with this version of httpx")
+        t._pool = httpcore.ConnectionPool(uds=str(settings.socket), network_backend=_PeerChecked(), **_LIMITS)
     return t
 
 
 def async_transport(settings: Settings) -> httpx.AsyncBaseTransport | None:
-    if settings.base_url is not None:
+    if not _direct(settings):
         return None
+    if settings.base_url is not None:
+        return httpx.AsyncHTTPTransport()
     t = httpx.AsyncHTTPTransport(uds=str(settings.socket))
     if settings.socket_path is not None:
-        t._pool = httpcore.AsyncConnectionPool(uds=str(settings.socket), network_backend=_AsyncPeerChecked())
+        if type(t._pool) is not httpcore.AsyncConnectionPool:
+            raise ConfigurationError("socket_path does not work with this version of httpx")
+        t._pool = httpcore.AsyncConnectionPool(uds=str(settings.socket), network_backend=_AsyncPeerChecked(), **_LIMITS)
     return t
+
+
+def proxy_error(e: ImportError | ValueError) -> ConfigurationError:
+    """httpx refuses the proxy that the environment or the system names when it builds its client."""
+    return ConfigurationError(f"The proxy settings cannot be used: {e}")
 
 
 def check_peer(stream: httpcore.NetworkStream | httpcore.AsyncNetworkStream, path: str) -> None:
@@ -297,11 +321,15 @@ class Attempt:
         return last
 
 
-def parse(op: Op[T], response: httpx.Response) -> T:
+def parse(op: Op[T], response: httpx.Response, settings: Settings) -> T:
     note_expiry(response)
     result = op.parse(response.json() if response.content else None)
-    if isinstance(result, Recalled) and (request_id := response.headers.get("Knoggin-Request-Id")):
-        return cast(T, result.model_copy(update={"request_id": request_id}))
+    if isinstance(result, Recalled):
+        # The namespace the recall asked for: its own argument, else the client's default.
+        update = {"namespace": result.namespace or settings.namespace}
+        if request_id := response.headers.get("Knoggin-Request-Id"):
+            update["request_id"] = request_id
+        return cast(T, result.model_copy(update=update))
     return result
 
 

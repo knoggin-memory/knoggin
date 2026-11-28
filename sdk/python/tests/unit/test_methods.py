@@ -93,7 +93,7 @@ CASES = [
         lambda r: (
             isinstance(r, models.Recalled)
             and isinstance(r[0], models.CompactHit)
-            and (r.ids, len(r), r.query, r.namespace, r.request_id) == ([ID], 1, "seats", None, None)
+            and (r.ids, len(r), r.query, r.namespace, r.request_id) == ([ID], 1, "seats", "work", None)
         ),
         body={
             "query": "seats",

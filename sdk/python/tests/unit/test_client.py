@@ -91,6 +91,82 @@ def test_the_local_socket_never_goes_through_a_proxy(kind: str, monkeypatch: pyt
     assert isinstance(used._pool, httpcore.ConnectionPool | httpcore.AsyncConnectionPool)
 
 
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_a_plain_http_address_never_goes_through_a_proxy(kind: str, host: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    proxy, server = Server(), Server()
+    try:
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "all_proxy"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{proxy.port}")
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        url = f"http://{host}:{server.port}"
+        if kind == "sync":
+            got = Client(url, KEY).memories.recall("q")
+        else:
+            got = asyncio.run(AsyncClient(url, KEY).memories.recall("q"))
+    finally:
+        proxy.close()
+        server.close()
+    assert isinstance(got, Recalled)
+    assert (proxy.connections, proxy.received) == (0, b"")
+    assert f"Authorization: Bearer {KEY}\r\n".encode() in server.received
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_an_https_loopback_address_never_goes_through_a_proxy(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example.com:3128")
+    client = (Client if kind == "sync" else AsyncClient)(base_url="https://localhost:7443")
+    used: Any = client._http._transport_for_url(httpx.URL("https://localhost:7443/v1/recall"))
+    assert isinstance(used._pool, httpcore.ConnectionPool | httpcore.AsyncConnectionPool)
+
+
+@pytest.mark.parametrize("cls", [Client, AsyncClient])
+def test_a_proxy_httpx_cannot_use_is_a_configuration_error(
+    cls: type[Client] | type[AsyncClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ALL_PROXY", "socks5://127.0.0.1:1080")  # needs socksio, which is not installed
+    with pytest.raises(ConfigurationError, match="proxy settings"):
+        cls(base_url=BASE)
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_recalled_names_the_namespace_the_recall_used(api: respx.MockRouter, kind: str) -> None:
+    api.post("/v1/recall").respond(json={"memories": [], "count": 0})
+    client = (Client if kind == "sync" else AsyncClient)(base_url=BASE, namespace="work")
+
+    async def both() -> list[str | None]:
+        assert isinstance(client, AsyncClient)
+        return [
+            (await client.memories.recall("q")).namespace,
+            (await client.with_options(namespace="other").memories.recall("q")).namespace,
+            (await client.memories.recall("q", namespace="mine")).namespace,
+            (await client.with_options(namespace=None).memories.recall("q")).namespace,
+        ]
+
+    if kind == "sync":
+        assert isinstance(client, Client)
+        got = [
+            client.memories.recall("q").namespace,
+            client.with_options(namespace="other").memories.recall("q").namespace,
+            client.memories.recall("q", namespace="mine").namespace,
+            client.with_options(namespace=None).memories.recall("q").namespace,
+        ]
+    else:
+        got = asyncio.run(both())
+    assert got == ["work", "other", "mine", None]
+
+
+def test_the_key_socket_pool_keeps_httpx_s_limits() -> None:
+    sync: Any = _transport.transport(_config.resolve(None, KEY, None, 30.0, 2, "/run/knoggin/k.sock"))
+    plain: Any = httpx.HTTPTransport()
+    assert type(sync._pool) is httpcore.ConnectionPool
+    for name in ("_max_connections", "_max_keepalive_connections", "_keepalive_expiry"):
+        assert getattr(sync._pool, name) == getattr(plain._pool, name), name
+    async_: Any = _transport.async_transport(_config.resolve(None, KEY, None, 30.0, 2, "/run/knoggin/k.sock"))
+    assert (async_._pool._max_connections, async_._pool._keepalive_expiry) == (100, 5.0)
+
+
 def test_recalled_carries_the_request_id(api: respx.MockRouter) -> None:
     api.post("/v1/recall").respond(
         json={"memories": [COMPACT], "count": 1}, headers={"Knoggin-Request-Id": "0193a1f2-0000-7000-8000-00000000000a"}
@@ -119,14 +195,20 @@ def folder() -> Iterator[Path]:
 
 
 class Server:
-    """One Unix socket that answers every request with an empty recall, and keeps what it received."""
+    """A Unix socket at `path`, or a loopback port, that answers every request with an empty recall and
+    keeps what it received."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path | None = None) -> None:
         self.received = b""
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.bind(str(path))
+        self.connections = 0
+        self.sock = socket.socket(socket.AF_UNIX if path else socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(str(path) if path else ("127.0.0.1", 0))
         self.sock.listen()
         threading.Thread(target=self._serve, daemon=True).start()
+
+    @property
+    def port(self) -> int:
+        return int(self.sock.getsockname()[1])
 
     def _serve(self) -> None:
         while True:
@@ -134,6 +216,7 @@ class Server:
                 conn, _ = self.sock.accept()
             except OSError:
                 return
+            self.connections += 1
             with conn:
                 data = b""
                 while b"\r\n\r\n" not in data and (chunk := conn.recv(65536)):

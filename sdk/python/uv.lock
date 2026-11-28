@@ -1441,7 +1441,7 @@ pydantic-ai = [
 requires-dist = [
     { name = "google-adk", marker = "extra == 'google-adk'", specifier = ">=2.15" },
     { name = "httpcore", specifier = ">=1" },
-    { name = "httpx", specifier = ">=0.28" },
+    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "langchain", marker = "extra == 'langchain'", specifier = ">=1.5" },
     { name = "litellm", marker = "extra == 'litellm'", specifier = ">=1.110" },
     { name = "mcp", marker = "extra == 'openai-agents'", specifier = ">=1,<3" },

@@ -169,7 +169,10 @@ def peer_uid(sock: socket.socket) -> int:
         _, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
         return int(uid)
     if sys.platform == "darwin":
-        # LOCAL_PEERCRED (1) at level SOL_LOCAL (0) gives a `struct xucred`: version, then the user ID.
-        _, uid = struct.unpack("Ii", sock.getsockopt(0, 1, struct.calcsize("Ii") + 4 + 16 * 4)[:8])
+        # LOCAL_PEERCRED (1) at level SOL_LOCAL (0) gives a `struct xucred`: version (XUCRED_VERSION, 0),
+        # then the user ID.
+        version, uid = struct.unpack("Ii", sock.getsockopt(0, 1, struct.calcsize("Ii") + 4 + 16 * 4)[:8])
+        if version != 0:
+            raise ConfigurationError(f"Unknown peer credential layout (version {version})")
         return int(uid)
     raise ConfigurationError(f"socket_path is not supported on {sys.platform}")

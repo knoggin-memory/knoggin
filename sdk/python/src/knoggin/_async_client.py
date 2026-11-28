@@ -29,6 +29,7 @@ from ._transport import (
     no_answer,
     note_expiry,
     parse,
+    proxy_error,
     query,
     request_headers,
 )
@@ -163,7 +164,10 @@ class AsyncClient(_Runner):
         max_retries: int = 2,
     ) -> None:
         self._settings = resolve(base_url, api_key, namespace, timeout, max_retries, socket_path)
-        self._http = httpx.AsyncClient(transport=async_transport(self._settings), **client_args(self._settings))
+        try:
+            self._http = httpx.AsyncClient(transport=async_transport(self._settings), **client_args(self._settings))
+        except (ImportError, ValueError) as e:
+            raise proxy_error(e) from None
         self._attach()
 
     def _attach(self) -> None:
@@ -237,7 +241,7 @@ class AsyncClient(_Runner):
                     raise err from None  # no connection was made, so nothing was sent
                 raise WriteOutcomeUnknown(f"The import may or may not have been applied: {err.message}") from err
         if r.is_success:
-            return parse(Op("POST", "/v1/import", ImportResult.model_validate), r)
+            return parse(Op("POST", "/v1/import", ImportResult.model_validate), r, self._settings)
         note_expiry(r)
         raise api_error(r)
 
@@ -266,7 +270,7 @@ class AsyncClient(_Runner):
                 again, wait = attempt.outcome(None, no_answer(e, self._settings))
             else:
                 if r.is_success:
-                    return parse(op, r)
+                    return parse(op, r, self._settings)
                 again, wait = attempt.outcome(r, None)
             if not again:
                 raise attempt.failure()
