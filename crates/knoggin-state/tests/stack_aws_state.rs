@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The state conformance suite against `DynamoDb` on a moto container, plus what only
-//! DynamoDB shows: the stored attributes (the document as JSON text, `expires_ms` and the
-//! time-to-live `expires` in seconds rounded up) and the read-side expiry check on an item
-//! that DynamoDB still holds. No AWS account: dummy credentials and moto's address are set
-//! here, on the client, and nowhere else.
+//! DynamoDB shows: the stored attributes (the sealed document as binary, `expires_ms` and the
+//! time-to-live `expires` in seconds rounded up), the read-side expiry check on an item that
+//! DynamoDB still holds, that an item written or copied without the key does not open, and
+//! that two routers opening an empty table share one state key. No AWS account: dummy
+//! credentials and moto's address are set here, on the client, and nowhere else.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -17,16 +18,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
+use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{
     AttributeDefinition, AttributeValue, BillingMode, KeySchemaElement, KeyType,
     ScalarAttributeType, TimeToLiveSpecification,
 };
+use knoggin_crypto::testing::test_provider;
 use knoggin_state::testing::{TestClock, conformance};
-use knoggin_state::{Cond, DynamoDb, Item, StateDb, Write};
+use knoggin_state::{Cond, DynamoDb, Item, StateDb, StateError, Write};
 use serde_json::{Value, json};
-use testcontainers::GenericImage;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, GenericImage};
 
 const TABLE: &str = "knoggin-state";
 
@@ -51,80 +54,152 @@ fn moto_config(endpoint: &str) -> aws_sdk_dynamodb::config::Builder {
         .endpoint_url(endpoint)
 }
 
+/// A moto container with the table as `deploy/aws` makes it: on demand, `pk` and `sk`,
+/// time-to-live on `expires`.
+struct Moto {
+    container: ContainerAsync<GenericImage>,
+    endpoint: String,
+    raw: aws_sdk_dynamodb::Client,
+}
+
+impl Moto {
+    async fn start() -> Self {
+        let image = pinned_image("moto");
+        // testcontainers joins name and tag with `:`, which turns this back into `<repo>@sha256:<hex>`.
+        let (name, digest) = image.rsplit_once(':').unwrap();
+        let container = GenericImage::new(name, digest)
+            .with_exposed_port(5000.tcp())
+            .with_wait_for(WaitFor::message_on_stderr("Running on"))
+            .start()
+            .await
+            .unwrap();
+        let port = container.get_host_port_ipv4(5000).await.unwrap();
+        let endpoint = format!("http://127.0.0.1:{port}");
+        let raw = aws_sdk_dynamodb::Client::from_conf(moto_config(&endpoint).build());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let made = raw
+                .create_table()
+                .table_name(TABLE)
+                .billing_mode(BillingMode::PayPerRequest)
+                .attribute_definitions(attr("pk"))
+                .attribute_definitions(attr("sk"))
+                .key_schema(key("pk", KeyType::Hash))
+                .key_schema(key("sk", KeyType::Range))
+                .send()
+                .await;
+            match made {
+                Ok(_) => break,
+                Err(e) if Instant::now() < deadline => {
+                    eprintln!("waiting for moto: {e}");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => panic!("moto did not start: {e:?}"),
+            }
+        }
+        raw.update_time_to_live()
+            .table_name(TABLE)
+            .time_to_live_specification(
+                TimeToLiveSpecification::builder()
+                    .attribute_name("expires")
+                    .enabled(true)
+                    .build()
+                    .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap();
+        Self {
+            container,
+            endpoint,
+            raw,
+        }
+    }
+
+    /// The table as a router opens it (`create`) or another role does.
+    async fn open(&self, clock: &TestClock, create: bool) -> Result<DynamoDb, StateError> {
+        DynamoDb::open(
+            moto_config(&self.endpoint),
+            TABLE,
+            clock.clock(),
+            &test_provider(),
+            create,
+        )
+        .await
+    }
+
+    /// Writes an item past Knoggin, as whoever can write the table can.
+    async fn raw_put(&self, item: std::collections::HashMap<String, AttributeValue>) {
+        self.raw
+            .put_item()
+            .table_name(TABLE)
+            .set_item(Some(item))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    async fn stop(self) {
+        self.container.rm().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs docker"]
 async fn conformance_on_dynamodb() {
-    let image = pinned_image("moto");
-    // testcontainers joins name and tag with `:`, which turns this back into `<repo>@sha256:<hex>`.
-    let (name, digest) = image.rsplit_once(':').unwrap();
-    let container = GenericImage::new(name, digest)
-        .with_exposed_port(5000.tcp())
-        .with_wait_for(WaitFor::message_on_stderr("Running on"))
-        .start()
-        .await
-        .unwrap();
-    let port = container.get_host_port_ipv4(5000).await.unwrap();
-    let endpoint = format!("http://127.0.0.1:{port}");
-    let raw = aws_sdk_dynamodb::Client::from_conf(moto_config(&endpoint).build());
-
-    // The table as `deploy/aws` makes it: on demand, `pk` and `sk`, time-to-live on `expires`.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let made = raw
-            .create_table()
-            .table_name(TABLE)
-            .billing_mode(BillingMode::PayPerRequest)
-            .attribute_definitions(attr("pk"))
-            .attribute_definitions(attr("sk"))
-            .key_schema(key("pk", KeyType::Hash))
-            .key_schema(key("sk", KeyType::Range))
-            .send()
-            .await;
-        match made {
-            Ok(_) => break,
-            Err(e) if Instant::now() < deadline => {
-                eprintln!("waiting for moto: {e}");
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(e) => panic!("moto did not start: {e:?}"),
-        }
-    }
-    raw.update_time_to_live()
-        .table_name(TABLE)
-        .time_to_live_specification(
-            TimeToLiveSpecification::builder()
-                .attribute_name("expires")
-                .enabled(true)
-                .build()
-                .unwrap(),
-        )
-        .send()
-        .await
-        .unwrap();
-
+    let moto = Moto::start().await;
     let clock = TestClock::new();
-    let db = Arc::new(DynamoDb::new(moto_config(&endpoint), TABLE, clock.clock()));
+    let db = Arc::new(moto.open(&clock, true).await.unwrap());
     conformance(db.clone(), &clock).await;
 
-    // What is stored: the document as JSON text, `expires_ms` and `expires` (seconds,
+    // DynamoDB removes expired items late: one it still holds is gone for every read.
+    let now = clock.now();
+    db.write(vec![Write::put(
+        Item::new("late", "a", json!({})).expiring(Some(now + 10)),
+        Cond::Absent,
+    )])
+    .await
+    .unwrap();
+    clock.advance(10);
+    assert!(raw_item(&moto.raw, "late", "a").await.is_some());
+    assert!(db.get("late", "a").await.unwrap().is_none());
+    assert!(db.query("late", "", 10, None).await.unwrap().is_empty());
+
+    // Another role opens the same table with the same key, and never makes one.
+    let lifecycle = moto.open(&clock, false).await.unwrap();
+    assert!(lifecycle.get("meta", "schema").await.unwrap().is_some());
+
+    moto.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn the_doc_attribute_is_binary() {
+    let moto = Moto::start().await;
+    let clock = TestClock::new();
+    let db = moto.open(&clock, true).await.unwrap();
+    // What is stored: the sealed document as binary, `expires_ms` and `expires` (seconds,
     // rounded up), and nothing else.
     let now = clock.now();
-    let doc = json!({ "s": "Grüße", "n": [1, null] });
+    let doc = json!({ "s": "marker Grüße", "n": [1, null] });
     db.write(vec![Write::put(
         Item::new("attrs", "-", doc.clone()).expiring(Some(now + 1_500)),
         Cond::Absent,
     )])
     .await
     .unwrap();
-    let stored = raw_item(&raw, "attrs", "-").await.unwrap();
+    let stored = raw_item(&moto.raw, "attrs", "-").await.unwrap();
     let mut names: Vec<&str> = stored.keys().map(String::as_str).collect();
     names.sort_unstable();
     assert_eq!(
         names,
         ["doc", "expires", "expires_ms", "pk", "sk", "version"]
     );
-    let text = stored["doc"].as_s().unwrap();
-    assert_eq!(serde_json::from_str::<Value>(text).unwrap(), doc);
+    let sealed = stored["doc"].as_b().unwrap().as_ref();
+    assert_eq!(sealed[0], 1, "the format byte");
+    assert!(!sealed.windows(6).any(|w| w == b"marker"));
+    assert!(serde_json::from_slice::<Value>(sealed).is_err());
+    assert_eq!(db.get("attrs", "-").await.unwrap().unwrap().doc, doc);
     assert_eq!(
         stored["expires_ms"].as_n().unwrap(),
         &(now + 1_500).to_string()
@@ -141,24 +216,130 @@ async fn conformance_on_dynamodb() {
     )])
     .await
     .unwrap();
-    let stored = raw_item(&raw, "attrs", "-").await.unwrap();
+    let stored = raw_item(&moto.raw, "attrs", "-").await.unwrap();
     assert!(!stored.contains_key("expires_ms") && !stored.contains_key("expires"));
     assert_eq!(stored["version"].as_n().unwrap(), "2");
+    // The state key record is the one unsealed item, and no read returns it.
+    let record = raw_item(&moto.raw, "state-key", "-").await.unwrap();
+    assert!(record["wrapped"].as_b().is_ok());
+    assert!(record["kek_id"].as_s().is_ok());
+    assert!(db.get("state-key", "-").await.unwrap().is_none());
+    moto.stop().await;
+}
 
-    // DynamoDB removes expired items late: one it still holds is gone for every read.
-    let now = clock.now();
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn a_forged_session_does_not_open() {
+    let moto = Moto::start().await;
+    let clock = TestClock::new();
+    let db = moto.open(&clock, true).await.unwrap();
+    let session = |doc: AttributeValue| {
+        std::collections::HashMap::from([
+            ("pk".to_owned(), AttributeValue::S("session#forged".into())),
+            ("sk".to_owned(), AttributeValue::S("-".into())),
+            ("version".to_owned(), AttributeValue::N("1".into())),
+            ("doc".to_owned(), doc),
+        ])
+    };
+    let forged = json!({ "user_id": "018bcfe5-6800-7000-8000-000000000001",
+                         "created_ms": clock.now(), "last_seen_ms": clock.now() });
+    // The document as JSON text, as it was stored before items were sealed.
+    moto.raw_put(session(AttributeValue::S(forged.to_string())))
+        .await;
+    assert!(matches!(
+        db.get("session#forged", "-").await,
+        Err(StateError::Corrupt(_))
+    ));
+    // As binary in the sealed layout, but without the key.
+    let mut bytes = vec![1];
+    bytes.extend_from_slice(&[0; 12]);
+    bytes.extend_from_slice(forged.to_string().as_bytes());
+    bytes.extend_from_slice(&[0; 16]);
+    moto.raw_put(session(AttributeValue::B(Blob::new(bytes))))
+        .await;
+    assert!(matches!(
+        db.get("session#forged", "-").await,
+        Err(StateError::Corrupt("an item does not open"))
+    ));
+    moto.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn an_item_copied_to_another_key_does_not_open() {
+    let moto = Moto::start().await;
+    let clock = TestClock::new();
+    let db = moto.open(&clock, true).await.unwrap();
     db.write(vec![Write::put(
-        Item::new("late", "a", json!({})).expiring(Some(now + 10)),
+        Item::new("user#a", "-", json!({ "issuer": "https://issuer.test" })),
         Cond::Absent,
     )])
     .await
     .unwrap();
-    clock.advance(10);
-    assert!(raw_item(&raw, "late", "a").await.is_some());
-    assert!(db.get("late", "a").await.unwrap().is_none());
-    assert!(db.query("late", "", 10, None).await.unwrap().is_empty());
+    let mut copy = raw_item(&moto.raw, "user#a", "-").await.unwrap();
+    copy.insert("pk".to_owned(), AttributeValue::S("user#b".into()));
+    moto.raw_put(copy.clone()).await;
+    assert!(matches!(
+        db.get("user#b", "-").await,
+        Err(StateError::Corrupt("an item does not open"))
+    ));
+    // One such item fails the whole query; it is never skipped.
+    assert!(matches!(
+        db.query("user#b", "", 10, None).await,
+        Err(StateError::Corrupt("an item does not open"))
+    ));
+    // Nor does the same item given a later expiry.
+    let mut extended = raw_item(&moto.raw, "user#a", "-").await.unwrap();
+    extended.insert(
+        "expires_ms".to_owned(),
+        AttributeValue::N((clock.now() + 1_000_000).to_string()),
+    );
+    moto.raw_put(extended).await;
+    assert!(matches!(
+        db.get("user#a", "-").await,
+        Err(StateError::Corrupt("an item does not open"))
+    ));
+    moto.stop().await;
+}
 
-    container.rm().await.unwrap();
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn two_routers_opening_an_empty_table_share_one_state_key() {
+    let moto = Moto::start().await;
+    let clock = TestClock::new();
+    let (a, b) = tokio::join!(moto.open(&clock, true), moto.open(&clock, true));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    a.write(vec![Write::put(
+        Item::new("shared", "-", json!({ "n": 1 })),
+        Cond::Absent,
+    )])
+    .await
+    .unwrap();
+    assert_eq!(
+        b.get("shared", "-").await.unwrap().unwrap().doc,
+        json!({ "n": 1 })
+    );
+    // Over existing data, a missing record is refused, never replaced by a new key.
+    moto.raw
+        .delete_item()
+        .table_name(TABLE)
+        .key("pk", AttributeValue::S("state-key".into()))
+        .key("sk", AttributeValue::S("-".into()))
+        .send()
+        .await
+        .unwrap();
+    a.write(vec![Write::put(
+        Item::new("meta", "schema", json!({ "version": 1 })),
+        Cond::Any,
+    )])
+    .await
+    .unwrap();
+    assert!(matches!(
+        moto.open(&clock, true).await,
+        Err(StateError::StateKeyMissing)
+    ));
+    assert!(raw_item(&moto.raw, "state-key", "-").await.is_none());
+    moto.stop().await;
 }
 
 fn attr(name: &str) -> AttributeDefinition {

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The state conformance suite against `PostgresDb` on a real Postgres container, plus what
-//! only Postgres has: sealed rows, a row moved to another key, expired-row housekeeping and
-//! writes that name the same items in opposite orders.
+//! only Postgres has: sealed rows, a row moved to another key or given another expiry,
+//! expired-row housekeeping, writes that name the same items in opposite orders, and the
+//! row-level policy that keeps a login other than the owner from deleting `meta` rows.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -29,9 +30,15 @@ fn pinned_image(name: &str) -> String {
     file["images"][name].as_str().unwrap().to_owned()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs docker"]
-async fn conformance_on_postgres() {
+/// A Postgres container, its superuser's URL, and the router's `PostgresDb` over it with the
+/// migration applied.
+async fn postgres(
+    clock: &TestClock,
+) -> (
+    testcontainers::ContainerAsync<GenericImage>,
+    String,
+    Arc<PostgresDb>,
+) {
     let image = pinned_image("postgres");
     // testcontainers joins name and tag with `:`, which turns this back into `<repo>@sha256:<hex>`.
     let (name, digest) = image.rsplit_once(':').unwrap();
@@ -47,8 +54,6 @@ async fn conformance_on_postgres() {
         .unwrap();
     let port = container.get_host_port_ipv4(5432).await.unwrap();
     let url = format!("postgres://postgres:knoggin-test@127.0.0.1:{port}/postgres?sslmode=disable");
-
-    let clock = TestClock::new();
     // The server restarts once after its init scripts; wait until it takes connections.
     let deadline = Instant::now() + Duration::from_secs(60);
     let db = loop {
@@ -63,7 +68,14 @@ async fn conformance_on_postgres() {
     };
     db.migrate().await.unwrap();
     db.migrate().await.unwrap(); // a second router start finds it applied
+    (container, url, db)
+}
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn conformance_on_postgres() {
+    let clock = TestClock::new();
+    let (container, url, db) = postgres(&clock).await;
     conformance(db.clone(), &clock).await;
 
     let raw = sqlx::PgPool::connect(&url).await.unwrap();
@@ -79,24 +91,6 @@ async fn conformance_on_postgres() {
         assert!(serde_json::from_slice::<Value>(doc).is_err(), "{pk} {sk}");
         assert!(!doc.windows(9).any(|w| w == b"\"user_id\""), "{pk} {sk}");
     }
-
-    // A sealed document copied to another row does not open there, and the read fails.
-    sqlx::query(
-        "INSERT INTO knoggin_state (pk, sk, version, doc) \
-         SELECT 'moved', '-', 1, doc FROM knoggin_state WHERE pk = 'meta' AND sk = 'schema'",
-    )
-    .execute(&raw)
-    .await
-    .unwrap();
-    assert!(db.get("meta", "schema").await.unwrap().is_some());
-    assert!(matches!(
-        db.get("moved", "-").await,
-        Err(StateError::Corrupt(_))
-    ));
-    assert!(matches!(
-        db.query("moved", "", 10, None).await,
-        Err(StateError::Corrupt(_))
-    ));
 
     // Housekeeping deletes exactly the expired rows.
     let now = clock.now();
@@ -145,6 +139,131 @@ async fn conformance_on_postgres() {
     }
     assert_eq!(db.get("dl", "a").await.unwrap().unwrap().version, 20);
 
+    raw.close().await;
+    container.rm().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn a_row_moved_or_extended_does_not_open() {
+    let clock = TestClock::new();
+    let (container, url, db) = postgres(&clock).await;
+    let now = clock.now();
+    db.write(vec![
+        Write::put(
+            Item::new("meta", "schema", json!({ "version": 1 })),
+            Cond::Absent,
+        ),
+        Write::put(
+            Item::new("session#a", "-", json!({ "user_id": "u" })).expiring(Some(now + 1_000)),
+            Cond::Absent,
+        ),
+    ])
+    .await
+    .unwrap();
+    let raw = sqlx::PgPool::connect(&url).await.unwrap();
+
+    // A sealed document copied to another row does not open there, and the read fails.
+    sqlx::query(
+        "INSERT INTO knoggin_state (pk, sk, version, doc) \
+         SELECT 'moved', '-', 1, doc FROM knoggin_state WHERE pk = 'meta' AND sk = 'schema'",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+    assert!(db.get("meta", "schema").await.unwrap().is_some());
+    assert!(matches!(
+        db.get("moved", "-").await,
+        Err(StateError::Corrupt("an item does not open"))
+    ));
+    assert!(matches!(
+        db.query("moved", "", 10, None).await,
+        Err(StateError::Corrupt("an item does not open"))
+    ));
+
+    // A session whose expiry was pushed out, or removed, does not open either.
+    for (expiry, statement) in [
+        (
+            "later",
+            "UPDATE knoggin_state SET expires_ms = expires_ms + 86400000 WHERE pk = 'session#a'",
+        ),
+        (
+            "none",
+            "UPDATE knoggin_state SET expires_ms = NULL WHERE pk = 'session#a'",
+        ),
+    ] {
+        sqlx::query(statement).execute(&raw).await.unwrap();
+        assert!(
+            matches!(
+                db.get("session#a", "-").await,
+                Err(StateError::Corrupt("an item does not open"))
+            ),
+            "{expiry}"
+        );
+        sqlx::query("UPDATE knoggin_state SET expires_ms = $1 WHERE pk = 'session#a'")
+            .bind(now + 1_000)
+            .execute(&raw)
+            .await
+            .unwrap();
+        assert!(db.get("session#a", "-").await.unwrap().is_some());
+    }
+    raw.close().await;
+    container.rm().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn the_lifecycle_login_cannot_delete_meta() {
+    let clock = TestClock::new();
+    let (container, url, db) = postgres(&clock).await;
+    db.write(vec![
+        Write::put(
+            Item::new("meta", "schema", json!({ "version": 1 })),
+            Cond::Absent,
+        ),
+        Write::put(Item::new("user#a", "-", json!({})), Cond::Absent),
+    ])
+    .await
+    .unwrap();
+    // The lifecycle login as `deploy/docker/db-init.sh` makes it: SELECT and DELETE only.
+    let raw = sqlx::PgPool::connect(&url).await.unwrap();
+    for statement in [
+        "CREATE ROLE lifecycle LOGIN PASSWORD 'lifecycle-test'",
+        "GRANT SELECT, DELETE ON knoggin_state TO lifecycle",
+    ] {
+        sqlx::query(statement).execute(&raw).await.unwrap();
+    }
+    let lifecycle_url = url.replace("postgres:knoggin-test@", "lifecycle:lifecycle-test@");
+    let lifecycle = PostgresDb::connect(&lifecycle_url, &test_key_set(), clock.clock())
+        .await
+        .unwrap();
+    // It reads every row.
+    assert!(lifecycle.get("meta", "schema").await.unwrap().is_some());
+    assert!(lifecycle.get("user#a", "-").await.unwrap().is_some());
+    // Its delete of a `meta` row removes nothing; outside `meta` it deletes.
+    lifecycle
+        .write(vec![
+            Write::delete("meta", "schema", Cond::Any),
+            Write::delete("user#a", "-", Cond::Any),
+        ])
+        .await
+        .unwrap();
+    assert!(db.get("meta", "schema").await.unwrap().is_some());
+    assert!(db.get("user#a", "-").await.unwrap().is_none());
+    let lc_raw = sqlx::PgPool::connect(&lifecycle_url).await.unwrap();
+    let done = sqlx::query("DELETE FROM knoggin_state WHERE pk = 'meta'")
+        .execute(&lc_raw)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 0);
+    // And it cannot write at all.
+    assert!(
+        sqlx::query("UPDATE knoggin_state SET version = version + 1")
+            .execute(&lc_raw)
+            .await
+            .is_err()
+    );
+    lc_raw.close().await;
     raw.close().await;
     container.rm().await.unwrap();
 }

@@ -16,9 +16,11 @@ use http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::{API_KEY_PREFIX, hash_secret};
-use knoggin_state::record::{ApiKey, DeletedBy, Permission, Session, StoreRecord, User};
+use knoggin_state::record::{
+    ApiKey, DeletedBy, Permission, Session, StoreKey, StoreRecord, User, utc_day,
+};
 use knoggin_state::users::LOCAL_IDENTITY;
-use knoggin_state::{NewStore, NewUser, StateError, Versioned};
+use knoggin_state::{ApiKeys, NewStore, NewUser, StateError, Versioned};
 use uuid::Uuid;
 
 use super::limits::{Cap, CredentialKey};
@@ -145,6 +147,9 @@ pub struct Caller {
     pub credential: Credential,
     /// Worked out for this request.
     pub is_admin: bool,
+    /// An API key's listing copy, when this request was the key's first use of the UTC day
+    /// and so compared the two copies.
+    pub key_twin: Option<Versioned<StoreKey>>,
 }
 
 /// Whether a request carries a credential that this mode reads: an `Authorization` header,
@@ -352,6 +357,7 @@ impl EdgeState {
         let local_role = inner.config.role == Role::Local;
         // An access token's identity, for the user and the allow-list.
         let mut token: Option<Identity> = None;
+        let mut key_twin = None;
         // Steps 3 to 9.
         let credential = if p.malformed {
             return Err(unauthenticated());
@@ -384,6 +390,19 @@ impl EdgeState {
                     .map_err(state_error)?
                     .filter(|k| k.value.is_active(now))
                     .ok_or_else(unauthenticated)?;
+                // Once a UTC day, the key's two copies must agree: one changed or put back
+                // alone stops the key.
+                if key.value.last_used_day.as_deref() != Some(utc_day(now).as_str()) {
+                    let twin = inner.api_keys.twin(&key.value).await.map_err(state_error)?;
+                    if !ApiKeys::copies_agree(&key.value, &hash, twin.as_ref().map(|t| &t.value)) {
+                        tracing::warn!(
+                            kind = "key_copies_disagree",
+                            "the two copies of an API key disagree; the key is refused"
+                        );
+                        return Err(unauthenticated());
+                    }
+                    key_twin = twin;
+                }
                 Credential::ApiKey(Box::new(key), hash)
             } else {
                 // Step 7. Mode `none` has nothing to check such a value against.
@@ -500,6 +519,7 @@ impl EdgeState {
             user,
             credential,
             is_admin,
+            key_twin,
         }))
     }
 
@@ -598,11 +618,14 @@ impl EdgeState {
         Ok(user)
     }
 
-    /// Whether `user` is an admin, decided from the config now: the one local user, a
-    /// subject in `auth.admin_subjects`, or a stored verified email in `auth.admin_emails`.
+    /// Whether `user` is an admin, decided from the config now: the one local user of the
+    /// daemon or of a server with sign-in off, a subject in `auth.admin_subjects`, or a
+    /// stored verified email in `auth.admin_emails`. On a server with sign-in on, a record
+    /// with the issuer `local` is no admin.
     pub(crate) fn is_admin(&self, user: &User) -> bool {
         if user.issuer == LOCAL_IDENTITY {
-            return true;
+            let config = &self.inner().config;
+            return config.role == Role::Local || config.auth_mode == AuthMode::None;
         }
         let Some(o) = &self.inner().oauth else {
             return false;
@@ -697,7 +720,11 @@ impl EdgeState {
             tracing::debug!(kind = "bookkeeping", "last_active_day not written");
         }
         if let Some((k, hash)) = caller.credential.api_key()
-            && inner.api_keys.touch_used(k, hash, now).await.is_err()
+            && inner
+                .api_keys
+                .touch_used(k, hash, now, caller.key_twin.as_ref())
+                .await
+                .is_err()
         {
             tracing::debug!(kind = "bookkeeping", "last_used_day not written");
         }

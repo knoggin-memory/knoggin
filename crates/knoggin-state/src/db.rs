@@ -37,7 +37,8 @@ pub struct Item {
     pub version: u64,
     /// The item does not exist once `expires_ms <= now`.
     pub expires_ms: Option<i64>,
-    /// The JSON document. Personal fields in it are already sealed.
+    /// The JSON document. Personal fields in it are already sealed; the Postgres and
+    /// DynamoDB backends seal the whole document as well.
     pub doc: serde_json::Value,
 }
 
@@ -184,6 +185,11 @@ pub enum StateError {
     /// Users exist but the field key record does not: a new key could not open their records.
     #[error("the field key record is missing")]
     FieldKeyMissing,
+    /// The table holds data but not the record of the key that seals it.
+    #[error(
+        "the state key record is missing; restore it from a backup of the table, or the data cannot be read"
+    )]
+    StateKeyMissing,
     /// The record does not exist.
     #[error("not found")]
     NotFound,

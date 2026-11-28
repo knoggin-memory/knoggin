@@ -538,9 +538,11 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     let keys = server::keys_setting(config)?;
     let state = server::state_setting(config, Role::Admin)?;
     let storage_settings = server::storage_settings(config)?;
-    let db: Arc<dyn knoggin_state::StateDb> = server::connect_state(&state, clock.clone(), false)
-        .await?
-        .db;
+    let provider = server::key_provider(&keys).await?;
+    let db: Arc<dyn knoggin_state::StateDb> =
+        server::connect_state(&state, clock.clone(), false, Some(&*provider))
+            .await?
+            .db;
     if let AdminCommand::RotateMasterKey = c {
         let server::Keys::File(path) = &keys else {
             bail!("keys.provider = \"kms\": KMS rotates its own key material");
@@ -551,7 +553,6 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         });
         return Ok(0);
     }
-    let provider = server::key_provider(&keys).await?;
     let storage = server::storage(&storage_settings).await;
     if let AdminCommand::Selftest = c {
         let http = reqwest::Client::builder()

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The field key and what is derived from it: sealing personal fields, the HMACs of the
-//! index items, and the login cookie's key.
+//! index items, and the login cookie's key. Also the sealing of whole items with the state
+//! key, which the Postgres and DynamoDB backends apply to every document.
 //!
 //! A sealed value is `v1.<nonce>.<ciphertext and tag>`, both in base64url without padding,
 //! under AES-256-GCM-SIV with a random 12-byte nonce. Under GCM-SIV a repeated nonce shows
@@ -19,6 +20,114 @@ use zeroize::Zeroizing;
 use crate::db::StateError;
 
 const PREFIX: &str = "v1.";
+
+/// HKDF info of the key that seals state items.
+pub const ITEM_KEY_INFO: &[u8] = b"knoggin-state-item-v1";
+/// The first byte of a sealed item. Any other value does not open: the room kept for a later
+/// format, for example one that defends against an older copy of an item put back.
+const ITEM_FORMAT: u8 = 1;
+const ITEM_LABEL: &[u8] = b"knoggin-state-item-v1";
+const TAG_LEN: usize = 16;
+
+/// The associated data of a sealed item: the label, then `pk` and `sk` each after its
+/// length as a big-endian u32, then `0x00` without an expiry or `0x01` and the expiry as a
+/// big-endian i64.
+fn item_aad(pk: &str, sk: &str, expires_ms: Option<i64>) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(ITEM_LABEL.len() + 8 + pk.len() + sk.len() + 9);
+    aad.extend_from_slice(ITEM_LABEL);
+    for part in [pk, sk] {
+        // Keys are short; a length past u32 cannot be stored by any backend.
+        let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+        aad.extend_from_slice(&len.to_be_bytes());
+        aad.extend_from_slice(part.as_bytes());
+    }
+    match expires_ms {
+        None => aad.push(0),
+        Some(ms) => {
+            aad.push(1);
+            aad.extend_from_slice(&ms.to_be_bytes());
+        }
+    }
+    aad
+}
+
+/// A sealed item document: the byte 1, a random 12-byte nonce, the AES-256-GCM-SIV
+/// ciphertext of the document's JSON text, and the 16-byte tag. The associated data binds
+/// the item's key and expiry, so a document cannot move to another item or outlive the
+/// expiry it was written with.
+pub(crate) fn seal_item(
+    key: &DataKey,
+    pk: &str,
+    sk: &str,
+    expires_ms: Option<i64>,
+    doc: &serde_json::Value,
+) -> Result<Vec<u8>, StateError> {
+    let mut nonce = [0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| StateError::Internal)?;
+    seal_item_with(key, nonce, pk, sk, expires_ms, doc)
+}
+
+fn seal_item_with(
+    key: &DataKey,
+    nonce: [u8; NONCE_LEN],
+    pk: &str,
+    sk: &str,
+    expires_ms: Option<i64>,
+    doc: &serde_json::Value,
+) -> Result<Vec<u8>, StateError> {
+    let mut out = Vec::with_capacity(1 + NONCE_LEN + 64 + TAG_LEN);
+    out.push(ITEM_FORMAT);
+    out.extend_from_slice(&nonce);
+    let body = 1 + NONCE_LEN;
+    serde_json::to_writer(&mut out, doc).map_err(|_| StateError::Internal)?;
+    let tag = cipher(key)?
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(item_aad(pk, sk, expires_ms)),
+            &mut out[body..],
+        )
+        .map_err(|_| StateError::Internal)?;
+    out.extend_from_slice(tag.as_ref());
+    Ok(out)
+}
+
+/// Opens a sealed item; anything that does not open is `Corrupt("an item does not open")`,
+/// counted in `knoggin_state_items_refused_total`.
+pub(crate) fn open_item(
+    key: &DataKey,
+    pk: &str,
+    sk: &str,
+    expires_ms: Option<i64>,
+    sealed: &[u8],
+) -> Result<serde_json::Value, StateError> {
+    open_item_inner(key, pk, sk, expires_ms, sealed).ok_or_else(|| {
+        metrics::counter!("knoggin_state_items_refused_total").increment(1);
+        StateError::Corrupt("an item does not open")
+    })
+}
+
+fn open_item_inner(
+    key: &DataKey,
+    pk: &str,
+    sk: &str,
+    expires_ms: Option<i64>,
+    sealed: &[u8],
+) -> Option<serde_json::Value> {
+    let (&format, rest) = sealed.split_first()?;
+    if format != ITEM_FORMAT || rest.len() < NONCE_LEN + TAG_LEN {
+        return None;
+    }
+    let (nonce, body) = rest.split_at(NONCE_LEN);
+    let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+    let mut buf = Zeroizing::new(body.to_vec());
+    let plain = cipher(key)
+        .ok()?
+        .open_in_place(nonce, Aad::from(item_aad(pk, sk, expires_ms)), &mut buf)
+        .ok()?;
+    serde_json::from_slice(plain).ok()
+}
 
 /// The three keys derived from the field key. `Debug` prints no bytes.
 pub struct FieldKeys {
@@ -144,6 +253,11 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    /// Key `[9; 32]`, nonce `[7; 12]`, item `user#a` / `-`, expiry 1,700,000,000,000,
+    /// document `{"n":1}`. Checked against an independent AES-256-GCM-SIV.
+    const KNOWN_ANSWER: &str =
+        "01070707070707070707070707b2f23d612ff6b268ad44b5aeff81b046cc5201f06f7213";
+
     fn keys() -> FieldKeys {
         FieldKeys::new(&DataKey::from_bytes([9; 32]))
     }
@@ -183,6 +297,130 @@ mod tests {
         let a = k.seal_field("p", "s", "name", "n").unwrap();
         let b = k.seal_field("p", "s", "name", "n").unwrap();
         assert_ne!(a, b);
+    }
+
+    fn item_key() -> DataKey {
+        DataKey::from_bytes([9; 32])
+    }
+
+    #[test]
+    fn an_item_opens_only_under_its_own_key_and_expiry() {
+        let k = item_key();
+        let doc = serde_json::json!({ "user_id": "u", "email": "marker@example.com" });
+        let sealed = seal_item(&k, "session#a", "-", Some(1_000), &doc).unwrap();
+        assert_eq!(sealed[0], 1);
+        assert!(!sealed.windows(6).any(|w| w == b"marker"));
+        assert_ne!(
+            sealed,
+            seal_item(&k, "session#a", "-", Some(1_000), &doc).unwrap()
+        );
+        assert_eq!(
+            open_item(&k, "session#a", "-", Some(1_000), &sealed).unwrap(),
+            doc
+        );
+        let refused = |key: &DataKey, pk: &str, sk: &str, exp: Option<i64>, bytes: &[u8]| {
+            matches!(
+                open_item(key, pk, sk, exp, bytes),
+                Err(StateError::Corrupt("an item does not open"))
+            )
+        };
+        // Another pk, another sk, the expiry moved either way or dropped.
+        assert!(refused(&k, "session#b", "-", Some(1_000), &sealed));
+        assert!(refused(&k, "session#a", "x", Some(1_000), &sealed));
+        assert!(refused(&k, "session#a", "-", Some(1_001), &sealed));
+        assert!(refused(&k, "session#a", "-", Some(999), &sealed));
+        assert!(refused(&k, "session#a", "-", None, &sealed));
+        // Another key.
+        assert!(refused(
+            &DataKey::from_bytes([8; 32]),
+            "session#a",
+            "-",
+            Some(1_000),
+            &sealed
+        ));
+        // A flipped byte anywhere past the format byte, a truncated item, nothing at all.
+        for i in 1..sealed.len() {
+            let mut flipped = sealed.clone();
+            flipped[i] ^= 1;
+            assert!(refused(&k, "session#a", "-", Some(1_000), &flipped), "{i}");
+        }
+        assert!(refused(
+            &k,
+            "session#a",
+            "-",
+            Some(1_000),
+            &sealed[..sealed.len() - 1]
+        ));
+        assert!(refused(
+            &k,
+            "session#a",
+            "-",
+            Some(1_000),
+            &sealed[..1 + NONCE_LEN + TAG_LEN - 1]
+        ));
+        assert!(refused(&k, "session#a", "-", Some(1_000), &[]));
+        // The format byte 0 or 2.
+        for format in [0, 2] {
+            let mut other = sealed.clone();
+            other[0] = format;
+            assert!(
+                refused(&k, "session#a", "-", Some(1_000), &other),
+                "{format}"
+            );
+        }
+        // No expiry is not the expiry 0.
+        let open_ended = seal_item(&k, "p", "s", None, &doc).unwrap();
+        assert!(open_item(&k, "p", "s", None, &open_ended).is_ok());
+        assert!(refused(&k, "p", "s", Some(0), &open_ended));
+    }
+
+    #[test]
+    fn item_aad_is_length_prefixed() {
+        assert_eq!(
+            item_aad("ab", "c", None),
+            [
+                &b"knoggin-state-item-v1"[..],
+                &[0, 0, 0, 2],
+                b"ab",
+                &[0, 0, 0, 1],
+                b"c",
+                &[0]
+            ]
+            .concat()
+        );
+        assert_eq!(
+            item_aad("p", "s", Some(-2)),
+            [
+                &b"knoggin-state-item-v1"[..],
+                &[0, 0, 0, 1],
+                b"p",
+                &[0, 0, 0, 1],
+                b"s",
+                &[1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]
+            ]
+            .concat()
+        );
+        // The same bytes split differently between pk and sk are different items.
+        assert_ne!(item_aad("ab", "c", None), item_aad("a", "bc", None));
+        assert_ne!(item_aad("a\n", "b", None), item_aad("a", "\nb", None));
+    }
+
+    #[test]
+    fn a_sealed_item_matches_its_known_answer() {
+        let sealed = seal_item_with(
+            &item_key(),
+            [7; NONCE_LEN],
+            "user#a",
+            "-",
+            Some(1_700_000_000_000),
+            &serde_json::json!({ "n": 1 }),
+        )
+        .unwrap();
+        assert_eq!(hex(&sealed), KNOWN_ANSWER);
+        assert_eq!(
+            open_item(&item_key(), "user#a", "-", Some(1_700_000_000_000), &sealed).unwrap(),
+            serde_json::json!({ "n": 1 })
+        );
     }
 
     #[test]

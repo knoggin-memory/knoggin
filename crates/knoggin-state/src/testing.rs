@@ -979,7 +979,15 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
     );
 
     // Last use goes to both copies, once a day, keeping the sealed names.
-    api.touch_used(&got, &k1.hash, now).await.unwrap();
+    let twin = api.twin(&got.value).await.unwrap();
+    assert!(ApiKeys::copies_agree(
+        &got.value,
+        &k1.hash,
+        twin.as_ref().map(|t| &t.value)
+    ));
+    api.touch_used(&got, &k1.hash, now, twin.as_ref())
+        .await
+        .unwrap();
     let by_hash2 = db.get(&keys::key(&hash), ONE).await.unwrap().unwrap();
     let in_store2 = db
         .get(&keys::store_keys(store), &k1.id.to_string())
@@ -992,12 +1000,21 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
     assert_eq!(by_hash2.doc["name"], by_hash.doc["name"]);
     assert_eq!(in_store2.doc["name"], in_store.doc["name"]);
     let fresh = api.get(&k1.hash).await.unwrap().unwrap();
-    api.touch_used(&fresh, &k1.hash, now + 1).await.unwrap();
+    let twin = api.twin(&fresh.value).await.unwrap();
+    api.touch_used(&fresh, &k1.hash, now + 1, twin.as_ref())
+        .await
+        .unwrap();
     assert_eq!(version(&**db, &keys::key(&hash), ONE).await, Some(2));
     // A stale read never undoes a revocation.
     let revoked = api.revoke(store, k1.id, now + 5).await.unwrap();
     assert_eq!(revoked.revoked_ms, Some(now + 5));
-    api.touch_used(&fresh, &k1.hash, now + MILLIS_PER_DAY)
+    let twin = api.twin(&fresh.value).await.unwrap();
+    assert!(!ApiKeys::copies_agree(
+        &fresh.value,
+        &k1.hash,
+        twin.as_ref().map(|t| &t.value)
+    ));
+    api.touch_used(&fresh, &k1.hash, now + MILLIS_PER_DAY, twin.as_ref())
         .await
         .unwrap();
     let after = api.get(&k1.hash).await.unwrap().unwrap();

@@ -155,23 +155,54 @@ pub(crate) struct State {
     pub(crate) postgres: Option<Arc<PostgresDb>>,
 }
 
-/// Connects, trying Postgres for up to 60 seconds; the router also migrates. DynamoDB
-/// opens no connection here: the router's first read (the schema record) is its check.
+/// What every role says when the schema record does not open: the state key is not the one
+/// that sealed the database.
+const STATE_KEY_WRONG: &str = "the state database does not open with the current state key; \
+     if a key rotation was interrupted, run \"knoggin admin rotate-master-key\" again";
+
+/// Connects, trying Postgres for up to 60 seconds, then reads the schema record, which must
+/// open with the state key. `router`: Postgres is migrated, and an empty DynamoDB table gets
+/// its state key. DynamoDB needs `keys`, which unwraps (and for the router makes) that key.
 pub(crate) async fn connect_state(
     s: &StateSetting,
     clock: Clock,
-    migrate: bool,
+    router: bool,
+    keys: Option<&dyn KeyProvider>,
 ) -> anyhow::Result<State> {
-    let (url, doc_keys) = match s {
-        StateSetting::Postgres { url, doc_keys } => (url, doc_keys),
+    let state = match s {
+        StateSetting::Postgres { url, doc_keys } => {
+            connect_postgres(url, doc_keys, clock, router).await?
+        }
         StateSetting::Dynamodb { table } => {
+            let keys = keys.ok_or_else(|| {
+                anyhow!("state.backend = \"dynamodb\" needs keys.provider and its key")
+            })?;
             let conf = aws_sdk_dynamodb::config::Builder::from(&aws_config().await);
-            return Ok(State {
-                db: Arc::new(DynamoDb::new(conf, table.clone(), clock)),
+            let db = DynamoDb::open(conf, table.clone(), clock, keys, router)
+                .await
+                .map_err(|e| anyhow!("the state database: {e}"))?;
+            State {
+                db: Arc::new(db),
                 postgres: None,
-            });
+            }
         }
     };
+    match knoggin_state::Meta::new(state.db.clone())
+        .schema_opens()
+        .await
+    {
+        Ok(_) => Ok(state),
+        Err(knoggin_state::StateError::Corrupt(_)) => Err(anyhow!(STATE_KEY_WRONG)),
+        Err(e) => Err(anyhow!("the state database: {e}")),
+    }
+}
+
+async fn connect_postgres(
+    url: &knoggin_core::Sensitive<String>,
+    doc_keys: &MasterKeySet,
+    clock: Clock,
+    migrate: bool,
+) -> anyhow::Result<State> {
     let deadline = tokio::time::Instant::now() + START_TRIES;
     let db = loop {
         match PostgresDb::connect(url.expose(), doc_keys, clock.clone()).await {
@@ -427,7 +458,9 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         },
     };
     let keys = key_provider(&keys).await?;
-    let db: Arc<dyn StateDb> = connect_state(&state, clock.clone(), true).await?.db;
+    let db: Arc<dyn StateDb> = connect_state(&state, clock.clone(), true, Some(&*keys))
+        .await?
+        .db;
     let bucket = storage(&settings.storage).await;
     // The sockets are bound now and listen only at the last start-up step.
     let public =
@@ -603,7 +636,12 @@ pub(crate) async fn lifecycle(config: &Config, every: Option<Duration>) -> anyho
     let state = state_setting(config, Role::Lifecycle)?;
     let storage_settings = storage_settings(config)?;
     let clock = system_clock();
-    let state = connect_state(&state, clock.clone(), false).await?;
+    // On DynamoDB the state key is wrapped by the master key; Postgres has its own file.
+    let keys = match state {
+        StateSetting::Dynamodb { .. } => Some(key_provider(&keys_setting(config)?).await?),
+        StateSetting::Postgres { .. } => None,
+    };
+    let state = connect_state(&state, clock.clone(), false, keys.as_deref()).await?;
     let (stop, _watching) = stop_signal()?;
     let code = knoggin_server::lifecycle::run(
         knoggin_server::lifecycle::Lifecycle {

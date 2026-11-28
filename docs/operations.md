@@ -25,6 +25,7 @@ The web UI's **Server status** page, for admins, shows the build, the containers
 | `knoggin_container_snapshot_failures_total`, `knoggin_upload_budget_refused_total` | Snapshots that could not be saved |
 | `knoggin_container_embed_queue_depth`, `knoggin_container_open_stores` | Load on the containers |
 | `knoggin_reconcile_seconds`, `knoggin_hosts_draining` | The router's own loop |
+| `knoggin_state_items_refused_total` | Records in the state database that do not open with the state key. Any at all means a record was changed outside Knoggin |
 
 Route labels are route patterns, never real paths, so no ID reaches a metric.
 

@@ -2698,6 +2698,7 @@ dependencies = [
  "base64 0.23.1",
  "knoggin-core",
  "knoggin-crypto",
+ "metrics",
  "postcard",
  "serde",
  "serde_json",

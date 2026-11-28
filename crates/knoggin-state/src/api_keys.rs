@@ -165,32 +165,54 @@ impl ApiKeys {
         ))
     }
 
+    /// The listing copy (`store-keys#<store>`) of `key`, if it exists.
+    pub async fn twin(&self, key: &ApiKey) -> Result<Option<Versioned<StoreKey>>, StateError> {
+        read(
+            &*self.db,
+            Some(&self.keys),
+            &keys::store_keys(key.store_id),
+            &key.id.to_string(),
+        )
+        .await
+    }
+
+    /// Whether `twin`, the listing copy, agrees with `key`, the copy the credential check
+    /// read for the key string whose SHA-256 is `hash`: the same hash, store, owner,
+    /// permissions, expiry and revocation. A record changed or put back without the other
+    /// copy makes them disagree.
+    pub fn copies_agree(key: &ApiKey, hash: &[u8; 32], twin: Option<&StoreKey>) -> bool {
+        twin.is_some_and(|t| {
+            t.hash == keys::secret_hash(hash)
+                && t.key.id == key.id
+                && t.key.store_id == key.store_id
+                && t.key.user_id == key.user_id
+                && t.key.permissions == key.permissions
+                && t.key.key_expires_ms == key.key_expires_ms
+                && t.key.revoked_ms == key.revoked_ms
+        })
+    }
+
     /// Writes `last_used_day` to both copies when it is not today, conditional on the
-    /// `key#` copy as read; a conflict is ignored, so a revocation is never undone.
+    /// `key#` copy as read; a conflict is ignored, so a revocation is never undone. `twin`
+    /// is the listing copy as `twin` read it; without it nothing is written.
     pub async fn touch_used(
         &self,
         key: &Versioned<ApiKey>,
         hash: &[u8; 32],
         now: i64,
+        twin: Option<&Versioned<StoreKey>>,
     ) -> Result<(), StateError> {
         let today = utc_day(now);
         if key.value.last_used_day.as_deref() == Some(today.as_str()) {
             return Ok(());
         }
-        let in_store: Option<Versioned<StoreKey>> = read(
-            &*self.db,
-            Some(&self.keys),
-            &keys::store_keys(key.value.store_id),
-            &key.value.id.to_string(),
-        )
-        .await?;
-        let Some(in_store) = in_store else {
+        let Some(in_store) = twin else {
             return Ok(());
         };
         let mut value = key.value.clone();
         value.last_used_day = Some(today);
         let mut writes =
-            self.key_writes(&keys::secret_hash(hash), &value, Some(key), Some(&in_store))?;
+            self.key_writes(&keys::secret_hash(hash), &value, Some(key), Some(in_store))?;
         if let Some(Write::Put { cond, .. }) = writes.get_mut(1) {
             *cond = Cond::Any;
         }
