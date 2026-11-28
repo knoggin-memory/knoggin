@@ -85,6 +85,23 @@ trips = client.memories.recall_models("Lisbon", Trip)   # list[Trip]
 
 `store_model` saves the model as JSON in the full text, with the tag `type/trip`. `recall_models` recalls only memories with that tag and parses each one; a memory that does not fit is skipped.
 
+## Testing
+
+`knoggin.testing.fake()` is an in-memory Knoggin. Every client made inside the `with` block talks to it, so code under test runs unchanged and nothing reaches a real store:
+
+```python
+from knoggin.testing import fake
+
+def test_remembers_seat():
+    with fake() as memory:
+        book_trip("Maya", seat="aisle")
+        assert memory.stored[0].summary == "Maya prefers aisle seats"
+```
+
+`memory.stored` holds every memory saved in the block and `memory.recalls` every recall. `memory.seed(...)` saves a memory that a later recall can find, `memory.fail_next("rate_limited")` makes the next request fail with that code, and `fake(read_only=True)` refuses every write as a read-only key does. `memory.client` and `memory.async_client` are ready clients. The fake's recall ranks by shared words, not by meaning: seed what a recall should find and assert on what was stored, never on ranking.
+
+Call `knoggin.testing.block_real_clients()` once, in `conftest.py`, and a client made outside `fake()` raises `ConfigurationError`, so a test cannot reach your real `~/.knoggin` store by accident. Nothing in `knoggin.testing` loads by itself.
+
 ## Pydantic AI
 
 ```sh

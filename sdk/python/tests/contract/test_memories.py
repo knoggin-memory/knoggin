@@ -14,7 +14,6 @@ import pytest
 from pydantic import BaseModel
 
 from knoggin import (
-    AsyncClient,
     Client,
     ConflictError,
     InvalidRequestError,
@@ -23,7 +22,7 @@ from knoggin import (
     models,
 )
 
-from .conftest import Live
+from .conftest import Target
 
 
 def wait_embedded(client: Client, memory_id: str) -> None:
@@ -203,16 +202,11 @@ def test_errors_carry_the_api_fields(client: Client) -> None:
         client.memories.get(str(uuid.uuid4()))
 
 
-def test_async_client(live: Live, via: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_async_client(target: Target) -> None:
     ns = f"ct-{uuid.uuid4().hex[:12]}"
 
     async def flow() -> None:
-        if via == "socket":
-            assert live.daemon is not None
-            monkeypatch.setenv("KNOGGIN_HOME", str(live.daemon.home))
-            c = AsyncClient(namespace=ns)
-        else:
-            c = AsyncClient(base_url=live.base_url, api_key=live.api_key, namespace=ns)
+        c = target.async_client(namespace=ns)
         async with c:
             await c.namespaces.create(ns)
             m = await c.memories.store("async memory", tags=["async"])

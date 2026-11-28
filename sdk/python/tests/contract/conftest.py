@@ -1,23 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The contract tests run against a live Knoggin.
+"""The contract tests run against three targets: a live Knoggin, over its socket and over its address, and the
+in-memory fake of `knoggin.testing`. The fake passing the same tests is what proves the fake.
 
-With `KNOGGIN_TEST_URL` (and `KNOGGIN_TEST_API_KEY`) they use that address, which is how `stack_sdk.rs`
-runs them against the one-host stack. Otherwise they start a daemon in test mode in a temporary home,
-from `KNOGGIN_BIN` or this repository's debug build, and run each test both over its Unix socket and
-over its loopback address with an app's API key.
+With `KNOGGIN_TEST_URL` (and `KNOGGIN_TEST_API_KEY`) the live target is that address, which is how
+`stack_sdk.rs` runs them against the one-host stack. Otherwise they start a daemon in test mode in a
+temporary home, from `KNOGGIN_BIN` or this repository's debug build, and run each test both over its Unix
+socket and over its loopback address with an app's API key. The fake needs neither.
 """
 
 from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
 import pytest
 
-from knoggin import Client
+from knoggin import AsyncClient, Client
+from knoggin.testing import fake
 
 from ..daemon import Daemon, binary
 
@@ -67,22 +69,65 @@ def socket_client(d: Daemon, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> 
         return Client(**kwargs)
 
 
-@pytest.fixture(params=["socket", "url"])
-def via(request: pytest.FixtureRequest, live: Live) -> str:
-    if request.param == "socket" and live.daemon is None:
-        pytest.skip("the socket needs a daemon this run started")
+@pytest.fixture(params=["socket", "url", "fake"])
+def via(request: pytest.FixtureRequest) -> str:
+    if request.param != "fake":
+        live: Live = request.getfixturevalue("live")
+        if request.param == "socket" and live.daemon is None:
+            pytest.skip("the socket needs a daemon this run started")
     return str(request.param)
 
 
+@dataclass
+class Target:
+    """Makes clients of the target a test runs against."""
+
+    make: Callable[..., Any]
+
+    def client(self, **kwargs: Any) -> Client:
+        c: Client = self.make(Client, **kwargs)
+        return c
+
+    def async_client(self, **kwargs: Any) -> AsyncClient:
+        c: AsyncClient = self.make(AsyncClient, **kwargs)
+        return c
+
+
 @pytest.fixture
-def client(via: str, live: Live, monkeypatch: pytest.MonkeyPatch) -> Iterator[Client]:
+def target(via: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> Iterator[Target]:
+    """The target of `via`. For the fake, one fake is open for the whole test."""
+    if via == "fake":
+
+        def plain(cls: type[Any], **kw: Any) -> Any:
+            return cls(**kw)
+
+        with fake():
+            yield Target(plain)
+        return
+    live: Live = request.getfixturevalue("live")
+    if via == "socket":
+        daemon = live.daemon
+        assert daemon is not None
+
+        def over_socket(cls: type[Any], **kw: Any) -> Any:
+            with monkeypatch.context() as m:
+                m.setenv("KNOGGIN_HOME", str(daemon.home))
+                return cls(**kw)
+
+        yield Target(over_socket)
+    else:
+
+        def over_address(cls: type[Any], **kw: Any) -> Any:
+            return cls(base_url=live.base_url, api_key=live.api_key, **kw)
+
+        yield Target(over_address)
+
+
+@pytest.fixture
+def client(target: Target) -> Iterator[Client]:
     """A client whose default namespace is new for each test, so tests never see each other's memories."""
     ns = f"ct-{uuid.uuid4().hex[:12]}"
-    if via == "socket":
-        assert live.daemon is not None
-        c = socket_client(live.daemon, monkeypatch, namespace=ns)
-    else:
-        c = Client(base_url=live.base_url, api_key=live.api_key, namespace=ns)
+    c = target.client(namespace=ns)
     c.namespaces.create(ns)
     yield c
     c.namespaces.delete(ns, force=True)
