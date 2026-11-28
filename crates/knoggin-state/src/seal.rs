@@ -11,7 +11,7 @@ use std::fmt;
 
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::hmac;
-use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::SystemRandom;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use knoggin_crypto::DataKey;
@@ -62,10 +62,9 @@ pub(crate) fn seal_item(
     expires_ms: Option<i64>,
     doc: &serde_json::Value,
 ) -> Result<Vec<u8>, StateError> {
-    let mut nonce = [0u8; NONCE_LEN];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| StateError::Internal)?;
+    let nonce: [u8; NONCE_LEN] = aws_lc_rs::rand::generate(&SystemRandom::new())
+        .map_err(|_| StateError::Internal)?
+        .expose();
     seal_item_with(key, nonce, pk, sk, expires_ms, doc)
 }
 
@@ -203,10 +202,9 @@ pub(crate) fn cipher(key: &DataKey) -> Result<LessSafeKey, StateError> {
 }
 
 fn seal(key: &DataKey, aad: &[u8], plain: &[u8]) -> Result<String, StateError> {
-    let mut nonce = [0u8; NONCE_LEN];
-    SystemRandom::new()
-        .fill(&mut nonce)
-        .map_err(|_| StateError::Internal)?;
+    let nonce: [u8; NONCE_LEN] = aws_lc_rs::rand::generate(&SystemRandom::new())
+        .map_err(|_| StateError::Internal)?
+        .expose();
     let mut buf = Zeroizing::new(plain.to_vec());
     cipher(key)?
         .seal_in_place_append_tag(
