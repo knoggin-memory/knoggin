@@ -225,6 +225,15 @@ resource "aws_kms_key" "master" {
         Resource  = "*"
         Condition = local.kms_store_context
       },
+      {
+        # The lifecycle task opens the state database's items, and nothing else.
+        Sid       = "LifecycleOpensStateKey"
+        Effect    = "Allow"
+        Principal = { AWS = aws_iam_role.lifecycle.arn }
+        Action    = "kms:Decrypt"
+        Resource  = "*"
+        Condition = local.kms_state_key_context
+      },
     ]
   })
 }
@@ -232,8 +241,20 @@ resource "aws_kms_key" "master" {
 locals {
   bucket_and_objects = [aws_s3_bucket.snapshots.arn, "${aws_s3_bucket.snapshots.arn}/*"]
 
-  # ForAnyValue, not ForAllValues: ForAllValues passes a request with no context at all.
+  # ForAnyValue makes knoggin:store required (ForAllValues alone passes a request with no
+  # context at all); ForAllValues allows no other context key.
   kms_store_context = {
-    "ForAnyValue:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store"] }
+    "ForAnyValue:StringEquals"  = { "kms:EncryptionContextKeys" = ["knoggin:store"] }
+    "ForAllValues:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store", "knoggin:generation"] }
+  }
+
+  # The state key is wrapped for a reserved store ID, generation 0, that no real store has.
+  state_key_scope = "00000000-0000-0000-0000-000000000001"
+  kms_state_key_context = {
+    StringEquals = {
+      "kms:EncryptionContext:knoggin:store"      = local.state_key_scope
+      "kms:EncryptionContext:knoggin:generation" = "0"
+    }
+    "ForAllValues:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store", "knoggin:generation"] }
   }
 }

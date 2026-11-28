@@ -224,23 +224,39 @@ run "kms" {
   assert {
     condition = [
       for s in jsondecode(aws_iam_role_policy.router.policy).Statement : try(s.Condition, {}) if anytrue([for a in flatten([s.Action]) : startswith(a, "kms:")])
-    ] == [{ "ForAnyValue:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store"] } }]
-    error_message = "The router's KMS statement must carry ForAnyValue:StringEquals on kms:EncryptionContextKeys."
+      ] == [{
+        "ForAnyValue:StringEquals"  = { "kms:EncryptionContextKeys" = ["knoggin:store"] }
+        "ForAllValues:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store", "knoggin:generation"] }
+    }]
+    error_message = "The router's KMS statement requires knoggin:store and allows no context key but knoggin:store and knoggin:generation."
   }
   assert {
-    condition = [
-      for s in jsondecode(aws_kms_key.master.policy).Statement : try(s.Condition, {})
-      if s.Principal.AWS != "arn:aws:iam::111122223333:root" && anytrue([for a in flatten([s.Action]) : startswith(a, "kms:")])
-    ] == [{ "ForAnyValue:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store"] } }]
-    error_message = "Every statement of the key policy but the account root's must carry the same condition."
+    condition = {
+      for s in jsondecode(aws_kms_key.master.policy).Statement : s.Sid => jsonencode([s.Principal.AWS, s.Action, s.Condition])
+      if s.Principal.AWS != "arn:aws:iam::111122223333:root"
+      } == {
+      RouterUsesKey = jsonencode([aws_iam_role.router.arn, ["kms:GenerateDataKey", "kms:Decrypt"], {
+        "ForAnyValue:StringEquals"  = { "kms:EncryptionContextKeys" = ["knoggin:store"] }
+        "ForAllValues:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store", "knoggin:generation"] }
+      }])
+      LifecycleOpensStateKey = jsonencode([aws_iam_role.lifecycle.arn, "kms:Decrypt", {
+        StringEquals = {
+          "kms:EncryptionContext:knoggin:store"      = "00000000-0000-0000-0000-000000000001"
+          "kms:EncryptionContext:knoggin:generation" = "0"
+        }
+        "ForAllValues:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store", "knoggin:generation"] }
+      }])
+    }
+    error_message = "Beside the account root, the key policy lets the router use store keys and the lifecycle task open the state key, under the same conditions as their roles."
   }
-  # No principal but the router's task role may use the key.
+  # No principal but the router's task role, and the lifecycle role for the state key,
+  # may use the key.
   assert {
     condition = alltrue([
-      for s in jsondecode(aws_kms_key.master.policy).Statement : s.Principal.AWS == aws_iam_role.router.arn
+      for s in jsondecode(aws_kms_key.master.policy).Statement : contains([aws_iam_role.router.arn, aws_iam_role.lifecycle.arn], s.Principal.AWS)
       if s.Effect == "Allow" && anytrue([for a in flatten([s.Action]) : can(regex("\\*|^kms:(Decrypt|Encrypt|GenerateDataKey|ReEncrypt|CreateGrant)", a))])
     ])
-    error_message = "Only the router's task role may use the key."
+    error_message = "Only the router's task role and the lifecycle role may use the key."
   }
   # The account root manages the key without any use action or wildcard.
   assert {
@@ -405,17 +421,32 @@ run "router_permissions" {
       for s in jsondecode(aws_iam_role_policy.router.policy).Statement : [
         for a in flatten([s.Action]) : jsonencode([s.Effect, a, s.Resource]) if startswith(a, "dynamodb:")
       ]
-      ])) == toset([for a in ["GetItem", "Query", "UpdateItem", "DeleteItem", "ConditionCheckItem"] :
+      ])) == toset(concat([for a in ["GetItem", "Query", "Scan", "UpdateItem", "DeleteItem", "ConditionCheckItem"] :
       jsonencode(["Allow", "dynamodb:${a}", aws_dynamodb_table.state.arn])
-    ])
-    error_message = "The router's DynamoDB actions are exactly GetItem, Query, UpdateItem, DeleteItem and ConditionCheckItem, on the table."
+    ], [jsonencode(["Deny", "dynamodb:DeleteItem", aws_dynamodb_table.state.arn])]))
+    error_message = "The router's DynamoDB actions are exactly GetItem, Query, Scan, UpdateItem, DeleteItem and ConditionCheckItem on the table, and one deny of DeleteItem."
+  }
+  assert {
+    condition = [
+      for s in jsondecode(aws_iam_role_policy.router.policy).Statement : [s.Action, s.Resource, s.Condition] if s.Effect == "Deny"
+    ] == [["dynamodb:DeleteItem", aws_dynamodb_table.state.arn, { "ForAnyValue:StringEquals" = { "dynamodb:LeadingKeys" = ["meta", "state-key"] } }]]
+    error_message = "A deny keeps the router's DeleteItem away from the partitions meta and state-key."
   }
 }
 
 run "lifecycle_permissions" {
   assert {
-    condition     = alltrue([for a in flatten([for s in jsondecode(aws_iam_role_policy.lifecycle.policy).Statement : s.Action]) : !startswith(a, "kms:")])
-    error_message = "The lifecycle role has no KMS action."
+    condition = [
+      for s in jsondecode(aws_iam_role_policy.lifecycle.policy).Statement : jsonencode([s.Effect, s.Action, s.Resource, s.Condition])
+      if anytrue([for a in flatten([s.Action]) : startswith(a, "kms:")])
+      ] == [jsonencode(["Allow", "kms:Decrypt", aws_kms_key.master.arn, {
+        StringEquals = {
+          "kms:EncryptionContext:knoggin:store"      = "00000000-0000-0000-0000-000000000001"
+          "kms:EncryptionContext:knoggin:generation" = "0"
+        }
+        "ForAllValues:StringEquals" = { "kms:EncryptionContextKeys" = ["knoggin:store", "knoggin:generation"] }
+    }])]
+    error_message = "The lifecycle role's one KMS right is kms:Decrypt of the state key, on this deployment's key."
   }
   assert {
     condition = toset(flatten([
@@ -426,8 +457,15 @@ run "lifecycle_permissions" {
   assert {
     condition = [
       for s in jsondecode(aws_iam_role_policy.lifecycle.policy).Statement : [s.Action, s.Resource, s.Condition] if s.Effect == "Deny"
-    ] == [["dynamodb:DeleteItem", aws_dynamodb_table.state.arn, { "ForAnyValue:StringEquals" = { "dynamodb:LeadingKeys" = ["meta"] } }]]
-    error_message = "A deny keeps DeleteItem away from the partition meta."
+    ] == [["dynamodb:DeleteItem", aws_dynamodb_table.state.arn, { "ForAnyValue:StringEquals" = { "dynamodb:LeadingKeys" = ["meta", "state-key"] } }]]
+    error_message = "A deny keeps DeleteItem away from the partitions meta and state-key."
+  }
+  assert {
+    condition = { for e in jsondecode(aws_ecs_task_definition.lifecycle.container_definitions)[0].environment : e.name => e.value if startswith(e.name, "KNOGGIN_KEYS__") } == {
+      KNOGGIN_KEYS__PROVIDER   = "kms"
+      KNOGGIN_KEYS__KMS_KEY_ID = aws_kms_key.master.arn
+    }
+    error_message = "The lifecycle task names the KMS key it opens the state key with."
   }
   assert {
     condition     = jsondecode(aws_ecs_task_definition.lifecycle.container_definitions)[0].command == ["lifecycle"]
