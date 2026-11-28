@@ -433,6 +433,10 @@ pub enum Behaviour {
     Parking,
     /// Answers 429 `rate_limited` with `Retry-After: 7`.
     RateLimited,
+    /// Answers 507 `resource_exhausted` with reason `quota`.
+    StorageFull,
+    /// Answers 400 `invalid_argument`.
+    Invalid,
     /// Never answers.
     Hang,
     /// Its `status` never answers either.
@@ -701,6 +705,14 @@ async fn store_route(State(s): State<Stub>, request: Request) -> Response {
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("7"));
             r
         }
+        Behaviour::StorageFull => json(
+            StatusCode::INSUFFICIENT_STORAGE,
+            &serde_json::json!({"error": {"code": "resource_exhausted", "reason": "quota", "message": "full"}}),
+        ),
+        Behaviour::Invalid => json(
+            StatusCode::BAD_REQUEST,
+            &serde_json::json!({"error": {"code": "invalid_argument", "message": "no"}}),
+        ),
         Behaviour::Hang | Behaviour::Dead | Behaviour::BigStatus | Behaviour::DripStatus => {
             std::future::pending::<()>().await;
             unreachable!()

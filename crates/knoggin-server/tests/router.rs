@@ -1224,56 +1224,84 @@ async fn a_container_that_stops_answering_status_is_marked_gone_and_a_get_is_sen
     assert_eq!(ends.len(), 2, "sent once more, at most");
 }
 
-#[tokio::test]
-async fn a_write_sent_once_more_that_is_then_rate_limited_answers_unavailable() {
+/// A write whose first container went silent after taking it, sent once more to a new
+/// container that answers as `next` does.
+async fn resent_write(next: Behaviour) -> (Response, usize) {
     let w = World::new().await;
     let f = w.fleet(BUILD, true, |_| {});
     let u = user();
     let first = warm(&f, u).await;
-    // The first container takes the write and goes silent: it may have applied it.
     *w.control.behaviour.lock().unwrap() = Behaviour::Dead;
-    // The container the write is sent to once more refuses it with `rate_limited`.
-    let next = Arc::new(StubControl::default());
-    *next.behaviour.lock().unwrap() = Behaviour::RateLimited;
+    let control = Arc::new(StubControl::default());
+    *control.behaviour.lock().unwrap() = next;
     w.launcher
-        .set_runner(stub_runner(BUILD, true, next.clone()));
-    let r = send(
-        &f,
-        u,
-        Request::post("/v1/memories")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("idempotency-key", "0193a1f2-7c3e-7b1a-9f00-2b6f3c1d9e10")
-            .body(Body::from("{}"))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(r.headers().get(header::RETRY_AFTER).unwrap(), "7");
-    assert_eq!(body_json(r).await["error"]["code"], "unavailable");
-    assert_eq!(next.seen.lock().unwrap().len(), 1, "sent once more");
+        .set_runner(stub_runner(BUILD, true, control.clone()));
+    let r = send(&f, u, idempotent_write()).await;
     let c = w.containers().get(first).await.unwrap().unwrap().value;
     assert_eq!(c.state, ContainerState::Gone);
+    let resends = control.seen.lock().unwrap().len();
+    (r, resends)
+}
+
+fn idempotent_write() -> Request {
+    Request::post("/v1/memories")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("idempotency-key", "0193a1f2-7c3e-7b1a-9f00-2b6f3c1d9e10")
+        .body(Body::from("{}"))
+        .unwrap()
 }
 
 #[tokio::test]
-async fn a_rate_limited_write_sent_once_is_relayed_as_it_is() {
-    let w = World::new().await;
-    let f = w.fleet(BUILD, true, |_| {});
-    let u = user();
-    warm(&f, u).await;
-    *w.control.behaviour.lock().unwrap() = Behaviour::RateLimited;
-    let r = send(
-        &f,
-        u,
-        Request::post("/v1/memories")
-            .header(header::CONTENT_TYPE, "application/json")
-            .header("idempotency-key", "0193a1f2-7c3e-7b1a-9f00-2b6f3c1d9e11")
-            .body(Body::from("{}"))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(body_json(r).await["error"]["code"], "rate_limited");
+async fn a_refusal_of_a_write_sent_once_more_answers_unavailable() {
+    // The first try may have been applied, so neither refusal says what happened.
+    for (next, retry_after) in [(Behaviour::RateLimited, "7"), (Behaviour::StorageFull, "2")] {
+        let (r, resends) = resent_write(next).await;
+        assert_eq!(resends, 1, "{next:?}: sent once more");
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{next:?}");
+        assert_eq!(
+            r.headers().get(header::RETRY_AFTER).unwrap(),
+            retry_after,
+            "{next:?}"
+        );
+        assert_eq!(
+            body_json(r).await["error"]["code"],
+            "unavailable",
+            "{next:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_write_sent_once_more_is_relayed_as_it_is() {
+    let (r, resends) = resent_write(Behaviour::Invalid).await;
+    assert_eq!(resends, 1);
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(r).await["error"]["code"], "invalid_argument");
+}
+
+#[tokio::test]
+async fn a_refused_write_sent_once_is_relayed_as_it_is() {
+    for (next, status, code) in [
+        (
+            Behaviour::RateLimited,
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+        ),
+        (
+            Behaviour::StorageFull,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "resource_exhausted",
+        ),
+    ] {
+        let w = World::new().await;
+        let f = w.fleet(BUILD, true, |_| {});
+        let u = user();
+        warm(&f, u).await;
+        *w.control.behaviour.lock().unwrap() = next;
+        let r = send(&f, u, idempotent_write()).await;
+        assert_eq!(r.status(), status, "{next:?}");
+        assert_eq!(body_json(r).await["error"]["code"], code, "{next:?}");
+    }
 }
 
 #[tokio::test]

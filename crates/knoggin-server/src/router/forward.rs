@@ -285,9 +285,7 @@ impl Forwarder {
                 .body(payload.take())
                 .map_err(|_| ApiError::internal())?;
             match self.send(id, peer, request, silence, timeout).await {
-                Sent::Answer(response)
-                    if resent && response.status() == StatusCode::TOO_MANY_REQUESTS =>
-                {
+                Sent::Answer(response) if resent && !known_after_resend(&response) => {
                     let after = response
                         .headers()
                         .get(header::RETRY_AFTER)
@@ -654,15 +652,28 @@ fn watched(
     }))
 }
 
-/// After a resend the first try may have been applied, so an answer that says a request was
-/// refused before it started (`rate_limited`, `upgrading`) becomes `unavailable`, whose
-/// outcome is unknown, with the same `Retry-After`. A container's `rate_limited` on the
-/// resend is turned the same way where it is relayed.
+/// After a resend the first try may have been applied, and a refusal of the resend (a rate
+/// limit, an upgrade, a full or locked store) does not say whether it was. So every refusal
+/// but `invalid_argument`, which no try could pass, becomes `unavailable`, whose outcome is
+/// unknown, with the same `Retry-After`. A first try's answers are relayed as they are.
 fn unknown_after_resend(e: ApiError) -> ApiError {
     match e.code {
-        Code::RateLimited | Code::Upgrading => ApiError::unavailable(e.retry_after.unwrap_or(2)),
-        _ => e,
+        Code::InvalidArgument => e,
+        _ => ApiError::unavailable(e.retry_after.unwrap_or(2)),
     }
+}
+
+/// Whether a container's answer to a resend may be relayed as it is: a success, a 400
+/// `invalid_argument`, or a parking container, which the loop waits out.
+fn known_after_resend(response: &http::Response<Incoming>) -> bool {
+    let status = response.status();
+    status.is_success()
+        || status == StatusCode::BAD_REQUEST
+        || (status == StatusCode::SERVICE_UNAVAILABLE
+            && response
+                .headers()
+                .get(headers::INTERNAL_STATUS)
+                .is_some_and(|v| v == paths::PARKING))
 }
 
 #[cfg(test)]
@@ -689,7 +700,13 @@ mod tests {
 
     #[test]
     fn a_refusal_after_a_resend_is_an_unknown_outcome() {
-        for code in [Code::RateLimited, Code::Upgrading] {
+        for code in [
+            Code::RateLimited,
+            Code::Upgrading,
+            Code::ResourceExhausted,
+            Code::StoreLocked,
+            Code::NotFound,
+        ] {
             let e = unknown_after_resend(ApiError::new(code, "x").with_retry_after(7));
             assert_eq!(
                 (e.code, e.retry_after),
@@ -699,8 +716,8 @@ mod tests {
         }
         let e = unknown_after_resend(ApiError::new(Code::RateLimited, "x"));
         assert_eq!((e.code, e.retry_after), (Code::Unavailable, Some(2)));
-        let e = unknown_after_resend(ApiError::new(Code::NotFound, "x"));
-        assert_eq!((e.code, e.retry_after), (Code::NotFound, None));
+        let e = unknown_after_resend(ApiError::new(Code::InvalidArgument, "x"));
+        assert_eq!((e.code, e.retry_after), (Code::InvalidArgument, None));
     }
 
     #[test]

@@ -37,8 +37,9 @@ VERSION = metadata.version("knoggin")
 
 RETRIED_CODES = frozenset({"rate_limited", "unavailable", "upgrading", "timeout"})
 # Of those, the two codes Knoggin answers only before it starts on a request, so a write refused with one
-# was not applied. A router that sent a request once more after a lost container answers `unavailable`
-# instead, because the first try may have been applied. `unavailable` and `timeout` leave a write unknown.
+# was not applied. A router that sent a request once more after a lost container answers every refusal
+# but `invalid_argument` with `unavailable` instead, because the first try may have been applied.
+# `unavailable` and `timeout` leave a write unknown.
 REFUSED_BEFORE_START = frozenset({"rate_limited", "upgrading"})
 BACKOFF_START = 0.5
 
