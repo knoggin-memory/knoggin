@@ -22,7 +22,6 @@ from ._transport import (
     Attempt,
     Op,
     api_error,
-    before_send,
     client_args,
     no_answer,
     note_expiry,
@@ -30,7 +29,7 @@ from ._transport import (
     proxy_error,
     query,
     request_headers,
-    transport,
+    wire,
 )
 from .errors import WriteOutcomeUnknown
 from .models import ImportResult, Memory, TagCount
@@ -156,8 +155,9 @@ class Client(_Runner):
         max_retries: int = 2,
     ) -> None:
         self._settings = resolve(base_url, api_key, namespace, timeout, max_retries, socket_path)
+        self._wire = wire(self._settings)
         try:
-            self._http = httpx.Client(transport=transport(self._settings), **client_args(self._settings))
+            self._http = httpx.Client(transport=self._wire.transport, **client_args(self._settings))
         except (ImportError, ValueError) as e:
             raise proxy_error(e) from None
         self._attach()
@@ -190,7 +190,7 @@ class Client(_Runner):
             with os.fdopen(fd, "wb") as f:
                 attempt = Attempt(Op("GET", "/v1/export", lambda d: None), self._settings.max_retries)
                 while True:
-                    before_send(self._settings)
+                    self._wire.check(self._settings)
                     try:
                         with self._http.stream(
                             "GET", "/v1/export", headers=request_headers(self._settings), timeout=self._long_timeout()
@@ -215,7 +215,7 @@ class Client(_Runner):
 
     def import_(self, path: str | os.PathLike[str], *, on_conflict: Literal["skip", "error"] = "skip") -> ImportResult:
         """Streams an export file into the store. Sent once and never retried; sending the same file again skips what is there."""
-        before_send(self._settings)
+        self._wire.check(self._settings)
         with open(path, "rb") as f:
             try:
                 r = self._http.post(
@@ -251,7 +251,7 @@ class Client(_Runner):
     def _run(self, op: Op[T]) -> T:
         attempt = Attempt(op, self._settings.max_retries)
         while True:
-            before_send(self._settings)
+            self._wire.check(self._settings)
             headers = {**request_headers(self._settings), **attempt.request_headers()}
             try:
                 r = self._http.request(

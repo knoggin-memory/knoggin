@@ -99,8 +99,10 @@ def client_args(settings: Settings) -> dict[str, Any]:
     }
 
 
-# The one seam between a client and the wire. Each client asks here once, when it is made.
-# Only an https address of another host uses httpx's own transport (None), which honours
+# The one seam between a client and the wire: `wire` and `async_wire`. Each client asks once,
+# when it is made, for its transport and for the check it runs before each send. Inside
+# `knoggin.testing.fake()` both come from the in-memory server; after `block_real_clients()`
+# a client made outside it is refused. Otherwise only an https address of another host uses httpx's own transport (None), which honours
 # HTTPS_PROXY and the other proxy settings. A plain http address (which may carry a key only
 # to loopback), any loopback address, the local daemon and the key-only socket get a transport
 # of their own: httpx then uses no proxy for them, whatever the environment or the system says.
@@ -114,6 +116,55 @@ def _direct(settings: Settings) -> bool:
         return True
     url = httpx.URL(settings.base_url)
     return url.scheme == "http" or is_loopback(url.host)
+
+
+Handler = Callable[[httpx.Request], httpx.Response]
+"""A test double: one in-memory server that answers every request a client sends."""
+
+doubles: list[Handler] = []
+"""The fakes open now; the last one serves the clients made while it is open."""
+_blocked = False
+BLOCKED = (
+    "A real Knoggin client was made outside knoggin.testing.fake(), and block_real_clients() forbids that. "
+    "Make the client inside the fake, or use the fake's own clients."
+)
+
+
+@dataclass(frozen=True)
+class Wire(Generic[T]):
+    """What a client is made with: its transport (None: httpx's own) and the check before each send."""
+
+    transport: T | None
+    check: Callable[[Settings], None]
+
+
+def _no_check(settings: Settings) -> None:
+    pass
+
+
+def block() -> None:
+    global _blocked
+    _blocked = True
+
+
+def _double() -> Handler | None:
+    if doubles:
+        return doubles[-1]
+    if _blocked:
+        raise ConfigurationError(BLOCKED)
+    return None
+
+
+def wire(settings: Settings) -> Wire[httpx.BaseTransport]:
+    if (handler := _double()) is not None:
+        return Wire(httpx.MockTransport(handler), _no_check)
+    return Wire(transport(settings), before_send)
+
+
+def async_wire(settings: Settings) -> Wire[httpx.AsyncBaseTransport]:
+    if (handler := _double()) is not None:
+        return Wire(httpx.MockTransport(handler), _no_check)
+    return Wire(async_transport(settings), before_send)
 
 
 def transport(settings: Settings) -> httpx.BaseTransport | None:
