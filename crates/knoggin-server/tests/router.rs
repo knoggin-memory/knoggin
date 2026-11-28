@@ -1810,3 +1810,74 @@ async fn repeated_asks_to_park_during_a_move_send_one_park() {
     }
     assert_eq!(parks_after(2).await, 1, "one park from all the asks");
 }
+
+/// Once the router's shutdown has begun it claims nothing: a request waiting in the
+/// forwarder behind a parking container gets `unavailable` when that container has
+/// parked, instead of a ready container, and the pool stays as it was for the router
+/// that starts next.
+#[tokio::test]
+async fn a_stopping_router_claims_nothing_for_a_request_in_flight() {
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |c| c.containers.claim_wait_ms = 8_000);
+    let u = user();
+    let old = warm(&f, u).await;
+    for _ in 0..2 {
+        assert!(
+            f.launch(BuildSpec {
+                build: BUILD.into(),
+                spec: String::new()
+            })
+            .await
+            .unwrap()
+        );
+    }
+    wait_ready(&w, 2).await;
+    let pool: Vec<Uuid> = w
+        .containers()
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.value.state == ContainerState::Ready)
+        .map(|c| c.value.id)
+        .collect();
+    assert_eq!(pool.len(), 2);
+    // The user's container parks while a request is in flight.
+    *w.control.behaviour.lock().unwrap() = Behaviour::Parking;
+    let waiting = {
+        let f = f.clone();
+        tokio::spawn(async move {
+            send(&f, u, Request::get("/v1/tags").body(Body::empty()).unwrap()).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    f.begin_shutdown();
+    f.finish_parked(old).await.unwrap();
+    assert_eq!(w.lease(u).await.state, LeaseState::Parked);
+    let started = std::time::Instant::now();
+    let r = waiting.await.unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers().get(header::RETRY_AFTER).unwrap(), "2");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "answered at once, not after the claim wait"
+    );
+    // Nor does a new request claim one.
+    let e = f
+        .acquire(Slot::User(u), u, Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, Code::Unavailable);
+    assert_eq!(w.lease(u).await.state, LeaseState::Parked);
+    let records = w.containers().list().await.unwrap();
+    for id in &pool {
+        let c = records.iter().find(|c| c.value.id == *id).unwrap();
+        assert_eq!(
+            c.value.state,
+            ContainerState::Ready,
+            "the pool is untouched"
+        );
+        assert_eq!(c.value.slot, None);
+    }
+    assert_eq!(w.count(ContainerState::Claimed).await, 0);
+}

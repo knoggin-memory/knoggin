@@ -614,6 +614,9 @@ pub async fn run(
     ));
     stop.await;
     tracing::info!(kind = "shutdown", "the router is stopping");
+    // From here on nothing is claimed: a request in flight that finds its container
+    // parking gets `unavailable` instead of a ready container.
+    fleet.begin_shutdown();
     // Stop accepting on the public and metrics listeners; their requests in flight go on.
     let _ = public_stop.send(true);
     // The loop starts nothing more; every step of a pass is safe to cut.

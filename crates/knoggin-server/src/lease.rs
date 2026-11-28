@@ -120,6 +120,8 @@ pub struct Fleet {
     claim_records: Mutex<Option<(Instant, Records)>>,
     /// The totals each claimed container last reported (the reconcile loop's counters).
     pub(crate) reported: Mutex<crate::reconcile::Reported>,
+    /// Set once the router's shutdown has begun: from then on nothing is claimed.
+    stopping: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Fleet {
@@ -291,6 +293,7 @@ impl Fleet {
             buffered: Mutex::new((0, HashMap::new())),
             claim_records: Mutex::new(None),
             reported: Mutex::default(),
+            stopping: std::sync::atomic::AtomicBool::new(false),
             config,
         }))
     }
@@ -317,6 +320,13 @@ impl Fleet {
         let mut tasks = crate::lock(&self.tasks);
         while tasks.try_join_next().is_some() {}
         tasks.spawn(task);
+    }
+
+    /// The router's shutdown has begun: no container is claimed from now on, so the
+    /// requests still in flight cannot take a ready container while everyone parks.
+    pub fn begin_shutdown(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Stops every task the fleet runs (launches, claims, "Mark gone" after a silent
@@ -403,6 +413,10 @@ impl Fleet {
         owner: UserId,
         read: Option<&Versioned<Lease>>,
     ) -> Result<Step, ApiError> {
+        if self.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            // A stopping router claims nothing; the router that starts next serves it.
+            return Err(ApiError::unavailable(2));
+        }
         let now = self.now();
         let lease = read.map(|r| r.value.clone()).unwrap_or_default();
         if lease.claims(now) >= self.claim_cap() {
