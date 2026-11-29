@@ -18,7 +18,6 @@ use axum::{Extension, Router};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_crypto::KeyProvider;
 use knoggin_crypto::token::{hash_secret, random_token};
 use knoggin_state::users::LOCAL_IDENTITY;
 use knoggin_state::{Clock, EraseReport, NewStore, NewUser, StateDb, StateError, Stores, Users};
@@ -359,21 +358,10 @@ pub(crate) async fn local_session(
 
 /// The one user with issuer and subject `local`, made with its personal store on the first
 /// run.
-pub async fn ensure_local_user(
-    users: &Users,
-    keys: &dyn KeyProvider,
-    now: i64,
-) -> Result<UserId, StateError> {
+pub async fn ensure_local_user(users: &Users, now: i64) -> Result<UserId, StateError> {
     if let Some(u) = users.find(LOCAL_IDENTITY, LOCAL_IDENTITY).await? {
         return Ok(u.value.id);
     }
-    let store = StoreId::from_uuid(Uuid::now_v7());
-    let (_, wrapped) = keys
-        .generate(knoggin_crypto::KeyScope {
-            store,
-            generation: 0,
-        })
-        .await?;
     let (user, _) = users
         .create(
             NewUser {
@@ -385,9 +373,8 @@ pub async fn ensure_local_user(
                 name: None,
             },
             NewStore {
-                id: store,
+                id: StoreId::from_uuid(Uuid::now_v7()),
                 name: Sensitive::new("Personal".into()),
-                wrapped,
             },
             now,
         )

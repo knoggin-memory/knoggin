@@ -545,9 +545,9 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         let server::Keys::File(path) = &keys else {
             bail!("keys.provider = \"kms\": KMS rotates its own key material");
         };
-        let (kek, stores) = admin::rotate_master_key(db, path).await?;
-        ctx.print(&json!({ "kekId": kek, "stores": stores }), || {
-            format!("The new master key is {kek}; {stores} store keys were wrapped again.")
+        let kek = admin::rotate_master_key(db, path).await?;
+        ctx.print(&json!({ "kekId": kek }), || {
+            format!("The new master key is {kek}. Every store's next open makes its key under it.")
         });
         return Ok(0);
     }
@@ -1183,8 +1183,8 @@ async fn key(ctx: &Ctx<'_>, config: &Config, c: KeyCommand) -> anyhow::Result<u8
             let r = keys::rotate(config, &ctx.home).await?;
             ctx.print(&serde_json::to_value(&r)?, || {
                 format!(
-                    "The new master key is {}; {} store keys were wrapped again.",
-                    r.kek_id, r.stores
+                    "The new master key is {}. Every store's next open makes its key under it.",
+                    r.kek_id
                 )
             });
         }

@@ -399,8 +399,20 @@ impl StoreBackend for RouterBackend {
             )
             .map_err(|_| BackendError::Unavailable)?,
         };
+        let read_key = answer
+            .read_key
+            .as_ref()
+            .map(|k| DataKey::from_base64url(&k.0))
+            .transpose()
+            .map_err(|_| BackendError::Unavailable)?;
         let snapshot = match &answer.snapshot {
             None => None,
+            // No key for it: nothing to download; the host treats it as unreadable.
+            Some(link) if read_key.is_none() => Some(SnapshotSource {
+                name: SnapshotName::new(link.generation, link.sequence)
+                    .map_err(|_| BackendError::Unavailable)?,
+                reader: Box::new(io::empty()),
+            }),
             Some(link) => {
                 let name = SnapshotName::new(link.generation, link.sequence)
                     .map_err(|_| BackendError::Unavailable)?;
@@ -426,6 +438,7 @@ impl StoreBackend for RouterBackend {
         Ok(OpenedStore {
             key,
             wrapped,
+            read_key,
             generation: answer.generation,
             next_sequence: answer.next_sequence,
             restore: answer.restore,

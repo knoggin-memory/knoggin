@@ -291,6 +291,110 @@ async fn an_unreadable_newest_snapshot_falls_back_and_three_lock_the_store() {
     );
 }
 
+/// Saves `summaries` one per open (each close writes a file), and returns the store's
+/// snapshot files, oldest first.
+async fn one_file_per_open(env: &Env, summaries: &[&str]) -> Vec<std::path::PathBuf> {
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    for summary in summaries {
+        save(env, &ctx, summary).await;
+        env.t.host.close(env.t.store).await.unwrap();
+    }
+    let mut files: Vec<_> = std::fs::read_dir(env.t.backend.store_dir(env.t.store))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    assert_eq!(files.len(), summaries.len());
+    files
+}
+
+/// Damages the wrapped key in a file's header: the header still parses and names the
+/// file, but its key does not unwrap.
+fn break_header_key(path: &std::path::Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let (_, header_len) = knoggin_crypto::container::read_header(&bytes).unwrap();
+    bytes[header_len - 1] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[tokio::test]
+async fn each_open_seals_under_a_new_data_key() {
+    use knoggin_crypto::container;
+    let env = Env::new(false).await;
+    let files = one_file_per_open(&env, &["one", "two"]).await;
+    let mut opened = Vec::new();
+    for path in &files {
+        let bytes = std::fs::read(path).unwrap();
+        let (header, n) = container::read_header(&bytes).unwrap();
+        let scope = knoggin_crypto::KeyScope {
+            store: env.t.store,
+            generation: header.generation,
+        };
+        let key = env
+            .t
+            .keys
+            .unwrap(scope, &header.wrapped_key())
+            .await
+            .unwrap();
+        opened.push((header, key, bytes[n..].to_vec()));
+    }
+    let [(h1, k1, b1), (h2, k2, b2)] = &opened[..] else {
+        unreachable!()
+    };
+    assert_ne!(h1.generation, h2.generation);
+    assert_ne!(h1.wrapped_key, h2.wrapped_key);
+    assert_ne!(k1.expose(), k2.expose());
+    assert!(container::open(h1, k1, &b1[..], u64::MAX).is_ok());
+    assert!(container::open(h2, k2, &b2[..], u64::MAX).is_ok());
+    assert!(container::open(h1, k2, &b1[..], u64::MAX).is_err());
+    assert!(container::open(h2, k1, &b2[..], u64::MAX).is_err());
+    // A key is bound to its own generation too.
+    let other = knoggin_crypto::KeyScope {
+        store: env.t.store,
+        generation: h2.generation,
+    };
+    assert!(env.t.keys.unwrap(other, &h1.wrapped_key()).await.is_err());
+}
+
+#[tokio::test]
+async fn a_header_whose_key_does_not_unwrap_falls_back_to_the_older_snapshot() {
+    let env = Env::new(false).await;
+    let files = one_file_per_open(&env, &["one", "two"]).await;
+    break_header_key(&files[1]);
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let page = env
+        .t
+        .host
+        .list_memories(&ctx, serde_json::from_value(json!({})).unwrap())
+        .await
+        .unwrap();
+    let summaries: Vec<_> = page.items.iter().map(|m| m.summary.clone()).collect();
+    assert_eq!(summaries, [Some("one".to_owned())]);
+}
+
+#[tokio::test]
+async fn the_recorded_newest_with_a_bad_header_key_locks_the_store() {
+    let env = Env::new(false).await;
+    let files = one_file_per_open(&env, &["one", "two"]).await;
+    // The record names the newest file.
+    env.t.backend.flush_records().await.unwrap();
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    let newest = record.newest.unwrap();
+    let name =
+        knoggin_core::snapshot::SnapshotName::new(newest.generation, newest.sequence).unwrap();
+    assert_eq!(
+        files[1].file_name().unwrap().to_str(),
+        Some(&*name.file_name())
+    );
+    break_header_key(&files[1]);
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let e = env.t.host.list_namespaces(&ctx).await.unwrap_err();
+    assert_eq!(
+        (e.code, e.reason),
+        (Code::StoreLocked, Some("snapshot_unreadable"))
+    );
+}
+
 #[tokio::test]
 async fn a_store_saved_under_another_model_queues_every_memory_again() {
     let dir = tempfile::tempdir().unwrap();
@@ -539,19 +643,14 @@ async fn a_snapshot_of_a_newer_format_locks_the_store_and_changes_nothing() {
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     save(&env, &ctx, "one").await;
     env.t.host.close(env.t.store).await.unwrap();
-    // A newer snapshot, sealed under the store's own key, in a format this build lacks.
-    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
-    let wrapped = record.wrapped().unwrap();
-    let key = env
+    // A newer snapshot, sealed under a key of its own, in a format this build lacks.
+    let (key, wrapped) = env
         .t
         .keys
-        .unwrap(
-            knoggin_crypto::KeyScope {
-                store: env.t.store,
-                generation: 0,
-            },
-            &wrapped,
-        )
+        .generate(knoggin_crypto::KeyScope {
+            store: env.t.store,
+            generation: 9,
+        })
         .await
         .unwrap();
     let name = knoggin_core::snapshot::SnapshotName::new(9, 1).unwrap();

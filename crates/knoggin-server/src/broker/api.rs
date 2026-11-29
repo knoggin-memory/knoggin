@@ -90,12 +90,17 @@ pub struct OpenAnswer {
     pub generation: u64,
     /// One more than the highest sequence already stored under that generation, or 1.
     pub next_sequence: u64,
-    /// The store's data key, base64url without padding.
+    /// A new data key for the snapshots of this open, base64url without padding.
     pub data_key: KeyText,
     /// The wrapped data key, base64url without padding.
     pub wrapped_key: String,
     /// The master key that wrapped it.
     pub kek_id: String,
+    /// The key of the snapshot to load, from that snapshot's own header. `None` when there
+    /// is no snapshot, or when its header gives no key: the container treats that snapshot
+    /// as unreadable.
+    #[serde(default)]
+    pub read_key: Option<KeyText>,
     /// The snapshot is the one an admin chose to restore.
     pub restore: bool,
     /// The snapshot to load; `None` for a new store.
@@ -245,6 +250,7 @@ mod tests {
             data_key: KeyText(Zeroizing::new("k".into())),
             wrapped_key: "w".into(),
             kek_id: "local:1".into(),
+            read_key: Some(KeyText(Zeroizing::new("r".into()))),
             restore: false,
             snapshot: Some(SnapshotLink {
                 generation: 2,
@@ -259,6 +265,7 @@ mod tests {
         assert_eq!(json["dataKey"], "k");
         assert_eq!(json["wrappedKey"], "w");
         assert_eq!(json["kekId"], "local:1");
+        assert_eq!(json["readKey"], "r");
         assert_eq!(json["snapshot"]["sizeBytes"], 10);
         assert_eq!(serde_json::from_value::<OpenAnswer>(json).unwrap(), answer);
         assert!(!format!("{answer:?}").contains("https://x"));

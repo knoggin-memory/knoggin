@@ -79,14 +79,7 @@ impl Stores {
         if apps >= MAX_APPS {
             return Err(StateError::LimitReached);
         }
-        let record = StoreRecord::new(
-            new.id,
-            user,
-            StoreKind::App,
-            new.name.into_inner(),
-            &new.wrapped,
-            now,
-        );
+        let record = StoreRecord::new(new.id, user, StoreKind::App, new.name.into_inner(), now);
         let writes = store_writes(&self.keys, &record)?;
         let after = after_put(record, &writes[0], None);
         match self.db.write(writes).await {

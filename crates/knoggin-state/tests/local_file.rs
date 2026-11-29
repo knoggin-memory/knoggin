@@ -316,13 +316,6 @@ async fn use_previous_sets_the_newest_file_aside() {
     let keys = Arc::new(test_field_keys());
     let users = Users::new(db.clone(), keys);
     let store = StoreId::from_uuid(uuid::Uuid::now_v7());
-    let scope = knoggin_crypto::KeyScope {
-        store,
-        generation: 0,
-    };
-    let (_, wrapped) = knoggin_crypto::KeyProvider::generate(&test_provider(), scope)
-        .await
-        .unwrap();
     let new = NewUser {
         id: knoggin_core::UserId::from_uuid(uuid::Uuid::now_v7()),
         issuer: "local".into(),
@@ -334,7 +327,6 @@ async fn use_previous_sets_the_newest_file_aside() {
     let personal = NewStore {
         id: store,
         name: "Personal".to_owned().into(),
-        wrapped,
     };
     users.create(new, personal, clock.now()).await.unwrap();
     clock.advance(5);
@@ -425,13 +417,6 @@ async fn no_personal_field_is_readable_in_the_decrypted_state_file() {
     let keys = Arc::new(test_field_keys());
     let now = clock.now();
     let store = StoreId::from_uuid(uuid::Uuid::now_v7());
-    let scope = knoggin_crypto::KeyScope {
-        store,
-        generation: 0,
-    };
-    let (_, wrapped) = knoggin_crypto::KeyProvider::generate(&test_provider(), scope)
-        .await
-        .unwrap();
     let new = NewUser {
         id: knoggin_core::UserId::from_uuid(uuid::Uuid::now_v7()),
         issuer: "https://issuer.example".into(),
@@ -443,7 +428,6 @@ async fn no_personal_field_is_readable_in_the_decrypted_state_file() {
     let personal = NewStore {
         id: store,
         name: "marker-store-name".to_owned().into(),
-        wrapped,
     };
     let (user, _) = Users::new(db.clone(), keys.clone())
         .create(new, personal, now)

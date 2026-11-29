@@ -103,7 +103,7 @@ docker compose run --rm --user "$(id -u):$(id -g)" -v ./secrets:/rotate \
 docker compose start router
 ```
 
-It writes the new key set to `secrets/master_key` and wraps every store's key again. Copy the new file away from the host. Rotation does not help against a key that has already leaked; see [Security](security.md).
+It writes the new key set to `secrets/master_key` and wraps the state database's field key again. Every store's next open makes its data key under the new key; the old keys stay in the set, so older snapshots still open. Copy the new file away from the host. Rotation does not help against a key that has already leaked; see [Security](security.md).
 
 ## Sandbox user containers with gVisor (optional)
 

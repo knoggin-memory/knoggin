@@ -162,13 +162,13 @@ fn apps_keys_export_import_and_reembed() {
     assert_ne!(home.run(&["key", "rotate"]).code, 0);
     d.stop();
 
-    // Rotation re-wraps every key; the next start reads everything with the new key.
+    // Rotation makes a new current key and keeps the old one; the next start reads
+    // everything, and what it writes from then on is wrapped under the new key.
     let before: Value =
         serde_json::from_slice(&std::fs::read(home.data().join("key-source.json")).unwrap())
             .unwrap();
     let r = home.json(&["key", "rotate"]);
     assert_ne!(r["kekId"], before["kekId"]);
-    assert_eq!(r["stores"], 2);
     let mut d = home.daemon();
     let listed = home.sock("GET", "/v1/memories", &[], None);
     assert_eq!(
@@ -177,7 +177,17 @@ fn apps_keys_export_import_and_reembed() {
         "{}",
         listed.text()
     );
+    let after = json!({ "summary": "after the rotation" });
+    let wrote = home.sock("POST", "/v1/memories", &[], Some(&after));
+    assert_eq!(wrote.status, 201, "{}", wrote.text());
     d.stop();
+    let keks: Vec<String> = home
+        .data_bytes()
+        .into_iter()
+        .filter(|(p, _)| p.extension().is_some_and(|e| e == "kgs"))
+        .map(|(_, b)| knoggin_crypto::container::read_header(&b).unwrap().0.kek_id)
+        .collect();
+    assert!(keks.iter().any(|k| r["kekId"] == k.as_str()), "{keks:?}");
 }
 
 #[test]

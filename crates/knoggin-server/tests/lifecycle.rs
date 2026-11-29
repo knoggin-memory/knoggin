@@ -14,7 +14,6 @@ use std::sync::Arc;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
-use knoggin_crypto::KeyProvider;
 use knoggin_server::lifecycle::Lifecycle;
 use knoggin_server::settings::RetentionSettings;
 use knoggin_server::storage::{MemoryStorage, ObjectStorage, names};
@@ -63,13 +62,6 @@ impl World {
     async fn user(&self) -> (UserId, StoreId) {
         let user = UserId::from_uuid(Uuid::now_v7());
         let store = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = knoggin_crypto::testing::test_provider()
-            .generate(knoggin_crypto::KeyScope {
-                store,
-                generation: 0,
-            })
-            .await
-            .unwrap();
         self.users
             .create(
                 NewUser {
@@ -83,7 +75,6 @@ impl World {
                 NewStore {
                     id: store,
                     name: Sensitive::new("Personal".into()),
-                    wrapped,
                 },
                 self.clock.now(),
             )
@@ -94,20 +85,12 @@ impl World {
 
     async fn app(&self, user: UserId) -> StoreId {
         let store = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = knoggin_crypto::testing::test_provider()
-            .generate(knoggin_crypto::KeyScope {
-                store,
-                generation: 0,
-            })
-            .await
-            .unwrap();
         self.stores
             .create_app(
                 user,
                 NewStore {
                     id: store,
                     name: Sensitive::new(format!("app {store}")),
-                    wrapped,
                 },
                 self.clock.now(),
             )

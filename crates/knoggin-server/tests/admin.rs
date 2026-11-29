@@ -292,8 +292,11 @@ async fn retire_before_sets_and_clears_the_time_and_counts_active_leases() {
     );
 }
 
+/// Rotation adds a new current master key and wraps the field key again. Store records hold
+/// no key, so nothing else is re-wrapped: the old key stays in the set, so a snapshot header
+/// written before still opens, and the next open makes its key under the new one.
 #[tokio::test]
-async fn rotating_the_master_key_rewraps_every_key_and_keeps_the_old_one() {
+async fn rotating_the_master_key_rewraps_the_field_key_and_keeps_the_old_one() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("master_key");
     let set = knoggin_crypto::testing::test_key_set();
@@ -308,9 +311,10 @@ async fn rotating_the_master_key_rewraps_every_key_and_keeps_the_old_one() {
     let stores = Stores::new(db.clone(), fields);
     let user = UserId::from_uuid(uuid::Uuid::now_v7());
     let store = StoreId::from_uuid(uuid::Uuid::now_v7());
+    // The key of a snapshot written before the rotation, as its header carries it.
     let scope = knoggin_crypto::KeyScope {
         store,
-        generation: 0,
+        generation: 7,
     };
     let (old_key, wrapped) = provider.generate(scope).await.unwrap();
     users
@@ -326,16 +330,15 @@ async fn rotating_the_master_key_rewraps_every_key_and_keeps_the_old_one() {
             NewStore {
                 id: store,
                 name: Sensitive::new("Personal".into()),
-                wrapped: wrapped.clone(),
             },
             clock.now(),
         )
         .await
         .unwrap();
+    let before = stores.get_of(user, store).await.unwrap().unwrap().value;
 
-    let (kek, count) = rotate_master_key(db.clone(), &file).await.unwrap();
+    let kek = rotate_master_key(db.clone(), &file).await.unwrap();
     assert_ne!(kek, old_kek);
-    assert_eq!(count, 1);
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(
         std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
@@ -343,30 +346,36 @@ async fn rotating_the_master_key_rewraps_every_key_and_keeps_the_old_one() {
     );
     let rotated = read_key_file(&file, FileRule::NotWritableByOthers).unwrap();
     assert_eq!(rotated.current_kek_id(), kek);
-    let after = stores.get_of(user, store).await.unwrap().unwrap();
-    assert_eq!(after.value.kek_id, kek);
     let new_provider = knoggin_crypto::LocalKeyProvider::new(rotated);
-    let same = new_provider
-        .unwrap(scope, &after.value.wrapped().unwrap())
+    // The old key is still in the set: an old snapshot header still opens.
+    let same = new_provider.unwrap(scope, &wrapped).await.unwrap();
+    assert_eq!(same.expose(), old_key.expose());
+    // A key made now is wrapped under the new master key.
+    let (_, fresh) = new_provider
+        .generate(knoggin_crypto::KeyScope {
+            store,
+            generation: 8,
+        })
         .await
         .unwrap();
-    assert_eq!(same.expose(), old_key.expose(), "the data key itself stays");
-    // The old key is still in the set: an old snapshot header still opens.
-    assert!(new_provider.unwrap(scope, &wrapped).await.is_ok());
-    // The field key opens under the new set, and the records still read.
+    assert_eq!(fresh.kek_id, kek);
+    // The field key is wrapped under the new master key, opens under the new set, and the
+    // store record reads as it was.
+    let record = db.get("meta", "field-key").await.unwrap().unwrap().doc;
+    assert_eq!(record["kek_id"], kek.as_str());
     let fields = Arc::new(
         Meta::new(db.clone())
             .field_keys(&new_provider)
             .await
             .unwrap(),
     );
-    assert!(
-        Stores::new(db, fields)
-            .get_of(user, store)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let after = Stores::new(db, fields)
+        .get_of(user, store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(after, before);
 }
 
 /// Restore end to end: the admin command writes the request, the old container's final

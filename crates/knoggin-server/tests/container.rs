@@ -247,6 +247,68 @@ async fn a_store_is_saved_on_park_and_opened_by_the_next_container() {
     assert_eq!(memories_of(&body), ["in the app"]);
 }
 
+/// Someone who took every key container A could get (its open's key, and any more it asks
+/// the broker for) cannot read what the next container writes.
+#[tokio::test]
+async fn a_key_taken_from_one_container_opens_nothing_the_next_one_writes() {
+    use knoggin_crypto::{DataKey, KeyScope, container};
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let mut c1 = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c1, g).await;
+    c1.claim(a.slot(), g, settings(600, GIB)).await;
+    assert_eq!(c1.save(a, "first").await, StatusCode::CREATED);
+    // Code running in A asks the broker for the store as A.
+    let (status, _, body) = rig
+        .broker_call(
+            c1.id,
+            a.slot(),
+            Method::POST,
+            &knoggin_server::broker::api::paths::open(a.store),
+            "",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: knoggin_server::broker::api::OpenAnswer = serde_json::from_slice(&body).unwrap();
+    let mut taken = vec![DataKey::from_base64url(&answer.data_key.0).unwrap()];
+    c1.park(ParkReason::Drain).await;
+    assert_eq!(c1.end(SECONDS).await.reason, EndReason::Parked);
+    // ...and the key A sealed its own snapshot with.
+    let header_key = |object: String| {
+        let rig = &rig;
+        async move {
+            let bytes = rig.storage.get(&object).unwrap();
+            let (header, n) = container::read_header(&bytes).unwrap();
+            let scope = KeyScope {
+                store: a.store,
+                generation: header.generation,
+            };
+            let key = rig.keys.unwrap(scope, &header.wrapped_key()).await.unwrap();
+            (header, key, bytes[n..].to_vec())
+        }
+    };
+    let first = names::snapshot_key(a.store, SnapshotName::new(g, 1).unwrap());
+    taken.push(header_key(first).await.1);
+
+    // B, the next container, writes.
+    rig.clock.advance(5_000);
+    let mut c2 = rig.container(quick()).await;
+    let g2 = rig.generation();
+    rig.lease(a.slot(), &c2, g2).await;
+    c2.claim(a.slot(), g2, settings(600, GIB)).await;
+    assert_eq!(c2.save(a, "second").await, StatusCode::CREATED);
+    c2.park(ParkReason::Drain).await;
+    assert_eq!(c2.end(SECONDS).await.reason, EndReason::Parked);
+    let second = names::snapshot_key(a.store, SnapshotName::new(g2, 1).unwrap());
+    let (header, own, body) = header_key(second).await;
+    // B's snapshot opens with B's own key, and with no key taken from A.
+    assert!(container::open(&header, &own, &body[..], u64::MAX).is_ok());
+    for key in &taken {
+        assert!(container::open(&header, key, &body[..], u64::MAX).is_err());
+    }
+}
+
 #[tokio::test]
 async fn links_point_straight_at_the_bucket_without_one_host() {
     let rig = Rig::start(Options {

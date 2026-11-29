@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_crypto::WrappedKey;
 
 use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
@@ -33,15 +32,13 @@ pub struct NewUser {
     pub name: Option<Sensitive<String>>,
 }
 
-/// A new store with its new data key.
+/// A new store. It holds no key: each open of the store makes its own.
 #[derive(Debug, Clone)]
 pub struct NewStore {
     /// A new UUIDv7.
     pub id: StoreId,
     /// Its name, unique per user ignoring case.
     pub name: Sensitive<String>,
-    /// The data key that `KeyProvider::generate` made for this ID.
-    pub wrapped: WrappedKey,
 }
 
 /// Typed access to users.
@@ -266,7 +263,6 @@ fn personal_record(user: UserId, store: NewStore, now: i64) -> StoreRecord {
         user,
         StoreKind::Personal,
         store.name.into_inner(),
-        &store.wrapped,
         now,
     )
 }

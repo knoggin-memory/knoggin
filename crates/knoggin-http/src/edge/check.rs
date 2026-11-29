@@ -576,17 +576,6 @@ impl EdgeState {
     ) -> Result<Versioned<User>, ApiError> {
         let inner = self.inner();
         let store = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = inner
-            .keys
-            .generate(knoggin_crypto::KeyScope {
-                store,
-                generation: 0,
-            })
-            .await
-            .map_err(|_| {
-                tracing::error!(kind = "key", "could not make a data key");
-                ApiError::internal()
-            })?;
         let (user, _) = inner
             .users
             .create(
@@ -601,7 +590,6 @@ impl EdgeState {
                 NewStore {
                     id: store,
                     name: Sensitive::new("Personal".into()),
-                    wrapped,
                 },
                 self.now(),
             )
@@ -647,22 +635,9 @@ impl EdgeState {
         if personal.is_some() {
             return Ok(user);
         }
-        let id = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = inner
-            .keys
-            .generate(knoggin_crypto::KeyScope {
-                store: id,
-                generation: 0,
-            })
-            .await
-            .map_err(|_| {
-                tracing::error!(kind = "key", "could not make a data key");
-                ApiError::internal()
-            })?;
         let store = NewStore {
-            id,
+            id: StoreId::from_uuid(Uuid::now_v7()),
             name: Sensitive::new("Personal".into()),
-            wrapped,
         };
         match inner
             .users
@@ -1274,7 +1249,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_transfer_recheck_does_not_keep_a_local_session_alive() {
-        use knoggin_crypto::KeyProvider;
         use knoggin_state::testing::{TestClock, test_field_keys};
         use knoggin_state::{LocalFileDb, StateDb, Users};
 
@@ -1284,9 +1258,8 @@ mod tests {
         let clock = TestClock::new();
         let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
         let fields = Arc::new(test_field_keys());
-        let keys: Arc<dyn KeyProvider> = Arc::new(knoggin_crypto::testing::test_provider());
         let users = Users::new(db.clone(), fields.clone());
-        let user = crate::local::ensure_local_user(&users, &*keys, clock.now())
+        let user = crate::local::ensure_local_user(&users, clock.now())
             .await
             .unwrap();
         let personal = users
@@ -1300,7 +1273,6 @@ mod tests {
         let parts = EdgeParts {
             db,
             field_keys: fields,
-            keys,
             clock: clock.clock(),
             host: None,
             local: Some(local.clone()),
@@ -1332,7 +1304,6 @@ mod tests {
     /// deleted, and once its user is removed.
     #[tokio::test]
     async fn the_transfer_recheck_fails_for_a_revoked_key_a_deleted_store_or_a_removed_user() {
-        use knoggin_crypto::KeyProvider;
         use knoggin_state::testing::{TestClock, test_field_keys};
         use knoggin_state::{ApiKeys, LocalFileDb, NewApiKey, StateDb, Stores, Users};
 
@@ -1341,11 +1312,10 @@ mod tests {
         let clock = TestClock::new();
         let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
         let fields = Arc::new(test_field_keys());
-        let keys: Arc<dyn KeyProvider> = Arc::new(knoggin_crypto::testing::test_provider());
         let users = Users::new(db.clone(), fields.clone());
         let stores = Stores::new(db.clone(), fields.clone());
         let api_keys = ApiKeys::new(db.clone(), fields.clone());
-        let user = crate::local::ensure_local_user(&users, &*keys, clock.now())
+        let user = crate::local::ensure_local_user(&users, clock.now())
             .await
             .unwrap();
         let personal = users
@@ -1358,7 +1328,6 @@ mod tests {
         let parts = EdgeParts {
             db,
             field_keys: fields,
-            keys,
             clock: clock.clock(),
             host: None,
             local: None,
@@ -1426,7 +1395,6 @@ mod tests {
     /// it ends within a minute of the session ending (a logout).
     #[tokio::test(start_paused = true)]
     async fn an_event_stream_ends_when_its_session_ends() {
-        use knoggin_crypto::KeyProvider;
         use knoggin_state::testing::{TestClock, test_field_keys};
         use knoggin_state::{LocalFileDb, StateDb, Users};
         use tower::ServiceExt;
@@ -1437,16 +1405,14 @@ mod tests {
         let clock = TestClock::new();
         let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
         let fields = Arc::new(test_field_keys());
-        let keys: Arc<dyn KeyProvider> = Arc::new(knoggin_crypto::testing::test_provider());
         let users = Users::new(db.clone(), fields.clone());
-        crate::local::ensure_local_user(&users, &*keys, clock.now())
+        crate::local::ensure_local_user(&users, clock.now())
             .await
             .unwrap();
         let local = Arc::new(LocalSessions::new("http://127.0.0.1:1".into()));
         let parts = EdgeParts {
             db,
             field_keys: fields,
-            keys,
             clock: clock.clock(),
             host: None,
             local: Some(local.clone()),

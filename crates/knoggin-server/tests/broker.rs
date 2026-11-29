@@ -20,7 +20,9 @@ use http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{StoreId, Timestamp};
-use knoggin_crypto::WrappedKey;
+use knoggin_crypto::container::{self, Header};
+use knoggin_crypto::testing::seal_to_vec;
+use knoggin_crypto::{DataKey, KeyScope, WrappedKey};
 use knoggin_server::broker::api::{OpenAnswer, UploadLink, paths};
 use knoggin_server::link::write_container_call;
 use knoggin_server::storage::names;
@@ -51,6 +53,39 @@ fn put(rig: &Rig, store: StoreId, g: u64, s: u64, bytes: &'static [u8]) -> Strin
         Timestamp::from_millis(rig.clock.now()),
     );
     key
+}
+
+/// A snapshot of `store` at `(g, s)` as a container writes it: sealed under a new data key
+/// made for that store and generation, which its header carries. Returns that key.
+async fn put_sealed(rig: &Rig, store: StoreId, g: u64, s: u64, content: Vec<u8>) -> DataKey {
+    let (key, wrapped) = rig
+        .keys
+        .generate(KeyScope {
+            store,
+            generation: g,
+        })
+        .await
+        .unwrap();
+    let header = Header::new(store, g, s, 0, 1, wrapped);
+    put_bytes(rig, store, g, s, seal_to_vec(header, key.clone(), content));
+    key
+}
+
+fn put_bytes(rig: &Rig, store: StoreId, g: u64, s: u64, bytes: Vec<u8>) {
+    let key = names::snapshot_key(store, SnapshotName::new(g, s).unwrap());
+    rig.storage
+        .insert(&key, bytes, Timestamp::from_millis(rig.clock.now()));
+}
+
+/// The write key of an open answer, wrapped.
+fn wrapped_of(answer: &OpenAnswer) -> WrappedKey {
+    use base64::Engine as _;
+    WrappedKey {
+        kek_id: answer.kek_id.clone(),
+        blob: base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(&answer.wrapped_key)
+            .unwrap(),
+    }
 }
 
 fn code(body: &Bytes) -> (String, Option<String>) {
@@ -255,26 +290,13 @@ async fn open_picks_the_snapshot_the_rules_name() {
     let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
     assert_eq!((answer.generation, answer.next_sequence), (g, 1));
     assert!(answer.snapshot.is_none() && !answer.restore);
-    let record = rig
-        .stores
-        .get_of(a.user, a.store)
-        .await
-        .unwrap()
-        .unwrap()
-        .value;
-    let key = rig
-        .keys
-        .unwrap(
-            knoggin_crypto::KeyScope {
-                store: a.store,
-                generation: 0,
-            },
-            &record.wrapped().unwrap(),
-        )
-        .await
-        .unwrap();
+    assert!(answer.read_key.is_none());
+    let scope = KeyScope {
+        store: a.store,
+        generation: g,
+    };
+    let key = rig.keys.unwrap(scope, &wrapped_of(&answer)).await.unwrap();
     assert_eq!(*answer.data_key.0, *key.to_base64url());
-    assert_eq!(answer.wrapped_key, record.wrapped_key);
 
     // The newest, the next sequence under the lease's generation, and the fall-back.
     put(&rig, a.store, g - 1, 5, b"old");
@@ -368,23 +390,187 @@ async fn open_picks_the_snapshot_the_rules_name() {
         "the container is asked at once"
     );
 
-    // A data key the master key set cannot unwrap.
+    // A snapshot whose header names a master key the key set lacks.
     let c = rig.account().await;
     let id_c = warm_lease(&rig, c.slot(), g).await;
-    rig.stores
-        .update(c.user, c.store, |r| {
-            r.set_wrapped(&WrappedKey {
-                kek_id: "local:00000000000000ff".into(),
-                blob: vec![0; 60],
-            });
-            Ok::<(), StateError>(())
-        })
-        .await
-        .unwrap();
+    let unknown = WrappedKey {
+        kek_id: "local:00000000000000ff".into(),
+        blob: vec![0; 60],
+    };
+    let header = Header::new(c.store, g, 1, 0, 1, unknown);
+    let sealed = seal_to_vec(header, DataKey::from_bytes([1; 32]), b"x".to_vec());
+    put_bytes(&rig, c.store, g, 1, sealed);
     let (status, body) = open(&rig, id_c, c, "").await;
     assert_eq!(
         (status, code(&body).1.as_deref()),
         (StatusCode::LOCKED, Some("master_key_missing"))
+    );
+}
+
+#[tokio::test]
+async fn open_answers_a_new_data_key_every_time() {
+    let rig = Rig::start(Options::default()).await;
+    let (a, b) = (rig.account().await, rig.account().await);
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let first = opened(&open(&rig, id, a, "").await.1);
+    let second = opened(&open(&rig, id, a, "").await.1);
+    assert_ne!(*first.data_key.0, *second.data_key.0);
+    assert_ne!(first.wrapped_key, second.wrapped_key);
+    let scope = |store, generation| KeyScope { store, generation };
+    for answer in [&first, &second] {
+        let wrapped = wrapped_of(answer);
+        let key = rig.keys.unwrap(scope(a.store, g), &wrapped).await.unwrap();
+        assert_eq!(*answer.data_key.0, *key.to_base64url());
+        // Made for this store and this lease's generation only.
+        assert!(
+            rig.keys
+                .unwrap(scope(a.store, g + 1), &wrapped)
+                .await
+                .is_err()
+        );
+        assert!(rig.keys.unwrap(scope(b.store, g), &wrapped).await.is_err());
+    }
+    // The record holds no key: nothing in it changes from one open to the next.
+    let before = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    open(&rig, id, a, "").await;
+    assert_eq!(
+        rig.stores.get(a.store).await.unwrap().unwrap().value,
+        before
+    );
+}
+
+#[tokio::test]
+async fn the_read_key_opens_the_chosen_snapshot() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let old = put_sealed(&rig, a.store, g - 7, 1, b"older".to_vec()).await;
+    let newest = put_sealed(&rig, a.store, g - 2, 4, b"newest".to_vec()).await;
+    let id = warm_lease(&rig, a.slot(), g).await;
+    for (body, want, content) in [
+        (String::new(), &newest, &b"newest"[..]),
+        (
+            format!(r#"{{"after":{{"generation":{},"sequence":4}}}}"#, g - 2),
+            &old,
+            &b"older"[..],
+        ),
+    ] {
+        let (status, bytes) = open(&rig, id, a, &body).await;
+        assert_eq!(status, StatusCode::OK);
+        let answer = opened(&bytes);
+        let read = answer.read_key.as_ref().expect("a read key");
+        assert_eq!(*read.0, *want.to_base64url());
+        // It opens the snapshot the answer links, as the container downloads it.
+        let link = answer.snapshot.unwrap();
+        let (status, sealed) = send_link(
+            &rig,
+            id,
+            a.slot(),
+            Method::GET,
+            &link.url,
+            &link.headers,
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (header, n) = container::read_header(&sealed).unwrap();
+        let key = DataKey::from_base64url(&read.0).unwrap();
+        let read_back = container::open(&header, &key, &sealed[n..], u64::MAX).unwrap();
+        assert_eq!(read_back, content);
+        // The key to write with is another one.
+        assert_ne!(*answer.data_key.0, *read.0);
+    }
+}
+
+#[tokio::test]
+async fn the_router_reads_only_the_header_range() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    put_sealed(&rig, a.store, g, 1, vec![7; 200 * 1024]).await;
+    let object = names::snapshot_key(a.store, SnapshotName::new(g, 1).unwrap());
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let answer = opened(&open(&rig, id, a, "").await.1);
+    assert!(answer.read_key.is_some());
+    let reads: Vec<_> = rig
+        .storage
+        .seen()
+        .into_iter()
+        .filter(|r| r.key == object)
+        .map(|r| (r.method, r.range, r.status))
+        .collect();
+    assert_eq!(
+        reads,
+        [("GET".to_owned(), Some("bytes=0-4095".to_owned()), 206)]
+    );
+}
+
+#[tokio::test]
+async fn a_header_from_another_store_gives_no_read_key() {
+    let rig = Rig::start(Options::default()).await;
+    let (a, b) = (rig.account().await, rig.account().await);
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let no_read_key = || async {
+        let (status, body) = open(&rig, id, a, "").await;
+        assert_eq!(status, StatusCode::OK);
+        let answer = opened(&body);
+        assert!(answer.snapshot.is_some());
+        answer.read_key.is_none()
+    };
+    // B's snapshot, copied under A's name: its header names B.
+    put_sealed(&rig, b.store, g - 1, 1, b"b's".to_vec()).await;
+    let b_key = names::snapshot_key(b.store, SnapshotName::new(g - 1, 1).unwrap());
+    put_bytes(
+        &rig,
+        a.store,
+        g - 1,
+        1,
+        rig.storage.get(&b_key).unwrap().to_vec(),
+    );
+    assert!(no_read_key().await, "another store");
+    // A's own snapshot under another sequence of A.
+    put_sealed(&rig, a.store, g - 1, 2, b"a's".to_vec()).await;
+    let a_key = names::snapshot_key(a.store, SnapshotName::new(g - 1, 2).unwrap());
+    put_bytes(
+        &rig,
+        a.store,
+        g - 1,
+        3,
+        rig.storage.get(&a_key).unwrap().to_vec(),
+    );
+    assert!(no_read_key().await, "another sequence");
+    // A header that names the snapshot but holds a key made for another generation.
+    let (key, wrapped) = rig
+        .keys
+        .generate(KeyScope {
+            store: a.store,
+            generation: g - 9,
+        })
+        .await
+        .unwrap();
+    let header = Header::new(a.store, g - 1, 4, 0, 1, wrapped);
+    put_bytes(
+        &rig,
+        a.store,
+        g - 1,
+        4,
+        seal_to_vec(header, key, b"x".to_vec()),
+    );
+    assert!(no_read_key().await, "a key of another generation");
+    // Not a snapshot at all.
+    put_bytes(&rig, a.store, g - 1, 5, Vec::new());
+    assert!(no_read_key().await, "an empty object");
+    // The bucket down: an outage, never an unreadable snapshot.
+    rig.storage
+        .set_fault(knoggin_server::storage::Fault::Answer(500))
+        .await
+        .unwrap();
+    let (status, body) = open(&rig, id, a, "").await;
+    assert_eq!(
+        (status, code(&body).0.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
     );
 }
 

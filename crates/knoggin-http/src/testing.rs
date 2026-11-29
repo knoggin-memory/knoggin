@@ -92,13 +92,6 @@ impl TestHost {
         let users = Users::new(db, fields);
         let user = UserId::from_uuid(Uuid::now_v7());
         let store = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = keys
-            .generate(knoggin_crypto::KeyScope {
-                store,
-                generation: 0,
-            })
-            .await
-            .unwrap();
         users
             .create(
                 NewUser {
@@ -112,7 +105,6 @@ impl TestHost {
                 NewStore {
                     id: store,
                     name: Sensitive::new("Personal".into()),
-                    wrapped,
                 },
                 0,
             )
@@ -179,21 +171,12 @@ impl TestHost {
     /// Makes another store of the user, with its own data key.
     pub async fn new_store(&self, name: &str) -> StoreId {
         let id = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = self
-            .keys
-            .generate(knoggin_crypto::KeyScope {
-                store: id,
-                generation: 0,
-            })
-            .await
-            .unwrap();
         self.stores
             .create_app(
                 self.user,
                 NewStore {
                     id,
                     name: Sensitive::new(name.into()),
-                    wrapped,
                 },
                 0,
             )

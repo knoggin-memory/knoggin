@@ -403,7 +403,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
     let users = Users::new(db.clone(), fields.clone());
     guard::router_users(&edge, &users).await?;
     if edge.auth_mode == AuthMode::None {
-        knoggin_http::local::ensure_local_user(&users, &*keys, clock())
+        knoggin_http::local::ensure_local_user(&users, clock())
             .await
             .map_err(|e| format!("the local user: {e}"))?;
     }
@@ -412,7 +412,6 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         EdgeParts {
             db: db.clone(),
             field_keys: fields.clone(),
-            keys: keys.clone(),
             clock: clock.clone(),
             host: None,
             local: None,
