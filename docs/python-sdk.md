@@ -244,6 +244,50 @@ async with mcp_server(user="u_123") as knoggin:          # over the local socket
 
 The socket is the default: `Client()` uses it, and an MCP client can run the stdio command `knoggin mcp`, which reaches the daemon over the socket (in the Agents SDK, `MCPServerStdio`).
 
+## LiteLLM
+
+```sh
+pip install "knoggin[litellm]"
+```
+
+```python
+from knoggin.litellm import completion, acompletion
+
+reply = completion(model="openai/gpt-5-mini", messages=messages, user="u_123")
+```
+
+`completion` and `acompletion` take LiteLLM's own arguments and give back its own answer. Before the call they recall the memories of `user=` (without it, of the open `knoggin.scope()` or the default client's namespace) and put the notes block at the start of the last user message, never in the system prompt. They only read: they never save and never call a second model. The recall is automatic memory: 2 seconds, no retries, and it never counts as use. When memory cannot be reached the call goes ahead without it, with a WARNING for an outage and an ERROR, every time, for a wrong or expired key or a wrong setting.
+
+```python
+import litellm
+from knoggin.litellm import KnogginCallback
+
+litellm.callbacks = [KnogginCallback(ingest="openai/gpt-5-mini")]
+reply = await litellm.acompletion(model="openai/gpt-5-mini", messages=messages, user="u_123")
+```
+
+`KnogginCallback` does the same for LiteLLM's async calls, its `Router` and frameworks built on LiteLLM, once in each attempt, retries and fallbacks included. LiteLLM has no hook that can change a sync call, so a sync `litellm.completion` gets no memory from the callback, and the callback says so once, in a WARNING that names `knoggin.litellm.completion`; a call that passes its messages by position is left alone too. Its options are `client`, `user` or `namespace` (a string, or a function of the `knoggin.litellm.Request`, whose `data` holds the call's arguments), `limit` (default 5) and `ingest`: a model, a LiteLLM model name or a function given the messages and answering the model's text, that turns each finished call's new turn, the last user message and the reply, into memories saved at once with `client.ingest`. Ingestion skips messages LiteLLM redacted (`turn_off_message_logging`), and a read-only key stops its model calls after one WARNING. The extraction model's own call is marked in its metadata, and Knoggin's hooks leave it alone. A user function that returns nothing gives that call no memory. The callback never fails a call. The IDs of the memories put in front of the model are in the call's metadata, under `knoggin_memory_ids`. LiteLLM cannot hold a call for a person's approval, so nothing waits anywhere.
+
+### LiteLLM Proxy
+
+```yaml
+litellm_settings:
+  callbacks: ["knoggin.litellm.callback"]
+```
+
+One line in the proxy's `config.yaml` loads the ready callback, configured by `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY` in the proxy's environment. With options, put a file next to `config.yaml` and name it instead:
+
+```python
+# knoggin_memory.py, then callbacks: ["knoggin_memory.callback"]
+from knoggin.litellm import KnogginCallback, by_team
+
+callback = KnogginCallback(user=by_team, ingest="knoggin-extractor")   # a model of the proxy's model_list
+```
+
+On the proxy, whose memory is a function of the request's virtual key: `by_user` (the default: the key's `user_id`, set by the proxy admin), `by_team`, `by_key` (the key's hash, never the key), or `by_end_user`, the end user a request names. Any holder of a virtual key can name any end user, so use `by_end_user` only when your own backend sets it. A request whose key names no one gets no memory. With `by_user`, `by_team` and `by_key`, nothing a caller sends, not a `user` field nor anything in its metadata, picks another user. The proxy serves chat, Responses and Anthropic Messages requests and leaves every other call type alone, and the IDs of the memories it showed are also in the `x-knoggin-memory-ids` response header, streamed answers included. A model name given to `ingest` is called through the proxy's own router, so it names a model of its `model_list`. An inject-only proxy needs only a read-only Knoggin key; one that ingests needs a read-write key. The proxy runs `litellm.callbacks` in their order and adds the `guardrails:` entries after them, so a guardrail sees the request with the notes in it.
+
+To give the proxy's agents Knoggin's tools instead, through LiteLLM's MCP gateway, each user with their own store or one team store, use the snippets in [`integrations/connectors/litellm-proxy/`](../integrations/connectors/litellm-proxy).
+
 ## The `knoggin` command
 
 The package also installs a `knoggin` command. `knoggin init` installs the Knoggin program and connects your agents ([Getting started](getting-started.md)). Any other command is passed to the program in `~/.knoggin/bin`, which is installed first if it is missing. So `uvx knoggin mcp` works as an MCP server on a fresh machine.
