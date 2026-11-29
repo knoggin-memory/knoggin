@@ -1,0 +1,8 @@
+# Merge into the LiteLLM Proxy's config.yaml: every user of the proxy shares one team store.
+# KNOGGIN_TEAM_API_KEY, in the proxy's environment, is a key of a shared Knoggin app.
+mcp_servers:
+  knoggin_team:
+    url: "https://memory.example.com/mcp/plugin"
+    transport: "http"
+    auth_type: "bearer_token"
+    auth_value: "os.environ/KNOGGIN_TEAM_API_KEY"

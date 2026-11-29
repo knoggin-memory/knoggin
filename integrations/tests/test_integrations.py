@@ -176,3 +176,16 @@ def test_plugin_entries_use_the_plugin_tool_set() -> None:
     for entry in (claude, codex):
         assert (entry["command"], entry["args"]) == ("knoggin", ["mcp", "--tool-set", "plugin"])
     assert json.loads((plugin / ".codex-plugin" / "plugin.json").read_text())["mcpServers"] == "./mcp.json"
+
+
+def test_litellm_proxy_snippets_set_a_transport_and_take_the_key_from_a_variable() -> None:
+    folder = INTEGRATIONS / "connectors" / "litellm-proxy"
+    per_user = parse(folder / "per-user.yaml")["mcp_servers"]["knoggin"]
+    team = parse(folder / "team.yaml")["mcp_servers"]["knoggin_team"]
+    for entry in (per_user, team):
+        assert entry["transport"] == "http"
+        assert urlsplit(entry["url"]).hostname == "memory.example.com"
+    # Each user's own key, entered once per user; the team's from the proxy's environment. Never a literal key.
+    assert per_user["env_vars"] == [{"name": "KNOGGIN_API_KEY", "scope": "user", "description": "Your Knoggin API key"}]
+    assert per_user["static_headers"] == {"Authorization": "Bearer ${KNOGGIN_API_KEY}"}
+    assert (team["auth_type"], team["auth_value"]) == ("bearer_token", "os.environ/KNOGGIN_TEAM_API_KEY")
