@@ -625,7 +625,14 @@ fn network_probes(s: &Stack, a: &stack::UserContainer, b: &stack::UserContainer)
         ));
     }
     script.push_str("if timeout 5 nslookup example.com >/dev/null 2>&1; then echo 'lookup: ok'; else echo 'lookup: failed'; fi\n");
-    let out = s.probe(&format!("container:{}", a.docker_id), &script);
+    // Under the default runtime the probe shares A's network namespace. Under another
+    // runtime (gVisor) A's own network stack holds that namespace's interface, so a probe
+    // there has no network at all: it runs instead as a container of the same runtime on
+    // A's network, which gives it the same reach as A.
+    let out = match stack::test_runtime() {
+        None => s.probe(&format!("container:{}", a.docker_id), &script),
+        Some(runtime) => s.probe_with(&a.network, Some(&runtime), &script),
+    };
     println!("probe from A's container:\n{out}");
     for (label, _, _) in &closed {
         assert!(
@@ -668,6 +675,11 @@ fn network_probes(s: &Stack, a: &stack::UserContainer, b: &stack::UserContainer)
 /// Store isolation at the broker, from inside A's container's network namespace and with
 /// that container's own launch secret: A's own container gets the keys of A's personal
 /// store and of A's normal apps, and nothing of B's; it cannot name another slot.
+///
+/// Under another runtime (gVisor) nothing outside A can use A's network namespace, so the
+/// calls come from another container on A's network: with A's launch secret but not A's
+/// address, every call is refused with 409. The per-store answers are checked under the
+/// default runtime.
 async fn broker_probes(
     s: &Stack,
     ca: &stack::UserContainer,
@@ -697,6 +709,11 @@ async fn broker_probes(
             409,
         ),
     ] {
+        let expected = if stack::test_runtime().is_some() {
+            409
+        } else {
+            expected
+        };
         let status = broker_open_from(s, ca, slot, store).await;
         assert_eq!(status, expected, "{what}");
     }
@@ -720,22 +737,17 @@ async fn broker_open_from(s: &Stack, c: &stack::UserContainer, slot: &str, store
         .unwrap()
         .pin();
     let router = addresses(&s.service_id("router"))[&c.network].clone();
+    // In A's network namespace, or on A's network under another runtime (see broker_probes).
+    let runtime = stack::test_runtime();
+    let network = match runtime {
+        None => format!("container:{}", c.docker_id),
+        Some(_) => c.network.clone(),
+    };
+    let mut args = stack::probe_args(&network, runtime.as_deref());
+    args.insert(1, "-i".into());
+    args.extend([pinned_image("busybox"), "nc".into(), router, "8443".into()]);
     let mut relay = tokio::process::Command::new("docker")
-        .args([
-            "run",
-            "-i",
-            "--rm",
-            "--network",
-            &format!("container:{}", c.docker_id),
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            &pinned_image("busybox"),
-            "nc",
-            &router,
-            "8443",
-        ])
+        .args(&args)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -823,6 +835,13 @@ fn container_description(s: &Stack, c: &stack::UserContainer) {
         "no published port"
     );
     assert_eq!(h["RestartPolicy"]["Name"], "no");
+    // The runtime the stack was started with (`KNOGGIN_TEST_RUNTIME`), else Docker's default.
+    let runtime = stack::test_runtime().unwrap_or_else(|| {
+        docker_ok(&["info", "--format", "{{.DefaultRuntime}}"])
+            .trim()
+            .to_owned()
+    });
+    assert_eq!(h["Runtime"], runtime.as_str(), "the container runtime");
     assert_eq!(
         v["NetworkSettings"]["Networks"].as_object().unwrap().len(),
         1,

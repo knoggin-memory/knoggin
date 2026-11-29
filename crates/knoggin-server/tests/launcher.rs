@@ -26,7 +26,7 @@ use knoggin_server::launcher::{
     ContainerEnv, ContainerSpec, DockerLauncher, EndReason, LaunchError, LaunchHandle, Launcher,
     LogLevel, RunState,
 };
-use knoggin_server::launcher_service::{LauncherService, ServiceConfig};
+use knoggin_server::launcher_service::{LauncherService, ServiceConfig, ServiceError};
 use knoggin_server::link::{CertPin, InternalSecret};
 use knoggin_server::settings::SecretText;
 use serde_json::{Value, json};
@@ -70,6 +70,8 @@ struct Fake {
     next: u32,
     /// Every container start fails.
     fail_start: bool,
+    /// The runtimes `/info` lists; the first is the default. `None`: `/info` fails.
+    runtimes: Option<Vec<String>>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -128,10 +130,18 @@ impl Fake {
             .map(|n| n.name.clone())
     }
 
-    fn join(&mut self, net: &str, ctr: &str, aliases: Vec<String>) {
+    /// As Docker: the address asked for, else the next one that is free.
+    fn join(&mut self, net: &str, ctr: &str, aliases: Vec<String>, asked: Option<String>) {
         let n = self.networks.get_mut(net).unwrap();
         let base: Ipv4Addr = n.subnet.split('/').next().unwrap().parse().unwrap();
-        let ip = Ipv4Addr::from(u32::from(base) + 2 + n.members.len() as u32).to_string();
+        let taken: Vec<String> = n.members.values().map(|m| m.0.clone()).collect();
+        let ip = asked.unwrap_or_else(|| {
+            (2..)
+                .map(|i| Ipv4Addr::from(u32::from(base) + i).to_string())
+                .find(|ip| !taken.contains(ip))
+                .unwrap()
+        });
+        assert!(!taken.contains(&ip), "{ip} is taken on {net}");
         n.members.insert(ctr.to_owned(), (ip.clone(), aliases));
         self.containers
             .get_mut(ctr)
@@ -206,6 +216,17 @@ async fn docker(
     }
     let now = "2026-11-26T12:00:00Z".to_owned();
     match (method.as_str(), parts.as_slice()) {
+        ("GET", ["info"]) => {
+            let Some(listed) = &f.runtimes else {
+                return status(StatusCode::INTERNAL_SERVER_ERROR, "info failed");
+            };
+            let runtimes: serde_json::Map<String, Value> = listed
+                .iter()
+                .map(|r| (r.clone(), json!({ "path": r })))
+                .collect();
+            axum::Json(json!({ "Runtimes": runtimes, "DefaultRuntime": listed.first() }))
+                .into_response()
+        }
         ("GET", ["containers", "json"]) => {
             let all = query.get("all").is_some_and(|a| a == "true" || a == "1");
             let want = wanted(&query);
@@ -260,7 +281,7 @@ async fn docker(
                 .as_str()
                 .map(str::to_owned);
             if let Some(net) = net.and_then(|n| f.find_net(&n)) {
-                f.join(&net, &id, Vec::new());
+                f.join(&net, &id, Vec::new(), None);
             }
             let c = f.containers.get_mut(&id).unwrap();
             c.status = "running";
@@ -326,7 +347,16 @@ async fn docker(
             };
             let aliases = serde_json::from_value(body["EndpointConfig"]["Aliases"].clone())
                 .unwrap_or_default();
-            f.join(&net, &ctr, aliases);
+            let asked = body["EndpointConfig"]["IPAMConfig"]["IPv4Address"]
+                .as_str()
+                .map(str::to_owned);
+            // As Docker: an address another endpoint holds is refused.
+            if let Some(ip) = &asked
+                && f.networks[&net].members.values().any(|m| &m.0 == ip)
+            {
+                return status(StatusCode::FORBIDDEN, "Address already in use");
+            }
+            f.join(&net, &ctr, aliases, asked);
             StatusCode::OK.into_response()
         }
         ("POST", ["networks", net, "disconnect"]) => {
@@ -375,8 +405,19 @@ async fn serve(router: Router) -> SocketAddr {
 }
 
 async fn rig() -> Rig {
+    rig_with("", Some(&["runc", "io.containerd.runc.v2"]))
+        .await
+        .unwrap()
+}
+
+/// A rig whose launcher names `runtime` and whose Docker has `runtimes` (`None`: its
+/// `/info` fails).
+async fn rig_with(runtime: &str, runtimes: Option<&[&str]>) -> Result<Rig, ServiceError> {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-    let mut f = Fake::default();
+    let mut f = Fake {
+        runtimes: runtimes.map(|r| r.iter().map(|r| (*r).to_owned()).collect()),
+        ..Fake::default()
+    };
     f.add(
         "launcher-host",
         labels(&[
@@ -428,18 +469,18 @@ async fn rig() -> Rig {
             token: SecretText::new(TOKEN),
             user_net: "10.201.0.0/16".parse().unwrap(),
             memory_mib: MEMORY_MIB,
+            runtime: runtime.to_owned(),
             test_mode: true,
         },
     )
-    .await
-    .unwrap();
+    .await?;
     let addr = serve(service.router()).await;
-    Rig {
+    Ok(Rig {
         fake,
         service,
         url: format!("http://{addr}"),
         http: reqwest::Client::new(),
-    }
+    })
 }
 
 impl Rig {
@@ -546,7 +587,12 @@ async fn the_launcher_service_creates_lists_stops_attaches_and_tidies_only_its_o
             net.labels,
             labels(&[("knoggin.role", "user"), ("knoggin.deployment", PROJECT)])
         );
-        assert_eq!(net.members["router-ctr"].1, ["router"]);
+        // The router at the range's second host, which the container is told.
+        assert_eq!(
+            net.members["router-ctr"],
+            ("10.201.0.10".to_owned(), vec!["router".to_owned()])
+        );
+        assert_ne!(address.ip().to_string(), "10.201.0.10");
         let c = &f.containers[&handle];
         let b = &c.body;
         assert_eq!(b["Image"], IMAGE, "the launcher's own image");
@@ -570,7 +616,7 @@ async fn the_launcher_service_creates_lists_stops_attaches_and_tidies_only_its_o
                 format!("KNOGGIN_LAUNCH_SECRET={}", "ab".repeat(32)),
                 "KNOGGIN_LOG__LEVEL=debug".to_owned(),
                 format!("KNOGGIN_ROUTER_CERT_SHA256={}", "cd".repeat(32)),
-                "KNOGGIN_ROUTER_URL=https://router:8443".to_owned(),
+                "KNOGGIN_ROUTER_URL=https://10.201.0.10:8443".to_owned(),
                 "KNOGGIN_TEST_MODE=1".to_owned(),
             ]
         );
@@ -603,6 +649,7 @@ async fn the_launcher_service_creates_lists_stops_attaches_and_tidies_only_its_o
             "Devices",
             "PidMode",
             "VolumesFrom",
+            "Runtime",
         ] {
             assert!(h[never].is_null(), "{never} is set");
         }
@@ -676,7 +723,11 @@ async fn the_launcher_service_creates_lists_stops_attaches_and_tidies_only_its_o
     assert_eq!(code, 204);
     {
         let f = r.fake.lock().unwrap();
-        assert_eq!(f.networks[&orphan].members["router-ctr"].1, ["router"]);
+        // At the same fixed address its containers were given.
+        assert_eq!(
+            f.networks[&orphan].members["router-ctr"],
+            ("10.201.0.18".to_owned(), vec!["router".to_owned()])
+        );
         assert!(f.networks["kn-other-x"].members.is_empty());
     }
 
@@ -810,7 +861,8 @@ async fn docker_launcher_drives_the_service() {
         // travels.
         let f = r.fake.lock().unwrap();
         let env = f.containers[&handle.0].body["Env"].to_string();
-        assert!(env.contains("KNOGGIN_ROUTER_URL=https://router:8443"));
+        assert!(env.contains("KNOGGIN_ROUTER_URL=https://10.201."));
+        assert!(!env.contains("https://router"));
         assert!(!env.contains("ignored.example"));
         assert!(env.contains("KNOGGIN_LOG__LEVEL=warn"));
     }
@@ -891,4 +943,147 @@ async fn a_tidy_while_the_router_is_stopped_takes_it_off_the_network_first() {
         !f.containers["router-ctr"].networks.contains_key(&net),
         "the stopped router still names the removed network, so it cannot start again"
     );
+}
+
+#[tokio::test]
+async fn a_runtime_docker_does_not_have_stops_the_launcher() {
+    let Err(e) = rig_with("runsc", Some(&["runc", "io.containerd.runc.v2"])).await else {
+        panic!("the launcher started without the runtime");
+    };
+    assert!(matches!(e, ServiceError::Runtime { .. }), "{e:?}");
+    assert_eq!(
+        e.to_string(),
+        "containers.runtime = \"runsc\" is not a runtime of this Docker daemon (it has: \
+         io.containerd.runc.v2, runc). Install gVisor \
+         (https://gvisor.dev/docs/user_guide/install/) and run \"runsc install\", or remove \
+         the setting to use Docker's default runtime."
+    );
+}
+
+#[tokio::test]
+async fn a_named_runtime_is_set_on_user_containers() {
+    let r = rig_with("runsc", Some(&["runc", "runsc"])).await.unwrap();
+    let id = Uuid::now_v7();
+    let (code, created) = r
+        .call(Method::POST, "/v1/containers", TOKEN, Some(create_body(id)))
+        .await;
+    assert_eq!(code, 200, "{created}");
+    let handle = created["handle"].as_str().unwrap();
+    let f = r.fake.lock().unwrap();
+    assert_eq!(f.containers[handle].body["HostConfig"]["Runtime"], "runsc");
+}
+
+/// Starts a rig as `rig_with` does and returns what the launcher logged meanwhile.
+async fn start_logged(
+    runtime: &str,
+    runtimes: Option<&[&str]>,
+) -> (Result<Rig, ServiceError>, String) {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let rig = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        rig_with(runtime, runtimes).await
+    };
+    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    (rig, log)
+}
+
+#[tokio::test]
+async fn the_launcher_logs_which_runtime_user_containers_use() {
+    let (r, log) = start_logged("", Some(&["runc", "runsc"])).await;
+    assert!(r.is_ok());
+    assert!(
+        log.contains("user containers use the runtime \"runc\""),
+        "{log}"
+    );
+    let (r, log) = start_logged("runsc", Some(&["runc", "runsc"])).await;
+    assert!(r.is_ok());
+    assert!(
+        log.contains("user containers use the runtime \"runsc\""),
+        "{log}"
+    );
+    // Docker names no default.
+    let (r, log) = start_logged("", Some(&[])).await;
+    assert!(r.is_ok());
+    assert!(
+        log.contains("user containers use Docker's default runtime"),
+        "{log}"
+    );
+}
+
+#[tokio::test]
+async fn without_a_named_runtime_a_failed_docker_info_only_warns() {
+    let (r, log) = start_logged("", None).await;
+    let r = r.unwrap();
+    assert!(
+        log.lines()
+            .any(|l| l.contains("WARN") && l.contains("Docker did not say which runtimes it has")),
+        "{log}"
+    );
+    assert!(
+        log.contains("user containers use Docker's default runtime"),
+        "{log}"
+    );
+    // And it serves: a user container is created without a runtime.
+    let id = Uuid::now_v7();
+    let (code, created) = r
+        .call(Method::POST, "/v1/containers", TOKEN, Some(create_body(id)))
+        .await;
+    assert_eq!(code, 200, "{created}");
+    let handle = created["handle"].as_str().unwrap();
+    let f = r.fake.lock().unwrap();
+    assert!(f.containers[handle].body["HostConfig"]["Runtime"].is_null());
+}
+
+#[tokio::test]
+async fn a_named_runtime_needs_docker_to_list_its_runtimes() {
+    let Err(e) = rig_with("runsc", None).await else {
+        panic!("the launcher started without knowing Docker's runtimes");
+    };
+    assert!(matches!(e, ServiceError::DockerInfo(_)), "{e:?}");
+    let Err(e) = rig_with("runsc", Some(&[])).await else {
+        panic!("the launcher started without the runtime");
+    };
+    assert!(
+        e.to_string()
+            .contains("is not a runtime of this Docker daemon (Docker lists no runtimes)."),
+        "{e}"
+    );
+}
+
+/// A user network where the router's fixed address is already taken (made by an older
+/// build, or joined by hand): `attach` joins the router anyway, by name, and the router
+/// starts.
+#[tokio::test]
+async fn attach_joins_a_network_whose_fixed_address_is_taken() {
+    let r = rig().await;
+    let net = format!("kn-{PROJECT}-{}", Uuid::now_v7());
+    {
+        let mut f = r.fake.lock().unwrap();
+        let ours = labels(&[("knoggin.role", "user"), ("knoggin.deployment", PROJECT)]);
+        f.add_net(&net, ours.clone(), "10.201.0.24/29");
+        f.add("old-user", ours, "running", 0);
+        f.join(&net, "old-user", Vec::new(), Some("10.201.0.26".into()));
+    }
+    let (code, _) = r.call(Method::POST, "/v1/attach", TOKEN, None).await;
+    assert_eq!(code, 204);
+    let f = r.fake.lock().unwrap();
+    let (ip, aliases) = &f.networks[&net].members["router-ctr"];
+    assert_ne!(ip, "10.201.0.26");
+    assert_eq!(aliases, &["router"]);
 }

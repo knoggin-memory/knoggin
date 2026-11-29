@@ -564,20 +564,19 @@ impl Stack {
     /// Runs the pinned busybox with `--network <network>` (a network name, or
     /// `container:<id>` to share a container's network namespace) and returns its output.
     pub fn probe(&self, network: &str, script: &str) -> String {
-        docker_ok(&[
-            "run",
-            "--rm",
-            "--network",
-            network,
-            "--cap-drop",
-            "ALL",
-            "--security-opt",
-            "no-new-privileges",
-            &pinned_image("busybox"),
-            "sh",
-            "-c",
-            script,
-        ])
+        self.probe_with(network, None, script)
+    }
+
+    /// [`Stack::probe`] with `--runtime <runtime>` when one is named.
+    pub fn probe_with(&self, network: &str, runtime: Option<&str>, script: &str) -> String {
+        let mut args = probe_args(network, runtime);
+        args.extend([
+            pinned_image("busybox"),
+            "sh".into(),
+            "-c".into(),
+            script.into(),
+        ]);
+        docker_ok(&args.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     /// A request to the router's published port.
@@ -893,4 +892,25 @@ where
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// The `docker run` arguments of a probe up to the image: removed when done, on `network`,
+/// with no capabilities and no new privileges, under `runtime` when one is named.
+pub fn probe_args(network: &str, runtime: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = ["run", "--rm", "--network", network, "--cap-drop", "ALL"]
+        .map(String::from)
+        .to_vec();
+    args.extend(["--security-opt".into(), "no-new-privileges".into()]);
+    if let Some(runtime) = runtime {
+        args.extend(["--runtime".into(), runtime.into()]);
+    }
+    args
+}
+
+/// The container runtime the stack starts user containers with (`KNOGGIN_TEST_RUNTIME`),
+/// or `None` for Docker's default.
+pub fn test_runtime() -> Option<String> {
+    std::env::var("KNOGGIN_TEST_RUNTIME")
+        .ok()
+        .filter(|r| !r.is_empty())
 }

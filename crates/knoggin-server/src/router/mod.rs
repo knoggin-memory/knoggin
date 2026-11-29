@@ -171,15 +171,15 @@ pub fn guarded(app: Router) -> Router {
 }
 
 /// The broker on the router's internal listener, over the fleet's leases, stores and
-/// per-address counts. `one_host` is the router's address as containers reach it, which
-/// turns the blob route on. A container's `parked` writes the records "Mark gone" writes
-/// once a container has ended, then stops it ([`Fleet::finish_parked`]). The broker asks a
-/// container to park through [`Fleet::ask_park`].
+/// per-address counts. `one_host` turns the blob route on. A container's `parked` writes
+/// the records "Mark gone" writes once a container has ended, then stops it
+/// ([`Fleet::finish_parked`]). The broker asks a container to park through
+/// [`Fleet::ask_park`].
 pub fn broker(
     fleet: &Arc<Fleet>,
     keys: Arc<dyn KeyProvider>,
     settings: &RouterSettings,
-    one_host: Option<String>,
+    one_host: bool,
 ) -> Result<Router, LinkError> {
     let parked_fleet = fleet.clone();
     let on_parked: OnParked = Arc::new(move |caller: ContainerCaller| {
@@ -299,8 +299,9 @@ pub struct RouterStart {
     pub edge: EdgeConfig,
     /// The router's settings.
     pub settings: RouterSettings,
-    /// One host (`launcher.kind = "docker"`): the router's address as containers reach it,
-    /// `https://router:8443`. `None` on AWS, where containers use `internal.router_url`.
+    /// One host (`launcher.kind = "docker"`): the router URL a launch names, which the
+    /// launcher service replaces with the router's address on each container's own network.
+    /// `None` on AWS, where containers use `internal.router_url`.
     pub one_host: Option<String>,
     /// This build.
     pub build: BuildInfo,
@@ -487,7 +488,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         clock,
     )
     .map_err(|e| format!("the link clients: {e}"))?;
-    let broker = broker(&fleet, keys, &settings, one_host.clone())
+    let broker = broker(&fleet, keys, &settings, one_host.is_some())
         .map_err(|e| format!("the broker: {e}"))?;
     let modes = status::mode_routes(
         fleet.clone(),

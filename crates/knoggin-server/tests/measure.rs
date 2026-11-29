@@ -22,7 +22,8 @@
 //! `SKIP_MODEL` when missing), `KNOGGIN_MEASURE_DIR` (default `target/measure`),
 //! `KNOGGIN_MEASURE_RUNS` (first-answer runs, default 5), `KNOGGIN_MEASURE_FILL_ONLY=1` (`server`
 //! stops once the store is filled, for example to fill with a larger `memory_mib` and
-//! measure with the default).
+//! measure with the default), `KNOGGIN_TEST_RUNTIME` (`containers.runtime` of the stack's user
+//! containers, for example `runsc`; empty is Docker's default).
 //!
 //! Each size keeps its state in `<dir>/server-<size>` (secrets, Postgres and SeaweedFS
 //! data, bind-mounted) and `<dir>/local-<size>` (the daemon's home), so a later run reuses
@@ -418,7 +419,7 @@ async fn measure_stack(e: &Env, own: &Path, project: &str, publish_s3: bool) -> 
         image = e.image
     );
     let compose = format!(
-        "# Written by tests/measure.rs.\nservices:\n  router:\n{knoggin}    environment:\n      KNOGGIN_SERVER__PUBLIC_URL: https://127.0.0.1:{port}\n      KNOGGIN_SERVER__TRUSTED_PROXIES: {prefix}.0.1/32\n    ports:\n      - \"127.0.0.1:{port}:8080\"\n      - \"127.0.0.1:{metrics}:9091\"\n  launcher:\n    image: {image}\n    volumes:\n      - {c}:/etc/knoggin/config.toml:ro\n      - /var/run/docker.sock:/var/run/docker.sock\n  lifecycle:\n{knoggin}  db:\n    volumes:\n      - {db}:/var/lib/postgresql\n  s3:\n    volumes:\n      - {s3}:/data\n{publish}",
+        "# Written by tests/measure.rs.\nservices:\n  router:\n{knoggin}    environment:\n      KNOGGIN_SERVER__PUBLIC_URL: https://127.0.0.1:{port}\n      KNOGGIN_SERVER__TRUSTED_PROXIES: {prefix}.0.1/32\n    ports:\n      - \"127.0.0.1:{port}:8080\"\n      - \"127.0.0.1:{metrics}:9091\"\n  launcher:\n    image: {image}\n    environment:\n      KNOGGIN_CONTAINERS__RUNTIME: ${{KNOGGIN_TEST_RUNTIME:-}}\n    volumes:\n      - {c}:/etc/knoggin/config.toml:ro\n      - /var/run/docker.sock:/var/run/docker.sock\n  lifecycle:\n{knoggin}  db:\n    volumes:\n      - {db}:/var/lib/postgresql\n  s3:\n    volumes:\n      - {s3}:/data\n{publish}",
         prefix = s.prefix,
         port = s.port,
         // The metrics port: the stack's issuer port, which nothing else uses here.

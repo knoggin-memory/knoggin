@@ -72,7 +72,7 @@ Outside the crate: `knoggin_http::ctx::headers::{CONTAINER_ID, INTERNAL_STATUS}`
 let code: i32 = router::run_router(RouterStart {
     edge,                      // EdgeConfig from server.*, auth.*, limits.* (per_address/per_user filled from settings)
     settings,                  // RouterSettings
-    one_host: (launcher.kind == "docker").then(|| "https://router:8443".into()),
+    one_host: (launcher.kind == "docker").then(|| "https://router:8443".into()), // the launcher replaces it per network
     build: BuildInfo::new(env!("CARGO_PKG_VERSION")),
     spec,                      // launcher.ecs.task_definition, or "" on one host
     db,                        // already connected (60 s of tries) and, on Postgres, migrated
@@ -146,7 +146,7 @@ let router = broker::broker_router(BrokerConfig {
     link_ttl: Duration::from_secs(s.storage.link_ttl_seconds),
     memory_limit_bytes: s.containers.memory_limit_bytes(),
     upload_bytes_per_hour: s.upload_bytes_per_hour(),
-    one_host: one_host.then(|| "https://router:8443".into()), // the fleet tests: their router URL
+    one_host,                 // bool: links are blob-route paths each container sends to its router
     peers: peers.clone(),
     on_parked,                // Arc<dyn Fn(ContainerCaller) -> BoxFuture<Result<(), BrokerError>>>
     ask_park,                 // Arc<dyn Fn(Slot, ParkReason) -> BoxFuture<()>>: Fleet::ask_park

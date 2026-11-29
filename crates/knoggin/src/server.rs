@@ -461,6 +461,8 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
             (
                 Some(d.clone()),
                 d,
+                // Named in each launch; the launcher service gives every container the
+                // router's address on the container's own network instead.
                 Some("https://router:8443".to_owned()),
                 String::new(),
             )
@@ -630,6 +632,7 @@ pub(crate) async fn launcher(config: &Config, env: &Env) -> anyhow::Result<u8> {
         token: SecretText::new(token.expose()),
         user_net_cidr: cidr("containers.user_net_cidr", &config.containers.user_net_cidr)?,
         memory_mib: config.containers.memory_mib,
+        runtime: config.containers.runtime.clone(),
     };
     // Docker sets a container's hostname to its ID.
     let own = std::fs::read_to_string("/etc/hostname")

@@ -147,8 +147,8 @@ pub struct ContainerEnv {
     pub container_id: Uuid,
     /// `KNOGGIN_LAUNCH_SECRET`, hex of the 32 bytes.
     pub launch_secret: LaunchSecret,
-    /// `KNOGGIN_ROUTER_URL`: `internal.router_url` on AWS; the launcher service sets
-    /// `https://router:8443` itself on one host.
+    /// `KNOGGIN_ROUTER_URL`: `internal.router_url` on AWS; on one host the launcher service
+    /// sets the router's address on the container's own network itself.
     pub router_url: String,
     /// `KNOGGIN_ROUTER_CERT_SHA256`: the pin of the routers' internal certificate.
     pub router_cert_sha256: CertPin,

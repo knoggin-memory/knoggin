@@ -18,8 +18,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use bollard::Docker;
 use bollard::models::{
-    ContainerCreateBody, ContainerInspectResponse, EndpointSettings, HostConfig,
-    HostConfigLogConfig, Ipam, IpamConfig, NetworkConnectRequest, NetworkCreateRequest,
+    ContainerCreateBody, ContainerInspectResponse, EndpointIpamConfig, EndpointSettings,
+    HostConfig, HostConfigLogConfig, Ipam, IpamConfig, NetworkConnectRequest, NetworkCreateRequest,
     NetworkDisconnectRequest, NetworkingConfig, ResourcesUlimits, RestartPolicy,
     RestartPolicyNameEnum,
 };
@@ -53,8 +53,9 @@ pub const COMPOSE_PROJECT: &str = "com.docker.compose.project";
 /// Docker Compose's service label, which finds the router's container.
 pub const COMPOSE_SERVICE: &str = "com.docker.compose.service";
 
-/// The address a container reaches the router at on its own network.
-const ROUTER_URL: &str = "https://router:8443";
+/// The port of the router's internal listener, which a container calls on its own
+/// network.
+const ROUTER_PORT: u16 = 8443;
 /// The port a user container listens on.
 const CONTAINER_PORT: u16 = 8443;
 /// The stop timeout, here and in the container's own setting.
@@ -76,6 +77,31 @@ pub enum ServiceError {
     /// Its own container could not be inspected, or carries no Compose project.
     #[error("the launcher cannot read its own container: {0}")]
     OwnContainer(String),
+    /// Docker could not say which runtimes it has, and `containers.runtime` names one.
+    #[error("the launcher cannot read Docker's runtimes: {0}")]
+    DockerInfo(String),
+    /// `containers.runtime` names a runtime this Docker daemon does not have.
+    #[error(
+        "containers.runtime = \"{name}\" is not a runtime of this Docker daemon ({}). \
+         Install gVisor (https://gvisor.dev/docs/user_guide/install/) and run \"runsc install\", \
+         or remove the setting to use Docker's default runtime.",
+        listed(have)
+    )]
+    Runtime {
+        /// The runtime the setting names.
+        name: String,
+        /// The runtimes Docker has, sorted.
+        have: Vec<String>,
+    },
+}
+
+/// `it has: a, b`, or that Docker lists none.
+fn listed(have: &[String]) -> String {
+    if have.is_empty() {
+        "Docker lists no runtimes".to_owned()
+    } else {
+        format!("it has: {}", have.join(", "))
+    }
 }
 
 /// The launcher's settings as the service runs with them.
@@ -87,6 +113,8 @@ pub struct ServiceConfig {
     pub user_net: Cidr,
     /// `containers.memory_mib`.
     pub memory_mib: u64,
+    /// `containers.runtime`: empty names no runtime, so Docker uses its default.
+    pub runtime: String,
     /// Test mode: passed on to the containers as `KNOGGIN_TEST_MODE=1`.
     pub test_mode: bool,
 }
@@ -165,7 +193,8 @@ fn is_hex64(text: &str) -> bool {
 
 impl LauncherService {
     /// Starts the service: inspects its own container (`own`, the ID Docker set as its
-    /// hostname) for its Compose project and image.
+    /// hostname) for its Compose project and image, and checks that Docker has the runtime
+    /// `containers.runtime` names.
     pub async fn start(
         docker: Docker,
         own: &str,
@@ -183,6 +212,42 @@ impl LauncherService {
             .image
             .filter(|i| !i.is_empty())
             .ok_or_else(|| ServiceError::OwnContainer("no image ID".into()))?;
+        let info = timed(docker.info()).await;
+        // Only a named runtime makes Docker's answer necessary.
+        let runtime = if config.runtime.is_empty() {
+            match info {
+                Ok(info) => info.default_runtime.filter(|r| !r.is_empty()),
+                Err(e) => {
+                    tracing::warn!(
+                        kind = "launcher",
+                        error = %e,
+                        "Docker did not say which runtimes it has"
+                    );
+                    None
+                }
+            }
+        } else {
+            let info = info.map_err(|e| ServiceError::DockerInfo(e.to_string()))?;
+            let mut have: Vec<String> = info.runtimes.unwrap_or_default().into_keys().collect();
+            if !have.contains(&config.runtime) {
+                have.sort();
+                return Err(ServiceError::Runtime {
+                    name: config.runtime.clone(),
+                    have,
+                });
+            }
+            Some(config.runtime.clone())
+        };
+        match runtime {
+            Some(name) => tracing::info!(
+                kind = "launcher",
+                "user containers use the runtime \"{name}\""
+            ),
+            None => tracing::info!(
+                kind = "launcher",
+                "user containers use Docker's default runtime"
+            ),
+        }
         Ok(Arc::new(Self {
             docker,
             config,
@@ -343,6 +408,7 @@ impl LauncherService {
                     ])),
                 }),
                 network_mode: Some(network.to_owned()),
+                runtime: Some(self.config.runtime.clone()).filter(|r| !r.is_empty()),
                 auto_remove: Some(false),
                 privileged: Some(false),
                 ..Default::default()
@@ -383,16 +449,19 @@ impl LauncherService {
             .router_cert_sha256
             .parse()
             .map_err(|_| ApiError::invalid_argument("routerCertSha256", "not a pin"))?;
+        let _one = self.create.lock().await;
+        let range = self.free_range().await?;
+        let router_ip =
+            router_address(&range).ok_or_else(|| unavailable("no network range is free"))?;
+        // The router's address, not its name: a container then needs no name lookup, which
+        // a sandboxed runtime (gVisor) cannot do through Docker's embedded DNS.
         let env = ContainerEnv {
             container_id: id,
             launch_secret,
-            router_url: ROUTER_URL.into(),
+            router_url: format!("https://{router_ip}:{ROUTER_PORT}"),
             router_cert_sha256,
             log_level,
         };
-
-        let _one = self.create.lock().await;
-        let range = self.free_range().await?;
         let router = self.router_container().await?;
         let name = self.network_name(&id.to_string());
         let network = NetworkCreateRequest {
@@ -418,16 +487,10 @@ impl LauncherService {
             .map_err(|_| unavailable("a network could not be created"))?;
         // A failure from here on leaves a labelled network without a container, which the
         // tidy-up removes after a minute.
-        timed(self.docker.connect_network(
-            &name,
-            NetworkConnectRequest {
-                container: router.clone(),
-                endpoint_config: Some(EndpointSettings {
-                    aliases: Some(vec!["router".into()]),
-                    ..Default::default()
-                }),
-            },
-        ))
+        timed(
+            self.docker
+                .connect_network(&name, router_endpoint(&router, Some(router_ip))),
+        )
         .await
         .map_err(|_| unavailable("the router could not join a network"))?;
         let created = timed(self.docker.create_container(
@@ -587,18 +650,38 @@ impl LauncherService {
             if !self.is_ours(&n.labels.unwrap_or_default()) || joined.contains(&name) {
                 continue;
             }
-            timed(self.docker.connect_network(
-                &name,
-                NetworkConnectRequest {
-                    container: router.clone(),
-                    endpoint_config: Some(EndpointSettings {
-                        aliases: Some(vec!["router".into()]),
-                        ..Default::default()
-                    }),
-                },
-            ))
-            .await
-            .map_err(|_| unavailable("the router could not join a network"))?;
+            // Back at the address its containers were given: the first IPv4 range's.
+            let ip = n
+                .ipam
+                .as_ref()
+                .and_then(|i| i.config.as_ref())
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.subnet.as_deref()?.parse::<Cidr>().ok())
+                .find_map(|range| router_address(&range));
+            let at_address = match ip {
+                Some(ip) => timed(
+                    self.docker
+                        .connect_network(&name, router_endpoint(&router, Some(ip))),
+                )
+                .await
+                .is_ok(),
+                None => false,
+            };
+            if !at_address {
+                // That address is taken (a network made by an older build, or joined by
+                // hand): the router joins anyway, and the containers there reach it by name.
+                tracing::warn!(
+                    kind = "docker",
+                    "the router joined a user network without its fixed address"
+                );
+                timed(
+                    self.docker
+                        .connect_network(&name, router_endpoint(&router, None)),
+                )
+                .await
+                .map_err(|_| unavailable("the router could not join a network"))?;
+            }
         }
         Ok(())
     }
@@ -756,6 +839,35 @@ fn address_on(inspect: &ContainerInspectResponse, network: &str) -> Option<Ipv4A
         .ok()
 }
 
+/// The router's address on a user network: the second host of its range. An internal
+/// network whose gateway is isolated reserves no gateway address, so any other host may
+/// be a container's; the router joins before the network's container, at this fixed
+/// address, so that a router that joins again after a restart is where its containers
+/// were told it is. `None` for a range that is not IPv4 or is smaller than a /29.
+fn router_address(range: &Cidr) -> Option<Ipv4Addr> {
+    let (net, prefix) = range
+        .to_string()
+        .split_once('/')
+        .and_then(|(a, p)| Some((a.parse::<Ipv4Addr>().ok()?, p.parse::<u32>().ok()?)))?;
+    (prefix <= 29).then(|| Ipv4Addr::from(u32::from(net).saturating_add(2)))
+}
+
+/// The router's endpoint on a user network: the name `router`, and its fixed address
+/// when one is given.
+fn router_endpoint(router: &str, ip: Option<Ipv4Addr>) -> NetworkConnectRequest {
+    NetworkConnectRequest {
+        container: router.to_owned(),
+        endpoint_config: Some(EndpointSettings {
+            aliases: Some(vec!["router".into()]),
+            ipam_config: ip.map(|ip| EndpointIpamConfig {
+                ipv4_address: Some(ip.to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    }
+}
+
 /// The lowest /29 inside `within` that overlaps none of `used`.
 fn free_range(within: &Cidr, used: &[Cidr]) -> Option<Cidr> {
     let base = match within.to_string().split_once('/') {
@@ -805,7 +917,8 @@ async fn attach(State(s): State<Arc<LauncherService>>) -> Answer {
 
 /// `knoggin launcher`: serves the four calls on `launcher.bind` and tidies up every few
 /// seconds until `stop`. `own` is the launcher's own container ID (its hostname). Returns
-/// the exit code: 1 when it cannot read its own container or bind its port.
+/// the exit code: 1 when it cannot read its own container, Docker lacks the runtime
+/// `containers.runtime` names, or it cannot bind its port.
 pub async fn run(
     settings: LauncherServiceSettings,
     test_mode: bool,
@@ -817,6 +930,7 @@ pub async fn run(
         token: settings.token,
         user_net: settings.user_net_cidr,
         memory_mib: settings.memory_mib,
+        runtime: settings.runtime,
         test_mode,
     };
     let service = match LauncherService::start(docker, own, config).await {
@@ -865,6 +979,14 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_router_takes_the_second_host_of_a_range() {
+        let range: Cidr = "10.201.0.8/29".parse().unwrap();
+        assert_eq!(router_address(&range), Some(Ipv4Addr::new(10, 201, 0, 10)));
+        let tiny: Cidr = "10.201.0.0/30".parse().unwrap();
+        assert_eq!(router_address(&tiny), None);
+    }
 
     #[test]
     fn the_lowest_free_range_is_taken() {

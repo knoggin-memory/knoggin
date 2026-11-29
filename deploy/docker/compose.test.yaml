@@ -28,6 +28,8 @@ services:
     image: knoggin:test
     environment:
       KNOGGIN_TEST_MODE: "1"
+      # Empty: Docker's default runtime. The gVisor CI job sets runsc.
+      KNOGGIN_CONTAINERS__RUNTIME: ${KNOGGIN_TEST_RUNTIME:-}
     volumes:
       - ./config.test.toml:/etc/knoggin/config.toml:ro
       - /var/run/docker.sock:/var/run/docker.sock

@@ -230,6 +230,10 @@ pub struct LauncherServiceSettings {
     /// `containers.memory_mib`: the memory limit of every user container.
     #[serde(default = "default_memory_mib")]
     pub memory_mib: u64,
+    /// `containers.runtime`: the Docker runtime of user containers; empty is Docker's
+    /// default.
+    #[serde(default)]
+    pub runtime: String,
 }
 
 fn default_launcher_bind() -> SocketAddr {
@@ -301,7 +305,8 @@ pub struct InternalSettings {
     #[serde(default = "default_internal_bind")]
     pub bind: SocketAddr,
     /// `internal.router_url`: how containers reach the router on AWS. On one host the
-    /// launcher always gives `https://router:8443` and this is ignored.
+    /// launcher gives each container the router's address on its own network, and this is
+    /// ignored.
     #[serde(default)]
     pub router_url: Option<String>,
     /// `internal.secret`.

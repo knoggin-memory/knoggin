@@ -66,6 +66,7 @@ pool_target = 2
 # memory_mib. The reserve is large because this host also runs the router, the
 # database and the proxy. 4 fits a host with 8 GiB.
 max = 4
+# runtime = "runsc"  # optional: sandbox user containers with gVisor (docs/deploy-one-host.md)
 
 [internal]
 secret_file = "/run/secrets/internal_secret"

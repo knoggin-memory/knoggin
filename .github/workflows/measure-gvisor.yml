@@ -1,0 +1,98 @@
+name: Measure gVisor
+
+# Run by hand. On one runner: the one-host measurement at its smallest size with user
+# containers on Docker's default runtime and on gVisor (runsc), and a probe of whether Docker
+# marks a gVisor container that passes its memory limit as OOM-killed. The numbers go to the
+# job summary; nothing is written to the repository.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+    env:
+      KNOGGIN_MEASURE_SIZE: "1500"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: false
+      - name: Install cargo-nextest
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+          echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
+      # The same release and checksum as the stack-gvisor job in ci.yml.
+      - name: Install gVisor
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gvisor.tar.zstd" https://storage.googleapis.com/gvisor/releases/release/20261116.0/x86_64/gvisor.tar.zstd
+          echo "4eb0475337f119ae7411c1d99d3acd727f1278a0286a244dee8dac91c6db5355  $RUNNER_TEMP/gvisor.tar.zstd" | sha256sum -c -
+          sudo tar --zstd -xf "$RUNNER_TEMP/gvisor.tar.zstd" -C /usr/local/bin
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+          docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'
+      # Each runtime gets its own state folder, so the second run embeds everything again.
+      - name: Measure on Docker's default runtime
+        run: |
+          set -o pipefail
+          cargo nextest run -p knoggin-server --locked --run-ignored only --no-capture \
+            -E 'binary(=measure) & test(=server)' 2>&1 | tee "$RUNNER_TEMP/measure-default.log"
+        env:
+          KNOGGIN_MEASURE_DIR: ${{ runner.temp }}/measure-default
+          KNOGGIN_TEST_RUNTIME: ""
+      - name: Measure on gVisor
+        if: always()
+        run: |
+          set -o pipefail
+          cargo nextest run -p knoggin-server --locked --run-ignored only --no-capture \
+            -E 'binary(=measure) & test(=server)' 2>&1 | tee "$RUNNER_TEMP/measure-runsc.log"
+        env:
+          KNOGGIN_MEASURE_DIR: ${{ runner.temp }}/measure-runsc
+          KNOGGIN_TEST_RUNTIME: runsc
+      # A container set up like a user container, limited to 64 MiB, that reads 256 MiB into
+      # one buffer.
+      - name: Memory limit probe
+        if: always()
+        run: |
+          set -o pipefail
+          busybox=$(sed -n 's/^busybox = "\(.*\)"$/\1/p' tests/images.toml)
+          for runtime in runc runsc; do
+            name="kn-oom-probe-$runtime"
+            docker rm -f "$name" >/dev/null 2>&1 || true
+            docker run --name "$name" --runtime "$runtime" --memory 64m --memory-swap 64m \
+              --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 \
+              --user 65532:65532 --network none "$busybox" \
+              dd if=/dev/zero of=/dev/null bs=256M count=1 || true
+            docker inspect --format "$runtime: runtime={{.HostConfig.Runtime}} OOMKilled={{.State.OOMKilled}} exit={{.State.ExitCode}}" "$name" \
+              | tee -a "$RUNNER_TEMP/oom.log"
+            docker rm -f "$name" >/dev/null
+          done
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "## Embedding throughput, $KNOGGIN_MEASURE_SIZE memories"
+            for runtime in default runsc; do
+              echo "### $runtime"
+              echo '```'
+              grep -hE 'fill rate|first answer at|snapshots on SeaweedFS at' "$RUNNER_TEMP/measure-$runtime.log" 2>/dev/null \
+                || echo "no numbers: see the step's log"
+              echo '```'
+            done
+            echo "## Memory limit probe"
+            echo '```'
+            cat "$RUNNER_TEMP/oom.log" 2>/dev/null || echo "no result: see the step's log"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

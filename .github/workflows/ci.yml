@@ -121,6 +121,47 @@ jobs:
           UV_PYTHON: "3.15.2"
           UV_PYTHON_DOWNLOADS: manual
 
+  # The stack's isolation and SDK tests with user containers on gVisor (containers.runtime = runsc).
+  stack-gvisor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+          echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
+      - name: Install uv
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/uv.whl" https://files.pythonhosted.org/packages/3d/aa/26d64642d808de4a652579ef950d7cd2d37f080a8babf9c67c6b75fc4c3f/uv-0.13.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+          echo "d7f459fe4fd247d830351c75686d3996ace3c6f3f728eb0e85a30b7ada0cef19  $RUNNER_TEMP/uv.whl" | sha256sum -c -
+          unzip -j -o "$RUNNER_TEMP/uv.whl" uv-0.13.9.data/scripts/uv -d "$HOME/.cargo/bin"
+          chmod +x "$HOME/.cargo/bin/uv"
+          uv python install 3.15.2
+      # runsc, containerd-shim-runsc-v1 and the gvisor-bin/ helpers runsc runs, kept together.
+      - name: Install gVisor
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/gvisor.tar.zstd" https://storage.googleapis.com/gvisor/releases/release/20261116.0/x86_64/gvisor.tar.zstd
+          echo "4eb0475337f119ae7411c1d99d3acd727f1278a0286a244dee8dac91c6db5355  $RUNNER_TEMP/gvisor.tar.zstd" | sha256sum -c -
+          sudo tar --zstd -xf "$RUNNER_TEMP/gvisor.tar.zstd" -C /usr/local/bin
+          sudo /usr/local/bin/runsc install
+          sudo systemctl restart docker
+          docker info --format '{{json .Runtimes}}' | grep -q '"runsc"'
+      - run: cargo nextest run --workspace --locked --profile ci --run-ignored only -E 'kind(test) & (binary(=stack_isolation) | binary(=stack_sdk))'
+        env:
+          KNOGGIN_TEST_RUNTIME: runsc
+          UV_PYTHON: "3.15.2"
+          UV_PYTHON_DOWNLOADS: manual
+
   budgets:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
@@ -697,7 +738,7 @@ jobs:
   # The one required check. Skipped jobs (deps and dco on a push) count as passed.
   ci-ok:
     if: always()
-    needs: [fmt, clippy, test, stack, budgets, doc, deny, machete, openapi, workflows, web, web-e2e, sdk, sdk-litellm, sdk-pydantic-ai, sdk-openai-agents, sdk-langchain, sdk-google-adk, deploy, deps, dco, wording]
+    needs: [fmt, clippy, test, stack, stack-gvisor, budgets, doc, deny, machete, openapi, workflows, web, web-e2e, sdk, sdk-litellm, sdk-pydantic-ai, sdk-openai-agents, sdk-langchain, sdk-google-adk, deploy, deps, dco, wording]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
