@@ -69,9 +69,9 @@ trips = client.memories.recall_models("Lisbon", Trip)  # list[Trip]
 ```python
 # pip install "knoggin[pydantic-ai]"
 from pydantic_ai import Agent
-from knoggin.pydantic_ai import Memory
+from knoggin.pydantic_ai import KnogginCapability
 
-agent = Agent("<model>", capabilities=[Memory()])  # a recall tool, and a remember tool that needs approval
+agent = Agent("<model>", capabilities=[KnogginCapability()])  # a recall tool and a save tool; saves at once
 
 # pip install "knoggin[openai-agents]"
 from agents import Agent

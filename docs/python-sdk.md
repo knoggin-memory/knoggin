@@ -195,12 +195,25 @@ pip install "knoggin[pydantic-ai]"
 
 ```python
 from pydantic_ai import Agent
-from knoggin.pydantic_ai import Memory
+from knoggin.pydantic_ai import KnogginCapability
 
-agent = Agent("<model>", capabilities=[Memory()])
+agent = Agent("<model>", capabilities=[KnogginCapability(user=lambda ctx: ctx.deps.user_id)])
 ```
 
-`Memory` gives the agent two tools, `recall_memories` and `remember`, and a short instruction on when to use them. `remember` needs your approval by default (`approve_writes=True`). It reads `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY`, or uses the local daemon; pass `client=` to give it your own `AsyncClient`.
+`KnogginCapability` (`id="knoggin"`) gives the agent two tools, `recall_memories` and `store_memory`, and a short instruction on when to use them. A save is made at once and the run never pauses: Knoggin asks nobody. It uses the default client, the local daemon's socket or `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY`; pass `client=` to give it your own. `user` (an end user's ID) or `namespace` is a string or a function of the run's `RunContext`; the model never chooses it, and a function that returns nothing gives the model no memory for that call. `save=False` leaves out the save tool, and `limit` (default 5) is how many memories a recall brings back. A wrong option raises `ConfigurationError` when the capability is made.
+
+`inject=True` also recalls before the first model request of each user turn and adds the notes block to that turn as Pydantic AI's framed data part (never to the system prompt), once per turn, with the `Recalled` in the part's `metadata["knoggin"]`. `ingest=` takes a model, a LiteLLM model name or a function, that turns each finished run's new turn into memories with `client.ingest`; a run that ends for approvals is ingested when it has been resumed and finished. Both are automatic memory: 2 seconds, no retries, a failure is logged and never fails the run, and with `ingest=` a read-only key stops the model calls after one WARNING. `recalled(result)` gives everything a run recalled, as one `Recalled`, read from the metadata of the recall tool's returns and of the notes part, also from a message history that was serialised and read back.
+
+When a person should approve each save, turn on Pydantic AI's own approval: `KnogginCapability(requires_approval=True)`, or wrap the tools in your own approval-required toolset. The run then ends with `DeferredToolRequests`, so give the agent `output_type=[str, DeferredToolRequests]`, and nothing reaches Knoggin until you run again with `deferred_tool_results`:
+
+```python
+agent = Agent("<model>", capabilities=[KnogginCapability(requires_approval=True)], output_type=[str, DeferredToolRequests])
+result = agent.run_sync("Remember that Maya is vegetarian")
+approvals = {c.tool_call_id: ToolApproved() for c in result.output.approvals}
+agent.run_sync(message_history=result.all_messages(), deferred_tool_results=DeferredToolResults(approvals=approvals))
+```
+
+A save approved more than `pending_timeout` seconds after the model asked for it (default 3600, from 60 to 86,400) is not made, and the model is told so. The tool reads when the model made the call from the `timestamp` of the model response in the message history that holds it, so the limit holds when the run is resumed in another process, from a history you stored and read back. A denied save writes nothing. Pydantic AI 2.71 has what this needs: `RunContext.tool_call_id` and `RunContext.messages`, and a response timestamp that survives serialising the history.
 
 ## OpenAI Agents SDK
 
