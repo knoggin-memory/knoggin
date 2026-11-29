@@ -29,7 +29,8 @@
 //! data, bind-mounted) and `<dir>/local-<size>` (the daemon's home), so a later run reuses
 //! the filled store instead of embedding it again. Delete those folders to start over.
 //!
-//! Memory is read from the user container's cgroup (`/sys/fs/cgroup/docker/<id>`):
+//! Memory is read from the user container's cgroup (`/sys/fs/cgroup/docker/<id>` under
+//! Docker's cgroupfs driver, `/sys/fs/cgroup/system.slice/docker-<id>.scope` under systemd's):
 //! `memory.peak` for the whole life of the container, and `memory.current` and `memory.stat`
 //! sampled every 20 ms for the phases. "Resident" below is `memory.current` less the page
 //! cache (`file` in `memory.stat`), which the kernel reclaims before it kills.
@@ -50,6 +51,7 @@ mod stack;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -195,8 +197,11 @@ impl Mem {
     }
 }
 
-const READ_MEM: &str = r#"f=/sys/fs/cgroup/docker/$ID
-read c < $f/memory.current; read p < $f/memory.peak
+/// Sets `f` to the cgroup folder of the container `$ID`, under either cgroup driver.
+const FIND_CGROUP: &str =
+    r#"f=$(find /sys/fs/cgroup -maxdepth 2 -type d -name "*$ID*" | head -n 1)"#;
+
+const READ_MEM: &str = r#"read c < $f/memory.current; read p < $f/memory.peak
 a=0; fl=0
 while read k v; do case $k in anon) a=$v;; file) fl=$v;; esac; done < $f/memory.stat
 echo "$c $p $a $fl""#;
@@ -252,7 +257,7 @@ fn read_mem(id: &str) -> Mem {
         pinned_image("busybox"),
         "sh".into(),
         "-c".into(),
-        READ_MEM.into(),
+        format!("{FIND_CGROUP}\n{READ_MEM}"),
     ]);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     parse_mem(docker_ok(&args).trim()).unwrap_or_default()
@@ -271,7 +276,7 @@ impl Watch {
         let id = full_id(id);
         let name = format!("knmeasure-watch-{}", &id[..12]);
         let mut args = cgroup_args(Some(&name));
-        let script = format!("while :; do {READ_MEM}; usleep 20000; done");
+        let script = format!("{FIND_CGROUP}\nwhile :; do {READ_MEM}; usleep 20000; done");
         args.extend([
             "-e".into(),
             format!("ID={id}"),
@@ -405,6 +410,8 @@ async fn measure_stack(e: &Env, own: &Path, project: &str, publish_s3: bool) -> 
     for d in ["db", "s3"] {
         std::fs::create_dir_all(own.join(d)).unwrap();
     }
+    // SeaweedFS runs as 1000:1000, which need not be the user that made the folder.
+    std::fs::set_permissions(own.join("s3"), std::fs::Permissions::from_mode(0o777)).unwrap();
     let s = Stack::create_in(&[], &e.image, own, project);
     let s3_port = free_port();
     let config = own.join("config.toml");
