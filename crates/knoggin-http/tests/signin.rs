@@ -1679,13 +1679,15 @@ async fn a_local_issuer_record_is_not_an_admin_on_a_server() {
         )])
         .await
         .unwrap();
+    // On a server with sign-in on, a user of the local install's issuer is refused
+    // outright, so the record makes nobody an admin.
     let me = s.cookie(&cookie, Method::GET, "/v1/session", None).await;
     assert_eq!(me.status, StatusCode::OK, "{}", me.json);
-    assert_eq!(me.json["user"]["isAdmin"], false);
+    assert_eq!(me.json["signedIn"], false, "{}", me.json);
     assert_eq!(
         s.cookie(&cookie, Method::GET, "/v1/users", None)
             .await
             .error(),
-        Code::PermissionDenied
+        Code::Unauthenticated
     );
 }
