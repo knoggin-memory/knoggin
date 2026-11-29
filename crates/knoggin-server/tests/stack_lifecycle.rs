@@ -19,7 +19,7 @@ mod stack;
 use std::time::Duration;
 
 use serde_json::Value;
-use stack::{Stack, docker_ok, eventually, text};
+use stack::{Stack, docker, docker_ok, eventually, text};
 
 /// The store's snapshot names, newest first, from `knoggin admin snapshots`.
 fn snapshots(s: &Stack, store: &str) -> Vec<String> {
@@ -144,7 +144,23 @@ async fn claim_serve_park_crash_and_restore() {
         "the router's health check never passed"
     );
 
-    // The lifecycle task runs once and exits 0.
-    let run = s.compose(&["run", "--rm", "--no-deps", "lifecycle", "lifecycle"]);
-    assert!(run.status.success(), "lifecycle: {}", text(&run));
+    // The lifecycle task runs once, exits 0 and says so in its own log.
+    let name = format!("{}-lifecycle-once", s.project);
+    let run = s.compose(&[
+        "run",
+        "-T",
+        "--no-deps",
+        "--name",
+        &name,
+        "lifecycle",
+        "lifecycle",
+    ]);
+    let log = text(&docker(&["logs", &name]));
+    let _ = docker(&["rm", "-f", &name]);
+    assert!(run.status.success(), "lifecycle: {}{log}", text(&run));
+    assert!(
+        log.contains("a lifecycle pass ended"),
+        "lifecycle: {}{log}",
+        text(&run)
+    );
 }

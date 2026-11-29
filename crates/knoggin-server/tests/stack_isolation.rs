@@ -562,7 +562,9 @@ async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, admin: &stack
         "lifecycle",
     ]);
     let log = text(&docker(&["logs", &name]));
+    let state = text(&docker(&["inspect", "--format", "{{json .State}}", &name]));
     let _ = docker(&["rm", "-f", &name]);
+    let log = format!("{log}\ncontainer state: {state}");
     assert!(
         !run.status.success(),
         "the lifecycle run went on ({:?}): {}{log}",
