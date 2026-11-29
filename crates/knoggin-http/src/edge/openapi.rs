@@ -143,13 +143,17 @@ fn find_similar() {}
 fn recall() {}
 
 #[utoipa::path(get, path = "/v1/context", tag = "recall",
-    params(StoreHeaders, ("topic" = Option<String>, Query), ("namespace" = Option<String>, Query), ("limit" = Option<u32>, Query)),
+    params(StoreHeaders, ("topic" = Option<String>, Query), ("namespace" = Option<String>, Query), ("limit" = Option<u32>, Query),
+        ("namespaces" = Option<bool>, Query, description = "`false`: the answer's `namespaces` list is empty (default true)")),
     responses((status = 200, body = Context), (status = "default", body = ErrorEnvelope)))]
 #[allow(dead_code)]
 fn context() {}
 
-#[utoipa::path(get, path = "/v1/namespaces", tag = "namespaces", params(StoreHeaders),
-    responses((status = 200, body = Items<NamespaceView>), (status = "default", body = ErrorEnvelope)))]
+#[utoipa::path(get, path = "/v1/namespaces", tag = "namespaces",
+    params(StoreHeaders, ("prefix" = Option<String>, Query, description = "Only names that start with this, ignoring ASCII case"),
+        ("limit" = Option<u32>, Query, description = "1 to 200: one page by name; without it, every namespace"),
+        ("cursor" = Option<String>, Query, description = "From the previous page")),
+    responses((status = 200, body = Page<NamespaceView>), (status = "default", body = ErrorEnvelope)))]
 #[allow(dead_code)]
 fn list_namespaces() {}
 

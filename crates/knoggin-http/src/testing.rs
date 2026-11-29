@@ -172,6 +172,7 @@ impl TestHost {
             },
             default_namespace: None,
             client: None,
+            create_namespace: false,
         }
     }
 

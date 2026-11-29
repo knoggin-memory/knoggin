@@ -52,9 +52,13 @@ pub enum EngineError {
         /// What is wrong, for people.
         message: String,
     },
-    /// No such memory or namespace.
+    /// No such memory.
     #[error("{0}")]
     NotFound(String),
+    /// No namespace of the name the request gave: `not_found` with the field `namespace`,
+    /// so a client can tell it from a memory that is not there.
+    #[error("{0}")]
+    NamespaceNotFound(String),
     /// A namespace with that name exists.
     #[error("{0}")]
     AlreadyExists(String),
@@ -82,7 +86,7 @@ impl EngineError {
     pub const fn code(&self) -> ErrorCode {
         match self {
             Self::InvalidArgument { .. } => ErrorCode::InvalidArgument,
-            Self::NotFound(_) => ErrorCode::NotFound,
+            Self::NotFound(_) | Self::NamespaceNotFound(_) => ErrorCode::NotFound,
             Self::AlreadyExists(_) => ErrorCode::AlreadyExists,
             Self::Conflict(_) => ErrorCode::Conflict,
             Self::NamespaceNotEmpty(_) => ErrorCode::NamespaceNotEmpty,
@@ -94,6 +98,7 @@ impl EngineError {
     pub const fn field(&self) -> Option<&'static str> {
         match self {
             Self::InvalidArgument { field, .. } => Some(field),
+            Self::NamespaceNotFound(_) => Some("namespace"),
             _ => None,
         }
     }

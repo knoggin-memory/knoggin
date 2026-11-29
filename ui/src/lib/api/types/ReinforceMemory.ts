@@ -8,4 +8,9 @@ export type ReinforceMemory = {
 /**
  * 1 (forgot) to 4 (easy).
  */
-quality: number, };
+quality: number, 
+/**
+ * A check only: never filled in; a memory in another namespace is `not_found`, like
+ * an unknown ID.
+ */
+namespace: string | null, };

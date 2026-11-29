@@ -1134,6 +1134,7 @@ fn ctx(user: UserId) -> RequestContext {
         },
         default_namespace: None,
         client: None,
+        create_namespace: false,
     }
 }
 
@@ -1217,6 +1218,39 @@ async fn a_forwarded_request_carries_no_client_credential_and_comes_back_filtere
         seen.get("knoggin-user-id").unwrap().to_str().unwrap(),
         u.to_string()
     );
+}
+
+#[tokio::test]
+async fn the_create_namespace_switch_reaches_the_container_and_only_from_the_context() {
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let post = || {
+        Request::post("/v1/memories")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("knoggin-create-namespace", "true")
+            .body(Body::from("{}"))
+            .unwrap()
+    };
+    let serving = || Serving {
+        slot: Slot::User(u),
+        owner: u,
+    };
+    for create in [true, false] {
+        let ctx = RequestContext {
+            create_namespace: create,
+            ..ctx(u)
+        };
+        let r = send_as(&f, ctx, serving(), post()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let seen = w.control.seen.lock().unwrap().pop().unwrap();
+        let values: Vec<_> = seen.get_all("knoggin-create-namespace").iter().collect();
+        if create {
+            assert_eq!(values, ["true"]);
+        } else {
+            assert!(values.is_empty(), "the client's own header never travels");
+        }
+    }
 }
 
 #[tokio::test]

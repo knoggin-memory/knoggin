@@ -24,6 +24,9 @@ pub mod headers {
     pub const REQUEST_ID: HeaderName = HeaderName::from_static("knoggin-request-id");
     /// The request's default namespace, from the client.
     pub const NAMESPACE: HeaderName = HeaderName::from_static("knoggin-namespace");
+    /// `true`: a save that names a namespace that does not exist creates it. From the
+    /// client on `POST /v1/memories` and `POST /v1/memories/batch` only; also internal.
+    pub const CREATE_NAMESPACE: HeaderName = HeaderName::from_static("knoggin-create-namespace");
     /// The store a browser session names, from the client.
     pub const STORE: HeaderName = HeaderName::from_static("knoggin-store");
     /// The client's idempotency key.
@@ -167,6 +170,9 @@ pub struct RequestContext {
     pub default_namespace: Option<String>,
     /// The MCP client's name, when the request came over MCP.
     pub client: Option<String>,
+    /// From `Knoggin-Create-Namespace: true` on a store or a batch store: a save into a
+    /// namespace that does not exist creates it. Never set for MCP.
+    pub create_namespace: bool,
 }
 
 // Namespace and client names are sensitive, so logs never show them.
@@ -188,6 +194,7 @@ impl RequestContext {
         WriteContext {
             saved_by: self.credential.saved_by(),
             client: self.client.clone(),
+            create_namespace: self.create_namespace,
         }
     }
 
@@ -225,6 +232,7 @@ impl RequestContext {
             headers::REQUEST_ID,
             headers::PROTOCOL,
             headers::NAMESPACE,
+            headers::CREATE_NAMESPACE,
         ] {
             map.remove(name);
         }
@@ -256,6 +264,9 @@ impl RequestContext {
         if let Some(ns) = &self.default_namespace {
             map.insert(headers::NAMESPACE, value(ns)?);
         }
+        if self.create_namespace {
+            map.insert(headers::CREATE_NAMESPACE, HeaderValue::from_static("true"));
+        }
         Ok(())
     }
 
@@ -285,7 +296,34 @@ impl RequestContext {
             credential: CredentialRef { kind, id },
             default_namespace: namespace_header(map)?,
             client: None,
+            // The router writes it only for the routes that honour it, and only as `true`.
+            create_namespace: one(map, &headers::CREATE_NAMESPACE).is_ok_and(|v| v == "true"),
         })
+    }
+}
+
+/// The client's `Knoggin-Create-Namespace` header. Honoured on `POST /v1/memories` and
+/// `POST /v1/memories/batch` only, where it is absent, `true` or `false`; anything else
+/// there is `invalid_argument`. Every other route ignores it.
+pub fn create_namespace_header(
+    map: &HeaderMap,
+    method: &http::Method,
+    path: &str,
+) -> Result<bool, ApiError> {
+    if method != http::Method::POST || !matches!(path, "/v1/memories" | "/v1/memories/batch") {
+        return Ok(false);
+    }
+    let mut values = map.get_all(&headers::CREATE_NAMESPACE).iter();
+    let Some(value) = values.next() else {
+        return Ok(false);
+    };
+    match (value.to_str(), values.next()) {
+        (Ok("true"), None) => Ok(true),
+        (Ok("false"), None) => Ok(false),
+        _ => Err(ApiError::invalid_argument(
+            "Knoggin-Create-Namespace",
+            "the Knoggin-Create-Namespace header must be true or false",
+        )),
     }
 }
 
@@ -397,6 +435,7 @@ mod tests {
             credential: CredentialRef { kind, id },
             default_namespace: Some("work".into()),
             client: Some("marker-client".into()),
+            create_namespace: false,
         }
     }
 
@@ -425,6 +464,59 @@ mod tests {
                 },
                 c
             );
+        }
+    }
+
+    #[test]
+    fn the_create_namespace_switch_travels_only_from_the_context() {
+        // A client's own header never travels: the context decides.
+        let mut c = ctx(CredentialKind::ApiKey, Some(Uuid::now_v7()));
+        let mut map = HeaderMap::new();
+        map.append(headers::CREATE_NAMESPACE, HeaderValue::from_static("true"));
+        c.write_internal_headers(&mut map).unwrap();
+        assert!(map.get(headers::CREATE_NAMESPACE).is_none());
+        assert!(
+            !RequestContext::from_internal_headers(&map)
+                .unwrap()
+                .create_namespace
+        );
+        c.create_namespace = true;
+        let mut map = HeaderMap::new();
+        c.write_internal_headers(&mut map).unwrap();
+        assert_eq!(map.get_all(headers::CREATE_NAMESPACE).iter().count(), 1);
+        assert!(
+            RequestContext::from_internal_headers(&map)
+                .unwrap()
+                .create_namespace
+        );
+    }
+
+    #[test]
+    fn the_create_namespace_header_counts_on_the_two_store_routes_only() {
+        let with = |v: &'static str| {
+            let mut map = HeaderMap::new();
+            map.append(headers::CREATE_NAMESPACE, HeaderValue::from_static(v));
+            map
+        };
+        let post = http::Method::POST;
+        for path in ["/v1/memories", "/v1/memories/batch"] {
+            assert!(create_namespace_header(&with("true"), &post, path).unwrap());
+            assert!(!create_namespace_header(&with("false"), &post, path).unwrap());
+            assert!(!create_namespace_header(&HeaderMap::new(), &post, path).unwrap());
+            let e = create_namespace_header(&with("yes"), &post, path).unwrap_err();
+            assert_eq!(
+                (e.code, e.field.as_deref()),
+                (Code::InvalidArgument, Some("Knoggin-Create-Namespace"))
+            );
+        }
+        for (method, path) in [
+            (post.clone(), "/v1/recall"),
+            (post.clone(), "/v1/memories/forget"),
+            (post.clone(), "/mcp"),
+            (http::Method::GET, "/v1/memories"),
+        ] {
+            assert!(!create_namespace_header(&with("true"), &method, path).unwrap());
+            assert!(!create_namespace_header(&with("yes"), &method, path).unwrap());
         }
     }
 

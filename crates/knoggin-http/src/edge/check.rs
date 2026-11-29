@@ -25,7 +25,8 @@ use super::limits::{Cap, CredentialKey};
 use super::oauth::{Identity, Provider, Refusal, Resource, email_matches};
 use super::{Arrival, AuthMode, EdgeState, Role};
 use crate::ctx::{
-    CredentialKind, CredentialRef, Permissions, RequestContext, headers, namespace_header,
+    CredentialKind, CredentialRef, Permissions, RequestContext, create_namespace_header, headers,
+    namespace_header,
 };
 use crate::error::{ApiError, Code};
 use crate::local::SESSION_PREFIX;
@@ -1064,6 +1065,11 @@ async fn prepare(
         credential: caller.credential.reference(user),
         default_namespace: namespace_header(request.headers())?,
         client: None,
+        create_namespace: create_namespace_header(
+            request.headers(),
+            request.method(),
+            request.uri().path(),
+        )?,
     };
     edge.bookkeeping(&caller).await;
     request.extensions_mut().insert(ctx);

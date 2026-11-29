@@ -420,6 +420,9 @@ impl Store {
             return false;
         }
         self.counts.insert(namespace.id, NamespaceCounts::default());
+        self.names
+            .insert(namespace.name.to_ascii_lowercase(), namespace.id);
+        self.ordered.insert(namespace.name.clone(), namespace.id);
         self.namespaces.insert(namespace.id, namespace);
         true
     }
@@ -430,7 +433,10 @@ impl Store {
             return None;
         }
         self.counts.remove(&id);
-        self.namespaces.remove(&id)
+        let gone = self.namespaces.remove(&id)?;
+        self.names.remove(&gone.name.to_ascii_lowercase());
+        self.ordered.remove(&gone.name);
+        Some(gone)
     }
 
     /// Records an idempotent answer under `key`, replacing an older one.
@@ -473,6 +479,16 @@ impl Store {
 
     /// Rebuilds every derived structure. Used when a store is loaded and by tests.
     pub(crate) fn rebuild_indexes(&mut self) {
+        self.names = self
+            .namespaces
+            .values()
+            .map(|n| (n.name.to_ascii_lowercase(), n.id))
+            .collect();
+        self.ordered = self
+            .namespaces
+            .values()
+            .map(|n| (n.name.clone(), n.id))
+            .collect();
         self.tags = TagIndex::new();
         self.entities = EntityIndex::new();
         self.fts.reset();

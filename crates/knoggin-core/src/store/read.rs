@@ -4,6 +4,8 @@
 //! host calls `record_access` afterwards: for get with the memory as `direct` (unless
 //! it is a ghost), for similar with the hits as `associative`.
 
+use std::collections::BTreeMap;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use uuid::Uuid;
@@ -16,7 +18,7 @@ use crate::model::limits::{
 };
 use crate::ops::{
     ContextResult, Detail, EmbeddingCounts, EmbeddingProgress, FindSimilar, GetContext, GetMemory,
-    Items, ListMemories, ListTags, MemoryView, NamespaceCount, NamespaceStats,
+    Items, ListMemories, ListNamespaces, ListTags, MemoryView, NamespaceCount, NamespaceStats,
     NamespaceStatsResult, NamespaceView, Page, PhaseCounts, Recall, RecallResponse, SimilarHit,
     SimilarResult, TagCount,
 };
@@ -76,6 +78,86 @@ fn parse_tag_cursor(text: &str) -> Result<(u64, String), EngineError> {
     Ok((count.parse().map_err(|_| bad_cursor())?, tag.to_owned()))
 }
 
+/// Up to `want` names of `ordered` after `after`, in byte order, that start with `prefix`
+/// ignoring ASCII case. Every name that matches starts with one spelling of the prefix,
+/// and each spelling's names are one range of `ordered`; the spellings are tried in byte
+/// order, an upper-case letter before its lower-case one, and a spelling no name starts
+/// with is dropped after one range read. So a page costs about one range read per letter
+/// of the prefix per name it shows, not a walk over every namespace.
+fn names_with_prefix<'a>(
+    ordered: &'a BTreeMap<String, crate::NamespaceId>,
+    prefix: &str,
+    after: Option<&str>,
+    want: usize,
+) -> Vec<&'a str> {
+    fn first_from<'a>(
+        ordered: &'a BTreeMap<String, crate::NamespaceId>,
+        start: &str,
+        after: Option<&str>,
+    ) -> Option<&'a str> {
+        let lower = match after {
+            Some(a) if a >= start => std::ops::Bound::Excluded(a),
+            _ => std::ops::Bound::Included(start),
+        };
+        ordered
+            .range::<str, _>((lower, std::ops::Bound::Unbounded))
+            .next()
+            .map(|(k, _)| k.as_str())
+    }
+    fn walk<'a>(
+        ordered: &'a BTreeMap<String, crate::NamespaceId>,
+        rest: &[u8],
+        spelled: &mut String,
+        after: Option<&str>,
+        out: &mut Vec<&'a str>,
+        want: usize,
+    ) {
+        if out.len() >= want {
+            return;
+        }
+        let Some((&byte, tail)) = rest.split_first() else {
+            // Every name that starts with this spelling, after `after`.
+            let lower = match after {
+                Some(a) if a >= spelled.as_str() => std::ops::Bound::Excluded(a),
+                _ => std::ops::Bound::Included(spelled.as_str()),
+            };
+            for (name, _) in ordered.range::<str, _>((lower, std::ops::Bound::Unbounded)) {
+                if !name.starts_with(spelled.as_str()) || out.len() >= want {
+                    break;
+                }
+                out.push(name.as_str());
+            }
+            return;
+        };
+        let choices = if byte.is_ascii_alphabetic() {
+            vec![byte.to_ascii_uppercase(), byte.to_ascii_lowercase()]
+        } else {
+            vec![byte]
+        };
+        for choice in choices {
+            spelled.push(char::from(choice));
+            // A spelling that no name after `after` starts with is not followed.
+            if first_from(ordered, spelled, after).is_some_and(|n| n.starts_with(spelled.as_str()))
+            {
+                walk(ordered, tail, spelled, after, out, want);
+            }
+            spelled.pop();
+        }
+    }
+    let mut out = Vec::new();
+    if prefix.is_ascii() {
+        walk(
+            ordered,
+            prefix.as_bytes(),
+            &mut String::new(),
+            after,
+            &mut out,
+            want,
+        );
+    }
+    out
+}
+
 /// The first `limit` of `items`, with the cursor of the last one when more follow.
 fn page<T, C>(mut items: Vec<T>, limit: usize, cursor: impl Fn(&T) -> C) -> (Vec<T>, Option<C>) {
     let more = items.len() > limit;
@@ -119,6 +201,7 @@ impl Store {
         let memory = self
             .memories
             .get(&req.id)
+            .filter(|m| self.namespace_matches(req.namespace.as_deref(), m))
             .ok_or_else(|| not_found_memory(req.id))?;
         let vector = self
             .vectors
@@ -192,6 +275,41 @@ impl Store {
             .collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
+    }
+
+    /// The namespaces by name, for `GET /v1/namespaces`: those that start with `prefix`
+    /// (ignoring ASCII case) after `cursor`, all of them or one page of `limit`.
+    pub fn list_namespaces_page(
+        &self,
+        req: &ListNamespaces,
+    ) -> Result<Page<NamespaceView>, EngineError> {
+        let limit = req
+            .limit
+            .map(|l| check_limit("limit", l, MAX_PAGE_LIMIT))
+            .transpose()?;
+        let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
+        // One more than the page tells whether another page follows.
+        let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+        let names = names_with_prefix(
+            &self.ordered,
+            req.prefix.as_deref().unwrap_or(""),
+            after.as_deref(),
+            want,
+        );
+        let found: Vec<NamespaceView> = names
+            .iter()
+            .filter_map(|name| self.ordered.get(*name))
+            .filter_map(|id| self.namespaces.get(id))
+            .map(|n| self.namespace_view(n))
+            .collect();
+        let (items, next) = match limit {
+            Some(limit) => page(found, limit, |n| encode_cursor(&n.name)),
+            None => (found, None),
+        };
+        Ok(Page {
+            items,
+            next_cursor: next,
+        })
     }
 
     /// One page of a namespace's plain tags with their counts, by count descending,
@@ -338,14 +456,17 @@ impl Store {
         let summary = self.summary();
         Ok(ContextResult {
             default_namespace: ns.name.clone(),
-            namespaces: self
-                .list_namespaces()
-                .into_iter()
-                .map(|n| NamespaceCount {
-                    name: n.name,
-                    memory_count: n.memory_count,
-                })
-                .collect(),
+            namespaces: if req.namespaces {
+                self.list_namespaces()
+                    .into_iter()
+                    .map(|n| NamespaceCount {
+                        name: n.name,
+                        memory_count: n.memory_count,
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             memories,
             embedding: EmbeddingProgress {
                 pending: summary.pending_embeddings,

@@ -248,7 +248,13 @@ pub(crate) async fn post(
                     Some(s) => s.client.clone(),
                     None => return unknown_session(id),
                 };
-                let ctx = RequestContext { client, ..ctx };
+                let ctx = RequestContext {
+                    client,
+                    // MCP tools never create a namespace: a model must not make one by
+                    // misspelling a name.
+                    create_namespace: false,
+                    ..ctx
+                };
                 let call = Call {
                     era: Era::Legacy,
                     set,
@@ -298,7 +304,13 @@ async fn modern(
         return rpc_error(StatusCode::BAD_REQUEST, id, HEADER_MISMATCH, detail);
     }
     let client = meta.client_info.as_ref().and_then(|c| cut_client(&c.name));
-    let ctx = RequestContext { client, ..ctx };
+    let ctx = RequestContext {
+        client,
+        // MCP tools never create a namespace: a model must not make one by
+        // misspelling a name.
+        create_namespace: false,
+        ..ctx
+    };
     let call = Call {
         era: Era::Modern,
         set,

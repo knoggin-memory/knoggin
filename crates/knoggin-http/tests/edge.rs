@@ -1833,3 +1833,94 @@ async fn a_retried_account_deletion_parks_what_the_first_try_marked() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_session_tells_a_key_its_expiry_and_its_app() {
+    let env = EdgeEnv::new().await;
+    // A key of the personal store: `app` is null.
+    let (secret, key) = env.key(env.personal, json!(["memory:read"]), 30).await;
+    let s = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/session", None)
+        .await;
+    let c = &s.json["credential"];
+    assert_eq!(c["kind"], "api_key");
+    assert_eq!(c["expiresAt"], key["expiresAt"]);
+    assert!(c["expiresAt"].is_string());
+    assert_eq!(c["app"], Value::Null);
+    assert!(
+        c.as_object().unwrap().contains_key("app"),
+        "present, and null"
+    );
+    assert_eq!(c["makerLeft"], false);
+    // A key of an app: its name, not shared.
+    let app = env
+        .local(
+            Method::POST,
+            "/v1/stores",
+            Some(json!({ "name": "Research" })),
+        )
+        .await;
+    assert_eq!(app.status, StatusCode::CREATED, "{}", app.json);
+    let store = knoggin_core::StoreId::from_uuid(uuid(&app.json["id"]));
+    let (secret, key) = env
+        .key(store, json!(["memory:read", "memory:write"]), 90)
+        .await;
+    let s = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/session", None)
+        .await;
+    let c = &s.json["credential"];
+    assert_eq!(c["expiresAt"], key["expiresAt"]);
+    assert_eq!(c["app"], json!({ "name": "Research", "shared": false }));
+    assert_eq!(c["makerLeft"], false);
+    // Other credentials leave the three fields out.
+    let s = env.local(Method::GET, "/v1/session", None).await;
+    let c = s.json["credential"].as_object().unwrap();
+    for field in ["expiresAt", "app", "makerLeft"] {
+        assert!(!c.contains_key(field), "{field}");
+    }
+}
+
+#[tokio::test]
+async fn the_create_namespace_header_reaches_a_save_through_the_credential_check() {
+    let env = EdgeEnv::new().await;
+    let (secret, _) = env
+        .key(env.personal, json!(["memory:read", "memory:write"]), 30)
+        .await;
+    let auth = format!("Bearer {secret}");
+    let save = |create: Option<&'static str>, namespace: &'static str| {
+        let mut headers = vec![("authorization", auth.as_str())];
+        if let Some(v) = create {
+            headers.push(("knoggin-create-namespace", v));
+        }
+        let body = json!({ "summary": "s", "namespace": namespace });
+        let env = &env;
+        async move {
+            env.call(fixed(), Method::POST, SAVE, Some(body), &headers)
+                .await
+        }
+    };
+    // Without the header, or with `false`: no such namespace.
+    for create in [None, Some("false")] {
+        let r = save(create, "u-1").await;
+        assert_eq!(r.error(), Code::NotFound, "{create:?}: {}", r.json);
+        assert_eq!(r.json["error"]["field"], "namespace");
+    }
+    // A value other than true or false is refused on this route.
+    let r = save(Some("yes"), "u-1").await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    assert_eq!(r.json["error"]["field"], "Knoggin-Create-Namespace");
+    // With it: created and saved.
+    let r = save(Some("true"), "u-1").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["namespace"], "u-1");
+    let list = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/namespaces", None)
+        .await;
+    let names: Vec<&str> = list.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["default", "u-1"]);
+}

@@ -67,6 +67,7 @@ fn ctx() -> WriteContext {
     WriteContext {
         saved_by: "local".into(),
         client: Some("proptest".into()),
+        create_namespace: false,
     }
 }
 
@@ -371,6 +372,7 @@ impl Harness {
                 let req = ForgetMemories {
                     ids: slots.iter().map(|x| mid(*x)).collect(),
                     dry_run: *dry_run,
+                    namespace: None,
                 };
                 self.store.forget_memories(req, &ctx(), now).map(drop)
             }

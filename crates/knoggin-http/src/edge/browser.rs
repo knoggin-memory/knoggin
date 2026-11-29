@@ -143,12 +143,17 @@ pub(crate) fn check(
     content_type(request)
 }
 
-/// Refuses every client header whose name starts with `Knoggin-` but `Knoggin-Store` and
-/// `Knoggin-Namespace`: the edge sets the internal ones itself.
+/// Refuses every client header whose name starts with `Knoggin-` but `Knoggin-Store`,
+/// `Knoggin-Namespace` and `Knoggin-Create-Namespace`: the edge sets the internal ones itself.
 fn internal_headers(map: &HeaderMap) -> Result<(), ApiError> {
     for name in map.keys() {
         let n = name.as_str();
-        if n.starts_with("knoggin-") && n != "knoggin-store" && n != "knoggin-namespace" {
+        if n.starts_with("knoggin-")
+            && !matches!(
+                n,
+                "knoggin-store" | "knoggin-namespace" | "knoggin-create-namespace"
+            )
+        {
             return Err(ApiError::invalid_argument(
                 n.to_owned(),
                 format!("a client may not send the header {n}"),

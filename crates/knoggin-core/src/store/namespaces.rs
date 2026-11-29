@@ -39,11 +39,7 @@ impl Store {
             ..NamespacePolicy::default()
         };
         policy.validate()?;
-        if self
-            .namespaces
-            .values()
-            .any(|n| n.name.eq_ignore_ascii_case(&req.name))
-        {
+        if self.namespace_by_name(&req.name).is_some() {
             return Err(EngineError::AlreadyExists(format!(
                 "namespace '{}' already exists",
                 req.name
@@ -62,6 +58,25 @@ impl Store {
         self.insert_namespace(namespace);
         self.note_client_write(ctx, now);
         Ok(view)
+    }
+
+    /// Adds a namespace with the default policy for a save that may create its namespace.
+    /// The caller has checked the name and that no namespace has it.
+    pub(crate) fn add_namespace(
+        &mut self,
+        name: String,
+        now: Timestamp,
+    ) -> Result<crate::NamespaceId, EngineError> {
+        let id = self
+            .allocate_namespace_id()
+            .ok_or_else(|| EngineError::invalid("namespace", "no namespace IDs are left"))?;
+        self.insert_namespace(Namespace {
+            id,
+            name,
+            created_at: now,
+            policy: NamespacePolicy::default(),
+        });
+        Ok(id)
     }
 
     /// Replaces a namespace's policy. A dry run changes nothing and reports what the
@@ -352,5 +367,184 @@ mod tests {
             s.namespace_by_name("again").unwrap().id,
             crate::NamespaceId::new(4)
         );
+    }
+
+    /// The answer of the name index, compared with a walk over every namespace: exact,
+    /// then ignoring ASCII case.
+    fn walked(s: &Store, name: &str) -> Option<crate::NamespaceId> {
+        s.namespaces
+            .values()
+            .find(|n| n.name == name)
+            .or_else(|| {
+                s.namespaces
+                    .values()
+                    .find(|n| n.name.eq_ignore_ascii_case(name))
+            })
+            .map(|n| n.id)
+    }
+
+    /// The ordered index holds exactly the namespaces, each under its exact name.
+    fn ordered_matches(s: &Store) {
+        let mut want: Vec<(String, crate::NamespaceId)> = s
+            .namespaces
+            .values()
+            .map(|n| (n.name.clone(), n.id))
+            .collect();
+        want.sort();
+        let got: Vec<(String, crate::NamespaceId)> =
+            s.ordered.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        assert_eq!(got, want);
+    }
+
+    fn agrees(s: &Store, probes: &[String]) {
+        ordered_matches(s);
+        for name in probes {
+            assert_eq!(
+                s.namespace_by_name(name).map(|n| n.id),
+                walked(s, name),
+                "{name}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_name_index_answers_like_a_walk(
+            ops in proptest::collection::vec((proptest::bool::ANY, "[aAbB]{1,3}"), 1..40)
+        ) {
+            let mut s = store();
+            let mut probes: Vec<String> = vec!["default".into(), "DEFAULT".into()];
+            for (create_it, name) in ops {
+                if create_it {
+                    let _ = create(&mut s, json!({ "name": name }));
+                } else {
+                    let _ = delete(&mut s, &name, true, false);
+                }
+                probes.push(name.clone());
+                probes.push(name.to_ascii_uppercase());
+                agrees(&s, &probes);
+            }
+            // After a snapshot load the index is built again from the namespaces.
+            let loaded = Store::decode(
+                crate::snapshot::WRITE_CONTENT_FORMAT,
+                &s.encode(),
+            )
+            .unwrap();
+            agrees(&loaded, &probes);
+            proptest::prop_assert_eq!(loaded.names.len(), loaded.namespaces.len());
+            // After an import into a fresh store the index holds the imported names.
+            let mut fresh = store();
+            let mut after = None;
+            loop {
+                let page = s.export_page(after, 100, t(T0));
+                for record in page.records {
+                    if !matches!(record, crate::transfer::TransferRecord::Header(_)) {
+                        fresh
+                            .import_record(record, crate::transfer::OnConflict::Skip, t(T0))
+                            .unwrap();
+                    }
+                }
+                match page.next {
+                    Some(c) => after = Some(c),
+                    None => break,
+                }
+            }
+            agrees(&fresh, &probes);
+            proptest::prop_assert_eq!(fresh.names.len(), fresh.namespaces.len());
+        }
+    }
+
+    /// A store after `ops`, as itself, after a snapshot load and after an import.
+    fn three_ways(ops: &[(bool, String)]) -> Vec<Store> {
+        let mut s = store();
+        for (create_it, name) in ops {
+            if *create_it {
+                let _ = create(&mut s, json!({ "name": name }));
+            } else {
+                let _ = delete(&mut s, name, true, false);
+            }
+        }
+        let loaded = Store::decode(crate::snapshot::WRITE_CONTENT_FORMAT, &s.encode()).unwrap();
+        let mut fresh = store();
+        let mut after = None;
+        loop {
+            let page = s.export_page(after, 100, t(T0));
+            for record in page.records {
+                if !matches!(record, crate::transfer::TransferRecord::Header(_)) {
+                    fresh
+                        .import_record(record, crate::transfer::OnConflict::Skip, t(T0))
+                        .unwrap();
+                }
+            }
+            match page.next {
+                Some(c) => after = Some(c),
+                None => break,
+            }
+        }
+        vec![s, loaded, fresh]
+    }
+
+    /// Every page of the list after `cursor`, followed to the end.
+    fn paged(s: &Store, prefix: &str, limit: u32, cursor: Option<String>) -> Vec<String> {
+        let mut got = Vec::new();
+        let mut cursor = cursor;
+        loop {
+            let page = s
+                .list_namespaces_page(&crate::ops::ListNamespaces {
+                    prefix: Some(prefix.to_owned()),
+                    limit: Some(limit),
+                    cursor: cursor.clone(),
+                })
+                .unwrap();
+            assert!(page.items.len() <= limit as usize);
+            got.extend(page.items.into_iter().map(|n| n.name));
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return got,
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_paged_namespace_list_is_the_filtered_list_in_pages(
+            ops in proptest::collection::vec(
+                (proptest::bool::weighted(0.7), "[aAbB_-][aAbB0-]{0,2}"),
+                0..40,
+            ),
+            prefix in "[aAbB_-]{0,2}",
+            limit in 1u32..5,
+            made_up in "[aAbB0_-]{0,3}",
+        ) {
+            use base64::Engine;
+            for s in three_ways(&ops) {
+                ordered_matches(&s);
+                let mut expected: Vec<String> = s
+                    .list_namespaces()
+                    .into_iter()
+                    .map(|n| n.name)
+                    .filter(|n| n.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()))
+                    .collect();
+                expected.sort();
+                proptest::prop_assert_eq!(&paged(&s, &prefix, limit, None), &expected);
+                // A cursor no page gave out, at any place in the order, pages from just after it.
+                let cursor =
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(made_up.as_bytes());
+                let after: Vec<String> =
+                    expected.iter().filter(|n| n.as_str() > made_up.as_str()).cloned().collect();
+                proptest::prop_assert_eq!(&paged(&s, &prefix, limit, Some(cursor)), &after);
+                let whole = s
+                    .list_namespaces_page(&crate::ops::ListNamespaces {
+                        prefix: Some(prefix.clone()),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                proptest::prop_assert_eq!(
+                    whole.items.into_iter().map(|n| n.name).collect::<Vec<_>>(),
+                    expected
+                );
+                proptest::prop_assert_eq!(whole.next_cursor, None);
+            }
+        }
     }
 }

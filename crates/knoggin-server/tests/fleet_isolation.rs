@@ -161,6 +161,7 @@ async fn a_container_refuses_a_forwarded_request_for_another_user() {
         },
         default_namespace: None,
         client: None,
+        create_namespace: false,
     };
     let mut req = http::Request::get(format!(
         "https://{}:{}/v1/memories",

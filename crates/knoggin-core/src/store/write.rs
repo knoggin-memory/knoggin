@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 use crate::decay::fsrs::review_stability;
 use crate::error::EngineError;
 use crate::id::MemoryId;
-use crate::model::limits::{ACCESS_HISTORY_MAX, ContentRef, MAX_BATCH, validate_content};
+use crate::model::limits::{
+    ACCESS_HISTORY_MAX, ContentRef, MAX_BATCH, validate_content, validate_namespace_name,
+};
 use crate::model::{
     AccessEvent, AccessKind, Edge, EdgeType, EmbeddingState, Labels, Memory, Phase,
 };
@@ -57,7 +59,7 @@ pub(crate) fn check_batch_len(field: &'static str, len: usize) -> Result<(), Eng
 
 impl Store {
     /// Whether a namespace that is only a check matches the memory's namespace.
-    fn namespace_matches(&self, check: Option<&str>, memory: &Memory) -> bool {
+    pub(crate) fn namespace_matches(&self, check: Option<&str>, memory: &Memory) -> bool {
         check.is_none_or(|name| {
             self.namespace_by_name(name)
                 .is_some_and(|n| n.id == memory.namespace)
@@ -160,7 +162,8 @@ impl Store {
     ) -> Result<StoredMemory, EngineError> {
         let args = SaveArgs {
             content: req.content(),
-            namespace: None,
+            // For a supersede, only a check of the old memory's namespace.
+            namespace: req.namespace.as_deref(),
             parent: None,
             supersedes: Some(req.id),
             check_duplicates: req.check_duplicates,
@@ -178,22 +181,35 @@ impl Store {
     ) -> Result<StoredMemory, EngineError> {
         // The checks that need no store.
         let tags = validate_content(args.content, now)?;
-        // The namespace (a supersede takes the old memory's).
+        // The namespace (a supersede takes the old memory's). A save that may create its
+        // namespace creates it below, once every other check has passed.
+        let mut create = None;
         let namespace = match args.supersedes {
-            Some(old) => self
-                .memories
-                .get(&old)
-                .filter(|m| m.phase != Phase::Ghost)
-                .map(|m| m.namespace)
-                .ok_or_else(|| EngineError::NotFound(format!("memory {old} not found")))?,
-            None => self.resolve_namespace(args.namespace)?.id,
+            Some(old) => Some(
+                self.memories
+                    .get(&old)
+                    .filter(|m| {
+                        m.phase != Phase::Ghost && self.namespace_matches(args.namespace, m)
+                    })
+                    .map(|m| m.namespace)
+                    .ok_or_else(|| EngineError::NotFound(format!("memory {old} not found")))?,
+            ),
+            None => match (self.resolve_namespace(args.namespace), args.namespace) {
+                (Ok(ns), _) => Some(ns.id),
+                (Err(_), Some(name)) if ctx.create_namespace => {
+                    validate_namespace_name("namespace", name)?;
+                    create = Some(name);
+                    None
+                }
+                (Err(e), _) => return Err(e),
+            },
         };
-        // The parent.
+        // The parent, which a new namespace cannot hold.
         if let Some(parent) = args.parent
             && !self
                 .memories
                 .get(&parent)
-                .is_some_and(|p| p.namespace == namespace && p.phase != Phase::Ghost)
+                .is_some_and(|p| Some(p.namespace) == namespace && p.phase != Phase::Ghost)
         {
             return Err(EngineError::NotFound(format!(
                 "parent memory {parent} not found in the namespace"
@@ -202,6 +218,13 @@ impl Store {
         if self.memories.contains_key(&id) {
             return Err(EngineError::Conflict(format!("memory {id} already exists")));
         }
+        let namespace = match (namespace, create) {
+            (Some(ns), _) => ns,
+            (None, Some(name)) => self.add_namespace(name.to_owned(), now)?,
+            (None, None) => {
+                return Err(EngineError::NamespaceNotFound("namespace not found".into()));
+            }
+        };
         let policy = self
             .namespaces
             .get(&namespace)
@@ -324,6 +347,7 @@ impl Store {
         let memory = self
             .memories
             .get(&req.id)
+            .filter(|m| self.namespace_matches(req.namespace.as_deref(), m))
             .ok_or_else(|| EngineError::NotFound(format!("memory {} not found", req.id)))?;
         if memory.phase == Phase::Ghost {
             return Err(EngineError::Conflict("content no longer available".into()));
@@ -408,10 +432,14 @@ impl Store {
         let mut seen = BTreeSet::new();
         let mut deleted_count = 0_u32;
         for (index, id) in req.ids.iter().copied().enumerate() {
+            let inside = self
+                .memories
+                .get(&id)
+                .is_some_and(|m| self.namespace_matches(req.namespace.as_deref(), m));
             let deleted = if req.dry_run {
-                seen.insert(id) && self.memories.contains_key(&id)
+                seen.insert(id) && inside
             } else {
-                self.remove_memory(id).is_some()
+                inside && self.remove_memory(id).is_some()
             };
             if deleted {
                 deleted_count = deleted_count.saturating_add(1);
@@ -546,6 +574,7 @@ pub(crate) mod tests {
         WriteContext {
             saved_by: "local".into(),
             client: Some("test-client".into()),
+            create_namespace: false,
         }
     }
 
@@ -1003,7 +1032,11 @@ pub(crate) mod tests {
             id,
             namespace: namespace.map(Into::into),
         };
-        let many = |ids: Vec<MemoryId>, dry_run| ForgetMemories { ids, dry_run };
+        let many = |ids: Vec<MemoryId>, dry_run| ForgetMemories {
+            ids,
+            dry_run,
+            namespace: None,
+        };
 
         // One memory: an unknown ID and a namespace mismatch leave it alone.
         s.forget_memory(one(mid(99), None), &ctx(), t(T0)).unwrap();
@@ -1219,7 +1252,11 @@ pub(crate) mod tests {
         let mut s = store();
         save(&mut s, 1, "a");
         save(&mut s, 2, "b");
-        let req = |ids: Vec<MemoryId>, dry_run| ForgetMemories { ids, dry_run };
+        let req = |ids: Vec<MemoryId>, dry_run| ForgetMemories {
+            ids,
+            dry_run,
+            namespace: None,
+        };
         let r = s
             .forget_memories(req(vec![mid(1), mid(9), mid(1)], true), &ctx(), t(T0))
             .unwrap();
@@ -1360,5 +1397,183 @@ pub(crate) mod tests {
         assert_eq!(m.access_history.len(), 32);
         assert_eq!(m.access_history.last().unwrap().at, t(T0 + 2 * DAY + 39));
         assert_eq!(m.access_count, 42);
+    }
+
+    /// Two memories with vectors: `mid(1)` in `default`, `mid(2)` in `work`.
+    fn two_namespaces() -> Store {
+        let mut s = store();
+        namespace(&mut s, "work");
+        for (n, ns) in [(1, "default"), (2, "work")] {
+            let text = format!("maya window seats {n}");
+            s.store_memory(
+                req(json!({ "summary": text, "namespace": ns })),
+                mid(n),
+                Some(vector(&text)),
+                &ctx(),
+                t(T0),
+            )
+            .unwrap();
+        }
+        s
+    }
+
+    #[test]
+    fn a_by_id_namespace_check_answers_like_an_unknown_id() {
+        let mut s = two_namespaces();
+        let unknown = mid(99);
+        let supersede = |s: &mut Store, id: MemoryId, ns: Option<&str>| {
+            let mut r: SupersedeMemory =
+                serde_json::from_value(json!({ "summary": "corrected", "namespace": ns })).unwrap();
+            r.id = id;
+            s.supersede_memory(r, mid(50), None, &ctx(), t(T0))
+        };
+        let reinforce = |s: &mut Store, id: MemoryId, ns: Option<&str>| {
+            let mut r: ReinforceMemory =
+                serde_json::from_value(json!({ "namespace": ns })).unwrap();
+            r.id = id;
+            s.reinforce_memory(r, &ctx(), t(T0))
+        };
+        let similar = |s: &Store, id: MemoryId, ns: Option<&str>| {
+            let mut r: crate::ops::FindSimilar =
+                serde_json::from_value(json!({ "namespace": ns })).unwrap();
+            r.id = id;
+            s.find_similar(&r, t(T0))
+        };
+        let refused = |e: EngineError, id: MemoryId| {
+            assert_eq!(e.code(), crate::ErrorCode::NotFound);
+            assert_eq!(
+                e.to_string(),
+                EngineError::NotFound(format!("memory {id} not found")).to_string()
+            );
+            assert_eq!(e.field(), None);
+        };
+        // Another namespace answers exactly as an unknown ID does.
+        refused(supersede(&mut s, mid(1), Some("work")).unwrap_err(), mid(1));
+        refused(supersede(&mut s, unknown, None).unwrap_err(), unknown);
+        refused(reinforce(&mut s, mid(1), Some("work")).unwrap_err(), mid(1));
+        refused(reinforce(&mut s, unknown, None).unwrap_err(), unknown);
+        refused(similar(&s, mid(1), Some("work")).unwrap_err(), mid(1));
+        refused(similar(&s, unknown, None).unwrap_err(), unknown);
+        // Its own namespace, in any letter case, and no check at all, work.
+        assert!(similar(&s, mid(2), Some("WORK")).is_ok());
+        assert!(reinforce(&mut s, mid(1), Some("Default")).is_ok());
+        assert!(reinforce(&mut s, mid(1), None).is_ok());
+        assert_eq!(
+            supersede(&mut s, mid(2), Some("work")).unwrap().supersedes,
+            Some(mid(2))
+        );
+    }
+
+    #[test]
+    fn forget_many_with_a_namespace_leaves_the_others_alone() {
+        let mut s = two_namespaces();
+        let forget = |s: &mut Store, dry_run: bool| {
+            let r: ForgetMemories = serde_json::from_value(json!({
+                "ids": [mid(1), mid(2), mid(99)], "dryRun": dry_run, "namespace": "work"
+            }))
+            .unwrap();
+            s.forget_memories(r, &ctx(), t(T0)).unwrap()
+        };
+        let dry = forget(&mut s, true);
+        assert_eq!(
+            dry.results.iter().map(|r| r.deleted).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        let done = forget(&mut s, false);
+        assert_eq!(
+            done.results.iter().map(|r| r.deleted).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        assert_eq!(done.deleted, 1);
+        assert!(s.memory(mid(1)).is_some(), "the memory in default stays");
+        assert!(s.memory(mid(2)).is_none());
+    }
+
+    fn creating() -> WriteContext {
+        WriteContext {
+            create_namespace: true,
+            ..ctx()
+        }
+    }
+
+    #[test]
+    fn a_save_creates_its_namespace_only_when_asked_and_only_when_it_succeeds() {
+        let mut s = store();
+        let save_in = |s: &mut Store, n: u16, body: serde_json::Value, w: &WriteContext| {
+            s.store_memory(req(body), mid(n), None, w, t(T0))
+        };
+        // Without the switch: not_found that names the namespace.
+        let e = save_in(
+            &mut s,
+            1,
+            json!({ "summary": "a", "namespace": "u-1" }),
+            &ctx(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.code(), e.field()),
+            (crate::ErrorCode::NotFound, Some("namespace"))
+        );
+        assert!(s.namespace_by_name("u-1").is_none());
+        // A bad name, bad content or a parent it cannot hold: refused, nothing created.
+        for body in [
+            json!({ "summary": "a", "namespace": "a b" }),
+            json!({ "summary": "", "namespace": "u-1" }),
+            json!({ "summary": "a", "namespace": "u-1", "parentId": mid(9) }),
+        ] {
+            assert!(save_in(&mut s, 1, body, &creating()).is_err());
+            assert!(s.namespace_by_name("u-1").is_none());
+            assert!(s.namespace_by_name("a b").is_none());
+        }
+        // With it: created and saved in one write, in the name's own letter case.
+        let saved = save_in(
+            &mut s,
+            1,
+            json!({ "summary": "a", "namespace": "U-1" }),
+            &creating(),
+        )
+        .unwrap();
+        assert_eq!(saved.namespace, "U-1");
+        assert_eq!(
+            s.namespace_counts(s.namespace_by_name("u-1").unwrap().id)
+                .memories,
+            1
+        );
+        // An existing namespace is used, whatever the letter case.
+        assert_eq!(
+            save_in(
+                &mut s,
+                2,
+                json!({ "summary": "b", "namespace": "u-1" }),
+                &creating()
+            )
+            .unwrap()
+            .namespace,
+            "U-1"
+        );
+    }
+
+    #[test]
+    fn a_batch_creates_each_new_namespace_once() {
+        let mut s = store();
+        let batch: StoreMemories = serde_json::from_value(json!({ "memories": [
+            { "summary": "a", "namespace": "u-a" },
+            { "summary": "b", "namespace": "u-b" },
+            { "summary": "c", "namespace": "U-A" },
+            { "summary": "d", "namespace": "bad name" },
+        ]}))
+        .unwrap();
+        let r = s
+            .store_memories(
+                batch,
+                vec![mid(1), mid(2), mid(3), mid(4)],
+                &creating(),
+                t(T0),
+            )
+            .unwrap();
+        assert_eq!((r.stored, r.errors), (3, 1));
+        assert_eq!(s.namespaces().count(), 3, "default, u-a and u-b");
+        let a = s.namespace_by_name("u-a").unwrap().id;
+        assert_eq!(s.namespace_counts(a).memories, 2);
     }
 }

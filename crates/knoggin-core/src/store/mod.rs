@@ -11,7 +11,7 @@ mod queue;
 mod read;
 pub(crate) mod write;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::embed::ModelIdentity;
 use crate::graph::Graph;
@@ -86,6 +86,12 @@ pub struct Store {
     pub(crate) created_at: Timestamp,
     pub(crate) model: ModelIdentity,
     pub(crate) namespaces: BTreeMap<NamespaceId, Namespace>,
+    /// Every namespace by its ASCII-lower-cased name. Names are unique ignoring ASCII case,
+    /// so one lookup finds a name in any letter case.
+    pub(crate) names: HashMap<String, NamespaceId>,
+    /// Every namespace by its exact name, in byte order: a page of the namespace list
+    /// reads only what it shows.
+    pub(crate) ordered: BTreeMap<String, NamespaceId>,
     pub(crate) next_namespace_id: u32,
     pub(crate) memories: BTreeMap<MemoryId, Memory>,
     pub(crate) graph: Graph,
@@ -125,6 +131,8 @@ impl Store {
             created_at: now,
             model,
             namespaces: BTreeMap::new(),
+            names: HashMap::new(),
+            ordered: BTreeMap::new(),
             next_namespace_id: 1,
             memories: BTreeMap::new(),
             graph: Graph::new(),
@@ -186,16 +194,12 @@ impl Store {
         self.namespaces.values()
     }
 
-    /// A namespace by name: exact match first, then ignoring ASCII case.
+    /// A namespace by name, in any ASCII letter case. Names are unique ignoring ASCII case,
+    /// so this is the same answer as "exact, then ignoring case", in one lookup.
     pub fn namespace_by_name(&self, name: &str) -> Option<&Namespace> {
-        self.namespaces
-            .values()
-            .find(|n| n.name == name)
-            .or_else(|| {
-                self.namespaces
-                    .values()
-                    .find(|n| n.name.eq_ignore_ascii_case(name))
-            })
+        self.names
+            .get(&name.to_ascii_lowercase())
+            .and_then(|id| self.namespaces.get(id))
     }
 
     /// The counts of one namespace (zeros for an unknown one).

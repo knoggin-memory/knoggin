@@ -25,8 +25,8 @@ use uuid::Uuid;
 use super::check::{Caller, Credential, SessionSeen, state_error};
 use super::shapes::{
     AccountDeleted, ContainerView, CreateKey, CreatedKey, DeleteAccount, Health, KeyView, NameBody,
-    Provider, Ready, RotateKey, SessionCredential, SessionUser, SessionView, StoreView, UserView,
-    delete_after,
+    Provider, Ready, RotateKey, SessionApp, SessionCredential, SessionUser, SessionView, StoreView,
+    UserView, delete_after,
 };
 use super::{Arrival, EdgeState, Role};
 use crate::error::{ApiError, Code};
@@ -303,8 +303,41 @@ impl EdgeState {
         Ok(after)
     }
 
-    /// The session object for what the credential check saw.
-    pub(crate) fn session_view(&self, seen: &SessionSeen, web_sign_in: bool) -> SessionView {
+    /// The app of an API key's store, for the session object: `Some(None)` for a personal
+    /// store, `None` for any other credential.
+    pub(crate) async fn key_app(
+        &self,
+        seen: &SessionSeen,
+    ) -> Result<Option<Option<SessionApp>>, ApiError> {
+        let SessionSeen::Caller(caller) = seen else {
+            return Ok(None);
+        };
+        let Credential::ApiKey(k, _) = &caller.credential else {
+            return Ok(None);
+        };
+        let store = self
+            .inner()
+            .stores
+            .get_of(k.value.user_id, k.value.store_id)
+            .await
+            .map_err(state_error)?;
+        Ok(Some(store.and_then(|s| match s.value.kind {
+            StoreKind::App => Some(SessionApp {
+                name: s.value.name.expose().clone(),
+                shared: false,
+            }),
+            StoreKind::Personal => None,
+        })))
+    }
+
+    /// The session object for what the credential check saw. `app` comes from
+    /// [`Self::key_app`].
+    pub(crate) fn session_view(
+        &self,
+        seen: &SessionSeen,
+        web_sign_in: bool,
+        app: Option<Option<SessionApp>>,
+    ) -> SessionView {
         let c = &self.inner().config;
         let public = c.public_url.clone().unwrap_or_else(|| c.own_url.clone());
         let mut view = SessionView {
@@ -357,10 +390,20 @@ impl EdgeState {
                     Credential::Oauth(_) => ("oauth", vec!["memory:read", "memory:write"], None),
                     Credential::None => ("none", vec!["memory:read", "memory:write"], None),
                 };
+                let expires_at = match &caller.credential {
+                    Credential::ApiKey(k, _) => {
+                        Some(Timestamp::from_millis(k.value.key_expires_ms))
+                    }
+                    _ => None,
+                };
+                let maker_left = expires_at.map(|_| false);
                 view.credential = Some(SessionCredential {
                     kind,
                     permissions,
                     store_id,
+                    expires_at,
+                    app,
+                    maker_left,
                 });
                 view.user = Some(if store_id.is_some() {
                     SessionUser {
@@ -431,7 +474,8 @@ pub(crate) async fn session(
     Extension(arrival): Extension<Arrival>,
     headers: HeaderMap,
 ) -> Answer {
-    ok(&edge.session_view(&seen, edge.web_sign_in(&arrival, &headers)))
+    let app = edge.key_app(&seen).await?;
+    ok(&edge.session_view(&seen, edge.web_sign_in(&arrival, &headers), app))
 }
 
 #[utoipa::path(get, path = "/v1/openapi.json", tag = "session",
@@ -881,7 +925,9 @@ pub(crate) async fn undelete_account(
     let user = edge.unmark_user(&c.user).await?;
     let caller = Caller { user, ..c };
     let web = edge.web_sign_in(&arrival, &headers);
-    ok(&edge.session_view(&SessionSeen::Caller(Box::new(caller)), web))
+    let seen = SessionSeen::Caller(Box::new(caller));
+    let app = edge.key_app(&seen).await?;
+    ok(&edge.session_view(&seen, web, app))
 }
 
 impl EdgeState {

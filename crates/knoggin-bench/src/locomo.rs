@@ -151,6 +151,7 @@ impl Harness {
         let ctx = WriteContext {
             saved_by: "local".to_owned(),
             client: Some("knoggin-bench".to_owned()),
+            create_namespace: false,
         };
         let id = MemoryId::from_uuid(Uuid::now_v7());
         // As recalld's harness: entities keep their case, topics and emotions are
@@ -174,6 +175,7 @@ impl Harness {
                 emotions: emotions.clone(),
                 check_duplicates: false,
                 created_at: None,
+                namespace: None,
             };
             if let Ok(saved) = store.supersede_memory(req, id, None, &ctx, now) {
                 return Ok(saved.id);
