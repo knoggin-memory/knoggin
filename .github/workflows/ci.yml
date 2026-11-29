@@ -445,7 +445,7 @@ jobs:
         working-directory: .
       - run: rustup toolchain install
         working-directory: .
-      # The sdk job and the two adapter jobs that start a daemon share one cache of this build.
+      # The sdk job and the adapter jobs that start a daemon share one cache of this build.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: knoggin-debug
@@ -543,7 +543,7 @@ jobs:
       # The adapter's contract tests start a daemon built from this commit.
       - run: rustup toolchain install
         working-directory: .
-      # The sdk job and the two adapter jobs that start a daemon share one cache of this build.
+      # The sdk job and the adapter jobs that start a daemon share one cache of this build.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: knoggin-debug
@@ -596,7 +596,7 @@ jobs:
       # The adapter's contract tests start a daemon built from this commit.
       - run: rustup toolchain install
         working-directory: .
-      # The sdk job and the two adapter jobs that start a daemon share one cache of this build.
+      # The sdk job and the adapter jobs that start a daemon share one cache of this build.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: knoggin-debug
@@ -620,7 +620,7 @@ jobs:
           - versions: newest
             python: "3.15.2"
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
     defaults:
@@ -628,6 +628,7 @@ jobs:
         working-directory: sdk/python
     env:
       UV_PYTHON_DOWNLOADS: manual
+      KNOGGIN_BIN: ${{ github.workspace }}/target/debug/knoggin
       UV_PYTHON: ${{ matrix.python }}
       # The floor run pins the framework; a test checks the pin against the extra.
       KNOGGIN_ADAPTER_FLOOR: ${{ matrix.with }}
@@ -644,11 +645,21 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/uv"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: uv python install "$UV_PYTHON"
+      # The tests of `knoggin.mcp` start a daemon built from this commit and reach it over MCP.
+      - run: rustup toolchain install
+        working-directory: .
+      # The sdk job and the adapter jobs that start a daemon share one cache of this build.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: knoggin-debug
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p knoggin --locked
+        working-directory: .
       - run: uv run --locked --group langchain ${KNOGGIN_ADAPTER_FLOOR:+--with "$KNOGGIN_ADAPTER_FLOOR"} pytest tests/adapters/langchain
       - if: matrix.versions == 'newest'
-        run: uv run --locked --group langchain pyright -p pyright-adapters.json tests/adapters/*.py tests/adapters/langchain
+        run: uv run --locked --group langchain pyright -p pyright-adapters.json src/knoggin/langchain.py tests/adapters/*.py tests/adapters/langchain
       - if: matrix.versions == 'newest'
-        run: uv run --locked --group langchain mypy tests/adapters/*.py tests/adapters/langchain/*.py
+        run: uv run --locked --group langchain mypy src/knoggin/langchain.py tests/adapters/*.py tests/adapters/langchain/*.py
 
   sdk-google-adk:
     strategy:
