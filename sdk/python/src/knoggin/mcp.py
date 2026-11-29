@@ -50,7 +50,8 @@ def connection(base_url: str | None = None, api_key: str | None = None) -> dict[
     With an address (`base_url` or `KNOGGIN_BASE_URL`): its `/mcp` URL, with the key (`api_key` or
     `KNOGGIN_API_KEY`) as a bearer header. Without one: the installed program's stdio bridge,
     `~/.knoggin/bin/knoggin mcp`, with the `KNOGGIN_*` variables in `env`, since MCP clients hand a child
-    process only a few variables such as `HOME` and `PATH`. `ConfigurationError` when the program is not
+    process only a few variables such as `HOME` and `PATH`, and `api_key` as its `KNOGGIN_API_KEY`, which
+    decides the store the bridge reaches. `ConfigurationError` when the program is not
     installed: this never downloads or starts anything.
     """
     settings = resolve(base_url, api_key, None, 30.0, 0)
@@ -63,4 +64,6 @@ def connection(base_url: str | None = None, api_key: str | None = None) -> dict[
     if not exe.is_file():
         raise ConfigurationError(f"Knoggin is not installed at {exe}: run `knoggin init`")
     env = {k: v for k, v in os.environ.items() if k.startswith("KNOGGIN_")}
+    if settings.api_key:  # the bridge reaches the store of this key: a given one beats the environment's
+        env["KNOGGIN_API_KEY"] = settings.api_key
     return {"command": str(exe), "args": ["mcp"], "env": env}

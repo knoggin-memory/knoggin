@@ -48,6 +48,17 @@ def test_locally_it_is_the_installed_programs_stdio_bridge_with_the_knoggin_vari
     }
 
 
+def test_a_key_given_locally_is_the_one_the_bridge_uses_over_the_environments(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = home / ".knoggin" / "bin" / "knoggin"
+    exe.parent.mkdir(parents=True)
+    exe.write_text("#!/bin/sh\n")
+    assert connection(api_key="kn_read_only_app_key")["env"] == {"KNOGGIN_API_KEY": "kn_read_only_app_key"}
+    monkeypatch.setenv("KNOGGIN_API_KEY", "kn_read_write_key")
+    assert connection(api_key="kn_read_only_app_key")["env"] == {"KNOGGIN_API_KEY": "kn_read_only_app_key"}
+
+
 def test_without_the_program_it_says_to_run_init_and_installs_nothing(home: Path) -> None:
     with pytest.raises(ConfigurationError, match="run `knoggin init`"):
         connection()
