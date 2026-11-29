@@ -61,10 +61,19 @@ pub fn router_settings(c: &EdgeConfig) -> Result<Vec<&'static str>, String> {
             if !o.admin_emails.is_empty() && o.email_claim.is_some() {
                 return Err("auth.admin_emails and auth.email_claim cannot both be set: an email from a claim is not one the provider verified; use auth.admin_subjects".into());
             }
-            if !o.allow_list_set() {
-                warnings.push(
-                    "no allow-list is set: the identity provider alone decides who can sign in",
-                );
+            match (o.allow_list_set(), o.open_sign_up) {
+                (false, false) => {
+                    return Err("sign-in is on but nobody may use it: set auth.allowed_emails or auth.allowed_email_domains, or set auth.open_sign_up = true to give everyone your identity provider admits an account".into());
+                }
+                (false, true) => warnings.push(
+                    "auth.open_sign_up is on: everyone your identity provider admits gets an account and a container",
+                ),
+                (true, false) => {}
+                (true, true) => {
+                    return Err(
+                        "auth.open_sign_up = true and an allow-list cannot both be set".into(),
+                    );
+                }
             }
         }
     }
@@ -125,7 +134,8 @@ mod tests {
             admin_emails: vec![],
             admin_subjects: vec![],
             allowed_emails: vec![],
-            allowed_email_domains: vec![],
+            allowed_email_domains: vec!["example.com".into()],
+            open_sign_up: false,
             email_claim: None,
             session_max_days: 7,
             session_idle_hours: 24,
@@ -157,14 +167,43 @@ mod tests {
     }
 
     #[test]
-    fn the_router_warns_with_sign_in_off_and_without_an_allow_list() {
+    fn the_router_warns_with_sign_in_off() {
         let w = router_settings(&server(AuthMode::None, "https://m.example", false)).unwrap();
         assert!(w[0].contains("anyone who can reach"));
-        let w = router_settings(&server(AuthMode::Oauth, "https://m.example", false)).unwrap();
-        assert!(w[0].contains("alone decides"));
-        let mut listed = server(AuthMode::Oauth, "https://m.example", false);
-        listed.oauth.as_mut().unwrap().allowed_email_domains = vec!["example.com".into()];
-        assert!(router_settings(&listed).unwrap().is_empty());
+    }
+
+    #[test]
+    fn sign_in_without_an_allow_list_needs_open_sign_up() {
+        let with = |emails: &[&str], domains: &[&str], open: bool| {
+            let mut c = server(AuthMode::Oauth, "https://m.example", false);
+            let o = c.oauth.as_mut().unwrap();
+            o.allowed_emails = emails.iter().map(|e| (*e).to_owned()).collect();
+            o.allowed_email_domains = domains.iter().map(|d| (*d).to_owned()).collect();
+            o.open_sign_up = open;
+            router_settings(&c)
+        };
+        // No list, not open: refused.
+        assert_eq!(
+            with(&[], &[], false).unwrap_err(),
+            "sign-in is on but nobody may use it: set auth.allowed_emails or auth.allowed_email_domains, or set auth.open_sign_up = true to give everyone your identity provider admits an account"
+        );
+        // No list, open: starts, with the warning.
+        assert_eq!(
+            with(&[], &[], true).unwrap(),
+            [
+                "auth.open_sign_up is on: everyone your identity provider admits gets an account and a container"
+            ]
+        );
+        // A list, not open: starts quietly.
+        assert!(with(&["a@example.com"], &[], false).unwrap().is_empty());
+        assert!(with(&[], &["example.com"], false).unwrap().is_empty());
+        // A list and open: refused.
+        for (emails, domains) in [(&["a@example.com"][..], &[][..]), (&[], &["example.com"])] {
+            assert_eq!(
+                with(emails, domains, true).unwrap_err(),
+                "auth.open_sign_up = true and an allow-list cannot both be set"
+            );
+        }
     }
 
     #[test]

@@ -203,6 +203,49 @@ async fn the_routers_start_up_guards() {
         both,
         "auth.admin_emails and auth.email_claim cannot both be set",
     );
+    // Sign-in on with no allow-list and open sign-up not chosen.
+    let nobody = d
+        .router_with("0.1.0", |t| {
+            t.edge.oauth.as_mut().unwrap().allowed_email_domains.clear();
+        })
+        .await;
+    refused(
+        nobody,
+        "sign-in is on but nobody may use it: set auth.allowed_emails or auth.allowed_email_domains, or set auth.open_sign_up = true",
+    );
+    // Open sign-up together with an allow-list.
+    let both = d
+        .router_with("0.1.0", |t| {
+            t.edge.oauth.as_mut().unwrap().open_sign_up = true;
+        })
+        .await;
+    refused(
+        both,
+        "auth.open_sign_up = true and an allow-list cannot both be set",
+    );
+}
+
+#[tokio::test]
+async fn a_router_with_open_sign_up_warns_at_every_start() {
+    let d = Deployment::new(true).await;
+    let logs = Logs::capture();
+    let r = d
+        .router_with("0.1.0", |t| {
+            let o = t.edge.oauth.as_mut().unwrap();
+            o.allowed_email_domains.clear();
+            o.open_sign_up = true;
+        })
+        .await
+        .unwrap();
+    let log = logs.take();
+    assert!(
+        log.contains("WARN")
+            && log.contains(
+                "auth.open_sign_up is on: everyone your identity provider admits gets an account and a container"
+            ),
+        "{log}"
+    );
+    drop(r);
 }
 
 #[tokio::test]

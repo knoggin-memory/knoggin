@@ -49,6 +49,8 @@ pub struct OauthConfig {
     pub allowed_emails: Vec<String>,
     /// `auth.allowed_email_domains`.
     pub allowed_email_domains: Vec<String>,
+    /// `auth.open_sign_up`: everyone the identity provider admits may use Knoggin here.
+    pub open_sign_up: bool,
     /// `auth.email_claim`.
     pub email_claim: Option<String>,
     /// `auth.session_max_days`.
@@ -70,15 +72,15 @@ impl std::fmt::Debug for OauthConfig {
 }
 
 impl OauthConfig {
-    /// Whether either allow-list is set.
+    /// Whether either allow-list is set. For the start-up checks only.
     pub fn allow_list_set(&self) -> bool {
         !self.allowed_emails.is_empty() || !self.allowed_email_domains.is_empty()
     }
 
-    /// Whether a verified `email` passes the allow-list (true when no list is set).
+    /// Whether a verified `email` may use Knoggin here: with open sign-up anyone, else
+    /// only an address or domain on a list. With neither, nobody.
     pub fn allowed(&self, email: &str) -> bool {
-        !self.allow_list_set()
-            || email_matches(email, &self.allowed_emails, &self.allowed_email_domains)
+        self.open_sign_up || email_matches(email, &self.allowed_emails, &self.allowed_email_domains)
     }
 }
 
@@ -724,6 +726,7 @@ mod tests {
             admin_subjects: vec![],
             allowed_emails: vec![],
             allowed_email_domains: vec![],
+            open_sign_up: false,
             email_claim: None,
             session_max_days: 7,
             session_idle_hours: 24,
@@ -973,5 +976,20 @@ mod tests {
         assert!(!email_matches("m\u{0430}ya@example.com", &emails, &domains));
         assert!(!email_matches("x@corp.ex\u{0430}mple", &emails, &domains));
         assert_eq!(form_encode("a b+c/é"), "a+b%2Bc%2F%C3%A9");
+    }
+
+    #[test]
+    fn only_a_list_or_open_sign_up_lets_anyone_in() {
+        let mut c = oauth_config("https://idp.example");
+        // Neither: nobody.
+        assert!(!c.allowed("maya@example.com"));
+        // A list: those on it.
+        c.allowed_email_domains = vec!["example.com".into()];
+        assert!(c.allowed("maya@example.com"));
+        assert!(!c.allowed("maya@elsewhere.example"));
+        // Open sign-up: everyone.
+        c.allowed_email_domains.clear();
+        c.open_sign_up = true;
+        assert!(c.allowed("maya@elsewhere.example"));
     }
 }

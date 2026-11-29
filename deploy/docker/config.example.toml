@@ -15,10 +15,13 @@ web_client_id = "your-web-client-id"
 web_client_secret_file = "/run/secrets/web_client_secret"
 # Who is an admin. Subjects are safer than emails.
 admin_subjects = []
-# Who may sign in at all. With both lists empty, everyone the provider admits gets an
-# account and a container.
+# Who may use Knoggin. The router refuses to start until you set one of the lists, or
+# open_sign_up = true to let everyone your identity provider admits in. A domain list is
+# only as strict as the domain: a public mail domain lets in everyone who has an address
+# there.
 allowed_emails = []
 allowed_email_domains = []
+open_sign_up = false
 
 [log]
 format = "json"

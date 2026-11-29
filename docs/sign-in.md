@@ -40,9 +40,9 @@ allowed_email_domains = ["example.com"]     # or allowed_emails; who may use Kno
 
 At the provider, register a **web application** (a confidential client) for the web UI, with the redirect address `<public_url>/auth/callback`. Its ID and secret go in the config. Access tokens must name this server as their audience: `<public_url>/mcp`, `<public_url>/mcp/plugin` or `<public_url>`, or a value you add to `auth.audiences`.
 
-**Who may use it.** If `auth.allowed_emails` or `auth.allowed_email_domains` is set, only people whose provider-verified email matches may use Knoggin. A domain matches exactly; a subdomain does not. The list is checked on every request, so a change takes effect at once. With both lists empty, everyone your provider admits gets an account and a container, and the router warns about it at start.
+**Who may use it.** Only people whose provider-verified email is in `auth.allowed_emails`, or whose domain is in `auth.allowed_email_domains`, may use Knoggin. A domain matches exactly; a subdomain does not. A domain list is only as strict as the domain: a public mail domain lets in everyone who has an address there, which is open sign-up by another name. The lists are checked on every request, so a change takes effect at once. With both lists empty the router does not start, unless you set `auth.open_sign_up = true`: then everyone your provider admits gets an account and a container, and the router warns about it at every start. `auth.open_sign_up` and a list cannot both be set, and the local daemon refuses `auth.open_sign_up`.
 
-**Admins.** A person is an admin when their subject is in `auth.admin_subjects`, or their verified email is in `auth.admin_emails`. Prefer subjects: a subject never changes hands. The check runs on every request, so taking someone out of the config takes effect at once. Nobody becomes an admin by signing in first. An admin can list and remove users and read the server status, but cannot read anyone's memories through Knoggin.
+**Admins.** A person is an admin when their subject is in `auth.admin_subjects`, or their verified email is in `auth.admin_emails`. Prefer subjects: a subject never changes hands. The check runs on every request, so taking someone out of the config takes effect at once. Nobody becomes an admin by signing in first, and an admin must still be let in by the allow-list or by open sign-up. An admin can list and remove users and read the server status, but cannot read anyone's memories through Knoggin.
 
 **Removing someone.** Remove them at the provider and in Knoggin (the Users page). To keep someone out for good, take them off the allow-list or remove them at the provider.
 
@@ -53,7 +53,7 @@ WorkOS AuthKit is the first provider Knoggin was written and tested against. In 
 1. Use an environment of its own for Knoggin. Under **Connect**, **Configuration**, turn on client ID metadata documents, so that agents can register themselves. Turn on dynamic client registration too if older agents must connect.
 2. Add the resource indicators `<public_url>/mcp` and `<public_url>/mcp/plugin`, and make the first the default.
 3. Create a confidential OAuth application for the web UI, with the redirect address `<public_url>/auth/callback`. Its client ID goes in `auth.web_client_id`, its secret in `auth.web_client_secret`.
-4. Turn off open sign-up and invite people, or rely on Knoggin's allow-list.
+4. Turn off open sign-up at WorkOS and invite people, and set Knoggin's allow-list. Only with `auth.open_sign_up = true` in Knoggin does everyone WorkOS admits get an account.
 5. Set `auth.issuer` to the environment's AuthKit address, such as `https://example-name-12.authkit.app`, and `auth.provider_name` to what the button should say.
 
 **Knoggin's look on the sign-in page.** In AuthKit's branding settings:
