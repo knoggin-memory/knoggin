@@ -9,7 +9,7 @@ import inspect
 import json
 import random
 import string
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -383,9 +383,10 @@ def test_a_scope_records_what_was_recalled_and_stored_also_on_outer_scopes(api: 
             httpx.Response(200, json={"memories": [other, COMPACT], "count": 2}),
         ]
     )
-    api.post("/v1/memories").respond(201, json=STORED)
+    mine = {**STORED, "namespace": USER}
+    api.post("/v1/memories").respond(201, json=mine)
     api.post("/v1/memories/batch").respond(
-        json={"results": [{"index": 0, "status": "ok", "memory": STORED}], "stored": 1, "errors": 0}
+        json={"results": [{"index": 0, "status": "ok", "memory": mine}], "stored": 1, "errors": 0}
     )
     c = Client(base_url=BASE)
     with knoggin.scope(user="maya") as outer:
@@ -480,3 +481,163 @@ def test_use_sets_the_default_client_once(monkeypatch: pytest.MonkeyPatch) -> No
 def test_the_namespace_list_needs_no_scope(api: respx.MockRouter) -> None:
     api.get("/v1/namespaces").respond(json={"items": [NAMESPACE]})
     assert Client(base_url=BASE, require_scope=True).namespaces.list()[0].name == "work"
+
+
+# --- The review's rows ------------------------------------------------------------------------------
+
+
+def test_the_mapping_is_fixed() -> None:
+    # Golden values: the mapping never changes, or users would lose their memories.
+    assert knoggin.user_namespace("u_123") == "u-u_123"
+    assert knoggin.user_namespace("Maya.Lopez@example.com") == "uh-0fcf04965477af0bf8329ff42f0614c4c40ea4e4"
+    assert knoggin.user_namespace("Bob") == "uh-cd9fb1e148ccd8442e5aa74904cc73bf6fb54d1d"
+
+
+def test_an_id_utf8_cannot_encode_is_refused() -> None:
+    with pytest.raises(ConfigurationError, match="UTF-8"):
+        knoggin.user_namespace("\ud800")
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_list_settles_whose_memory_when_it_is_called(api: respx.MockRouter, kind: str) -> None:
+    second = api.get("/v1/memories", params={"cursor": "c2"}).respond(json={"items": [], "nextCursor": None})
+    route = api.get("/v1/memories").respond(json={"items": [MEMORY], "nextCursor": "c2"})
+    tags = api.get("/v1/tags").respond(json={"items": [], "nextCursor": None})
+    c = make(kind)
+    with knoggin.scope(user="bob"):
+        memories, tag_list = c.memories.list(limit=1), c.tags.list()
+    with knoggin.scope(user="alice"):
+        consume(kind, memories)
+        consume(kind, tag_list)
+    sent = [r.headers.get("knoggin-namespace") for r in requests(route) + requests(second)]
+    assert sent == ["u-bob", "u-bob"]  # both pages, read in alice's scope
+    assert requests(tags)[-1].headers.get("knoggin-namespace") == "u-bob"
+
+
+def test_a_list_made_outside_a_required_scope_raises_when_called(api: respx.MockRouter) -> None:
+    route = api.get("/v1/memories").respond(json={"items": [], "nextCursor": None})
+    c = Client(base_url=BASE, require_scope=True)
+    with pytest.raises(ConfigurationError, match="require_scope"):
+        c.memories.list()
+    with pytest.raises(ConfigurationError, match="require_scope"):
+        c.tags.list()
+    assert route.call_count == 0
+
+
+REACHING: list[tuple[str, Callable[[Client], Any]]] = [
+    ("move", lambda c: c.memories.move([ID], "u-alice")),
+    ("namespaces.list", lambda c: c.namespaces.list()),
+    ("namespaces.stats", lambda c: c.namespaces.stats("u-alice")),
+    ("namespaces.delete", lambda c: c.namespaces.delete("u-alice", force=True)),
+    ("forget_user", lambda c: c.forget_user("alice")),
+]
+
+
+@pytest.mark.parametrize(("what", "call"), REACHING, ids=[r[0] for r in REACHING])
+def test_a_user_scope_refuses_calls_that_reach_other_users(
+    api: respx.MockRouter, what: str, call: Callable[[Client], Any]
+) -> None:
+    route = api.route().respond(200, json={})
+    with knoggin.scope(user="bob"), pytest.raises(ConfigurationError, match="reaches other users"):
+        call(Client(base_url=BASE))
+    assert route.call_count == 0, what
+
+
+def test_a_user_scope_refuses_export_and_import(api: respx.MockRouter, tmp_path: Path) -> None:
+    route = api.route().respond(200, json={})
+    (tmp_path / "in.jsonl").write_text("{}\n")
+    c = Client(base_url=BASE)
+    with knoggin.scope(user="bob"):
+        with pytest.raises(ConfigurationError):
+            c.export(tmp_path / "x.jsonl")
+        with pytest.raises(ConfigurationError):
+            c.import_(tmp_path / "in.jsonl")
+    assert route.call_count == 0
+
+
+def test_require_scope_covers_moves_and_whole_store_calls(api: respx.MockRouter, tmp_path: Path) -> None:
+    moved = api.post("/v1/memories/move").respond(json={"moved": 1, "destinationNamespace": "b"})
+    route = api.route().respond(200, json={})
+    c = Client(base_url=BASE, require_scope=True)
+    with pytest.raises(ConfigurationError, match="require_scope"):
+        c.memories.move([ID], "b")  # no source: it reaches every namespace
+    with pytest.raises(ConfigurationError, match="require_scope"):
+        c.export(tmp_path / "x.jsonl")
+    assert (moved.call_count, route.call_count) == (0, 0)
+    c.memories.move([ID], "b", source_namespace="a")
+    assert moved.call_count == 1
+
+
+def test_a_scope_records_only_its_own_namespace(api: respx.MockRouter) -> None:
+    api.post("/v1/recall").respond(json={"memories": [COMPACT], "count": 1})
+    api.post("/v1/memories").respond(201, json={**STORED, "namespace": "u-alice"})
+    alice = Client(base_url=BASE).for_user("alice")
+    with knoggin.scope(user="bob") as bob, knoggin.scope() as everything:
+        alice.memories.recall("q")
+        alice.memories.store("s")
+    assert (bob.recalled.ids, bob.stored) == ([], [])
+    assert (everything.recalled.ids, [m.namespace for m in everything.stored]) == ([ID], ["u-alice"])
+
+
+@pytest.mark.parametrize(
+    ("value", "on"),
+    [
+        ("1", True),
+        (" TRUE ", True),
+        ("yes", True),
+        ("On", True),
+        ("0", False),
+        ("false", False),
+        ("off", False),
+        ("", False),
+    ],
+)
+def test_the_require_scope_variable_reads_on_and_off(monkeypatch: pytest.MonkeyPatch, value: str, on: bool) -> None:
+    monkeypatch.setenv("KNOGGIN_REQUIRE_SCOPE", value)
+    assert Client(base_url=BASE)._settings.require_scope is on
+
+
+def test_any_other_require_scope_value_is_a_configuration_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("KNOGGIN_REQUIRE_SCOPE", "maybe")
+    with pytest.raises(ConfigurationError, match="KNOGGIN_REQUIRE_SCOPE"):
+        Client(base_url=BASE)
+
+
+def test_a_scope_left_out_of_order_raises() -> None:
+    def paused() -> Iterator[None]:
+        with knoggin.scope(user="bob"):
+            yield
+
+    gen = paused()
+    next(gen)
+    # Alice's scope opens while bob's is still open in the paused generator.
+    with knoggin.scope(user="alice"), pytest.raises(ConfigurationError, match="never yield inside a scope"):
+        next(gen, None)
+    assert _scope._scopes.get() == ()  # nothing is left open
+
+
+def test_the_target_s_rules_apply_only_to_its_own_namespace(api: respx.MockRouter) -> None:
+    saved = api.post("/v1/memories").respond(404, json=error("not_found", "no namespace", field="namespace"))
+    api.post("/v1/recall").respond(404, json=error("not_found", "no namespace", field="namespace"))
+    context = api.get("/v1/context").respond(json=CONTEXT)
+    c = Client(base_url=BASE)
+    with knoggin.scope(user="bob"):
+        # A save that names another namespace: no create header, so not_found.
+        with pytest.raises(NotFoundError):
+            c.memories.store("s", namespace="u-alice")
+        assert where(requests(saved)[-1])["create"] is None
+        # A recall of another namespace that does not exist raises instead of answering empty.
+        with pytest.raises(NotFoundError):
+            c.memories.recall("q", namespace="u-alice")
+        # A context that names another namespace keeps its namespace list.
+        c.context(namespace="work")
+        assert requests(context)[-1].url.params.get("namespaces") is None
+        # Its own namespace, in another letter case, keeps the rules.
+        c.memories.recall("q", namespace="U-BOB")
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_forget_user_raises_for_any_other_not_found(api: respx.MockRouter, kind: str) -> None:
+    api.delete(f"/v1/namespaces/{USER}").respond(404, json=error("not_found", "no such route"))
+    with pytest.raises(NotFoundError):
+        consume(kind, make(kind).forget_user("maya"))

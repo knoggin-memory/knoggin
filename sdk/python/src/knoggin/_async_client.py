@@ -19,7 +19,18 @@ from pydantic import BaseModel
 
 from . import _ops, _transport, typed
 from ._config import UNSET, Settings, _Unset, resolve, with_options
-from ._scope import SPANS, Target, missing_namespace, place, record, user_namespace
+from ._scope import (
+    OPEN,
+    SPANS,
+    Target,
+    _Open,
+    missing_namespace,
+    place,
+    record,
+    user_namespace,
+    whole_store,
+)
+from ._scope import resolve as resolve_target
 from ._transport import (
     Attempt,
     Op,
@@ -42,7 +53,7 @@ M = TypeVar("M", bound=BaseModel)
 
 
 class _Runner:
-    async def _run(self, op: Op[T]) -> T:
+    async def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
         raise NotImplementedError
 
 
@@ -60,8 +71,11 @@ class _Part(_Runner):
     def __init__(self, client: AsyncClient) -> None:
         self._client = client
 
-    async def _run(self, op: Op[T]) -> T:
-        return await self._client._run(op)  # pyright: ignore[reportPrivateUsage]
+    async def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
+        return await self._client._run(op, fixed)  # pyright: ignore[reportPrivateUsage]
+
+    def _resolve(self, op: Op[Any]) -> Target | None:
+        return self._client._resolve(op)  # pyright: ignore[reportPrivateUsage]
 
 
 class AsyncMemories(_Part):
@@ -83,7 +97,7 @@ class AsyncMemories(_Part):
         """Recalls memories saved with `store_model` from class `as_`, parsed into it."""
         return typed.parse_models(await self._run(typed.recall_models_op(query, as_, **kwargs)), as_)
 
-    async def list(
+    def list(
         self,
         *,
         namespace: str | None = None,
@@ -94,25 +108,35 @@ class AsyncMemories(_Part):
         include_full_text: bool = False,
         limit: int | None = 50,
     ) -> AsyncIterator[Memory]:
-        """Every memory that matches, newest first, `limit` per request; follows the cursors."""
-        cursor = None
-        while True:
-            page, cursor = await self._run(
-                _ops.list_page(
-                    namespace=namespace,
-                    tags=tags,
-                    phase=phase,
-                    created_after=created_after,
-                    created_before=created_before,
-                    include_full_text=include_full_text,
-                    limit=limit,
-                    cursor=cursor,
-                )
+        """Every memory that matches, newest first, `limit` per request; follows the cursors.
+
+        Whose memory it lists is settled now, when `list` is called, not when the pages are read.
+        """
+
+        def page(cursor: str | None) -> Op[tuple[builtins.list[Memory], str | None]]:
+            return _ops.list_page(
+                namespace=namespace,
+                tags=tags,
+                phase=phase,
+                created_after=created_after,
+                created_before=created_before,
+                include_full_text=include_full_text,
+                limit=limit,
+                cursor=cursor,
             )
-            for m in page:
-                yield m
-            if not cursor:
-                return
+
+        fixed = self._resolve(page(None))
+
+        async def pages() -> AsyncIterator[Memory]:
+            cursor = None
+            while True:
+                items, cursor = await self._run(page(cursor), fixed)
+                for m in items:
+                    yield m
+                if not cursor:
+                    return
+
+        return pages()
 
 
 class AsyncNamespaces(_Part):
@@ -128,16 +152,25 @@ class AsyncNamespaces(_Part):
 class AsyncTags(_Part):
     """`client.tags`."""
 
-    async def list(self, *, namespace: str | None = None, prefix: str | None = None) -> AsyncIterator[TagCount]:
-        """Every plain tag with its count, by count then tag; follows the cursors."""
-        cursor = None
-        while True:
-            data = await self._run(_ops.tags_page(namespace=namespace, prefix=prefix, cursor=cursor))
-            for t in data["items"]:
-                yield TagCount.model_validate(t)
-            cursor = data.get("nextCursor")
-            if not cursor:
-                return
+    def list(self, *, namespace: str | None = None, prefix: str | None = None) -> AsyncIterator[TagCount]:
+        """Every plain tag with its count, by count then tag; follows the cursors. Whose tags is settled now."""
+
+        def page(cursor: str | None) -> Op[Any]:
+            return _ops.tags_page(namespace=namespace, prefix=prefix, cursor=cursor)
+
+        fixed = self._resolve(page(None))
+
+        async def pages() -> AsyncIterator[TagCount]:
+            cursor = None
+            while True:
+                data = await self._run(page(cursor), fixed)
+                for t in data["items"]:
+                    yield TagCount.model_validate(t)
+                cursor = data.get("nextCursor")
+                if not cursor:
+                    return
+
+        return pages()
 
 
 async def _chunks(f: BinaryIO) -> AsyncIterator[bytes]:
@@ -221,19 +254,20 @@ class AsyncClient(_Runner):
 
     async def forget_user(self, id: str) -> NamespaceDeleted:
         """Deletes one end user's namespace and every memory in it. A user with no namespace answers
-        `deleted=False`. A person can undo it for 24 hours by restoring an earlier snapshot."""
+        `deleted=False`."""
         if self._pin is not None:
             raise ConfigurationError(SPANS.format(what="forget_user"))
         name = user_namespace(id)
         try:
             return await self.namespaces.delete(name, force=True)
-        except NotFoundError:
+        except NotFoundError as e:
+            if not missing_namespace(e):
+                raise
             return NamespaceDeleted(name=name, deleted=False, memories_deleted=0, edges_removed=0)
 
     async def export(self, path: str | os.PathLike[str]) -> None:
         """Streams the whole store to a new file at `path`, with mode 0600. An existing file is never overwritten."""
-        if self._pin is not None:
-            raise ConfigurationError(SPANS.format(what="export"))
+        whole_store("export", pin=self._pin, require_scope=self._settings.require_scope)
         target = Path(path)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -267,8 +301,7 @@ class AsyncClient(_Runner):
         self, path: str | os.PathLike[str], *, on_conflict: Literal["skip", "error"] = "skip"
     ) -> ImportResult:
         """Streams an export file into the store. Sent once and never retried; sending the same file again skips what is there."""
-        if self._pin is not None:
-            raise ConfigurationError(SPANS.format(what="import_"))
+        whole_store("import_", pin=self._pin, require_scope=self._settings.require_scope)
         self._wire.check(self._settings)
         with open(path, "rb") as f:
             try:
@@ -301,15 +334,19 @@ class AsyncClient(_Runner):
     def _long_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(self._settings.timeout, read=None)
 
-    async def _run(self, op: Op[T]) -> T:
-        placed = place(op, pin=self._pin, require_scope=self._settings.require_scope)
+    def _resolve(self, op: Op[Any]) -> Target | None:
+        """The target of a call by the precedence line, read now."""
+        return resolve_target(op, pin=self._pin, require_scope=self._settings.require_scope)
+
+    async def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
+        placed = place(op, pin=self._pin, require_scope=self._settings.require_scope, fixed=fixed)
         target = placed.target
         namespace = target.namespace if target is not None else self._settings.namespace
         try:
             result: T = await self._send(placed.op, placed.headers, namespace)
         except NotFoundError as e:
             # An end user with no namespace yet has no memories.
-            if not (target is not None and target.user and missing_namespace(e)):
+            if not (target is not None and target.user and placed.own and missing_namespace(e)):
                 raise
             if op.empty_op is not None:
                 result = cast(T, await self._send(op.empty_op(target.namespace), {}, namespace))

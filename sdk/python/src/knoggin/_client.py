@@ -18,7 +18,18 @@ from pydantic import BaseModel
 
 from . import _ops, _transport, typed
 from ._config import UNSET, Settings, _Unset, resolve, with_options
-from ._scope import SPANS, Target, missing_namespace, place, record, user_namespace
+from ._scope import (
+    OPEN,
+    SPANS,
+    Target,
+    _Open,
+    missing_namespace,
+    place,
+    record,
+    user_namespace,
+    whole_store,
+)
+from ._scope import resolve as resolve_target
 from ._transport import (
     Attempt,
     Op,
@@ -41,7 +52,7 @@ M = TypeVar("M", bound=BaseModel)
 
 
 class _Runner:
-    def _run(self, op: Op[T]) -> T:
+    def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
         raise NotImplementedError
 
 
@@ -59,8 +70,11 @@ class _Part(_Runner):
     def __init__(self, client: Client) -> None:
         self._client = client
 
-    def _run(self, op: Op[T]) -> T:
-        return self._client._run(op)  # pyright: ignore[reportPrivateUsage]
+    def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
+        return self._client._run(op, fixed)  # pyright: ignore[reportPrivateUsage]
+
+    def _resolve(self, op: Op[Any]) -> Target | None:
+        return self._client._resolve(op)  # pyright: ignore[reportPrivateUsage]
 
 
 class Memories(_Part):
@@ -93,24 +107,34 @@ class Memories(_Part):
         include_full_text: bool = False,
         limit: int | None = 50,
     ) -> Iterator[Memory]:
-        """Every memory that matches, newest first, `limit` per request; follows the cursors."""
-        cursor = None
-        while True:
-            page, cursor = self._run(
-                _ops.list_page(
-                    namespace=namespace,
-                    tags=tags,
-                    phase=phase,
-                    created_after=created_after,
-                    created_before=created_before,
-                    include_full_text=include_full_text,
-                    limit=limit,
-                    cursor=cursor,
-                )
+        """Every memory that matches, newest first, `limit` per request; follows the cursors.
+
+        Whose memory it lists is settled now, when `list` is called, not when the pages are read.
+        """
+
+        def page(cursor: str | None) -> Op[tuple[builtins.list[Memory], str | None]]:
+            return _ops.list_page(
+                namespace=namespace,
+                tags=tags,
+                phase=phase,
+                created_after=created_after,
+                created_before=created_before,
+                include_full_text=include_full_text,
+                limit=limit,
+                cursor=cursor,
             )
-            yield from page
-            if not cursor:
-                return
+
+        fixed = self._resolve(page(None))
+
+        def pages() -> Iterator[Memory]:
+            cursor = None
+            while True:
+                items, cursor = self._run(page(cursor), fixed)
+                yield from items
+                if not cursor:
+                    return
+
+        return pages()
 
 
 class Namespaces(_Part):
@@ -127,14 +151,23 @@ class Tags(_Part):
     """`client.tags`."""
 
     def list(self, *, namespace: str | None = None, prefix: str | None = None) -> Iterator[TagCount]:
-        """Every plain tag with its count, by count then tag; follows the cursors."""
-        cursor = None
-        while True:
-            data = self._run(_ops.tags_page(namespace=namespace, prefix=prefix, cursor=cursor))
-            yield from (TagCount.model_validate(t) for t in data["items"])
-            cursor = data.get("nextCursor")
-            if not cursor:
-                return
+        """Every plain tag with its count, by count then tag; follows the cursors. Whose tags is settled now."""
+
+        def page(cursor: str | None) -> Op[Any]:
+            return _ops.tags_page(namespace=namespace, prefix=prefix, cursor=cursor)
+
+        fixed = self._resolve(page(None))
+
+        def pages() -> Iterator[TagCount]:
+            cursor = None
+            while True:
+                data = self._run(page(cursor), fixed)
+                yield from (TagCount.model_validate(t) for t in data["items"])
+                cursor = data.get("nextCursor")
+                if not cursor:
+                    return
+
+        return pages()
 
 
 class Client(_Runner):
@@ -213,19 +246,20 @@ class Client(_Runner):
 
     def forget_user(self, id: str) -> NamespaceDeleted:
         """Deletes one end user's namespace and every memory in it. A user with no namespace answers
-        `deleted=False`. A person can undo it for 24 hours by restoring an earlier snapshot."""
+        `deleted=False`."""
         if self._pin is not None:
             raise ConfigurationError(SPANS.format(what="forget_user"))
         name = user_namespace(id)
         try:
             return self.namespaces.delete(name, force=True)
-        except NotFoundError:
+        except NotFoundError as e:
+            if not missing_namespace(e):
+                raise
             return NamespaceDeleted(name=name, deleted=False, memories_deleted=0, edges_removed=0)
 
     def export(self, path: str | os.PathLike[str]) -> None:
         """Streams the whole store to a new file at `path`, with mode 0600. An existing file is never overwritten."""
-        if self._pin is not None:
-            raise ConfigurationError(SPANS.format(what="export"))
+        whole_store("export", pin=self._pin, require_scope=self._settings.require_scope)
         target = Path(path)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -257,8 +291,7 @@ class Client(_Runner):
 
     def import_(self, path: str | os.PathLike[str], *, on_conflict: Literal["skip", "error"] = "skip") -> ImportResult:
         """Streams an export file into the store. Sent once and never retried; sending the same file again skips what is there."""
-        if self._pin is not None:
-            raise ConfigurationError(SPANS.format(what="import_"))
+        whole_store("import_", pin=self._pin, require_scope=self._settings.require_scope)
         self._wire.check(self._settings)
         with open(path, "rb") as f:
             try:
@@ -292,15 +325,19 @@ class Client(_Runner):
         # A transfer may pause while the server works; the server ends one that stalls.
         return httpx.Timeout(self._settings.timeout, read=None)
 
-    def _run(self, op: Op[T]) -> T:
-        placed = place(op, pin=self._pin, require_scope=self._settings.require_scope)
+    def _resolve(self, op: Op[Any]) -> Target | None:
+        """The target of a call by the precedence line, read now."""
+        return resolve_target(op, pin=self._pin, require_scope=self._settings.require_scope)
+
+    def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
+        placed = place(op, pin=self._pin, require_scope=self._settings.require_scope, fixed=fixed)
         target = placed.target
         namespace = target.namespace if target is not None else self._settings.namespace
         try:
             result: T = self._send(placed.op, placed.headers, namespace)
         except NotFoundError as e:
             # An end user with no namespace yet has no memories.
-            if not (target is not None and target.user and missing_namespace(e)):
+            if not (target is not None and target.user and placed.own and missing_namespace(e)):
                 raise
             if op.empty_op is not None:
                 result = cast(T, self._send(op.empty_op(target.namespace), {}, namespace))

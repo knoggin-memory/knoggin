@@ -65,6 +65,8 @@ class Op(Generic[T]):
     move, the namespace routes)."""
     namespaces: tuple[str, ...] = ()
     """The namespaces the call's own arguments name."""
+    touches: bool = True
+    """Whether the call reads or changes memories (the namespace list does not)."""
     check_in: Literal["params", "json"] | None = None
     empty: Callable[[str], Any] | None = None
     """A read's answer for a namespace that does not exist yet."""

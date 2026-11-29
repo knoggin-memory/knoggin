@@ -37,9 +37,11 @@ def test_two_users_cannot_reach_each_other(base: Client) -> None:
         assert user_namespace(ana_id) in {n.name for n in base.namespaces.list()}
         assert user_namespace(bo_id) not in {n.name for n in base.namespaces.list()}
         assert [m.id for m in ana.memories.list()] == [saved.id]
+        # Bo has a namespace of his own too, so what follows is the namespace check, not a missing one.
+        bo.memories.store("Bo prefers aisle seats")
         # The other user sees nothing of it, by query or by ID.
         assert saved.id not in bo.memories.recall("window seats").ids
-        assert list(bo.memories.list()) == []
+        assert [m.summary for m in bo.memories.list()] == ["Bo prefers aisle seats"]
         assert list(bo.tags.list()) == []
         for call in (
             lambda: bo.memories.get(saved.id),

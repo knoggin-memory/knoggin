@@ -308,6 +308,8 @@ def move(ids: Strings, destination_namespace: str, *, source_namespace: str | No
         Moved.model_validate,
         json=body(ids=tuple(ids), destinationNamespace=destination_namespace, sourceNamespace=source_namespace),
         write=True,
+        # Without a source it reaches memories of any namespace.
+        namespaces=(source_namespace,) if source_namespace else (),
     )
 
 
@@ -329,7 +331,7 @@ def similar(
 
 def namespaces_list() -> Op[list[Namespace]]:
     """Every namespace of the store, by name."""
-    return Op("GET", "/v1/namespaces", lambda d: [Namespace.model_validate(n) for n in items(d)])
+    return Op("GET", "/v1/namespaces", lambda d: [Namespace.model_validate(n) for n in items(d)], touches=False)
 
 
 def namespaces_create(
@@ -342,12 +344,13 @@ def namespaces_create(
         Namespace.model_validate,
         json=body(name=name, initialStability=initial_stability, decayRateMultiplier=decay_rate_multiplier),
         write=True,
+        touches=False,
     )
 
 
 def namespaces_stats(name: str) -> Op[NamespaceStats]:
     """Counts, strength and sizes of one namespace."""
-    return Op("GET", f"/v1/namespaces/{_seg(name)}/stats", NamespaceStats.model_validate)
+    return Op("GET", f"/v1/namespaces/{_seg(name)}/stats", NamespaceStats.model_validate, namespaces=(name,))
 
 
 def namespaces_update_policy(name: str, policy: NamespacePolicy, *, dry_run: bool = False) -> Op[Namespace]:
@@ -359,6 +362,7 @@ def namespaces_update_policy(name: str, policy: NamespacePolicy, *, dry_run: boo
         query(dryRun=dry_run or None),
         json=policy.model_dump(mode="json", by_alias=True),
         write=True,
+        namespaces=(name,),
     )
 
 
@@ -370,6 +374,7 @@ def namespaces_delete(name: str, *, force: bool = False, dry_run: bool = False) 
         NamespaceDeleted.model_validate,
         query(force=force or None, dryRun=dry_run or None),
         write=True,
+        namespaces=(name,),
     )
 
 

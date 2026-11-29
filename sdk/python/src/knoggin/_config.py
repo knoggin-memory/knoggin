@@ -58,6 +58,17 @@ def with_options(
     )
 
 
+def env_switch(name: str) -> bool:
+    """An on/off environment variable: 1, true, yes, on; or 0, false, no, off, empty or unset. Anything
+    else is a `ConfigurationError`, so a typo never turns a safety switch off."""
+    value = os.environ.get(name, "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("", "0", "false", "no", "off"):
+        return False
+    raise ConfigurationError(f"{name} must be 1, true, yes or on, or 0, false, no or off")
+
+
 def resolve(
     base_url: str | None,
     api_key: str | None,
@@ -84,7 +95,7 @@ def resolve(
         max_retries=max_retries,
         home=knoggin_home(),
         socket_path=Path(socket_path) if socket_path is not None else None,
-        require_scope=require_scope or os.environ.get("KNOGGIN_REQUIRE_SCOPE") == "1",
+        require_scope=require_scope or env_switch("KNOGGIN_REQUIRE_SCOPE"),
     )
     if settings.base_url is None:
         if sys.platform == "win32":

@@ -47,7 +47,11 @@ def user_namespace(id: str) -> str:
         raise ConfigurationError("An end user's ID must be a non-empty string")
     if PLAIN_ID.fullmatch(id):
         return f"u-{id}"
-    return "uh-" + hashlib.sha256(id.encode()).hexdigest()[:40]
+    try:
+        raw = id.encode()
+    except UnicodeEncodeError:
+        raise ConfigurationError("An end user's ID must be text that UTF-8 can encode") from None
+    return "uh-" + hashlib.sha256(raw).hexdigest()[:40]
 
 
 @dataclass(frozen=True)
@@ -105,11 +109,22 @@ def scope(
     elif namespace is not None:
         target = Target(namespace, user=False)
     s = Scope(target, client)
-    token = _scopes.set((*_scopes.get(), s))
+    _scopes.set((*_scopes.get(), s))
     try:
         yield s
     finally:
-        _scopes.reset(token)
+        # A generator that yields inside a scope leaves it open in its caller, and other scopes can
+        # open and close around it: refuse instead of closing someone else's.
+        # Removed, not reset: a reset would bring back whatever was open when this one opened.
+        open_now = _scopes.get()
+        if open_now and open_now[-1] is s:
+            _scopes.set(open_now[:-1])
+        else:
+            # Close this one wherever it is, so it does not outlive the block, and say why.
+            _scopes.set(tuple(x for x in open_now if x is not s))
+            raise ConfigurationError(
+                "A knoggin.scope() was left in another order than it was opened: never yield inside a scope"
+            )
 
 
 def open_target() -> Target | None:
@@ -129,49 +144,80 @@ def open_client() -> Client | AsyncClient | None:
 
 
 SPANS = "This client belongs to one end user: {what} reaches other users' memories, so it is refused."
+IN_USER_SCOPE = "{what} reaches other users' memories, so it is refused inside knoggin.scope(user=...)."
+REQUIRED = (
+    "require_scope is on: this call touches memories but names no namespace and runs outside a scope. "
+    "Open knoggin.scope(user=...) or use client.for_user(...)."
+)
 
 
 @dataclass(frozen=True)
 class Placed:
-    """An op ready to send: the op itself, the extra request headers, and the target it uses."""
+    """An op ready to send: the op itself, the extra request headers, the target it uses, and whether the
+    target's own rules (create on the first save, empty before it) apply to it."""
 
     op: Op[Any]
     headers: dict[str, str]
     target: Target | None
+    own: bool = False
 
 
-def place(op: Op[Any], *, pin: Target | None, require_scope: bool) -> Placed:
-    """Applies the precedence line to one call."""
-    if op.role is None:
-        if pin is not None:
-            raise ConfigurationError(SPANS.format(what=f"{op.method} {op.path}"))
-        return Placed(op, {}, None)
+class _Open:
+    """`place`'s default: read the open scope now."""
+
+
+OPEN = _Open()
+
+
+def resolve(op: Op[Any], *, pin: Target | None, require_scope: bool) -> Target | None:
+    """The target of one call by the precedence line, before its own arguments: the user's client, else
+    the open scope. Refuses what spans users, and what `require_scope` forbids."""
     if pin is not None:
+        if op.role is None:
+            raise ConfigurationError(SPANS.format(what=f"{op.method} {op.path}"))
         for name in op.namespaces:
             if name.lower() != pin.namespace.lower():
                 raise ConfigurationError(SPANS.format(what=f"the namespace {name!r}"))
-        target: Target | None = pin
-    else:
-        target = open_target()
-        if target is None and require_scope and not covers(op):
-            raise ConfigurationError(
-                "require_scope is on: this memory call names no namespace and runs outside a scope. "
-                "Open knoggin.scope(user=...) or use client.for_user(...)."
-            )
-    if target is None:
+        return pin
+    target = open_target()
+    if target is not None and target.user and op.role is None:
+        raise ConfigurationError(IN_USER_SCOPE.format(what=f"{op.method} {op.path}"))
+    if target is None and require_scope and op.touches and not covers(op):
+        raise ConfigurationError(REQUIRED)
+    return target
+
+
+def place(op: Op[Any], *, pin: Target | None, require_scope: bool, fixed: Target | _Open | None = OPEN) -> Placed:
+    """Applies the precedence line to one call. `fixed` is a target resolved earlier, for the later pages
+    of a list that was started at another time."""
+    target = resolve(op, pin=pin, require_scope=require_scope) if isinstance(fixed, _Open) else fixed
+    if target is None or op.role is None:
         return Placed(op, {}, None)
+    # The target's own rules apply only when the call names no other namespace.
+    own = all(name.lower() == target.namespace.lower() for name in op.namespaces)
     headers = {"Knoggin-Namespace": target.namespace}
     if op.role == "check" and not op.namespaces:
         op = with_check(op, target.namespace)
-    if target.user and op.role == "save":
+    if own and target.user and op.role == "save":
         headers["Knoggin-Create-Namespace"] = "true"
-    if target.user and op.path == "/v1/context" and op.params is not None:
+    if own and target.user and op.path == "/v1/context" and op.params is not None:
         op = replace(op, params=op.params.set("namespaces", "false"))
-    return Placed(op, headers, target)
+    return Placed(op, headers, target, own)
+
+
+def whole_store(what: str, *, pin: Target | None, require_scope: bool) -> None:
+    """Refuses a call that reaches the whole store (export, import) where one end user's memory is meant."""
+    target = open_target()
+    if pin is not None:
+        raise ConfigurationError(SPANS.format(what=what))
+    if target is not None and target.user:
+        raise ConfigurationError(IN_USER_SCOPE.format(what=what))
+    if target is None and require_scope:
+        raise ConfigurationError(REQUIRED)
 
 
 def covers(op: Op[Any]) -> bool:
-    """Whether the call's own arguments name every namespace it uses."""
+    """Whether the call's own arguments name every namespace it reads or changes."""
     if op.path == "/v1/memories/batch":
         items: list[Any] = op.json["memories"]
         return all(i.get("namespace") for i in items)
@@ -191,22 +237,29 @@ def missing_namespace(error: Exception) -> bool:
     return getattr(error, "code", None) == "not_found" and getattr(error, "field", None) == "namespace"
 
 
+def _matches(s: Scope, namespace: str | None) -> bool:
+    return s.target is None or (namespace is not None and namespace.lower() == s.target.namespace.lower())
+
+
 def record(result: object) -> None:
-    """Notes a recall's hits and a save's memories on every open scope."""
+    """Notes a recall's hits and a save's memories on every open scope whose namespace they are in (a
+    scope with no namespace notes everything)."""
     scopes = _scopes.get()
     if not scopes:
         return
     if isinstance(result, Recalled):
         hits: list[CompactHit | FullHit] = [*result.memories]
         for s in scopes:
-            s._hits.extend(hits)
+            if _matches(s, result.namespace):
+                s._hits.extend(hits)
     elif isinstance(result, StoredMemory):
         for s in scopes:
-            s.stored.append(result)
+            if _matches(s, result.namespace):
+                s.stored.append(result)
     elif isinstance(result, BatchResult):
         saved = [r.memory for r in result.results if r.memory is not None]
         for s in scopes:
-            s.stored.extend(saved)
+            s.stored.extend(m for m in saved if _matches(s, m.namespace))
 
 
 _default: Client | AsyncClient | None = None

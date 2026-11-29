@@ -18,7 +18,8 @@ RENAMED = {"close": "aclose", "__enter__": "__aenter__", "__exit__": "__aexit__"
 
 
 # The names that are plain functions on both: they send nothing.
-SYNC_ON_BOTH = {"with_options", "for_user"}
+# Plain functions on both: they send nothing when called (`list` settles whose memory now, then pages).
+SYNC_ON_BOTH = {("client", "with_options"), ("client", "for_user"), ("memories", "list"), ("tags", "list")}
 
 
 def public(obj: object) -> dict[str, Any]:
@@ -48,7 +49,7 @@ def test_the_two_clients_have_the_same_names_and_signatures(part: Callable[[Any]
         if inspect.isfunction(value):
             assert params(value) == params(other), f"{name}.{n}"
             sends = inspect.iscoroutinefunction(other) or inspect.isasyncgenfunction(other)
-            assert sends != (n in SYNC_ON_BOTH), f"{name}.{n}"
+            assert sends != ((name, n) in SYNC_ON_BOTH), f"{name}.{n}"
     assert params(Client) == params(AsyncClient)
 
 
