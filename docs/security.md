@@ -14,7 +14,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md): report privately t
 
 ## What Knoggin does
 
-- **Encryption at rest.** Every store is one encrypted snapshot, with a key of its own, wrapped by the master key: in the OS keychain or a key file locally, in a key file on one host, in KMS on AWS. API keys and sessions are stored only as hashes. On a server, emails, names and app names are sealed in the state database.
+- **Encryption at rest.** Every store is one encrypted snapshot, with a key of its own, wrapped by the master key: in the OS keychain or a key file locally, in a key file on one host, in KMS on AWS. API keys and sessions are stored only as hashes. On a server, every record in the state database is sealed with a key kept outside the database and bound to its place: whoever can write to the database but holds no key cannot forge a session, make themselves an admin, re-aim an API key or mark a store deleted. They can still delete records, or put back an older copy of a record. Emails, names and app names are sealed once more on their own.
 - **Isolation.** On a server each user gets a container of their own, with no credentials, no disk and no network but the router. A container can get keys and storage links only for its own user's stores.
 - **Narrow credentials.** An API key reaches one store, read-only or read-write, and always expires. An agent's sign-in token reaches only memories, never keys, apps, the account or admin pages.
 - **The local socket.** Your own programs reach the local daemon through a Unix socket that only your account can open. There is no token file for another program to steal.

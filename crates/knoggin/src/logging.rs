@@ -62,10 +62,16 @@ pub(crate) fn init(config: &Config, sink: Sink, file: Option<&Path>) -> anyhow::
         None => None,
     };
     let layers: Vec<Boxed> = main.into_iter().chain(file).collect();
-    tracing_subscriber::registry()
-        .with(layers.with_filter(filter))
+    subscriber(filter, layers)
         .try_init()
         .map_err(|e| anyhow::anyhow!("could not install the logger: {e}"))
+}
+
+/// The sinks under one filter for all of them. The filter is a layer of its own, not a
+/// per-layer filter on the list of sinks: a per-layer filter on a list loses events once a
+/// filtered-out event of another crate (the database driver's) came first.
+fn subscriber(filter: Targets, layers: Vec<Boxed>) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::registry().with(layers).with(filter)
 }
 
 type Boxed = Box<dyn Layer<Registry> + Send + Sync>;
@@ -181,6 +187,66 @@ impl<'a> MakeWriter<'a> for RotatingFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Buffer(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A `log` record's metadata, as the bridge from the `log` crate makes it.
+    struct LogCallsite;
+    static LOG_CALLSITE: LogCallsite = LogCallsite;
+    static LOG_RECORD: tracing::Metadata<'static> = tracing::Metadata::new(
+        "log record",
+        "sqlx::query",
+        tracing::Level::DEBUG,
+        None,
+        None,
+        None,
+        tracing::field::FieldSet::new(&["message"], tracing::callsite::Identifier(&LOG_CALLSITE)),
+        tracing::metadata::Kind::EVENT,
+    );
+    impl tracing::callsite::Callsite for LogCallsite {
+        fn set_interest(&self, _: tracing::subscriber::Interest) {}
+        fn metadata(&self) -> &tracing::Metadata<'_> {
+            &LOG_RECORD
+        }
+    }
+
+    #[test]
+    fn an_event_after_another_crates_filtered_event_is_written() {
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let filter = Targets::new()
+            .with_default(LevelFilter::WARN)
+            .with_target("knoggin", LevelFilter::DEBUG);
+        let sink = layer(move || writer.clone(), true);
+        tracing::subscriber::with_default(subscriber(filter, vec![sink]), || {
+            // What the bridge from the `log` crate does for the database driver's record:
+            // it asks the subscriber whether the record is enabled, past every callsite
+            // cache, and it is not.
+            assert!(!tracing::dispatcher::get_default(|d| d.enabled(&LOG_RECORD)));
+            tracing::error!(target: "knoggin_server::lifecycle", kind = "lifecycle", failed = "state", "a lifecycle pass failed");
+            tracing::info!(target: "other_crate", "not written");
+        });
+        let out = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("a lifecycle pass failed"), "{out}");
+        assert!(
+            !out.contains("a statement") && !out.contains("not written"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn the_file_rotates_past_10_mib_and_keeps_three() {

@@ -9,3 +9,8 @@ CREATE TABLE knoggin_state (
   PRIMARY KEY (pk, sk)
 );
 CREATE INDEX knoggin_state_expires ON knoggin_state (expires_ms) WHERE expires_ms IS NOT NULL;
+ALTER TABLE knoggin_state ENABLE ROW LEVEL SECURITY;
+-- The router owns the table and is not bound by these policies. The other logins read
+-- every row and may delete any row outside the partition meta.
+CREATE POLICY knoggin_read ON knoggin_state FOR SELECT USING (true);
+CREATE POLICY knoggin_delete_outside_meta ON knoggin_state FOR DELETE USING (pk <> 'meta');

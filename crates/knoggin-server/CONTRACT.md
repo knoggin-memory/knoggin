@@ -204,7 +204,7 @@ the per-address and per-user rates are read from `RouterLimits` by `run_router` 
 | `launcher::ecs` | `EcsLauncher::new(&SdkConfig, EcsSettings)` implements `Launcher` (`RunTask`, `DescribeTasks` with tags, `ListTasks` running and stopped, `DescribeContainerInstances` for draining, `StopTask`); `with_timeouts` + `from_conf` for a test client |
 | `aws` | `SdkConfig` re-exported, so the binary names it without `aws-config` |
 
-`DynamoDb` lives in `knoggin-state` (`DynamoDb::new(aws_sdk_dynamodb::config::Builder::from(&sdk), table, clock)`).
+`DynamoDb` lives in `knoggin-state` (`DynamoDb::open(aws_sdk_dynamodb::config::Builder::from(&sdk), table, clock, &keys, create)`: it unwraps the state key record, and with `create`, on a table without data, makes it).
 The binary builds all three from `aws::sdk_config(None, None)` (the default chain; no endpoint
 setting). Stack tests: `knoggin-state/tests/stack_aws_state.rs`, `tests/stack_aws_kms.rs`,
 `tests/stack_aws_launcher.rs`, and the binary's `knoggin/tests/stack_aws_admin.rs`, all on the

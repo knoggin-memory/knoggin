@@ -29,6 +29,12 @@ impl Meta {
         Self { db }
     }
 
+    /// Reads the schema record and writes nothing: whether the database opens with this
+    /// state key. A record that does not open is `Corrupt`; a missing one is fine.
+    pub async fn schema_opens(&self) -> Result<(), StateError> {
+        self.db.get(keys::META, keys::SCHEMA).await.map(drop)
+    }
+
     /// Writes the schema record if it is missing, and refuses a newer schema. This read
     /// is also the health check.
     pub async fn check_schema(&self) -> Result<(), StateError> {

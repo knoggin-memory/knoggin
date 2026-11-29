@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The binary's AWS wiring against a moto container: `knoggin admin selftest` with
-//! `state.backend = "dynamodb"` and `keys.provider = "kms"` reads and writes the table
-//! (the schema record) and makes and unwraps a data key. The child process finds moto
-//! through `AWS_ENDPOINT_URL` alone, with dummy
-//! keys, no shared config or credentials file and no instance metadata.
+//! `state.backend = "dynamodb"` and `keys.provider = "kms"` opens the table with the state key
+//! a router made, reads and writes it (the schema record, sealed) and makes and unwraps a data
+//! key. The child process finds moto through `AWS_ENDPOINT_URL` alone, with dummy keys, no
+//! shared config or credentials file and no instance metadata. An admin command never makes
+//! a state key: on a table without one it stops.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -120,36 +121,48 @@ async fn admin_selftest_on_dynamodb_and_kms() {
         .with("AWS_CONFIG_FILE", "/dev/null")
         .with("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
         .with("AWS_EC2_METADATA_DISABLED", "true");
-    let config = home.dir.path().join("server.toml");
+    // An admin command on a table without a state key stops: only a router makes one.
+    let (config_path, home) = write_config(home, &arn, &endpoint);
+    let (o, home) = selftest(home, config_path.clone()).await;
+    assert_ne!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stderr.contains("state key record is missing"),
+        "{}",
+        o.stderr
+    );
+
+    // The state key as a router makes it at its first start.
+    let creds = home.dir.path().join("aws-credentials");
     std::fs::write(
-        &config,
-        format!(
-            "[state]\nbackend = \"dynamodb\"\ndynamodb_table = \"knoggin-state\"\n\
-             [keys]\nprovider = \"kms\"\nkms_key_id = \"{arn}\"\n\
-             [storage]\nbucket = \"snapshots\"\nregion = \"us-east-1\"\n\
-             endpoint_url = \"{endpoint}\"\nforce_path_style = true\n"
-        ),
+        &creds,
+        "[default]\naws_access_key_id = testing\naws_secret_access_key = testing\n",
     )
     .unwrap();
-    let o = tokio::task::spawn_blocking(move || {
-        let o = home.run(&[
-            "--json",
-            "--config",
-            config.to_str().unwrap(),
-            "admin",
-            "selftest",
-        ]);
-        drop(home);
-        o
-    })
-    .await
-    .unwrap();
+    let sdk = knoggin_server::aws::sdk_config(Some("us-east-1"), Some(&creds))
+        .await
+        .to_builder()
+        .endpoint_url(&endpoint)
+        .build();
+    let kms = knoggin_server::kms::KmsKeyProvider::new(&sdk, &arn);
+    let open = |create: bool| {
+        knoggin_state::DynamoDb::open(
+            aws_sdk_dynamodb::config::Builder::from(&sdk),
+            "knoggin-state",
+            knoggin_state::system_clock(),
+            &kms,
+            create,
+        )
+    };
+    open(true).await.unwrap();
+
+    let (o, home) = selftest(home, config_path).await;
+    drop(home);
     let report = o.json();
     // The bucket check is not this test's: moto's S3 has no bucket here.
     assert_eq!(report["stateDatabase"], "ok", "{}", o.stderr);
     assert_eq!(report["keyProvider"], "ok", "{}", o.stderr);
 
-    // The schema record the self-test wrote is in moto's table.
+    // The schema record the self-test wrote is in moto's table, sealed.
     let item = call(
         &http,
         &endpoint,
@@ -163,8 +176,46 @@ async fn admin_selftest_on_dynamodb_and_kms() {
     )
     .await;
     assert_eq!(item["Item"]["version"]["N"], "1");
-    let doc: Value = serde_json::from_str(item["Item"]["doc"]["S"].as_str().unwrap()).unwrap();
-    assert_eq!(doc["version"], 1);
+    assert!(item["Item"]["doc"]["B"].is_string(), "{item}");
+    // Opened with the state key, the record says schema version 1.
+    let db = open(false).await.unwrap();
+    let schema = knoggin_state::StateDb::get(&db, "meta", "schema")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(schema.doc["version"], 1);
 
     container.rm().await.unwrap();
+}
+
+/// Writes the server config into `home`; returns its path and the home.
+fn write_config(home: Home, arn: &str, endpoint: &str) -> (std::path::PathBuf, Home) {
+    let config = home.dir.path().join("server.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[state]\nbackend = \"dynamodb\"\ndynamodb_table = \"knoggin-state\"\n\
+             [keys]\nprovider = \"kms\"\nkms_key_id = \"{arn}\"\n\
+             [storage]\nbucket = \"snapshots\"\nregion = \"us-east-1\"\n\
+             endpoint_url = \"{endpoint}\"\nforce_path_style = true\n"
+        ),
+    )
+    .unwrap();
+    (config, home)
+}
+
+/// `knoggin --json admin selftest` in `home`.
+async fn selftest(home: Home, config: std::path::PathBuf) -> (support::Out, Home) {
+    tokio::task::spawn_blocking(move || {
+        let o = home.run(&[
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+            "admin",
+            "selftest",
+        ]);
+        (o, home)
+    })
+    .await
+    .unwrap()
 }

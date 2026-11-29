@@ -417,6 +417,175 @@ async fn isolation_on_the_one_host_stack() {
             what,
         );
     }
+
+    // Last, since it leaves rows that do not open: whoever writes the database directly
+    // cannot take over.
+    if deployed.is_none() {
+        state_writer_cannot_take_over(&s, &a, &admin, &ax).await;
+    }
+}
+
+/// As the database superuser, who can write any row but holds no key: replay a session under
+/// a cookie of their own, copy the admin's record over A's, repoint the sign-in index,
+/// re-aim every API key and put a deletion mark on A's app. Each forgery is undone before
+/// the next, so each request is refused for its own forgery, with `internal`: the item does
+/// not open. With the mark in place the lifecycle run stops with an error and deletes no
+/// snapshot.
+async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, admin: &stack::User, ax: &str) {
+    // A new key for A's app: the one made at the start was revoked above.
+    let (_, ax_key) = s.key(a, ax, &format!("keyw{}", suffix())).await;
+    let ax_key = &ax_key;
+    let sql = |statement: &str| {
+        let out = s.compose(&[
+            "exec",
+            "-T",
+            "db",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "knoggin",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-At",
+            "-c",
+            statement,
+        ]);
+        assert!(out.status.success(), "{statement}: {}", text(&out));
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    // Puts the rows whose `pk` matches `like` back as they were saved.
+    let restore = |like: &str| {
+        sql(&format!(
+            "UPDATE knoggin_state AS k SET doc = o.doc, expires_ms = o.expires_ms \
+             FROM knoggin_test_saved AS o WHERE k.pk = o.pk AND k.sk = o.sk AND k.pk LIKE '{like}'"
+        ));
+    };
+    let refused = |answer: Answer, what: &str| {
+        assert_eq!(
+            (answer.status, answer.code().as_str()),
+            (500, "internal"),
+            "{what}: {}",
+            answer.body
+        );
+    };
+    let snapshots = |store: &str| {
+        let out = s.knoggin(&["admin", "snapshots", "--store", store, "--json"]);
+        assert!(out.status.success(), "admin snapshots: {}", text(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()["items"].clone()
+    };
+    let before = snapshots(ax);
+    assert!(
+        !before.as_array().unwrap().is_empty(),
+        "A's app has snapshots"
+    );
+    let Cred::Session(a_cookie) = &a.session else {
+        panic!("A signed in with a session")
+    };
+    let hex = |cookie: &str| {
+        knoggin_crypto::token::hash_secret(cookie)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    // Each of A's credentials works before any forgery.
+    for cred in [&a.session, &a.token, ax_key] {
+        assert_eq!(memories(s, cred).await.status, 200);
+    }
+    sql("CREATE TABLE knoggin_test_saved AS SELECT * FROM knoggin_state");
+
+    // 1. A's session replayed under a cookie the writer chose.
+    let forged = "forged-session-cookie-value";
+    sql(&format!(
+        "INSERT INTO knoggin_state (pk, sk, version, expires_ms, doc) \
+         SELECT 'session#{}', sk, version, expires_ms, doc FROM knoggin_state \
+         WHERE pk = 'session#{}'",
+        hex(forged),
+        hex(a_cookie)
+    ));
+    refused(
+        memories(s, &Cred::Session(forged.into())).await,
+        "replayed session",
+    );
+    sql(&format!(
+        "DELETE FROM knoggin_state WHERE pk = 'session#{}'",
+        hex(forged)
+    ));
+
+    // 2. The admin's record copied over A's: its issuer, subject and all.
+    sql(&format!(
+        "UPDATE knoggin_state SET doc = (SELECT doc FROM knoggin_state WHERE pk = 'user#{}') \
+         WHERE pk = 'user#{}'",
+        admin.id, a.id
+    ));
+    refused(memories(s, &a.session).await, "user record copied");
+    restore(&format!("user#{}", a.id));
+    assert_eq!(memories(s, &a.session).await.status, 200);
+
+    // 3. The sign-in index repointed: every `sub#` row given another one's document.
+    sql(
+        "UPDATE knoggin_state AS k SET doc = (SELECT doc FROM knoggin_test_saved AS o \
+         WHERE o.pk LIKE 'sub#%' AND o.pk <> k.pk ORDER BY o.pk LIMIT 1) WHERE k.pk LIKE 'sub#%'",
+    );
+    refused(memories(s, &a.token).await, "sign-in index repointed");
+    restore("sub#%");
+    assert_eq!(memories(s, &a.token).await.status, 200);
+
+    // 4. Every API key re-aimed: each `key#` row given another key's document.
+    sql(
+        "UPDATE knoggin_state AS k SET doc = (SELECT doc FROM knoggin_test_saved AS o \
+         WHERE o.pk LIKE 'key#%' AND o.pk <> k.pk ORDER BY o.pk LIMIT 1) WHERE k.pk LIKE 'key#%'",
+    );
+    refused(memories(s, ax_key).await, "key re-aimed");
+    restore("key#%");
+    assert_eq!(memories(s, ax_key).await.status, 200);
+
+    // 5. A deletion mark on A's app: its store record replaced by another user's (B's
+    //    stores were marked deleted above).
+    sql(&format!(
+        "UPDATE knoggin_state SET doc = (SELECT doc FROM knoggin_state WHERE pk LIKE \
+         'user-stores#%' AND pk <> 'user-stores#{0}' ORDER BY pk LIMIT 1) \
+         WHERE pk = 'user-stores#{0}' AND sk = '{1}'",
+        a.id, ax
+    ));
+    refused(memories(s, ax_key).await, "deletion mark");
+    // One pass, its log read from the container itself (`docker logs`), so that the
+    // answer does not depend on how `compose run` forwards a pseudo-terminal.
+    let name = format!("{}-lifecycle-check", s.project);
+    let run = s.compose(&[
+        "run",
+        "-T",
+        "--no-deps",
+        "--name",
+        &name,
+        "lifecycle",
+        "lifecycle",
+    ]);
+    let log = text(&docker(&["logs", &name]));
+    let state = text(&docker(&["inspect", "--format", "{{json .State}}", &name]));
+    let _ = docker(&["rm", "-f", &name]);
+    let log = format!("{log}\ncontainer state: {state}");
+    assert!(
+        !run.status.success(),
+        "the lifecycle run went on ({:?}): {}{log}",
+        run.status.code(),
+        text(&run)
+    );
+    assert!(
+        log.contains("a lifecycle pass failed") && log.contains("\"failed\":\"state\""),
+        "the lifecycle run ({:?}): {}{log}",
+        run.status.code(),
+        text(&run)
+    );
+    // Put A's app record back as it was: every snapshot is still there.
+    restore(&format!("user-stores#{}", a.id));
+    assert_eq!(memories(s, ax_key).await.status, 200);
+    assert_eq!(snapshots(ax), before);
+}
+
+/// `GET /v1/memories` with `cred`.
+async fn memories(s: &Stack, cred: &Cred) -> Answer {
+    s.call(Method::GET, "/v1/memories", cred, &[], None).await
 }
 
 /// Network isolation and parking on the local stack, through Docker: the probes from inside A's
@@ -921,16 +1090,26 @@ async fn second_stack_leaves_this_one_alone(s: &Stack, mine: &[&stack::UserConta
 /// Sealed at rest: the bucket and a dump of the state database hold no marker and no
 /// key secret, and no `doc` value in the dump parses as JSON.
 fn at_rest_checks(s: &Stack, markers: &[String], secrets: &[String]) {
-    let dump = s.compose(&[
-        "exec",
-        "-T",
-        "db",
-        "pg_dump",
-        "-U",
-        "postgres",
-        "--data-only",
-        "knoggin",
-    ]);
+    // The dump as the nightly backup makes it: the backup login, which reads every row
+    // through the table's row policies. Without `--enable-row-security` pg_dump refuses.
+    let backup = |flags: &str| {
+        s.compose(&[
+            "exec",
+            "-T",
+            "backup",
+            "sh",
+            "-c",
+            &format!("pg_dump {flags} --dbname=\"$(cat /run/secrets/postgres_url_backup)\""),
+        ])
+    };
+    let refused = backup("");
+    assert!(!refused.status.success(), "a dump without row security");
+    assert!(
+        text(&refused).contains("row-level security"),
+        "{}",
+        text(&refused)
+    );
+    let dump = backup("--enable-row-security");
     assert!(dump.status.success(), "pg_dump: {}", text(&dump));
     let dump = String::from_utf8_lossy(&dump.stdout).into_owned();
     let mut rows = 0;

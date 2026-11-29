@@ -1656,3 +1656,38 @@ async fn keys_made_while_sign_in_was_off_stop_when_it_is_on() {
     let r = s.token(&key, Method::GET, "/v1/session", None).await;
     assert_eq!(r.json["signedIn"], false, "{}", r.json);
 }
+
+#[tokio::test]
+async fn a_local_issuer_record_is_not_an_admin_on_a_server() {
+    let s = S::new(Role::Server, |_| {}).await;
+    let cookie = s.sign_in("mallory").await.unwrap();
+    let me = s.cookie(&cookie, Method::GET, "/v1/session", None).await;
+    assert_eq!(me.json["user"]["isAdmin"], false);
+    let id = me.json["user"]["id"].as_str().unwrap().to_owned();
+    // The user record rewritten past every typed helper to the local install's issuer.
+    let mut item =
+        s.e.db
+            .get(&format!("user#{id}"), "-")
+            .await
+            .unwrap()
+            .unwrap();
+    item.doc["issuer"] = json!("local");
+    s.e.db
+        .write(vec![knoggin_state::Write::put(
+            item,
+            knoggin_state::Cond::Any,
+        )])
+        .await
+        .unwrap();
+    // On a server with sign-in on, a user of the local install's issuer is refused
+    // outright, so the record makes nobody an admin.
+    let me = s.cookie(&cookie, Method::GET, "/v1/session", None).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.json);
+    assert_eq!(me.json["signedIn"], false, "{}", me.json);
+    assert_eq!(
+        s.cookie(&cookie, Method::GET, "/v1/users", None)
+            .await
+            .error(),
+        Code::Unauthenticated
+    );
+}

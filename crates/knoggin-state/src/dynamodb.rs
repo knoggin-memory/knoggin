@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `DynamoDb`: the state database on AWS. One table, hash key `pk` and range key `sk`, both
-//! strings, with the attributes `version` (number), `doc` (string, the document's JSON text),
+//! strings, with the attributes `version` (number), `doc` (binary: the document sealed with
+//! the item key, `seal::seal_item`, which binds the item's `pk`, `sk` and `expires_ms`),
 //! `expires_ms` (number, the time Knoggin compares) and `expires` (number, the same time in
-//! seconds rounded up: the table's time-to-live attribute). DynamoDB encrypts the table at
-//! rest; personal fields inside a document are already sealed by the typed helpers.
+//! seconds rounded up: the table's time-to-live attribute). A document changed without the
+//! key does not open, so whoever can write the table but holds no key cannot forge a record.
+//!
+//! The item key is HKDF-SHA-256 (empty salt, info `knoggin-state-item-v1`) of the state key,
+//! a data key the key provider makes for `KeyScope::ITEMS`. Its wrapped form is the one
+//! unsealed item, `state-key` / `-`, with the attributes `wrapped` (binary) and `kek_id`
+//! (string); reads never return it and writes cannot name it.
 //!
 //! DynamoDB removes expired items late, so every read drops an item whose `expires_ms` has
 //! passed, and every condition treats such an item as absent. A put is always `UpdateItem`,
@@ -19,9 +25,13 @@ use aws_sdk_dynamodb::Client;
 use aws_sdk_dynamodb::config::timeout::TimeoutConfig;
 use aws_sdk_dynamodb::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_dynamodb::operation::transact_write_items::TransactWriteItemsError;
+use aws_sdk_dynamodb::primitives::Blob;
 use aws_sdk_dynamodb::types::{AttributeValue, ConditionCheck, Delete, TransactWriteItem, Update};
+use knoggin_crypto::{DataKey, KeyProvider, KeyScope, WrappedKey};
 
 use crate::db::{Clock, Cond, Item, StateDb, StateError, Write, validate};
+use crate::keys;
+use crate::seal::{ITEM_KEY_INFO, open_item, seal_item};
 
 /// Connecting to DynamoDB.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,12 +53,19 @@ const IF_VERSION: &str = "version = :n AND (attribute_not_exists(expires_ms) OR 
 const IF_ABSENT: &str = "attribute_not_exists(pk) OR expires_ms <= :now";
 const KEY_ONLY: &str = "pk = :pk";
 const KEY_AND_PREFIX: &str = "pk = :pk AND begins_with(sk, :prefix)";
+/// The partition of the state key record, the one unsealed item.
+const STATE_KEY: &str = "state-key";
+/// Writing the state key record: only where none exists.
+/// `wrapped` is one of DynamoDB's reserved words, so it is named through `#wrapped`.
+const SET_STATE_KEY: &str = "SET #wrapped = :wrapped, kek_id = :kek";
+const IF_NO_STATE_KEY: &str = "attribute_not_exists(pk)";
 
 /// The state database on DynamoDB.
 pub struct DynamoDb {
     client: Client,
     table: String,
     clock: Clock,
+    item_key: DataKey,
 }
 
 impl fmt::Debug for DynamoDb {
@@ -60,24 +77,27 @@ impl fmt::Debug for DynamoDb {
 }
 
 impl DynamoDb {
-    /// A client of `table`. `conf` comes from the shared AWS config (with its dated
-    /// behaviour version); this sets the time limits of every call. Nothing connects yet.
-    pub fn new(
+    /// Opens the table: reads the state key record and unwraps it with `keys`. With
+    /// `create`, an empty table (no state key, nothing in `meta`, no user) gets a new key.
+    /// A missing record over existing data is `StateKeyMissing`, with or without `create`.
+    /// `conf` comes from the shared AWS config (with its dated behaviour version); this sets
+    /// the time limits of every call.
+    pub async fn open(
         conf: aws_sdk_dynamodb::config::Builder,
         table: impl Into<String>,
         clock: Clock,
-    ) -> Self {
-        let timeouts = TimeoutConfig::builder()
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(ATTEMPT_TIMEOUT)
-            .operation_attempt_timeout(ATTEMPT_TIMEOUT)
-            .operation_timeout(OPERATION_TIMEOUT)
-            .build();
-        Self {
-            client: Client::from_conf(conf.timeout_config(timeouts).build()),
-            table: table.into(),
+        keys: &dyn KeyProvider,
+        create: bool,
+    ) -> Result<Self, StateError> {
+        let client = client(conf);
+        let table = table.into();
+        let state_key = state_key(&client, &table, keys, create).await?;
+        Ok(Self {
+            client,
+            table,
             clock,
-        }
+            item_key: state_key.derive(ITEM_KEY_INFO),
+        })
     }
 
     fn key(pk: &str, sk: &str) -> HashMap<String, AttributeValue> {
@@ -144,6 +164,9 @@ impl DynamoDb {
 #[async_trait]
 impl StateDb for DynamoDb {
     async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
+        if pk == STATE_KEY {
+            return Ok(None);
+        }
         let now = (self.clock)();
         let answer = self
             .client
@@ -155,7 +178,7 @@ impl StateDb for DynamoDb {
             .await
             .map_err(|e| sdk_err(&e))?;
         match answer.item() {
-            Some(attrs) => decode(attrs, now),
+            Some(attrs) => decode(attrs, now, &self.item_key),
             None => Ok(None),
         }
     }
@@ -168,7 +191,7 @@ impl StateDb for DynamoDb {
         after: Option<&str>,
     ) -> Result<Vec<Item>, StateError> {
         let now = (self.clock)();
-        let Some(start) = start_after(sk_prefix, after) else {
+        let Some(start) = start_after(sk_prefix, after).filter(|_| pk != STATE_KEY) else {
             return Ok(Vec::new());
         };
         let mut start = start.map(|sk| Self::key(pk, sk));
@@ -190,8 +213,9 @@ impl StateDb for DynamoDb {
                 .send()
                 .await
                 .map_err(|e| sdk_err(&e))?;
+            // An item that does not open fails the whole call; it is never skipped.
             for attrs in answer.items() {
-                if let Some(item) = decode(attrs, now)? {
+                if let Some(item) = decode(attrs, now, &self.item_key)? {
                     out.push(item);
                 }
             }
@@ -206,10 +230,13 @@ impl StateDb for DynamoDb {
 
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
         validate(&writes)?;
+        if writes.iter().any(|w| w.key().0 == STATE_KEY) {
+            return Err(StateError::Invalid("the state key record is not an item"));
+        }
         let now = (self.clock)();
         let reqs = writes
             .iter()
-            .map(|w| Request::of(w, now))
+            .map(|w| Request::of(w, now, &self.item_key))
             .collect::<Result<Vec<_>, _>>()?;
         match <[Request; 1]>::try_from(reqs) {
             Ok([one]) if one.kind != Kind::Check => self.send_one(one).await,
@@ -218,6 +245,17 @@ impl StateDb for DynamoDb {
             Err(reqs) => self.send_all(reqs).await,
         }
     }
+}
+
+/// A client with the time limits of every call.
+fn client(conf: aws_sdk_dynamodb::config::Builder) -> Client {
+    let timeouts = TimeoutConfig::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(ATTEMPT_TIMEOUT)
+        .operation_attempt_timeout(ATTEMPT_TIMEOUT)
+        .operation_timeout(OPERATION_TIMEOUT)
+        .build();
+    Client::from_conf(conf.timeout_config(timeouts).build())
 }
 
 /// What a query starts after, given the prefix. `None`: nothing with the prefix sorts after
@@ -269,7 +307,7 @@ fn ttl_seconds(expires_ms: i64) -> i64 {
 }
 
 impl Request {
-    fn of(w: &Write, now: i64) -> Result<Self, StateError> {
+    fn of(w: &Write, now: i64, item_key: &DataKey) -> Result<Self, StateError> {
         let (pk, sk) = w.key();
         let mut values = HashMap::new();
         let condition = |cond: Cond, values: &mut HashMap<String, AttributeValue>| match cond {
@@ -293,8 +331,8 @@ impl Request {
                     SET_NEXT.to_owned()
                 };
                 values.insert(":one".to_owned(), n(1));
-                let doc = serde_json::to_string(&item.doc).map_err(|_| StateError::Internal)?;
-                values.insert(":doc".to_owned(), AttributeValue::S(doc));
+                let doc = seal_item(item_key, &item.pk, &item.sk, item.expires_ms, &item.doc)?;
+                values.insert(":doc".to_owned(), AttributeValue::B(Blob::new(doc)));
                 match item.expires_ms {
                     Some(ms) => {
                         expr.push_str(WITH_EXPIRY);
@@ -363,8 +401,13 @@ impl Request {
     }
 }
 
-/// An item as DynamoDB returns it, or `None` once its `expires_ms` has passed.
-fn decode(attrs: &HashMap<String, AttributeValue>, now: i64) -> Result<Option<Item>, StateError> {
+/// An item as DynamoDB returns it, or `None` once its `expires_ms` has passed. An expired
+/// item is dropped before its document is opened.
+fn decode(
+    attrs: &HashMap<String, AttributeValue>,
+    now: i64,
+    item_key: &DataKey,
+) -> Result<Option<Item>, StateError> {
     let text = |name: &'static str| match attrs.get(name) {
         Some(AttributeValue::S(s)) => Ok(s.as_str()),
         _ => Err(StateError::Corrupt("an item lacks a string attribute")),
@@ -387,15 +430,111 @@ fn decode(attrs: &HashMap<String, AttributeValue>, now: i64) -> Result<Option<It
         .ok_or(StateError::Corrupt("an item has no version"))?
         .parse::<u64>()
         .map_err(|_| StateError::Corrupt("a version is not a whole number"))?;
-    let doc = serde_json::from_str(text("doc")?)
-        .map_err(|_| StateError::Corrupt("a document is not JSON"))?;
+    let (pk, sk) = (text("pk")?, text("sk")?);
+    let doc = match attrs.get("doc") {
+        Some(AttributeValue::B(sealed)) => {
+            open_item(item_key, pk, sk, expires_ms, sealed.as_ref())?
+        }
+        _ => return Err(StateError::Corrupt("an item's document is not binary")),
+    };
     Ok(Some(Item {
-        pk: text("pk")?.to_owned(),
-        sk: text("sk")?.to_owned(),
+        pk: pk.to_owned(),
+        sk: sk.to_owned(),
         version,
         expires_ms,
         doc,
     }))
+}
+
+/// The state key: the record's, unwrapped with `KeyScope::ITEMS`, or with `create` on a
+/// table without data a new one, written only where no record exists. A key is never made
+/// over existing data: it could not open what is there.
+async fn state_key(
+    client: &Client,
+    table: &str,
+    keys: &dyn KeyProvider,
+    create: bool,
+) -> Result<DataKey, StateError> {
+    for _ in 0..2 {
+        if let Some(wrapped) = read_state_key(client, table).await? {
+            return Ok(keys.unwrap(KeyScope::ITEMS, &wrapped).await?);
+        }
+        if !create {
+            return Err(StateError::StateKeyMissing);
+        }
+        if has_data(client, table).await? {
+            // Another router may have made the key, and written data, since the read above.
+            return match read_state_key(client, table).await? {
+                Some(wrapped) => Ok(keys.unwrap(KeyScope::ITEMS, &wrapped).await?),
+                None => Err(StateError::StateKeyMissing),
+            };
+        }
+        let (key, wrapped) = keys.generate(KeyScope::ITEMS).await?;
+        let written = client
+            .update_item()
+            .table_name(table)
+            .set_key(Some(DynamoDb::key(STATE_KEY, keys::ONE)))
+            .update_expression(SET_STATE_KEY)
+            .expression_attribute_names("#wrapped", "wrapped")
+            .condition_expression(IF_NO_STATE_KEY)
+            .expression_attribute_values(":wrapped", AttributeValue::B(Blob::new(wrapped.blob)))
+            .expression_attribute_values(":kek", AttributeValue::S(wrapped.kek_id))
+            .send()
+            .await
+            .map_err(|e| sdk_err(&e));
+        match written {
+            Ok(_) => return Ok(key),
+            // Another router made one at the same moment: use theirs.
+            Err(StateError::Conflict) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(StateError::Unavailable(
+        "the state key record kept changing".into(),
+    ))
+}
+
+async fn read_state_key(client: &Client, table: &str) -> Result<Option<WrappedKey>, StateError> {
+    let answer = client
+        .get_item()
+        .table_name(table)
+        .set_key(Some(DynamoDb::key(STATE_KEY, keys::ONE)))
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| sdk_err(&e))?;
+    let Some(attrs) = answer.item() else {
+        return Ok(None);
+    };
+    match (attrs.get("wrapped"), attrs.get("kek_id")) {
+        (Some(AttributeValue::B(blob)), Some(AttributeValue::S(kek_id))) => Ok(Some(WrappedKey {
+            kek_id: kek_id.clone(),
+            blob: blob.as_ref().to_vec(),
+        })),
+        _ => Err(StateError::Corrupt("the state key record")),
+    }
+}
+
+/// Whether the table holds anything sealed: any item of the `meta` partition (the schema
+/// record, the field key) or any user.
+async fn has_data(client: &Client, table: &str) -> Result<bool, StateError> {
+    for pk in [keys::META, keys::USERS] {
+        let (condition, values) = query_condition(pk, "");
+        let found = client
+            .query()
+            .table_name(table)
+            .key_condition_expression(condition)
+            .set_expression_attribute_values(Some(values))
+            .consistent_read(true)
+            .limit(1)
+            .send()
+            .await
+            .map_err(|e| sdk_err(&e))?;
+        if !found.items().is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A failed condition, or a write that met a transaction on the same item, is `Conflict`:
@@ -440,13 +579,40 @@ mod tests {
     use std::sync::Arc;
 
     use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use knoggin_crypto::testing::test_provider;
     use serde_json::{Value, json};
-    use wiremock::matchers::{header, method};
+    use wiremock::matchers::{body_partial_json, header, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
 
     const NOW: i64 = 1_800_000_000_000;
+
+    /// The item key of the stubs.
+    fn ik() -> DataKey {
+        DataKey::from_bytes([5; 32])
+    }
+
+    /// A document as the table holds it: sealed with `key` for `pk`/`sk`/`expires_ms`.
+    fn sealed(key: &DataKey, pk: &str, sk: &str, exp: Option<i64>, doc: &Value) -> AttributeValue {
+        AttributeValue::B(Blob::new(seal_item(key, pk, sk, exp, doc).unwrap()))
+    }
+
+    /// The same, as DynamoDB's JSON protocol carries it.
+    fn sealed_json(pk: &str, sk: &str, exp: Option<i64>, doc: &Value) -> Value {
+        json!({ "B": STANDARD.encode(seal_item(&ik(), pk, sk, exp, doc).unwrap()) })
+    }
+
+    /// Takes `:doc` out of a put's values and opens it.
+    fn take_doc(r: &mut Request, exp: Option<i64>) -> Value {
+        let values = r.values.as_mut().unwrap();
+        let Some(AttributeValue::B(doc)) = values.remove(":doc") else {
+            panic!("the document is not binary");
+        };
+        open_item(&ik(), &r.pk, &r.sk, exp, doc.as_ref()).unwrap()
+    }
 
     fn s(v: &str) -> AttributeValue {
         AttributeValue::S(v.to_owned())
@@ -463,12 +629,32 @@ mod tests {
 
     fn put(cond: Cond, expires_ms: Option<i64>) -> Request {
         let item = Item::new("user#a", "-", json!({ "x": "Grüße" })).expiring(expires_ms);
-        Request::of(&Write::put(item, cond), NOW).unwrap()
+        let mut r = Request::of(&Write::put(item, cond), NOW, &ik()).unwrap();
+        assert_eq!(take_doc(&mut r, expires_ms), json!({ "x": "Grüße" }));
+        r
+    }
+
+    #[test]
+    fn puts_send_a_sealed_binary_doc() {
+        let item = Item::new("user#a", "-", json!({ "email": "marker@example.com" }))
+            .expiring(Some(NOW + 1));
+        let r = Request::of(&Write::put(item, Cond::Any), NOW, &ik()).unwrap();
+        let Some(AttributeValue::B(doc)) = r.values.as_ref().unwrap().get(":doc") else {
+            panic!("the document is not binary");
+        };
+        assert_eq!(doc.as_ref()[0], 1, "the format byte");
+        assert!(!doc.as_ref().windows(6).any(|w| w == b"marker"));
+        assert_eq!(
+            open_item(&ik(), "user#a", "-", Some(NOW + 1), doc.as_ref()).unwrap(),
+            json!({ "email": "marker@example.com" })
+        );
+        // Sealed for this item and expiry only.
+        assert!(open_item(&ik(), "user#b", "-", Some(NOW + 1), doc.as_ref()).is_err());
+        assert!(open_item(&ik(), "user#a", "-", None, doc.as_ref()).is_err());
     }
 
     #[test]
     fn puts_are_update_item_with_the_fixed_expressions() {
-        let doc = s(r#"{"x":"Grüße"}"#);
         let r = put(Cond::Any, None);
         assert_eq!(r.kind, Kind::Update);
         assert_eq!((r.pk.as_str(), r.sk.as_str()), ("user#a", "-"));
@@ -480,10 +666,7 @@ mod tests {
             )
         );
         assert_eq!(r.condition, None);
-        assert_eq!(
-            r.values,
-            values(&[(":zero", n(0)), (":one", n(1)), (":doc", doc.clone())])
-        );
+        assert_eq!(r.values, values(&[(":zero", n(0)), (":one", n(1))]));
 
         // 1,800,000,000,001 ms rounds up to 1,800,000,001 s.
         let r = put(Cond::Version(7), Some(NOW + 1));
@@ -503,7 +686,6 @@ mod tests {
             values(&[
                 (":zero", n(0)),
                 (":one", n(1)),
-                (":doc", doc.clone()),
                 (":ems", n(NOW + 1)),
                 (":es", n(1_800_000_001)),
                 (":n", n(7)),
@@ -524,7 +706,6 @@ mod tests {
             r.values,
             values(&[
                 (":one", n(1)),
-                (":doc", doc),
                 (":ems", n(NOW)),
                 (":es", n(1_800_000_000)),
                 (":now", n(NOW)),
@@ -539,27 +720,27 @@ mod tests {
 
     #[test]
     fn deletes_and_checks_carry_the_same_conditions() {
-        let r = Request::of(&Write::delete("p", "s", Cond::Any), NOW).unwrap();
+        let r = Request::of(&Write::delete("p", "s", Cond::Any), NOW, &ik()).unwrap();
         assert_eq!(
             (r.kind, r.update, r.condition, r.values),
             (Kind::Delete, None, None, None)
         );
-        let r = Request::of(&Write::delete("p", "s", Cond::Version(3)), NOW).unwrap();
+        let r = Request::of(&Write::delete("p", "s", Cond::Version(3)), NOW, &ik()).unwrap();
         assert_eq!(r.kind, Kind::Delete);
         assert_eq!(r.condition.as_deref(), Some(IF_VERSION));
         assert_eq!(r.values, values(&[(":n", n(3)), (":now", n(NOW))]));
-        let r = Request::of(&Write::check("p", "s", Cond::Absent), NOW).unwrap();
+        let r = Request::of(&Write::check("p", "s", Cond::Absent), NOW, &ik()).unwrap();
         assert_eq!((r.kind, r.update), (Kind::Check, None));
         assert_eq!(r.condition.as_deref(), Some(IF_ABSENT));
         assert_eq!(r.values, values(&[(":now", n(NOW))]));
-        let r = Request::of(&Write::check("p", "s", Cond::Version(u64::MAX)), NOW).unwrap();
+        let r = Request::of(&Write::check("p", "s", Cond::Version(u64::MAX)), NOW, &ik()).unwrap();
         assert_eq!(r.values, values(&[(":n", n(u64::MAX)), (":now", n(NOW))]));
         assert!(matches!(
-            Request::of(&Write::delete("p", "s", Cond::Absent), NOW),
+            Request::of(&Write::delete("p", "s", Cond::Absent), NOW, &ik()),
             Err(StateError::Invalid(_))
         ));
         assert!(matches!(
-            Request::of(&Write::check("p", "s", Cond::Any), NOW),
+            Request::of(&Write::check("p", "s", Cond::Any), NOW, &ik()),
             Err(StateError::Invalid(_))
         ));
     }
@@ -592,22 +773,27 @@ mod tests {
         assert_eq!(v.get(":pk"), Some(&s("p")));
     }
 
+    /// An item as the table returns it, its document sealed for its own expiry.
+    fn stored(exp: Option<i64>) -> HashMap<String, AttributeValue> {
+        let mut m = HashMap::from([
+            ("pk".to_owned(), s("p")),
+            ("sk".to_owned(), s("s")),
+            ("version".to_owned(), n(4)),
+            (
+                "doc".to_owned(),
+                sealed(&ik(), "p", "s", exp, &json!({ "a": [1, null] })),
+            ),
+        ]);
+        if let Some(e) = exp {
+            m.insert("expires_ms".to_owned(), n(e));
+            m.insert("expires".to_owned(), n(1));
+        }
+        m
+    }
+
     #[test]
     fn reads_drop_expired_items_and_refuse_bad_ones() {
-        let attrs = |exp: Option<&str>| {
-            let mut m = HashMap::from([
-                ("pk".to_owned(), s("p")),
-                ("sk".to_owned(), s("s")),
-                ("version".to_owned(), n(4)),
-                ("doc".to_owned(), s(r#"{"a":[1,null]}"#)),
-            ]);
-            if let Some(e) = exp {
-                m.insert("expires_ms".to_owned(), AttributeValue::N(e.to_owned()));
-                m.insert("expires".to_owned(), n(1));
-            }
-            m
-        };
-        let item = decode(&attrs(None), NOW).unwrap().unwrap();
+        let item = decode(&stored(None), NOW, &ik()).unwrap().unwrap();
         assert_eq!(
             (
                 item.pk.as_str(),
@@ -618,37 +804,90 @@ mod tests {
             ("p", "s", 4, None)
         );
         assert_eq!(item.doc, json!({ "a": [1, null] }));
-        let live = (NOW + 1).to_string();
         assert_eq!(
-            decode(&attrs(Some(&live)), NOW)
+            decode(&stored(Some(NOW + 1)), NOW, &ik())
                 .unwrap()
                 .unwrap()
                 .expires_ms,
             Some(NOW + 1)
         );
-        assert!(
-            decode(&attrs(Some(&NOW.to_string())), NOW)
-                .unwrap()
-                .is_none()
-        );
+        // An expired item is dropped before its document is opened.
+        let mut expired = stored(Some(NOW));
+        expired.insert("doc".to_owned(), s("not even sealed"));
+        assert!(decode(&expired, NOW, &ik()).unwrap().is_none());
         for (name, bad) in [
             ("version", s("4")),
             ("version", n(-1)),
-            ("doc", s("{")),
+            ("doc", s("{}")),
             ("doc", n(1)),
+            ("doc", AttributeValue::B(Blob::new(vec![1, 2, 3]))),
             ("expires_ms", s("1")),
             ("expires_ms", AttributeValue::N("1.5".into())),
         ] {
-            let mut m = attrs(None);
+            let mut m = stored(None);
             m.insert(name.to_owned(), bad);
             assert!(
-                matches!(decode(&m, NOW), Err(StateError::Corrupt(_))),
+                matches!(decode(&m, NOW, &ik()), Err(StateError::Corrupt(_))),
                 "{name}"
             );
         }
-        let mut m = attrs(None);
-        m.remove("version");
-        assert!(matches!(decode(&m, NOW), Err(StateError::Corrupt(_))));
+        for missing in ["version", "doc"] {
+            let mut m = stored(None);
+            m.remove(missing);
+            assert!(
+                matches!(decode(&m, NOW, &ik()), Err(StateError::Corrupt(_))),
+                "{missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_item_sealed_for_another_key_is_corrupt() {
+        let mut m = stored(None);
+        m.insert(
+            "doc".to_owned(),
+            sealed(&DataKey::from_bytes([6; 32]), "p", "s", None, &json!({})),
+        );
+        assert!(matches!(
+            decode(&m, NOW, &ik()),
+            Err(StateError::Corrupt("an item does not open"))
+        ));
+        // Nor does a document moved from another item.
+        m.insert("doc".to_owned(), sealed(&ik(), "q", "s", None, &json!({})));
+        assert!(matches!(
+            decode(&m, NOW, &ik()),
+            Err(StateError::Corrupt("an item does not open"))
+        ));
+    }
+
+    #[test]
+    fn a_changed_expiry_is_corrupt() {
+        // Sealed with an expiry, stored without one, later or earlier: none opens.
+        for stored_exp in [None, Some(NOW + 2), Some(NOW + 1_000_000)] {
+            let mut m = stored(Some(NOW + 1));
+            match stored_exp {
+                Some(e) => {
+                    m.insert("expires_ms".to_owned(), n(e));
+                }
+                None => {
+                    m.remove("expires_ms");
+                }
+            }
+            assert!(
+                matches!(
+                    decode(&m, NOW, &ik()),
+                    Err(StateError::Corrupt("an item does not open"))
+                ),
+                "{stored_exp:?}"
+            );
+        }
+        // An item sealed without an expiry given one.
+        let mut m = stored(None);
+        m.insert("expires_ms".to_owned(), n(NOW + 5));
+        assert!(matches!(
+            decode(&m, NOW, &ik()),
+            Err(StateError::Corrupt("an item does not open"))
+        ));
     }
 
     #[allow(deprecated, reason = "the dated version the binary uses")]
@@ -658,7 +897,21 @@ mod tests {
 
     async fn stub() -> (MockServer, DynamoDb) {
         let server = MockServer::start().await;
-        let conf = aws_sdk_dynamodb::config::Builder::new()
+        let conf = stub_conf(&server);
+        (server, stub_db(conf, "knoggin-state"))
+    }
+
+    fn stub_db(conf: aws_sdk_dynamodb::config::Builder, table: &str) -> DynamoDb {
+        DynamoDb {
+            client: client(conf),
+            table: table.to_owned(),
+            clock: Arc::new(|| NOW),
+            item_key: ik(),
+        }
+    }
+
+    fn stub_conf(server: &MockServer) -> aws_sdk_dynamodb::config::Builder {
+        aws_sdk_dynamodb::config::Builder::new()
             .behavior_version(behavior_version())
             .region(Region::new("eu-west-1"))
             .credentials_provider(Credentials::new("AKIDTEST", "secret", None, None, "test"))
@@ -667,9 +920,7 @@ mod tests {
                 aws_sdk_dynamodb::config::retry::RetryConfig::standard()
                     .with_max_attempts(2)
                     .with_initial_backoff(Duration::from_millis(1)),
-            );
-        let db = DynamoDb::new(conf, "knoggin-state", Arc::new(|| NOW));
-        (server, db)
+            )
     }
 
     fn answer(status: u16, body: Value) -> ResponseTemplate {
@@ -741,10 +992,14 @@ mod tests {
             body(0)["Key"],
             json!({ "pk": { "S": "p" }, "sk": { "S": "s" } })
         );
-        assert_eq!(
-            body(0)["ExpressionAttributeValues"][":doc"],
-            json!({ "S": "{}" })
-        );
+        let doc = STANDARD
+            .decode(
+                body(0)["ExpressionAttributeValues"][":doc"]["B"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(open_item(&ik(), "p", "s", None, &doc).unwrap(), json!({}));
         assert!(body(0).get("ConditionExpression").is_none());
         assert_eq!(body(1)["ConditionExpression"], IF_VERSION);
         assert_eq!(
@@ -781,7 +1036,7 @@ mod tests {
         let row = |sk: &str, exp: Option<i64>| {
             let mut v = json!({
                 "pk": { "S": "p" }, "sk": { "S": sk },
-                "version": { "N": "1" }, "doc": { "S": "{}" },
+                "version": { "N": "1" }, "doc": sealed_json("p", sk, exp, &json!({})),
             });
             if let Some(e) = exp {
                 v["expires_ms"] = json!({ "N": e.to_string() });
@@ -914,6 +1169,248 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_query_with_one_bad_item_fails() {
+        let (server, db) = stub().await;
+        let good = |sk: &str| {
+            json!({ "pk": { "S": "p" }, "sk": { "S": sk }, "version": { "N": "1" },
+                    "doc": sealed_json("p", sk, None, &json!({})) })
+        };
+        // k2 holds k1's document: it was copied from another item.
+        let moved = json!({ "pk": { "S": "p" }, "sk": { "S": "k2" }, "version": { "N": "1" },
+                            "doc": sealed_json("p", "k1", None, &json!({})) });
+        Mock::given(header("x-amz-target", "DynamoDB_20120810.Query"))
+            .respond_with(answer(
+                200,
+                json!({ "Items": [good("k1"), moved, good("k3")] }),
+            ))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            db.query("p", "", 10, None).await,
+            Err(StateError::Corrupt("an item does not open"))
+        ));
+    }
+
+    #[tokio::test]
+    async fn the_state_key_record_is_not_an_item() {
+        let (server, db) = stub().await;
+        assert!(db.get(STATE_KEY, "-").await.unwrap().is_none());
+        assert!(db.query(STATE_KEY, "", 10, None).await.unwrap().is_empty());
+        for w in [
+            Write::put(Item::new(STATE_KEY, "-", json!({})), Cond::Any),
+            Write::delete(STATE_KEY, "-", Cond::Any),
+        ] {
+            assert!(matches!(
+                db.write(vec![w]).await,
+                Err(StateError::Invalid(_))
+            ));
+        }
+        assert!(sent(&server).await.is_empty(), "nothing reached the table");
+    }
+
+    /// GetItem of `pk` answers `item` (or no item).
+    async fn get_answers(server: &MockServer, pk: &str, item: Option<Value>, times: Option<u64>) {
+        let body = match item {
+            Some(i) => json!({ "Item": i }),
+            None => json!({}),
+        };
+        let mut mock = Mock::given(header("x-amz-target", "DynamoDB_20120810.GetItem"))
+            .and(body_partial_json(json!({ "Key": { "pk": { "S": pk } } })))
+            .respond_with(answer(200, body));
+        if let Some(n) = times {
+            mock = mock.up_to_n_times(n).with_priority(1);
+        }
+        mock.mount(server).await;
+    }
+
+    /// A query of partition `pk` answers `items`.
+    async fn partition_answers(server: &MockServer, pk: &str, items: Value) {
+        Mock::given(header("x-amz-target", "DynamoDB_20120810.Query"))
+            .and(body_partial_json(
+                json!({ "ExpressionAttributeValues": { ":pk": { "S": pk } } }),
+            ))
+            .respond_with(answer(200, json!({ "Items": items })))
+            .mount(server)
+            .await;
+    }
+
+    /// Neither `meta` nor `users` holds anything.
+    async fn empty_partitions(server: &MockServer) {
+        partition_answers(server, "meta", json!([])).await;
+        partition_answers(server, "users", json!([])).await;
+    }
+
+    async fn open(server: &MockServer, create: bool) -> Result<DynamoDb, StateError> {
+        DynamoDb::open(
+            stub_conf(server),
+            "knoggin-state",
+            Arc::new(|| NOW),
+            &test_provider(),
+            create,
+        )
+        .await
+    }
+
+    fn targets(calls: &[(String, Value)]) -> Vec<&str> {
+        calls.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn open_refuses_a_missing_state_key_over_existing_data() {
+        // Any one sealed item is enough: the schema record, the field key alone, or a user.
+        for (pk, sk) in [("meta", "schema"), ("meta", "field-key"), ("users", "u")] {
+            let server = MockServer::start().await;
+            get_answers(&server, STATE_KEY, None, None).await;
+            let found = json!([{ "pk": { "S": pk }, "sk": { "S": sk } }]);
+            let other = if pk == "meta" { "users" } else { "meta" };
+            partition_answers(&server, pk, found).await;
+            partition_answers(&server, other, json!([])).await;
+            assert!(
+                matches!(open(&server, true).await, Err(StateError::StateKeyMissing)),
+                "{pk} {sk}"
+            );
+            let calls = sent(&server).await;
+            assert!(!targets(&calls).contains(&"DynamoDB_20120810.UpdateItem"));
+            for (target, body) in &calls {
+                if target == "DynamoDB_20120810.Query" {
+                    assert_eq!(body["Limit"], 1);
+                    assert_eq!(body["ConsistentRead"], true);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn open_makes_a_state_key_on_an_empty_table_once() {
+        let server = MockServer::start().await;
+        get_answers(&server, STATE_KEY, None, None).await;
+        empty_partitions(&server).await;
+        Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
+            .respond_with(answer(200, json!({})))
+            .mount(&server)
+            .await;
+        let first = open(&server, true).await.unwrap();
+        let calls = sent(&server).await;
+        let made: Vec<_> = calls
+            .iter()
+            .filter(|(t, _)| t == "DynamoDB_20120810.UpdateItem")
+            .collect();
+        assert_eq!(made.len(), 1);
+        let b = &made[0].1;
+        assert_eq!(
+            b["Key"],
+            json!({ "pk": { "S": STATE_KEY }, "sk": { "S": "-" } })
+        );
+        assert_eq!(
+            b["UpdateExpression"],
+            "SET #wrapped = :wrapped, kek_id = :kek"
+        );
+        assert_eq!(
+            b["ExpressionAttributeNames"],
+            json!({ "#wrapped": "wrapped" })
+        );
+        assert_eq!(b["ConditionExpression"], IF_NO_STATE_KEY);
+        let kek = b["ExpressionAttributeValues"][":kek"]["S"]
+            .as_str()
+            .unwrap();
+        assert_eq!(
+            kek,
+            knoggin_crypto::testing::test_key_set().current_kek_id()
+        );
+        let record = json!({
+            "pk": { "S": STATE_KEY }, "sk": { "S": "-" },
+            "wrapped": b["ExpressionAttributeValues"][":wrapped"].clone(),
+            "kek_id": { "S": kek },
+        });
+
+        // A second router meets the record and uses it: no second key.
+        let server = MockServer::start().await;
+        get_answers(&server, STATE_KEY, Some(record.clone()), None).await;
+        let second = open(&server, true).await.unwrap();
+        assert_eq!(second.item_key.expose(), first.item_key.expose());
+        assert_eq!(targets(&sent(&server).await), ["DynamoDB_20120810.GetItem"]);
+
+        // Two routers on an empty table at once: the one whose write loses reads the
+        // winner's record and uses it.
+        let server = MockServer::start().await;
+        get_answers(&server, STATE_KEY, None, Some(1)).await;
+        get_answers(&server, STATE_KEY, Some(record), None).await;
+        empty_partitions(&server).await;
+        Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
+            .respond_with(answer(
+                400,
+                json!({ "__type": "com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException" }),
+            ))
+            .mount(&server)
+            .await;
+        let third = open(&server, true).await.unwrap();
+        assert_eq!(third.item_key.expose(), first.item_key.expose());
+
+        // A record wrapped for another scope does not unwrap.
+        let (_, other) = test_provider().generate(KeyScope::STATE).await.unwrap();
+        let server = MockServer::start().await;
+        get_answers(
+            &server,
+            STATE_KEY,
+            Some(json!({
+                "pk": { "S": STATE_KEY }, "sk": { "S": "-" },
+                "wrapped": { "B": STANDARD.encode(&other.blob) },
+                "kek_id": { "S": other.kek_id },
+            })),
+            None,
+        )
+        .await;
+        assert!(matches!(
+            open(&server, true).await,
+            Err(StateError::Key(knoggin_crypto::KeyError::Unwrap))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_router_that_meets_another_routers_data_reads_its_key_again() {
+        // Router B reads no state key; router A then makes one and writes the schema record;
+        // B sees the data and must take A's key, not refuse.
+        let (key, wrapped) = test_provider().generate(KeyScope::ITEMS).await.unwrap();
+        let record = json!({
+            "pk": { "S": STATE_KEY }, "sk": { "S": "-" },
+            "wrapped": { "B": STANDARD.encode(&wrapped.blob) },
+            "kek_id": { "S": wrapped.kek_id },
+        });
+        let server = MockServer::start().await;
+        get_answers(&server, STATE_KEY, None, Some(1)).await;
+        get_answers(&server, STATE_KEY, Some(record), None).await;
+        partition_answers(
+            &server,
+            "meta",
+            json!([{ "pk": { "S": "meta" }, "sk": { "S": "schema" } }]),
+        )
+        .await;
+        partition_answers(&server, "users", json!([])).await;
+        let db = open(&server, true).await.unwrap();
+        assert_eq!(db.item_key.expose(), key.derive(ITEM_KEY_INFO).expose());
+        let calls = sent(&server).await;
+        assert!(!targets(&calls).contains(&"DynamoDB_20120810.UpdateItem"));
+        let reads: Vec<_> = calls
+            .iter()
+            .filter(|(t, b)| t == "DynamoDB_20120810.GetItem" && b["Key"]["pk"]["S"] == STATE_KEY)
+            .collect();
+        assert_eq!(reads.len(), 2);
+        assert!(reads.iter().all(|(_, b)| b["ConsistentRead"] == true));
+    }
+
+    #[tokio::test]
+    async fn open_without_create_never_makes_a_key() {
+        let server = MockServer::start().await;
+        get_answers(&server, STATE_KEY, None, None).await;
+        empty_partitions(&server).await;
+        assert!(matches!(
+            open(&server, false).await,
+            Err(StateError::StateKeyMissing)
+        ));
+        assert_eq!(targets(&sent(&server).await), ["DynamoDB_20120810.GetItem"]);
+    }
+
     /// A table that accepts connections and never answers: every call still ends, as
     /// `unavailable`, within the operation time limit.
     #[tokio::test(start_paused = true)]
@@ -931,7 +1428,7 @@ mod tests {
             .region(Region::new("eu-west-1"))
             .credentials_provider(Credentials::new("AKIDTEST", "secret", None, None, "test"))
             .endpoint_url(format!("http://{addr}"));
-        let db = DynamoDb::new(conf, "t", Arc::new(|| NOW));
+        let db = stub_db(conf, "t");
         let started = tokio::time::Instant::now();
         assert!(matches!(
             db.get("p", "s").await,

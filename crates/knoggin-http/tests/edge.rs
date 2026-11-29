@@ -1859,6 +1859,172 @@ async fn a_retried_account_deletion_parks_what_the_first_try_marked() {
     }
 }
 
+/// The two items of a key made by `EdgeEnv::key`: its `key#` copy and its listing copy.
+async fn key_items(
+    env: &EdgeEnv,
+    store: StoreId,
+    id: Uuid,
+) -> (knoggin_state::Item, knoggin_state::Item) {
+    let listing = env
+        .db
+        .get(&format!("store-keys#{store}"), &id.to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = listing.doc["hash"].as_str().unwrap().to_owned();
+    let by_hash = env
+        .db
+        .get(&format!("key#{hash}"), "-")
+        .await
+        .unwrap()
+        .unwrap();
+    (by_hash, listing)
+}
+
+/// Writes `item` back as it is, past every typed helper: what whoever writes the database
+/// directly can do.
+async fn raw_put(env: &EdgeEnv, item: knoggin_state::Item) {
+    env.db
+        .write(vec![knoggin_state::Write::put(
+            item,
+            knoggin_state::Cond::Any,
+        )])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_key_whose_listing_copy_is_gone_stops_working() {
+    let env = EdgeEnv::new().await;
+    let (secret, key) = env.key(env.personal, json!(["memory:read"]), 90).await;
+    let (_, listing) = key_items(&env, env.personal, uuid(&key["id"])).await;
+    env.db
+        .write(vec![knoggin_state::Write::delete(
+            listing.pk,
+            listing.sk,
+            knoggin_state::Cond::Any,
+        )])
+        .await
+        .unwrap();
+    let r = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/namespaces", None)
+        .await;
+    assert_eq!(r.error(), Code::Unauthenticated);
+}
+
+#[tokio::test]
+async fn a_key_whose_copies_disagree_stops_working() {
+    #[derive(Clone, Default)]
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let refusals = || {
+        String::from_utf8(sink.0.lock().unwrap().clone())
+            .unwrap()
+            .matches("key_copies_disagree")
+            .count()
+    };
+    let env = EdgeEnv::new().await;
+    let app = env.app("notes").await;
+    // Each change is made to the `key#` copy alone, as a forged or older copy would be.
+    type Change = fn(&mut Value, StoreId);
+    let changes: [(&str, Change); 5] = [
+        ("store", |d, app| d["store_id"] = json!(app.to_string())),
+        ("owner", |d, _| {
+            d["user_id"] = json!(Uuid::now_v7().to_string())
+        }),
+        ("permissions", |d, _| {
+            d["permissions"] = json!(["memory:read", "memory:write"]);
+        }),
+        ("expiry", |d, _| {
+            d["key_expires_ms"] = json!(d["key_expires_ms"].as_i64().unwrap() + MILLIS_PER_DAY);
+        }),
+        ("revocation", |d, _| d["revoked_ms"] = Value::Null),
+    ];
+    for (what, change) in changes {
+        let (secret, key) = env.key(env.personal, json!(["memory:read"]), 90).await;
+        let id = uuid(&key["id"]);
+        if what == "revocation" {
+            // Revoked through the route, then the `key#` copy put back as it was before.
+            let (before, _) = key_items(&env, env.personal, id).await;
+            let r = env
+                .local(
+                    Method::DELETE,
+                    &format!("/v1/stores/{}/keys/{id}", env.personal),
+                    None,
+                )
+                .await;
+            assert!(r.status.is_success(), "{}", r.json);
+            raw_put(&env, before).await;
+        } else {
+            let (mut by_hash, _) = key_items(&env, env.personal, id).await;
+            change(&mut by_hash.doc, app);
+            raw_put(&env, by_hash).await;
+        }
+        let logged = refusals();
+        let r = env
+            .bearer(fixed(), &secret, Method::GET, "/v1/namespaces", None)
+            .await;
+        assert_eq!(r.error(), Code::Unauthenticated, "{what}");
+        assert_eq!(
+            refusals(),
+            logged + 1,
+            "{what}: logged as key_copies_disagree"
+        );
+    }
+    // The listing copy changed instead, or its hash pointed at another key.
+    let (secret, key) = env.key(env.personal, json!(["memory:read"]), 90).await;
+    let (_, mut listing) = key_items(&env, env.personal, uuid(&key["id"])).await;
+    listing.doc["hash"] = json!("00".repeat(32));
+    raw_put(&env, listing).await;
+    let logged = refusals();
+    let r = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/namespaces", None)
+        .await;
+    assert_eq!(r.error(), Code::Unauthenticated);
+    assert_eq!(refusals(), logged + 1);
+}
+
+#[tokio::test]
+async fn the_twin_check_runs_once_a_day() {
+    let env = EdgeEnv::new().await;
+    let (secret, key) = env.key(env.personal, json!(["memory:read"]), 90).await;
+    let id = uuid(&key["id"]);
+    let call = || env.bearer(fixed(), &secret, Method::GET, "/v1/namespaces", None);
+    // The first use of the day compares the copies and records the day on both.
+    assert_eq!(call().await.status, StatusCode::OK);
+    let (by_hash, listing) = key_items(&env, env.personal, id).await;
+    assert!(by_hash.doc["last_used_day"].is_string());
+    assert_eq!(by_hash.doc["last_used_day"], listing.doc["last_used_day"]);
+    // Later the same day the listing copy is not read: its loss shows only tomorrow.
+    env.db
+        .write(vec![knoggin_state::Write::delete(
+            listing.pk,
+            listing.sk,
+            knoggin_state::Cond::Any,
+        )])
+        .await
+        .unwrap();
+    assert_eq!(call().await.status, StatusCode::OK);
+    env.clock.advance(MILLIS_PER_DAY);
+    assert_eq!(call().await.error(), Code::Unauthenticated);
+}
+
 #[tokio::test]
 async fn the_session_tells_a_key_its_expiry_and_its_app() {
     let env = EdgeEnv::new().await;
