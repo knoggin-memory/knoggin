@@ -239,7 +239,7 @@ class KnogginCapability(AbstractCapability[Any]):
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        if not self.inject:
+        if not self.inject or ctx.run_step > 1:  # only the run's first model request recalls
             return request_context
         messages = request_context.messages
         start = _turn_start(messages)

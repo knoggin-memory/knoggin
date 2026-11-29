@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import subprocess
+import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -174,6 +176,20 @@ def test_without_a_client_the_default_client_is_used(memory: FakeMemory) -> None
     assert [m.summary for m in memory.stored] == [TEXT]
 
 
+def test_a_wrong_environment_is_one_error_line_and_the_run_goes_on(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The key rule holds for the adapter's own client: a key over plain http is refused.
+    monkeypatch.setenv("KNOGGIN_BASE_URL", "http://memory.example.com")
+    monkeypatch.setenv("KNOGGIN_API_KEY", "kn_test_key")
+    script = saving()
+    with caplog.at_level(logging.WARNING, logger="knoggin"):
+        result = agent(script, KnogginCapability()).run_sync(ASK)
+    assert tool_returns(result) == [_tools.UNAVAILABLE]
+    assert result.output == "Done."
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+
+
 def test_save_false_offers_the_model_no_save_tool(memory: FakeMemory) -> None:
     script = Script()
     agent(script, KnogginCapability(client=memory.async_client, save=False)).run_sync("Hello")
@@ -323,6 +339,14 @@ def test_inject_adds_the_notes_to_the_users_turn_once_per_turn(kind: str, memory
     script.calls.append(call("store_memory", "call-2", summary="x"))
     run(kind, a, "And Maya again?", message_history=first.all_messages())
     assert sent(script.shown[-1]) == 2
+
+
+def test_inject_recalls_once_for_a_run_of_many_requests_even_when_nothing_is_found(memory: FakeMemory) -> None:
+    memory.seed("The office is in Lisbon")
+    script = Script(call("recall_memories", "c1", query="x"), call("recall_memories", "c2", query="y"))
+    agent(script, KnogginCapability(client=memory.async_client, inject=True)).run_sync("Weather tomorrow?")
+    assert len(script.shown) == 3
+    assert len(memory.recalls) == 3  # the two tool recalls and one injected recall, not one per model request
 
 
 def test_inject_leaves_the_turn_alone_when_nothing_is_found_or_it_is_off(memory: FakeMemory) -> None:
@@ -571,3 +595,49 @@ def test_a_called_tool_reads_its_time_from_the_model_response() -> None:
     script = Script(call("spy"))
     Agent(script.model, tools=[spy]).run_sync(ASK)
     assert seen and seen[0] is not None and abs((seen[0] - datetime.now(UTC)).total_seconds()) < 60
+
+
+CHILD = """
+import json, sys
+from pydantic_ai import Agent
+from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, TextPart, ToolReturnPart
+from pydantic_ai.models.function import FunctionModel
+from pydantic_ai.tools import DeferredToolRequests, DeferredToolResults, ToolApproved
+from knoggin.pydantic_ai import KnogginCapability
+from knoggin.testing import fake
+
+history = ModelMessagesTypeAdapter.validate_json(open(sys.argv[1], "rb").read())
+with fake() as m:
+    cap = KnogginCapability(client=m.async_client, requires_approval=True)
+    a = Agent(
+        FunctionModel(lambda msgs, info: ModelResponse(parts=[TextPart("Done.")])),
+        capabilities=[cap],
+        output_type=[str, DeferredToolRequests],
+    )
+    r = a.run_sync(
+        None,
+        message_history=history,
+        deferred_tool_results=DeferredToolResults(approvals={sys.argv[2]: ToolApproved()}),
+    )
+    returns = [str(p.content) for x in r.all_messages() if isinstance(x, ModelRequest)
+               for p in x.parts if isinstance(p, ToolReturnPart)]
+    print(json.dumps({"stored": [x.summary for x in m.stored], "returns": returns}))
+"""
+
+
+@pytest.mark.parametrize(("age", "saved"), [(timedelta(hours=2), False), (timedelta(minutes=1), True)])
+def test_a_paused_run_resumed_in_another_process_keeps_the_limit(
+    memory: FakeMemory, clock: Clock, tmp_path: Any, age: timedelta, saved: bool
+) -> None:
+    clock.now = datetime.now(UTC) - age
+    paused = held(memory, saving()).run_sync(ASK)
+    (c,) = paused.output.approvals
+    path = tmp_path / "history.json"
+    path.write_bytes(ModelMessagesTypeAdapter.dump_json(paused.all_messages()))
+    out = subprocess.run(
+        [sys.executable, "-c", CHILD, str(path), c.tool_call_id], capture_output=True, text=True, check=True
+    )
+    done = json.loads(out.stdout)
+    assert done["stored"] == ([TEXT] if saved else [])
+    assert done["returns"] == [_tools.SAVED if saved else _tools.TOO_LATE]
+    assert memory.stored == []  # the first process saved nothing
