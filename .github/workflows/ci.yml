@@ -563,7 +563,8 @@ jobs:
         include:
           - versions: floor
             python: "3.11.18"
-            with: openai-agents==0.25.0
+            # The floor of `mcp` too: the adapter hands the Agents SDK an `httpx` client on mcp 1, `httpx2` on 2.
+            with: openai-agents==0.25.0,mcp==1.30.0
           - versions: newest
             python: "3.15.2"
     runs-on: ubuntu-24.04

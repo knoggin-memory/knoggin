@@ -24,8 +24,8 @@ def check_group(extra: str, module: str) -> None:
     for r in wanted:
         assert r.specifier.contains(version(r.name), prereleases=True), f"{r.name} {version(r.name)} is not {r}"
     floor = os.environ.get("KNOGGIN_ADAPTER_FLOOR")
-    if floor:  # CI's floor run pins exactly the lowest version the extra allows
-        pin = Requirement(floor)
+    # CI's floor run pins exactly the lowest versions the extra allows, comma-separated as `uv run --with` takes them.
+    for pin in map(Requirement, floor.split(",") if floor else []):
         (r,) = [r for r in wanted if r.name == pin.name]
         assert [Version(s.version) for s in r.specifier if s.operator == ">="] == [
             Version(s.version) for s in pin.specifier
