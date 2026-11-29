@@ -310,6 +310,23 @@ def test_a_save_held_longer_than_the_limit_saves_nothing(
 
 
 @pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_call_first_seen_over_a_day_ago_then_approved_saves_nothing(
+    api: respx.MockRouter, kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route = api.post("/v1/memories").respond(201, json=STORED)
+    now = [T0]
+    monkeypatch.setattr(_pending, "_now", lambda: now[0])
+    seen = _pending.FirstSeen()
+    seen.note("held")
+    # A day and a second later, other calls are noted; the held call is still in the table.
+    now[0] = T0 + timedelta(seconds=_pending.MAX_TIMEOUT + 1)
+    seen.note("later")
+    answer = save(kind, make(kind), requested_at=seen.pop("held"), timeout=_pending.MAX_TIMEOUT)
+    assert answer == "Not saved: the approval came too late. Save it again if it still matters."
+    assert requests(route) == []
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
 def test_no_user_means_no_memory(kind: str, caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.DEBUG, "knoggin")
     recall = _tools.recall if kind == "sync" else _tools.arecall

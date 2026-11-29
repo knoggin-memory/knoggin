@@ -47,10 +47,11 @@ def too_late(requested_at: datetime | None, timeout: float) -> bool:
 class FirstSeen:
     """When each waiting tool call was first seen, for a framework whose paused run carries no time.
 
-    Process-local: a run resumed in another process has no entry, and its call is saved. An entry stays
-    until its call runs, however old, so a call held past its limit is too late; only when 10,000 newer
-    calls are waiting is the oldest dropped, and then its call is saved. If the framework adds a time to
-    its run state, read that instead.
+    Process-local: a run resumed in another process has no entry, and its call is saved. Entries are
+    dropped by count only, never by age: the table holds at most 10,000, and a new one pushes out the
+    oldest, whose call is then saved. Any other entry stays until its call runs, however old, so a call
+    first seen longer ago than the largest limit (24 hours) is still found and is too late. If the framework
+    adds a time to its run state, read that instead.
     """
 
     def __init__(self) -> None:
