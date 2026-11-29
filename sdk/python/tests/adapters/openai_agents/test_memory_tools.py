@@ -17,7 +17,7 @@ from agents.testing import ScriptedModel, assistant_message, function_call
 from openai.types.responses import ResponseFunctionToolCall
 
 import knoggin
-from knoggin import AsyncClient, ConfigurationError, _pending, _tools, _transport
+from knoggin import AsyncClient, ConfigurationError, _pending, _tools, _transport, openai_agents
 from knoggin.openai_agents import memory_tools
 from knoggin.testing import FakeMemory, fake
 
@@ -78,6 +78,12 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     c = Clock()
     monkeypatch.setattr(_pending, "_now", c)
     return c
+
+
+@pytest.fixture(autouse=True)
+def first_seen(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each test starts as a new process does: the table of when calls were first seen is empty."""
+    monkeypatch.setattr(openai_agents, "_SEEN", _pending.FirstSeen())
 
 
 def agent(tools: list[Tool], *calls: tuple[str, dict[str, Any]]) -> Agent[Any]:
@@ -301,11 +307,27 @@ def test_a_held_call_that_left_out_optional_arguments_is_timed_too(memory: Watch
     assert memory.writes == []
 
 
-def test_a_run_state_resumed_elsewhere_has_no_age_and_its_save_is_made(memory: Watched, clock: Clock) -> None:
+def test_tools_made_again_in_the_same_process_still_refuse_a_late_approval(memory: Watched, clock: Clock) -> None:
+    # An app that builds its agent for every request: one agent's tools first see the call, and the approval
+    # comes through another agent built later, with the run state read back from its JSON.
+    _, result = held(memory, pending_timeout=900)
+    saved = result.to_state().to_json()
+    clock.now = T0 + timedelta(seconds=901)
+    later = agent(memory_tools(client=memory.client, needs_approval=True, pending_timeout=900))
+    state = asyncio.run(RunState.from_json(later, saved))
+    state.approve(state.get_interruptions()[0])
+    assert outputs(run(later, state)) == [_tools.TOO_LATE]
+    assert memory.writes == [] and memory.fake.stored == []
+
+
+def test_a_run_state_resumed_elsewhere_has_no_age_and_its_save_is_made(
+    memory: Watched, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
     _, result = held(memory)
     saved = result.to_state().to_json()
-    # New tools, as an agent built per request or another process makes them, never saw the call; the run
-    # state is read back from its JSON.
+    # Another process never saw the call: its table is empty and its tools are new. The run state is read
+    # back from its JSON.
+    monkeypatch.setattr(openai_agents, "_SEEN", _pending.FirstSeen())
     elsewhere = agent(memory_tools(client=memory.client, needs_approval=True))
     state = asyncio.run(RunState.from_json(elsewhere, saved))
     clock.now = T0 + timedelta(days=2)

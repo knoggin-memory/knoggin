@@ -17,10 +17,11 @@ When a person should approve each save, turn on the framework's own approval wit
 call ID. The save then shows up in `result.interruptions`, and nothing reaches Knoggin until
 `state.approve(...)`. A save approved more than `pending_timeout` seconds after the model asked for it
 (default 1 hour, 1 minute to 24 hours) is not made. The Agents SDK keeps no time in its run state, so the
-tools note the time when they first see the call, and keep it until the save is made. The limit holds when
-the run resumes with the same `memory_tools()` list in the same process; tools made again (an agent built
-per request, or another process) never saw the call, so it has no age and its save is made. Tools run on
-the run's event loop, so `knoggin.scope()` reaches them.
+tools note the time when they first see the call, by its call ID, in one table for the whole process, and
+keep it until the save is made. The limit holds wherever the run resumes in that process, also through
+tools made again (an agent built per request). A run state resumed in another process was never seen
+there, so it has no age and its save is made. Tools run on the run's event loop, so `knoggin.scope()`
+reaches them.
 
 `mcp_server()` gives an agent Knoggin's MCP tools, held to one namespace:
 
@@ -95,6 +96,10 @@ MOVED = (
     "names another: make the server inside this scope, or give it user= or namespace=."
 )
 
+_SEEN = _pending.FirstSeen()
+"""When each held `store_memory` call was first seen, by the Agents SDK's call ID. One table for the whole
+process, so tools made again for each request still know how long a call has waited."""
+
 
 def memory_tools(
     *,
@@ -122,7 +127,6 @@ def memory_tools(
         raise ConfigurationError(
             "needs_approval must be True, False, or a function of the run context, arguments and call ID"
         )
-    seen = _pending.FirstSeen()
 
     def memory(ctx: RunContextWrapper[Any]) -> AsyncClient | None:
         """The client of this call, or None when the call names no one."""
@@ -150,7 +154,7 @@ def memory_tools(
         tags: list[str] | None = None,
         entities: list[str] | None = None,
     ) -> str:
-        requested_at = seen.get(ctx.tool_call_id)
+        requested_at = _SEEN.get(ctx.tool_call_id)
         try:
             c = memory(ctx)
         except Exception as e:
@@ -159,12 +163,12 @@ def memory_tools(
         answer = await _tools.astore(c, summary, full_text, tags, entities, requested_at=requested_at, timeout=timeout)
         if answer == _tools.SAVED:
             # Forgotten only once saved: the same run state resumed again after a refusal is still timed.
-            seen.pop(ctx.tool_call_id)
+            _SEEN.pop(ctx.tool_call_id)
         return answer
 
     async def ask(ctx: RunContextWrapper[Any], arguments: dict[str, Any], call_id: str) -> bool:
         """The framework's approval question: notes when the call was first seen, then answers as asked."""
-        seen.note(call_id)
+        _SEEN.note(call_id)
         if isinstance(needs_approval, bool):
             return needs_approval
         if frozenset(arguments) != STORE_ARGUMENTS:
