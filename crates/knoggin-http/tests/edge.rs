@@ -1771,37 +1771,6 @@ async fn set_holder(
             s.holder = Some(knoggin_state::record::Holder { slot, generation });
             Ok::<_, knoggin_state::StateError>(())
         })
-
-/// The two items of a key made by `EdgeEnv::key`: its `key#` copy and its listing copy.
-async fn key_items(
-    env: &EdgeEnv,
-    store: StoreId,
-    id: Uuid,
-) -> (knoggin_state::Item, knoggin_state::Item) {
-    let listing = env
-        .db
-        .get(&format!("store-keys#{store}"), &id.to_string())
-        .await
-        .unwrap()
-        .unwrap();
-    let hash = listing.doc["hash"].as_str().unwrap().to_owned();
-    let by_hash = env
-        .db
-        .get(&format!("key#{hash}"), "-")
-        .await
-        .unwrap()
-        .unwrap();
-    (by_hash, listing)
-}
-
-/// Writes `item` back as it is, past every typed helper: what whoever writes the database
-/// directly can do.
-async fn raw_put(env: &EdgeEnv, item: knoggin_state::Item) {
-    env.db
-        .write(vec![knoggin_state::Write::put(
-            item,
-            knoggin_state::Cond::Any,
-        )])
         .await
         .unwrap();
 }
@@ -1888,6 +1857,41 @@ async fn a_retried_account_deletion_parks_what_the_first_try_marked() {
             "{slot}"
         );
     }
+}
+
+/// The two items of a key made by `EdgeEnv::key`: its `key#` copy and its listing copy.
+async fn key_items(
+    env: &EdgeEnv,
+    store: StoreId,
+    id: Uuid,
+) -> (knoggin_state::Item, knoggin_state::Item) {
+    let listing = env
+        .db
+        .get(&format!("store-keys#{store}"), &id.to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    let hash = listing.doc["hash"].as_str().unwrap().to_owned();
+    let by_hash = env
+        .db
+        .get(&format!("key#{hash}"), "-")
+        .await
+        .unwrap()
+        .unwrap();
+    (by_hash, listing)
+}
+
+/// Writes `item` back as it is, past every typed helper: what whoever writes the database
+/// directly can do.
+async fn raw_put(env: &EdgeEnv, item: knoggin_state::Item) {
+    env.db
+        .write(vec![knoggin_state::Write::put(
+            item,
+            knoggin_state::Cond::Any,
+        )])
+        .await
+        .unwrap();
+}
 
 #[tokio::test]
 async fn a_key_whose_listing_copy_is_gone_stops_working() {
