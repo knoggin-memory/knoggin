@@ -24,6 +24,7 @@ __all__ = [
     "Context",
     "EmbeddingCounts",
     "EmbeddingProgress",
+    "ExtractedMemory",
     "ForgetItem",
     "ForgetManyResult",
     "Forgotten",
@@ -131,6 +132,13 @@ class NewMemory(_Model):
     emotions: list[str] = []
     parent_id: str | None = None
     created_at: datetime | None = None
+
+
+class ExtractedMemory(NewMemory):
+    """A memory `client.extract` found in a conversation, not saved yet. `supersedes` is the ID of the
+    existing memory it replaces, which `client.ingest` saves it over with `supersede`."""
+
+    supersedes: str | None = None
 
 
 class ItemError(_Model):

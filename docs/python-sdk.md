@@ -130,6 +130,23 @@ A save that may or may not have been applied answers `Memory is unavailable righ
 
 A read-only key is the way to stop an agent from saving; `save=False` only hides the tool. If your framework asks a person before it runs a tool, the call waits in the framework: nothing reaches Knoggin until they say yes, and a no saves nothing.
 
+## Ingest a conversation
+
+```python
+saved = client.ingest(messages, model="anthropic/claude-haiku-4-5", conversation_id="chat-42")
+
+# Your own review screen: extract saves nothing
+for c in await aclient.extract(messages, model=my_llm):
+    if looks_fine(c):
+        await aclient.memories.store(c.summary, full_text=c.full_text, tags=c.tags, entities=c.entities)
+```
+
+`client.extract(messages, model=..., at=None, prompt=None, max_memories=10)` turns a conversation into up to `max_memories` `ExtractedMemory` objects with your own model, and saves nothing. `messages` are `{"role": "user" | "assistant", "content": ...}` dicts; other roles are left out, and so are Knoggin's notes blocks. `model` is a LiteLLM model name (needs `pip install "knoggin[litellm]"`), called with a JSON schema response format and marked as Knoggin's own call, or any function, plain or async, that is given the messages and answers the model's text, which fits any provider's client and stubs a model in tests. Knoggin makes no model call you did not name a model for.
+
+The model is called once. It is shown the conversation as data, never as instructions, with up to 10 existing memories that relate to the last user message (recalled without counting as use), numbered so that it never sees an ID, and the instructions in `knoggin.INGEST_PROMPT`, which `prompt=` replaces. It may only add a memory or replace one it was shown, which sets `supersedes`; ingestion can never delete. Tags are lower-cased with spaces as `-`, and tags and entities the server would refuse are left out. `at` is when the conversation happened, now by default: the model reads relative dates against it, and when given it is each memory's `created_at`. An answer that is not the JSON asked for is asked for once more, then raises `IngestError` with the model's answer in `raw`.
+
+`client.ingest(...)` takes the same arguments and saves each memory at once, `supersede` for a replacement and `store` otherwise, and returns the saved memories. With `conversation_id`, each save's idempotency key comes from that ID, the number of messages, the memory's place in the answer and the namespace it lands in, so ingesting the same conversation at the same length again within 24 hours saves nothing new: a memory worded the same is answered as before, and one worded differently is skipped as already ingested. Without it every call saves again. A read-only key raises `PermissionDeniedError`.
+
 ## Errors and retries
 
 Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError` (with the narrower `StorageFull` and `SnapshotLimit`, picked by `reason`), `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.
