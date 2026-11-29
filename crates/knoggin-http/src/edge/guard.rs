@@ -58,6 +58,11 @@ pub fn router_settings(c: &EdgeConfig) -> Result<Vec<&'static str>, String> {
             {
                 return Err("auth.mode = \"oauth\" needs auth.issuer, auth.web_client_id and auth.web_client_secret".into());
             }
+            if let Some(a) = o.own_address_in_audiences(url) {
+                return Err(format!(
+                    "auth.audiences must not name this server's own addresses ({a}): each address already accepts the audiences it should"
+                ));
+            }
             if !o.admin_emails.is_empty() && o.email_claim.is_some() {
                 return Err("auth.admin_emails and auth.email_claim cannot both be set: an email from a claim is not one the provider verified; use auth.admin_subjects".into());
             }
@@ -204,6 +209,28 @@ mod tests {
                 "auth.open_sign_up = true and an allow-list cannot both be set"
             );
         }
+    }
+
+    #[test]
+    fn the_router_refuses_its_own_addresses_in_auth_audiences() {
+        for own in [
+            "https://m.example",
+            "https://m.example/",
+            "https://m.example/mcp",
+            "https://m.example/mcp/plugin",
+        ] {
+            let mut c = server(AuthMode::Oauth, "https://m.example", false);
+            c.oauth.as_mut().unwrap().audiences = vec!["urn:extra".into(), own.into()];
+            let e = router_settings(&c).unwrap_err();
+            assert!(
+                e.starts_with("auth.audiences must not name this server's own addresses"),
+                "{own}: {e}"
+            );
+        }
+        let mut c = server(AuthMode::Oauth, "https://m.example", false);
+        c.oauth.as_mut().unwrap().audiences =
+            vec!["urn:extra".into(), "https://m.example/mcp/other".into()];
+        assert!(router_settings(&c).is_ok());
     }
 
     #[test]

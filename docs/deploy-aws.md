@@ -171,7 +171,7 @@ The isolation tests (`crates/knoggin-server/tests/stack_isolation.rs`) run again
 **What the run needs:**
 
 - Two test identities, A and B, that your provider lets in, and one admin identity. The run removes B at the end. It leaves A two apps and their keys, named `appx…`, `appy…`, `keyx…` and `keyy…`.
-- For A and B: the value of the `__Host-session` cookie of a browser signed in as that person, and an OAuth access token that your provider issued for this server, for instance to an MCP client that signed in as that person. For the admin: the cookie only. Get the tokens just before the run: they expire.
+- For A and B: the value of the `__Host-session` cookie of a browser signed in as that person, and an OAuth access token that your provider issued for this server with the audience `<public_url>` itself: the run uses it on the REST API, which a token for `<public_url>/mcp` (what MCP clients get by default) does not open. In AuthKit, add `<public_url>` as a resource indicator and ask for that resource ([Sign-in](sign-in.md)). For the admin: the cookie only. Get the tokens just before the run: they expire.
 - A bucket in another AWS account, in the deployment's region, and keys of that account that may upload to it. The run leaves one small object `knoggin-probe/<id>-outside` there.
 - Keys of the deployment's account that may describe task definitions, list and describe tasks, register and deregister a task definition, and run a task.
 - The pinned `busybox` image in the deployment's ECR repository. The hosts can pull from nowhere else. Copy it by the digest in `tests/images.toml`:

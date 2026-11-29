@@ -255,7 +255,8 @@ pub(crate) struct SessionView {
     pub(crate) public_url: String,
     pub(crate) mcp_url: String,
     pub(crate) signed_in: bool,
-    /// `expired`, `account_removed` or `not_allowed`, when a credential was refused.
+    /// `expired`, `account_removed`, `not_allowed`, or `wrong_address` for an access token
+    /// made for another of this server's addresses, when a credential was refused.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub(crate) signed_out_reason: Option<&'static str>,

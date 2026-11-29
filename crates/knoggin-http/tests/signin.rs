@@ -204,6 +204,26 @@ impl S {
             .await
     }
 
+    /// `tools/list` on an MCP address, without an MCP session, on the current revision,
+    /// with `token` as the bearer if given.
+    async fn tools_list(&self, path: &str, token: Option<&str>) -> Resp {
+        let body = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { "name": "agent", "version": "1.0" },
+                "io.modelcontextprotocol/clientCapabilities": {},
+            } } });
+        let auth = token.map(|t| format!("Bearer {t}"));
+        let mut headers = vec![
+            ("mcp-method", "tools/list"),
+            ("mcp-protocol-version", "2026-07-28"),
+        ];
+        if let Some(a) = &auth {
+            headers.push(("authorization", a));
+        }
+        self.call(Method::POST, path, Some(body), &headers).await
+    }
+
     /// A browser request with the session cookie and the UI header.
     async fn cookie(&self, value: &str, method: Method, uri: &str, body: Option<Value>) -> Resp {
         let cookie = format!("{}={value}", self.cookie_name());
@@ -228,10 +248,10 @@ impl S {
         self.config.public_url.as_deref().unwrap()
     }
 
-    /// An access token for person `sub`, for this server's MCP address.
+    /// An access token for `sub` with the broadest audience, the public address: it works
+    /// on the REST API and both MCP addresses.
     fn access(&self, sub: &str) -> String {
-        self.issuer
-            .mint(&self.issuer.claims(sub, &format!("{}/mcp", self.public())))
+        self.issuer.mint(&self.issuer.claims(sub, self.public()))
     }
 
     /// Starts a sign-in as `hint` and lets the provider approve it: the login cookie and
@@ -358,7 +378,7 @@ fn other_control_routes(s: &S) -> Vec<(Method, String)> {
 #[tokio::test]
 async fn access_tokens_and_every_rule_of_the_check() {
     let s = S::new(Role::Server, |_| {}).await;
-    let aud = format!("{PUBLIC}/mcp");
+    let aud = PUBLIC.to_owned();
     let claims = |f: &dyn Fn(&mut Value)| {
         let mut c = s.issuer.claims("tess", &aud);
         f(&mut c);
@@ -378,13 +398,9 @@ async fn access_tokens_and_every_rule_of_the_check() {
     let r = s.token(&es, Method::GET, "/v1/session", None).await;
     assert_eq!(r.json["credential"]["kind"], "oauth", "{}", r.json);
     assert_eq!(r.json["signedIn"], true);
-    // Every accepted audience: the three addresses and `auth.audiences`, alone or in a list.
-    for a in [
-        json!(format!("{PUBLIC}/mcp/plugin")),
-        json!(PUBLIC),
-        json!("urn:extra"),
-        json!(["https://other.example", format!("{PUBLIC}/mcp")]),
-    ] {
+    // The REST API's audience alone or in a list. Which audience opens which address is
+    // `a_token_reaches_only_its_own_address_or_a_narrower_one`.
+    for a in [json!(PUBLIC), json!(["https://other.example", PUBLIC])] {
         let t = s.issuer.mint(&claims(&|c| c["aud"] = a.clone()));
         ok(&s.token(&t, Method::GET, "/v1/namespaces", None).await);
     }
@@ -500,7 +516,7 @@ async fn access_tokens_and_every_rule_of_the_check() {
     let challenge = r.headers[header::WWW_AUTHENTICATE].to_str().unwrap();
     assert_eq!(
         challenge,
-        format!("Bearer resource_metadata=\"{PUBLIC}/.well-known/oauth-protected-resource/mcp\"")
+        format!("Bearer resource_metadata=\"{PUBLIC}/.well-known/oauth-protected-resource\"")
     );
 }
 
@@ -513,7 +529,7 @@ async fn status(s: &S, token: &str) -> StatusCode {
 #[tokio::test]
 async fn signing_keys_rotate_refresh_and_go_stale() {
     let mut s = S::new(Role::Server, |_| {}).await;
-    let claims = s.issuer.claims("kim", &format!("{PUBLIC}/mcp"));
+    let claims = s.issuer.claims("kim", PUBLIC);
     let old = s.issuer.mint(&claims);
     assert_eq!(status(&s, &old).await, StatusCode::OK);
     // A new key ID after a rotation fetches the set again, at most once per 30 seconds.
@@ -623,7 +639,7 @@ async fn a_token_reaches_memories_and_the_session_route_only() {
 async fn the_challenge_and_the_protected_resource_metadata() {
     let s = S::new(Role::Server, |_| {}).await;
     for (path, resource) in [
-        ("/v1/stores", "/mcp"),
+        ("/v1/stores", ""),
         ("/mcp", "/mcp"),
         ("/mcp/plugin", "/mcp/plugin"),
     ] {
@@ -637,7 +653,7 @@ async fn the_challenge_and_the_protected_resource_metadata() {
         );
     }
     for (path, resource) in [
-        ("/.well-known/oauth-protected-resource", "/mcp"),
+        ("/.well-known/oauth-protected-resource", ""),
         ("/.well-known/oauth-protected-resource/mcp", "/mcp"),
         (
             "/.well-known/oauth-protected-resource/mcp/plugin",
@@ -1010,7 +1026,7 @@ async fn users_are_made_by_web_sign_in_and_by_tokens_with_a_verified_email() {
     );
     assert_eq!(s.user_count().await, before + 3);
     // A token without `email` but with the claim `auth.email_claim` names.
-    let mut c = s.issuer.claims("gil", &format!("{PUBLIC}/mcp"));
+    let mut c = s.issuer.claims("gil", PUBLIC);
     c["email_verified"] = json!(false);
     c["work_email"] = json!("gil@work.example");
     let r = s
@@ -1039,7 +1055,7 @@ async fn users_are_made_by_web_sign_in_and_by_tokens_with_a_verified_email() {
             .await;
         assert_eq!(r.error(), Code::PermissionDenied);
     }
-    let mut c = s.issuer.claims("zed", &format!("{PUBLIC}/mcp"));
+    let mut c = s.issuer.claims("zed", PUBLIC);
     c["email"] = json!("zed@elsewhere.example");
     let r = s
         .token(&s.issuer.mint(&c), Method::GET, "/v1/namespaces", None)
@@ -1215,7 +1231,7 @@ async fn a_local_install_with_sign_in_on() {
         .await;
     assert_eq!(reason(&r), Some("not_allowed"));
     // A token without a verified email is refused, even for a listed address.
-    let mut c = s.issuer.claims("alice", &format!("{PUBLIC}/mcp"));
+    let mut c = s.issuer.claims("alice", PUBLIC);
     c["email_verified"] = json!(false);
     let r = s
         .token(&s.issuer.mint(&c), Method::GET, "/v1/namespaces", None)
@@ -1445,7 +1461,7 @@ async fn with_open_sign_up_a_stranger_gets_a_user_on_the_web_and_through_a_token
     let r = s.cookie(&cookie, Method::GET, "/v1/session", None).await;
     assert_eq!(r.json["signedIn"], true, "{}", r.json);
     // Through an agent's token, with an address in a domain nobody listed.
-    let mut c = s.issuer.claims("zed", &format!("{PUBLIC}/mcp"));
+    let mut c = s.issuer.claims("zed", PUBLIC);
     c["email"] = json!("zed@elsewhere.example");
     let r = s
         .token(&s.issuer.mint(&c), Method::GET, "/v1/namespaces", None)
@@ -1465,4 +1481,179 @@ async fn without_a_list_or_open_sign_up_nobody_gets_in() {
         .await;
     assert_eq!(r.error(), Code::PermissionDenied);
     assert_eq!(s.user_count().await, before);
+}
+
+#[tokio::test]
+async fn a_token_reaches_only_its_own_address_or_a_narrower_one() {
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let s = S::new(Role::Server, |o| o.audiences = vec!["urn:extra".into()]).await;
+    let plugin = format!("{PUBLIC}/mcp/plugin");
+    let mcp = format!("{PUBLIC}/mcp");
+    // The addresses, with the metadata document a refusal there points to.
+    let addresses: [(&str, &str); 5] = [
+        ("mcp/plugin tools/list", "/mcp/plugin"),
+        ("mcp tools/list", "/mcp"),
+        ("GET /v1/namespaces", ""),
+        ("GET /v1/export", ""),
+        ("GET /v1/session", ""),
+    ];
+    // Per audience: which of the five addresses accept it.
+    let cases: [(&str, Value, [bool; 5]); 5] = [
+        ("plugin", json!(plugin), [true, false, false, false, false]),
+        ("mcp", json!(mcp), [true, true, false, false, false]),
+        ("root", json!(PUBLIC), [true; 5]),
+        (
+            "extra",
+            json!("urn:extra"),
+            [true, true, false, false, false],
+        ),
+        ("plugin and root", json!([plugin, PUBLIC]), [true; 5]),
+    ];
+    let aud_lines = || {
+        String::from_utf8(sink.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("token_refused") && l.contains("reason=\"aud\""))
+            .count()
+    };
+    for (who, aud, open) in cases {
+        let mut claims = s.issuer.claims("matt", PUBLIC);
+        claims["aud"] = aud;
+        let token = s.issuer.mint(&claims);
+        for ((what, doc), accepted) in addresses.iter().zip(open) {
+            let logged = aud_lines();
+            let r = match *what {
+                "mcp/plugin tools/list" => s.tools_list("/mcp/plugin", Some(&token)).await,
+                "mcp tools/list" => s.tools_list("/mcp", Some(&token)).await,
+                _ => {
+                    let path = what.trim_start_matches("GET ");
+                    s.token(&token, Method::GET, path, None).await
+                }
+            };
+            if accepted {
+                assert_eq!(r.status, StatusCode::OK, "{who} at {what}: {}", r.json);
+                if *what == "GET /v1/session" {
+                    assert_eq!(r.json["signedIn"], true, "{who}");
+                }
+                assert_eq!(aud_lines(), logged, "{who} at {what}: nothing refused");
+            } else {
+                // Every refusal is logged with the reason `aud`.
+                assert_eq!(aud_lines(), logged + 1, "{who} at {what}: logged as aud");
+                // The session route answers a refused credential as signed out, saying the
+                // token is for another address; the others answer 401 with the challenge of
+                // their own address.
+                if *what == "GET /v1/session" {
+                    assert_eq!(r.status, StatusCode::OK, "{who}");
+                    assert_eq!(r.json["signedIn"], false, "{who}");
+                    assert_eq!(r.json["signedOutReason"], "wrong_address", "{who}");
+                    continue;
+                }
+                assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{who} at {what}");
+                assert_eq!(
+                    r.headers[header::WWW_AUTHENTICATE],
+                    format!(
+                        "Bearer error=\"invalid_token\", resource_metadata=\"{PUBLIC}/.well-known/oauth-protected-resource{doc}\""
+                    ),
+                    "{who} at {what}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_mcp_client_follows_the_challenge_to_a_token_for_the_plugin_address() {
+    let s = S::new(Role::Server, |_| {}).await;
+    // Without a token, the plugin address points to its own metadata.
+    let r = s.tools_list("/mcp/plugin", None).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    let challenge = r.headers[header::WWW_AUTHENTICATE].to_str().unwrap();
+    let url = challenge
+        .split("resource_metadata=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap();
+    let path = url.strip_prefix(PUBLIC).unwrap();
+    // The metadata names the resource and the authorization server.
+    let meta = s.call(Method::GET, path, None, &[]).await;
+    assert_eq!(meta.status, StatusCode::OK);
+    let resource = meta.json["resource"].as_str().unwrap().to_owned();
+    assert_eq!(resource, format!("{PUBLIC}/mcp/plugin"));
+    assert_eq!(meta.json["authorization_servers"], json!([s.issuer.url()]));
+    // The authorization server makes a token for that resource (its audience).
+    let token = s.issuer.mint(&s.issuer.claims("paula", &resource));
+    let r = s.tools_list("/mcp/plugin", Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(r.json["result"]["tools"].is_array(), "{}", r.json);
+    // The same token at the broader `/mcp` is refused, with `/mcp`'s challenge.
+    let r = s.tools_list("/mcp", Some(&token)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        r.headers[header::WWW_AUTHENTICATE],
+        format!(
+            "Bearer error=\"invalid_token\", resource_metadata=\"{PUBLIC}/.well-known/oauth-protected-resource/mcp\""
+        )
+    );
+}
+
+#[tokio::test]
+async fn keys_made_while_sign_in_was_off_stop_when_it_is_on() {
+    // The server now runs with sign-in on and an allow-list; its local identity holds a key
+    // from the time sign-in was off.
+    let s = S::new(Role::Server, |o| {
+        o.allowed_email_domains = vec!["test.example".into()];
+    })
+    .await;
+    let local =
+        s.e.users
+            .find("local", "local")
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+    let (secret, hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
+    knoggin_state::ApiKeys::new(s.e.db.clone(), s.e.fields.clone())
+        .create(
+            local.id,
+            local.personal_store_id,
+            knoggin_state::NewApiKey {
+                id: uuid::Uuid::now_v7(),
+                hash,
+                prefix,
+                key_expires_ms: s.e.clock.now() + 30 * MILLIS_PER_DAY,
+            },
+            Sensitive::new("from before".into()),
+            vec![
+                knoggin_state::record::Permission::Read,
+                knoggin_state::record::Permission::Write,
+            ],
+            s.e.clock.now(),
+        )
+        .await
+        .unwrap();
+    let key = secret;
+    let r = s.token(&key, Method::GET, "/v1/namespaces", None).await;
+    assert_eq!(r.error(), Code::Unauthenticated, "{}", r.json);
+    let r = s.tools_list("/mcp", Some(&key)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.json);
+    let r = s.token(&key, Method::GET, "/v1/session", None).await;
+    assert_eq!(r.json["signedIn"], false, "{}", r.json);
 }

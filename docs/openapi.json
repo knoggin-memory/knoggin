@@ -6553,7 +6553,7 @@
               "string",
               "null"
             ],
-            "description": "`expired`, `account_removed` or `not_allowed`, when a credential was refused."
+            "description": "`expired`, `account_removed`, `not_allowed`, or `wrong_address` for an access token\nmade for another of this server's addresses, when a credential was refused."
           },
           "softDeleteDays": {
             "type": "integer",

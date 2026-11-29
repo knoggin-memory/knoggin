@@ -22,7 +22,7 @@ use knoggin_state::{NewStore, NewUser, StateError, Versioned};
 use uuid::Uuid;
 
 use super::limits::{Cap, CredentialKey};
-use super::oauth::{Identity, Provider, Refusal, email_matches};
+use super::oauth::{Identity, Provider, Refusal, Resource, email_matches};
 use super::{Arrival, AuthMode, EdgeState, Role};
 use crate::ctx::{
     CredentialKind, CredentialRef, Permissions, RequestContext, headers, namespace_header,
@@ -170,6 +170,8 @@ struct Presented {
     bare_write: bool,
     /// The router's client address, for the bucket per address.
     client: Option<super::ClientAddr>,
+    /// The address the request went to: which audiences an access token may name.
+    resource: Resource,
 }
 
 /// The value of the cookie `name`, from every `Cookie` header.
@@ -198,6 +200,7 @@ impl Presented {
                 .map(Sensitive::new);
         }
         p.client = request.extensions().get::<super::ClientAddr>().copied();
+        p.resource = Resource::of(request.uri().path());
         p.bare_write = method != Method::GET
             && method != Method::HEAD
             && map.get("x-knoggin-ui").is_none_or(|v| v != "1");
@@ -229,6 +232,7 @@ impl Presented {
             cookie: None,
             bare_write: false,
             client: None,
+            resource: Resource::Rest,
         }
     }
 }
@@ -294,7 +298,12 @@ fn token_refused(r: Refusal) -> ApiError {
                 reason = kind,
                 "an access token was refused"
             );
-            unauthenticated()
+            // A token for another of this server's addresses says so.
+            if kind == "aud" {
+                unauthenticated().with_reason("wrong_address")
+            } else {
+                unauthenticated()
+            }
         }
         Refusal::Unavailable => ApiError::new(
             Code::Unavailable,
@@ -378,7 +387,11 @@ impl EdgeState {
             } else {
                 // Step 7. Mode `none` has nothing to check such a value against.
                 let o = oauth.ok_or_else(unauthenticated)?;
-                token = Some(o.check_access(value).await.map_err(token_refused)?);
+                token = Some(
+                    o.check_access(value, p.resource)
+                        .await
+                        .map_err(token_refused)?,
+                );
                 Credential::Oauth(hash_secret(value))
             }
         } else if p.arrival == Arrival::Socket {
@@ -438,6 +451,11 @@ impl EdgeState {
             }
         };
         if user.value.issuer == LOCAL_IDENTITY {
+            // On a server with sign-in on the local identity is nobody's: a key it holds was
+            // made while sign-in was off, and switching sign-in on retires it.
+            if !local_role && inner.config.auth_mode == AuthMode::Oauth {
+                return Err(unauthenticated());
+            }
             user = self.keep_personal_store(user).await?;
         }
         // Step 10.
@@ -459,7 +477,6 @@ impl EdgeState {
         // which a token with a verified email has just refreshed.
         if !local_role
             && let Some(o) = oauth
-            && user.value.issuer != LOCAL_IDENTITY
             && !o.config.open_sign_up
             && !stored_verified(&user.value).is_some_and(|e| o.config.allowed(e))
         {
@@ -942,6 +959,7 @@ pub(crate) enum SessionSeen {
 
 fn signed_out_reason(e: &ApiError) -> Option<&'static str> {
     match (e.code, e.reason) {
+        (Code::Unauthenticated, Some("wrong_address")) => Some("wrong_address"),
         (Code::Unauthenticated | Code::StoreDeleting, _) => Some("expired"),
         (Code::PermissionDenied, Some(r @ ("account_removed" | "not_allowed"))) => Some(r),
         _ => None,

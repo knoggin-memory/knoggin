@@ -482,17 +482,16 @@ async fn entry(State(edge): State<EdgeState>, mut request: Request, next: Next) 
 
 impl EdgeState {
     /// With mode `oauth`, the `WWW-Authenticate` value that an `unauthenticated` answer on
-    /// `/mcp` and `/v1` carries: where the protected-resource metadata is, and
-    /// `invalid_token` when a token was sent.
+    /// `/mcp`, `/mcp/plugin` and `/v1` carries: where the protected-resource metadata of
+    /// that address is, and `invalid_token` when a token was sent.
     fn challenge(&self, request: &Request) -> Option<HeaderValue> {
         let o = self.0.oauth.as_ref()?;
         let path = request.uri().path();
-        let resource = if path == "/mcp/plugin" || path.starts_with("/mcp/plugin/") {
-            "/mcp/plugin"
-        } else if path == "/mcp" || path.starts_with("/mcp/") || path.starts_with("/v1/") {
-            "/mcp"
-        } else {
-            return None;
+        let resource = match oauth::Resource::of(path) {
+            oauth::Resource::Plugin => "/mcp/plugin",
+            oauth::Resource::Mcp => "/mcp",
+            oauth::Resource::Rest if path.starts_with("/v1/") => "",
+            oauth::Resource::Rest => return None,
         };
         let error = if request.headers().contains_key(header::AUTHORIZATION) {
             "error=\"invalid_token\", "

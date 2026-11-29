@@ -10,7 +10,7 @@ Sign-in is one setting, `auth.mode`: `none` or `oauth`. With `oauth`, people and
 | Who uses it | Locally, only your own programs, through the Unix socket, or agents with an API key. On a server, **anyone who can reach the address**, as one user who is an admin | People who sign in at the provider, and agents with their tokens or an API key |
 | What you set | Nothing | `server.public_url`, `auth.issuer`, `auth.web_client_id`, `auth.web_client_secret`, and the allow-list |
 
-A server with sign-in off logs a warning at every start, and its web UI says that anyone with the address has access. A server that already has users who signed in refuses to start with sign-in off. Turn it back on, or remove those users first.
+A server with sign-in off logs a warning at every start, and its web UI says that anyone with the address has access. A server that already has users who signed in refuses to start with sign-in off. Turn it back on, or remove those users first. Switching sign-in on retires the API keys made while it was off: they belong to the one local user, who has no place on a server with sign-in, and are refused from then on. That user's memories stay behind too, so before you switch, save each store with `GET /v1/export` (one call per app, with that app's key); after the switch, sign in, make keys again and load each file with `POST /v1/import`.
 
 ## What each credential reaches
 
@@ -38,7 +38,16 @@ admin_subjects = ["user_01..."]             # who is an admin
 allowed_email_domains = ["example.com"]     # or allowed_emails; who may use Knoggin at all
 ```
 
-At the provider, register a **web application** (a confidential client) for the web UI, with the redirect address `<public_url>/auth/callback`. Its ID and secret go in the config. Access tokens must name this server as their audience: `<public_url>/mcp`, `<public_url>/mcp/plugin` or `<public_url>`, or a value you add to `auth.audiences`.
+At the provider, register a **web application** (a confidential client) for the web UI, with the redirect address `<public_url>/auth/callback`. Its ID and secret go in the config. An access token must name the address it is used at, or a broader one, as its audience. The REST API is the broadest, then `/mcp`, then `/mcp/plugin`:
+
+| The token's audience | Opens |
+| --- | --- |
+| `<public_url>/mcp/plugin` | `/mcp/plugin` |
+| `<public_url>/mcp` | `/mcp` and `/mcp/plugin` |
+| a value in `auth.audiences` | `/mcp` and `/mcp/plugin` |
+| `<public_url>` | the REST API, `/mcp` and `/mcp/plugin` |
+
+A token refused for its audience gets `401 invalid_token`, with the metadata address of the address it was used at; `GET /v1/session` answers it as signed out with the reason `wrong_address`. `auth.audiences` must not name one of the three addresses itself: that would open a broader address to a narrower token, so the router and the daemon refuse to start.
 
 **Who may use it.** Only people whose provider-verified email is in `auth.allowed_emails`, or whose domain is in `auth.allowed_email_domains`, may use Knoggin. A domain matches exactly; a subdomain does not. A domain list is only as strict as the domain: a public mail domain lets in everyone who has an address there, which is open sign-up by another name. The lists are checked on every request, so a change takes effect at once. With both lists empty the router does not start, unless you set `auth.open_sign_up = true`: then everyone your provider admits gets an account and a container, and the router warns about it at every start. `auth.open_sign_up` and a list cannot both be set, and the local daemon refuses `auth.open_sign_up`.
 
@@ -51,7 +60,7 @@ At the provider, register a **web application** (a confidential client) for the 
 WorkOS AuthKit is the first provider Knoggin was written and tested against. In the WorkOS dashboard:
 
 1. Use an environment of its own for Knoggin. Under **Connect**, **Configuration**, turn on client ID metadata documents, so that agents can register themselves. Turn on dynamic client registration too if older agents must connect.
-2. Add the resource indicators `<public_url>/mcp` and `<public_url>/mcp/plugin`, and make the first the default.
+2. Add the resource indicators `<public_url>/mcp`, `<public_url>/mcp/plugin` and, only if you want the REST API with sign-in tokens, `<public_url>`. Make `<public_url>/mcp` the default.
 3. Create a confidential OAuth application for the web UI, with the redirect address `<public_url>/auth/callback`. Its client ID goes in `auth.web_client_id`, its secret in `auth.web_client_secret`.
 4. Turn off open sign-up at WorkOS and invite people, and set Knoggin's allow-list. Only with `auth.open_sign_up = true` in Knoggin does everyone WorkOS admits get an account.
 5. Set `auth.issuer` to the environment's AuthKit address, such as `https://example-name-12.authkit.app`, and `auth.provider_name` to what the button should say.

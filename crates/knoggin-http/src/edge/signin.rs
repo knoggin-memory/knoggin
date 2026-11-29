@@ -401,10 +401,14 @@ async fn metadata(State(edge): State<EdgeState>, uri: Uri) -> Result<Response, A
         .oauth
         .as_ref()
         .ok_or_else(|| ApiError::not_found("No such route"))?;
-    let resource = if uri.path().ends_with("/mcp/plugin") {
+    // The root document is the REST API's; the other two are the MCP addresses'.
+    let path = uri.path();
+    let resource = if path.ends_with("/mcp/plugin") {
         "/mcp/plugin"
-    } else {
+    } else if path.ends_with("/mcp") {
         "/mcp"
+    } else {
+        ""
     };
     let mut r = Json(json!({
         "resource": format!("{}{resource}", o.public_url),
