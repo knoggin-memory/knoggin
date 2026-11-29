@@ -13,4 +13,9 @@ ids: Array<MemoryId>,
 /**
  * Report which IDs exist and remove nothing.
  */
-dryRun: boolean, };
+dryRun: boolean, 
+/**
+ * A check only: never filled in; an ID in another namespace is reported as not
+ * found, like an unknown ID, and nothing of it is deleted.
+ */
+namespace: string | null, };

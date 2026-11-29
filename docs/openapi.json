@@ -251,6 +251,15 @@
               "format": "int32",
               "minimum": 0
             }
+          },
+          {
+            "name": "namespaces",
+            "in": "query",
+            "description": "`false`: the answer's `namespaces` list is empty (default true)",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -1360,6 +1369,35 @@
                 "null"
               ]
             }
+          },
+          {
+            "name": "prefix",
+            "in": "query",
+            "description": "Only names that start with this, ignoring ASCII case",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "1 to 200: one page by name; without it, every namespace",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "From the previous page",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -1367,7 +1405,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NamespaceList"
+                  "$ref": "#/components/schemas/NamespacePage"
                 }
               }
             }
@@ -4433,6 +4471,13 @@
             "format": "float",
             "description": "Lowest cosine."
           },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A check only: never filled in; a memory in another namespace is `not_found`, like\nan unknown ID. The hits come from that namespace, which is the memory's own."
+          },
           "recordAccess": {
             "type": "boolean",
             "description": "The host records the hits as `associative` afterwards."
@@ -4534,6 +4579,13 @@
               "$ref": "#/components/schemas/MemoryId"
             },
             "description": "The IDs."
+          },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A check only: never filled in; an ID in another namespace is reported as not\nfound, like an unknown ID, and nothing of it is deleted."
           }
         },
         "additionalProperties": false
@@ -5611,9 +5663,9 @@
           }
         }
       },
-      "NamespaceList": {
+      "NamespacePage": {
         "type": "object",
-        "description": "A list that is not paged.",
+        "description": "A page of a list (`nextCursor` is `null` on the last page).",
         "required": [
           "items"
         ],
@@ -5662,6 +5714,13 @@
               }
             },
             "description": "The items."
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque cursor of the next page."
           }
         }
       },
@@ -6342,6 +6401,13 @@
         "type": "object",
         "description": "`POST /v1/memories/{id}/reinforce`.",
         "properties": {
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A check only: never filled in; a memory in another namespace is `not_found`, like\nan unknown ID."
+          },
           "quality": {
             "type": "integer",
             "format": "int32",
@@ -6581,6 +6647,24 @@
           }
         }
       },
+      "SessionApp": {
+        "type": "object",
+        "description": "The app an API key's store is.",
+        "required": [
+          "name",
+          "shared"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The app's name."
+          },
+          "shared": {
+            "type": "boolean",
+            "description": "Whether the app is shared with other people. Apps are not shared yet, so `false`."
+          }
+        }
+      },
       "SessionCredential": {
         "type": "object",
         "description": "The credential of a session answer.",
@@ -6589,9 +6673,38 @@
           "permissions"
         ],
         "properties": {
+          "app": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SessionApp",
+                "description": "An API key only: the app its store is, or `null` for a personal store."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expiresAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp",
+                "description": "An API key only: when it stops working."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "kind": {
             "type": "string",
             "description": "`session`, `oauth`, `api_key`, `local` or `none`."
+          },
+          "makerLeft": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "An API key only: `true` when the app is shared and the person who made the key is\nno longer its owner or an admin of it. Apps are not shared yet, so `false`."
           },
           "permissions": {
             "type": "array",
@@ -7452,6 +7565,13 @@
               "null"
             ],
             "description": "1 to 65,536 bytes."
+          },
+          "namespace": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A check only: never filled in; a memory in another namespace is `not_found`, like\nan unknown ID."
           },
           "summary": {
             "type": "string",
