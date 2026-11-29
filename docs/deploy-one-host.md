@@ -118,6 +118,8 @@ If Docker does not have the runtime the setting names, the launcher does not sta
 
 What it costs: every system call of a user container goes through gVisor, so work that calls the kernel often (embedding, writing snapshots, network traffic) is slower, and each container uses some more memory. gVisor needs a Linux host: Docker Desktop and OrbStack cannot run it.
 
+Measured in one run on a GitHub-hosted ubuntu-24.04 x86 runner, embedding 1,500 memories in one user container (`memory_mib` 1,536): on Docker's default runtime 1.388 memories per second (0.72 s each), on gVisor 1.249 per second (0.80 s each), about 10% fewer. A container set up like a user container, limited to 64 MiB, that reads 256 MiB into one buffer ended with exit code 137 and `OOMKilled` true under both runtimes.
+
 ## Networks, metrics and logs
 
 - The five networks take their ranges from `KNOGGIN_NET_PREFIX` (default `10.200`). A second stack on the same host needs another prefix.
