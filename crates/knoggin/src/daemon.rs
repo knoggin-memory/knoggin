@@ -106,8 +106,20 @@ pub(crate) fn check_settings(config: &Config, test_mode: bool) -> anyhow::Result
                 "the daemon refuses auth.allowed_email_domains: a domain would let in everyone who has an address there"
             );
         }
-        if public.is_none() {
+        let Some(public) = public else {
             bail!("with auth.mode = \"oauth\" the daemon needs an https server.public_url");
+        };
+        let p = public.trim_end_matches('/');
+        let own = [p.to_owned(), format!("{p}/mcp"), format!("{p}/mcp/plugin")];
+        if let Some(a) = config
+            .auth
+            .audiences
+            .iter()
+            .find(|a| own.contains(&a.trim_end_matches('/').to_owned()))
+        {
+            bail!(
+                "auth.audiences must not name this server's own addresses ({a}): each address already accepts the audiences it should"
+            );
         }
         let issuer = config.auth.issuer.as_deref().unwrap_or_default();
         let issuer_ok = reqwest::Url::parse(issuer)
@@ -1104,6 +1116,22 @@ mod tests {
             });
         }
         assert!(check_settings(&config(&with), false).is_ok());
+        // An extra audience that names one of the daemon's own addresses.
+        for own in [
+            "https://t.example",
+            "https://t.example/mcp/",
+            "https://t.example/mcp/plugin",
+        ] {
+            let mut audiences = with.clone();
+            audiences.push(("KNOGGIN_AUTH__AUDIENCES", own));
+            let e = check_settings(&config(&audiences), false)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("auth.audiences must not name"), "{own}: {e}");
+        }
+        let mut extra = with.clone();
+        extra.push(("KNOGGIN_AUTH__AUDIENCES", "urn:extra"));
+        assert!(check_settings(&config(&extra), false).is_ok());
         let mut http_issuer = with.clone();
         http_issuer.push(("KNOGGIN_AUTH__ISSUER", "http://127.0.0.1:9"));
         assert!(check_settings(&config(&http_issuer), false).is_err());

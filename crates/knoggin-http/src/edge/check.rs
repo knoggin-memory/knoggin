@@ -298,7 +298,12 @@ fn token_refused(r: Refusal) -> ApiError {
                 reason = kind,
                 "an access token was refused"
             );
-            unauthenticated()
+            // A token for another of this server's addresses says so.
+            if kind == "aud" {
+                unauthenticated().with_reason("wrong_address")
+            } else {
+                unauthenticated()
+            }
         }
         Refusal::Unavailable => ApiError::new(
             Code::Unavailable,
@@ -446,6 +451,11 @@ impl EdgeState {
             }
         };
         if user.value.issuer == LOCAL_IDENTITY {
+            // On a server with sign-in on the local identity is nobody's: a key it holds was
+            // made while sign-in was off, and switching sign-in on retires it.
+            if !local_role && inner.config.auth_mode == AuthMode::Oauth {
+                return Err(unauthenticated());
+            }
             user = self.keep_personal_store(user).await?;
         }
         // Step 10.
@@ -467,7 +477,6 @@ impl EdgeState {
         // which a token with a verified email has just refreshed.
         if !local_role
             && let Some(o) = oauth
-            && user.value.issuer != LOCAL_IDENTITY
             && !o.config.open_sign_up
             && !stored_verified(&user.value).is_some_and(|e| o.config.allowed(e))
         {
@@ -950,6 +959,7 @@ pub(crate) enum SessionSeen {
 
 fn signed_out_reason(e: &ApiError) -> Option<&'static str> {
     match (e.code, e.reason) {
+        (Code::Unauthenticated, Some("wrong_address")) => Some("wrong_address"),
         (Code::Unauthenticated | Code::StoreDeleting, _) => Some("expired"),
         (Code::PermissionDenied, Some(r @ ("account_removed" | "not_allowed"))) => Some(r),
         _ => None,

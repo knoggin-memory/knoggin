@@ -77,6 +77,18 @@ impl OauthConfig {
         !self.allowed_emails.is_empty() || !self.allowed_email_domains.is_empty()
     }
 
+    /// An entry of `auth.audiences` that names one of this server's own three addresses
+    /// (`public_url`, its `/mcp` or its `/mcp/plugin`): it would let a token for a narrower
+    /// address in at a broader one.
+    pub fn own_address_in_audiences(&self, public_url: &str) -> Option<&str> {
+        let p = public_url.trim_end_matches('/');
+        let own = [p.to_owned(), format!("{p}/mcp"), format!("{p}/mcp/plugin")];
+        self.audiences
+            .iter()
+            .find(|a| own.contains(&a.trim_end_matches('/').to_owned()))
+            .map(String::as_str)
+    }
+
     /// Whether a verified `email` may use Knoggin here: with open sign-up anyone, else
     /// only an address or domain on a list. With neither, nobody.
     pub fn allowed(&self, email: &str) -> bool {

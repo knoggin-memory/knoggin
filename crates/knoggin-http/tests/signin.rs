@@ -1527,11 +1527,19 @@ async fn a_token_reaches_only_its_own_address_or_a_narrower_one() {
         ),
         ("plugin and root", json!([plugin, PUBLIC]), [true; 5]),
     ];
+    let aud_lines = || {
+        String::from_utf8(sink.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("token_refused") && l.contains("reason=\"aud\""))
+            .count()
+    };
     for (who, aud, open) in cases {
         let mut claims = s.issuer.claims("matt", PUBLIC);
         claims["aud"] = aud;
         let token = s.issuer.mint(&claims);
         for ((what, doc), accepted) in addresses.iter().zip(open) {
+            let logged = aud_lines();
             let r = match *what {
                 "mcp/plugin tools/list" => s.tools_list("/mcp/plugin", Some(&token)).await,
                 "mcp tools/list" => s.tools_list("/mcp", Some(&token)).await,
@@ -1545,11 +1553,17 @@ async fn a_token_reaches_only_its_own_address_or_a_narrower_one() {
                 if *what == "GET /v1/session" {
                     assert_eq!(r.json["signedIn"], true, "{who}");
                 }
+                assert_eq!(aud_lines(), logged, "{who} at {what}: nothing refused");
             } else {
-                // The session route answers a refused credential as signed out; the others
-                // answer 401 with the challenge of their own address.
+                // Every refusal is logged with the reason `aud`.
+                assert_eq!(aud_lines(), logged + 1, "{who} at {what}: logged as aud");
+                // The session route answers a refused credential as signed out, saying the
+                // token is for another address; the others answer 401 with the challenge of
+                // their own address.
                 if *what == "GET /v1/session" {
+                    assert_eq!(r.status, StatusCode::OK, "{who}");
                     assert_eq!(r.json["signedIn"], false, "{who}");
+                    assert_eq!(r.json["signedOutReason"], "wrong_address", "{who}");
                     continue;
                 }
                 assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{who} at {what}");
@@ -1563,13 +1577,6 @@ async fn a_token_reaches_only_its_own_address_or_a_narrower_one() {
             }
         }
     }
-    // A refusal for the audience says so in the log.
-    let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-    assert!(
-        log.lines()
-            .any(|l| l.contains("token_refused") && l.contains("reason=\"aud\"")),
-        "{log}"
-    );
 }
 
 #[tokio::test]
@@ -1605,4 +1612,48 @@ async fn an_mcp_client_follows_the_challenge_to_a_token_for_the_plugin_address()
             "Bearer error=\"invalid_token\", resource_metadata=\"{PUBLIC}/.well-known/oauth-protected-resource/mcp\""
         )
     );
+}
+
+#[tokio::test]
+async fn keys_made_while_sign_in_was_off_stop_when_it_is_on() {
+    // The server now runs with sign-in on and an allow-list; its local identity holds a key
+    // from the time sign-in was off.
+    let s = S::new(Role::Server, |o| {
+        o.allowed_email_domains = vec!["test.example".into()];
+    })
+    .await;
+    let local =
+        s.e.users
+            .find("local", "local")
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+    let (secret, hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
+    knoggin_state::ApiKeys::new(s.e.db.clone(), s.e.fields.clone())
+        .create(
+            local.id,
+            local.personal_store_id,
+            knoggin_state::NewApiKey {
+                id: uuid::Uuid::now_v7(),
+                hash,
+                prefix,
+                key_expires_ms: s.e.clock.now() + 30 * MILLIS_PER_DAY,
+            },
+            Sensitive::new("from before".into()),
+            vec![
+                knoggin_state::record::Permission::Read,
+                knoggin_state::record::Permission::Write,
+            ],
+            s.e.clock.now(),
+        )
+        .await
+        .unwrap();
+    let key = secret;
+    let r = s.token(&key, Method::GET, "/v1/namespaces", None).await;
+    assert_eq!(r.error(), Code::Unauthenticated, "{}", r.json);
+    let r = s.tools_list("/mcp", Some(&key)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.json);
+    let r = s.token(&key, Method::GET, "/v1/session", None).await;
+    assert_eq!(r.json["signedIn"], false, "{}", r.json);
 }
