@@ -34,9 +34,10 @@ Without an address it reaches the local daemon over its Unix socket. It offers t
 namespace's memories, without a namespace argument, and sends every call with that namespace: an end
 user's (`user`, a `for_user` client or an open `knoggin.scope(user=...)`), a namespace you name, or the
 default one. An open scope is read when the server is made: a call made later inside a scope that names
-other memory is refused. Listing, creating, moving and deleting namespaces is not offered. It sets no
-approval: `require_approval=` is passed to the Agents SDK as given. Inside `knoggin.testing.fake()` it does
-not connect, because the fake does not serve MCP.
+other memory is refused. A call refused by this or by a wrong setting answers the model `Memory is
+unavailable right now.`, and the reason is logged at ERROR. Listing, creating, moving and deleting
+namespaces is not offered. It sets no approval: `require_approval=` is passed to the Agents SDK as given.
+Inside `knoggin.testing.fake()` it does not connect, because the fake does not serve MCP.
 """
 
 from __future__ import annotations
@@ -243,9 +244,11 @@ def mcp_server(
     end user's ID), else `namespace`, else `client`'s end user, else the open scope's, else the client's
     default namespace or `KNOGGIN_NAMESPACE`, else the default namespace. The open scope is read here, once:
     unless `user`, `namespace` or a `for_user` client given as `client` named the memory, a call made later
-    inside a scope that names other memory raises `ConfigurationError`. `timeout` (default the client's, or
-    30 seconds) bounds each request and the MCP session's wait for an answer. Other keyword arguments, such
-    as `require_approval`, go to `MCPServerStreamableHttp` unchanged.
+    inside a scope that names other memory is refused. A tool call refused by that or by a wrong setting
+    answers the model `Memory is unavailable right now.` and logs the reason at ERROR; connecting and
+    listing the tools raise `ConfigurationError`. `timeout` (default the client's, or 30 seconds) bounds each
+    request and the MCP session's wait for an answer. Other keyword arguments, such as `require_approval`, go
+    to `MCPServerStreamableHttp` unchanged.
     """
     given = client
     if client is not None:
@@ -299,7 +302,8 @@ class _OneNamespace(MCPServerStreamableHttp):
     argument, and every call made in that namespace whatever the model sent.
 
     The client's checks run before each send here too: inside the MCP transport their error would reach the
-    caller only as a cancellation or a closed connection. `named`: the namespace came from `user`,
+    caller only as a cancellation or a closed connection. A tool call they refuse answers the model
+    `Memory is unavailable right now.` and logs the reason at ERROR. `named`: the namespace came from `user`,
     `namespace` or a `for_user` client, which an open scope does not move."""
 
     def __init__(self, namespace: str, settings: Settings, *, create: bool, named: bool, **kwargs: Any) -> None:
@@ -331,22 +335,34 @@ class _OneNamespace(MCPServerStreamableHttp):
     async def call_tool(
         self, tool_name: str, arguments: dict[str, Any] | None, meta: dict[str, Any] | None = None
     ) -> CallToolResult:
-        if tool_name not in TOOLS:
-            raise ConfigurationError(f"{tool_name} is not offered: this connection reaches one namespace")
-        if not self._named and (now := _scope_now()) is not None and now.namespace.lower() != self._namespace.lower():
-            # The server took its memory from the scope open when it was made; a call in another one would
-            # land in the wrong memory. The message reaches the model, so it names no namespace.
-            raise ConfigurationError(MOVED)
-        _check(self._settings)
-        args = dict(arguments or {})
-        if tool_name == "store_memories":
-            items: list[Any] = args.get("memories") or []
-            args["memories"] = [{**m, "namespace": self._namespace} if isinstance(m, dict) else m for m in items]
-        else:
-            args["namespace"] = self._namespace
-        if tool_name == "get_context":
-            args["namespaces"] = False
-        return await super().call_tool(tool_name, args, meta)
+        try:
+            if tool_name not in TOOLS:
+                raise ConfigurationError(f"{tool_name} is not offered: this connection reaches one namespace")
+            if (
+                not self._named
+                and (now := _scope_now()) is not None
+                and now.namespace.lower() != self._namespace.lower()
+            ):
+                # The server took its memory from the scope open when it was made; a call in another one would
+                # land in the wrong memory.
+                raise ConfigurationError(MOVED)
+            _check(self._settings)
+            args = dict(arguments or {})
+            if tool_name == "store_memories":
+                items: list[Any] = args.get("memories") or []
+                args["memories"] = [{**m, "namespace": self._namespace} if isinstance(m, dict) else m for m in items]
+            else:
+                args["namespace"] = self._namespace
+            if tool_name == "get_context":
+                args["namespaces"] = False
+            return await super().call_tool(tool_name, args, meta)
+        except ConfigurationError as e:
+            # The developer's to fix, and its words may name a folder: the model hears only that memory is
+            # unavailable, as from the other tools, and the reason goes to the log.
+            _tools.log_failure(e, saving=False)
+            return CallToolResult.model_validate(
+                {"content": [{"type": "text", "text": _tools.UNAVAILABLE}], "isError": True}
+            )
 
 
 def _scope_now() -> Target | None:

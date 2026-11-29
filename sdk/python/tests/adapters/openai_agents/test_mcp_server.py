@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
+import logging
 import os
 from collections.abc import Iterator
 from importlib import metadata
@@ -12,11 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from agents.mcp import MCPServerStreamableHttp
+from agents import RunContextWrapper
+from agents.mcp import MCPServerStreamableHttp, MCPUtil
 from mcp import Tool as MCPTool
 
 import knoggin
-from knoggin import AsyncClient, Client, ConfigurationError, _transport
+from knoggin import AsyncClient, Client, ConfigurationError, _tools, _transport
 from knoggin.openai_agents import TOOLS, mcp_server
 from knoggin.testing import fake
 
@@ -88,6 +91,19 @@ def test_without_an_address_it_reaches_the_daemon_socket_with_the_client_the_ins
     assert b"authorization" not in home.received.lower()
 
 
+def unavailable(result: Any) -> bool:
+    """Whether a tool call's result tells the model only that memory is unavailable."""
+    data: dict[str, Any] = result.model_dump(by_alias=True)
+    return data["isError"] is True and [c["text"] for c in data["content"]] == [_tools.UNAVAILABLE]
+
+
+def errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """Knoggin's log lines, each of which must be an ERROR."""
+    lines = [r for r in caplog.records if r.name == "knoggin"]
+    assert all(r.levelno == logging.ERROR for r in lines)
+    return [r.getMessage() for r in lines]
+
+
 def connect(server: MCPServerStreamableHttp) -> None:
     async def go() -> None:
         async with server:
@@ -114,7 +130,7 @@ def test_a_daemon_that_is_not_running_fails_the_connection_with_its_own_error(
 
 
 def test_the_daemon_folders_are_checked_with_their_own_error_before_connecting_listing_and_each_call(
-    home: Server, folder: Path, monkeypatch: pytest.MonkeyPatch
+    home: Server, folder: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     sent: list[str] = []
 
@@ -133,8 +149,31 @@ def test_the_daemon_folders_are_checked_with_their_own_error_before_connecting_l
         connect(server)
     with pytest.raises(ConfigurationError, match="cannot write"):
         asyncio.run(server.list_tools())
-    with pytest.raises(ConfigurationError, match="cannot write"):
-        asyncio.run(server.call_tool("recall_memories", {"query": "q"}))
+    # A tool call's error goes to the log, and the model is told only that memory is unavailable.
+    assert unavailable(asyncio.run(server.call_tool("recall_memories", {"query": "q"})))
+    (line,) = errors(caplog)
+    assert "cannot write" in line
+    assert sent == [] and home.received == b""
+
+
+def test_the_model_hears_that_memory_is_unavailable_and_never_the_folder_a_check_refused(
+    home: Server, folder: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    sent: list[str] = []
+
+    async def call_tool(self: Any, tool_name: str, arguments: dict[str, Any] | None, meta: Any = None) -> Any:
+        sent.append(tool_name)
+
+    monkeypatch.setattr(MCPServerStreamableHttp, "call_tool", call_tool)
+    server = mcp_server()
+    (folder / "k").chmod(0o777)
+    # The Agents SDK's own call of an MCP tool, which answers what the model is shown.
+    shown = asyncio.run(
+        MCPUtil.invoke_mcp_tool(server, tool("recall_memories"), RunContextWrapper(None), json.dumps({"query": "q"}))
+    )
+    assert shown == {"type": "text", "text": _tools.UNAVAILABLE}
+    (line,) = errors(caplog)
+    assert "cannot write" in line and str(folder) in line  # the folder is in the log line only
     assert sent == [] and home.received == b""
 
 
@@ -247,7 +286,7 @@ def test_whose_memory_follows_the_precedence_line(monkeypatch: pytest.MonkeyPatc
 
 
 def test_a_call_in_a_scope_that_names_other_memory_is_refused_unless_the_memory_was_named(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     calls: list[dict[str, Any]] = []
 
@@ -265,8 +304,7 @@ def test_a_call_in_a_scope_that_names_other_memory_is_refused_unless_the_memory_
         for scope in (knoggin.scope(user="bob"), knoggin.scope(client=Client(BASE, KEY).for_user("bob"))):
             with scope:
                 for server in (outside, in_ann):
-                    with pytest.raises(ConfigurationError, match="names another"):
-                        await server.call_tool("store_memory", {"summary": "bob's"})
+                    assert unavailable(await server.call_tool("store_memory", {"summary": "bob's"}))
                 for server in named:
                     await server.call_tool("recall_memories", {"query": "q"})
         with knoggin.scope(user="ann"):
@@ -277,6 +315,8 @@ def test_a_call_in_a_scope_that_names_other_memory_is_refused_unless_the_memory_
 
     asyncio.run(go())
     assert [c["namespace"] for c in calls] == [*["u-maya", "team", "u-maya"] * 2, "u-ann", "default", "u-ann"]
+    lines = errors(caplog)
+    assert len(lines) == 4 and all("names another" in line for line in lines)
 
 
 def a_user(ctx: object) -> str:
@@ -330,7 +370,9 @@ def test_the_model_sees_only_the_tools_of_one_namespace_and_no_namespace_argumen
         assert "namespace" not in str(t.model_dump(by_alias=True)["inputSchema"]), t.name
 
 
-def test_every_call_is_made_in_the_held_namespace_whatever_the_model_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_every_call_is_made_in_the_held_namespace_whatever_the_model_sent(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     calls: list[tuple[str, dict[str, Any] | None]] = []
 
     async def call_tool(self: Any, tool_name: str, arguments: dict[str, Any] | None, meta: Any = None) -> Any:
@@ -348,8 +390,7 @@ def test_every_call_is_made_in_the_held_namespace_whatever_the_model_sent(monkey
         )
         await server.call_tool("forget_memories", None)
         for name in ("list_namespaces", "move_memories", "create_namespace", "delete_namespace", "unknown"):
-            with pytest.raises(ConfigurationError, match="one namespace"):
-                await server.call_tool(name, {"name": "u-bob"})
+            assert unavailable(await server.call_tool(name, {"name": "u-bob"}))
 
     asyncio.run(go())
     assert calls == [
@@ -362,3 +403,5 @@ def test_every_call_is_made_in_the_held_namespace_whatever_the_model_sent(monkey
         ),
         ("forget_memories", {"namespace": "u-maya"}),
     ]
+    lines = errors(caplog)
+    assert len(lines) == 5 and all("one namespace" in line for line in lines)
