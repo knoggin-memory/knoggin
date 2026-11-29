@@ -18,6 +18,7 @@ mode: string,
  */
 auth: string, version: string, sourceUrl: string, docsUrl: string, publicUrl: string, mcpUrl: string, signedIn: boolean, 
 /**
- * `expired`, `account_removed` or `not_allowed`, when a credential was refused.
+ * `expired`, `account_removed`, `not_allowed`, or `wrong_address` for an access token
+ * made for another of this server's addresses, when a credential was refused.
  */
 signedOutReason?: string, provider: Provider | null, user: SessionUser | null, credential: SessionCredential | null, personalStoreId: StoreId | null, softDeleteDays: number, retentionDays: number, idleSeconds: number | null, webSignIn: boolean, };
