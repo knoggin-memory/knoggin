@@ -3,8 +3,9 @@
 
 The tests reach no network: a TCP connection to anything but a loopback address is refused, and any
 such attempt fails the test, also when the framework swallowed the refusal. UDP, and so DNS lookups,
-are left alone. Each framework's own switch for remote fetches and telemetry is set here, before the
-framework is imported. The fixtures of the unit and contract tests are shared here too.
+are left alone. A framework's own switches for remote fetches and tracing are set before it is imported:
+LiteLLM's here, the others in their suite's conftest. The fixtures of the unit and contract tests are
+shared here too.
 """
 
 from __future__ import annotations
@@ -30,11 +31,6 @@ from ..unit.conftest import clean_env as clean_env
 
 # LiteLLM: the model cost map that ships with it, not the one on GitHub.
 os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
-# OpenAI Agents SDK: no trace export.
-os.environ["OPENAI_AGENTS_DISABLE_TRACING"] = "1"
-# LangChain: no LangSmith tracing. Of the four tracing variables LangSmith reads this one first, and the
-# first one set decides.
-os.environ["LANGSMITH_TRACING_V2"] = "false"
 
 
 def _local(sock: socket.socket, address: Any) -> bool:
