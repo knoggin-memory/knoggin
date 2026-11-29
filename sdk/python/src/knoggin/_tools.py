@@ -24,6 +24,7 @@ from .errors import (
     ServerError,
     StorageFull,
     StoreUnavailableError,
+    WriteOutcomeUnknown,
 )
 
 if TYPE_CHECKING:
@@ -97,10 +98,13 @@ def _failed(client: "Client | AsyncClient", e: Exception, *, saving: bool) -> st
     if saving and isinstance(e, StorageFull):
         log.error("Knoggin did not save: the memory store is full (%s)", _why(e))
         return FULL
-    if isinstance(e, OUTAGE):
+    # A save that may or may not have been applied is logged as its last try was: an outage stays a WARNING,
+    # and a full store, a wrong key or a wrong setting stays an ERROR.
+    last = e.__cause__ if isinstance(e, WriteOutcomeUnknown) else e
+    if isinstance(last, OUTAGE) and not (saving and isinstance(last, StorageFull)):
         log.warning("Knoggin memory is unavailable: %s", _why(e))
     else:
-        # A wrong or expired key, a wrong setting, a write of unknown outcome: every time, never quiet.
+        # A wrong or expired key, a wrong setting: every time, never quiet.
         log.error("Knoggin memory failed: %s", _why(e))
     return UNAVAILABLE
 

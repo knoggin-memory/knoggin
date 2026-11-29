@@ -159,8 +159,8 @@ STORE_ROWS: list[tuple[str, Any, str, int]] = [
     ("store full", failing("resource_exhausted", "quota"), "Not saved: the memory store is full.", logging.ERROR),
     ("rate limited", failing("rate_limited"), "Memory is unavailable right now.", logging.WARNING),
     ("store locked", failing("store_locked"), "Memory is unavailable right now.", logging.WARNING),
-    ("outcome unknown", failing("unavailable"), "Memory is unavailable right now.", logging.ERROR),
-    ("no answer", httpx.ConnectError("refused"), "Memory is unavailable right now.", logging.ERROR),
+    ("outcome unknown", failing("unavailable"), "Memory is unavailable right now.", logging.WARNING),
+    ("no answer", httpx.ConnectError("refused"), "Memory is unavailable right now.", logging.WARNING),
     *((name, answer, "Memory is unavailable right now.", logging.ERROR) for name, answer in REFUSED_KEYS.items()),
     ("refused argument", failing("invalid_argument"), "Memory is unavailable right now.", logging.ERROR),
 ]
@@ -176,6 +176,39 @@ def test_each_failed_save_answers_its_sentence_and_logs_once(
     caplog.set_level(logging.DEBUG, "knoggin")
     assert run(tools(make(kind))["store_memory"](TEXT)) == sentence
     assert [r.levelno for r in caplog.records] == [level]
+
+
+# A save whose first try went unanswered, so it may have been applied, then a last try: the save's one log
+# line takes the level of that last try.
+UNKNOWN_ROWS: list[tuple[str, Any, Any, int]] = [
+    ("down", failing("unavailable"), failing("unavailable"), logging.WARNING),
+    ("no answer", httpx.ConnectError("refused"), httpx.ConnectError("refused"), logging.WARNING),
+    ("slow", httpx.ReadTimeout("slow"), httpx.ReadTimeout("slow"), logging.WARNING),
+    ("then rate limited", failing("unavailable"), failing("rate_limited"), logging.WARNING),
+    ("then a server error", httpx.ConnectError("refused"), failing("internal"), logging.WARNING),
+    ("then store locked", httpx.ConnectError("refused"), failing("store_locked"), logging.WARNING),
+    ("then an expired key", httpx.ConnectError("refused"), failing("unauthenticated"), logging.ERROR),
+    ("then a removed account", failing("unavailable"), failing("permission_denied", "account_removed"), logging.ERROR),
+    ("then a refused argument", httpx.ConnectError("refused"), failing("invalid_argument"), logging.ERROR),
+    ("then store full", httpx.ConnectError("refused"), failing("resource_exhausted", "quota"), logging.ERROR),
+]
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("row", UNKNOWN_ROWS, ids=[r[0] for r in UNKNOWN_ROWS])
+def test_a_save_of_unknown_outcome_is_logged_as_its_last_try(
+    api: respx.MockRouter, kind: str, row: tuple[str, Any, Any, int], caplog: pytest.LogCaptureFixture
+) -> None:
+    _, first, last, level = row
+    route = api.post("/v1/memories").mock(
+        side_effect=[a if isinstance(a, Exception) else httpx.Response(**a) for a in (first, last)]
+    )
+    caplog.set_level(logging.DEBUG, "knoggin")
+    assert run(tools(make(kind, max_retries=1))["store_memory"](TEXT)) == "Memory is unavailable right now."
+    assert len(requests(route)) == 2
+    [record] = caplog.records
+    assert record.levelno == level
+    assert "WriteOutcomeUnknown" in record.getMessage()
 
 
 RECALL_ROWS: list[tuple[str, Any, int]] = [

@@ -123,8 +123,10 @@ A tool never raises into the framework's loop. It answers one fixed sentence and
 | --- | --- | --- |
 | The key is read-only | `Not saved: this connection is read-only.` | WARNING, once: later saves through that client and its copies send nothing |
 | The store is full | `Not saved: the memory store is full.` | ERROR |
-| Slow, down, rate limited, a server error | `Memory is unavailable right now.` | WARNING; ERROR when a save may or may not have been applied |
+| Slow, down, rate limited, a server error | `Memory is unavailable right now.` | WARNING |
 | A wrong or expired key, a wrong setting | `Memory is unavailable right now.` | ERROR, every time |
+
+A save that may or may not have been applied answers `Memory is unavailable right now.` and is logged as its last try was: WARNING when that try met an outage, ERROR otherwise (a full store, a wrong key, a wrong setting).
 
 A read-only key is the way to stop an agent from saving; `save=False` only hides the tool. If your framework asks a person before it runs a tool, the call waits in the framework: nothing reaches Knoggin until they say yes, and a no saves nothing.
 
