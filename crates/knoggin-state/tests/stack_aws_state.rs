@@ -29,7 +29,7 @@ use knoggin_state::{Cond, DynamoDb, Item, StateDb, StateError, Write};
 use serde_json::{Value, json};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
-use testcontainers::{ContainerAsync, GenericImage};
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 
 const TABLE: &str = "knoggin-state";
 
@@ -67,9 +67,19 @@ impl Moto {
         let image = pinned_image("moto");
         // testcontainers joins name and tag with `:`, which turns this back into `<repo>@sha256:<hex>`.
         let (name, digest) = image.rsplit_once(':').unwrap();
+        // moto's server answers each request on its own thread and checks a condition
+        // apart from the write it guards; DynamoDB applies each write to an item at once.
+        // One request at a time gives moto that atomicity; the writers still race.
         let container = GenericImage::new(name, digest)
             .with_exposed_port(5000.tcp())
             .with_wait_for(WaitFor::message_on_stderr("Running on"))
+            .with_entrypoint("python")
+            .with_cmd([
+                "-c",
+                "import moto.server as m; r = m.run_simple; \
+                 m.run_simple = lambda *a, **k: r(*a, **{**k, 'threaded': False}); \
+                 m.main(['-H', '0.0.0.0'])",
+            ])
             .start()
             .await
             .unwrap();
