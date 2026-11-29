@@ -47,7 +47,7 @@ Every secret is a file in `./secrets`, mounted read-only into only the services 
 
 | File | Used by | What it is |
 | --- | --- | --- |
-| `master_key` | router | Wraps every store's key |
+| `master_key` | router | Wraps every snapshot's data key |
 | `state_key` | router, lifecycle | Seals every record in Postgres |
 | `postgres_url`, `postgres_url_lifecycle`, `postgres_url_backup`, `postgres_superuser_password` | router, lifecycle, backup, db | Database logins. The lifecycle login can only read and delete; the backup login can only read |
 | `s3_credentials`, `s3_credentials_lifecycle` | router, lifecycle | Bucket keys |

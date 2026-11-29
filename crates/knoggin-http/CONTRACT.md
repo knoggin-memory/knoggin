@@ -127,9 +127,9 @@ the MCP client names an open store has seen (at most 32, with when), for `/v1/ui
 ## The edge layer (`edge`, `local`)
 
 - `EdgeState::new(EdgeConfig, EdgeParts)`: the settings (`EdgeConfig::local(own_url, version)`
-  for the daemon's defaults) and the state database, field keys, key provider, clock, and on
-  the daemon the store host and `LocalSessions`. The one `local` user must exist first:
-  `local::ensure_local_user(users, keys, now)`.
+  for the daemon's defaults) and the state database, field keys, clock, and on the daemon the
+  store host and `LocalSessions`. The edge holds no key provider. The one `local` user must
+  exist first: `local::ensure_local_user(users, now)`.
 - `edge_layer(edge, store_layer(host), local::mode_routes(LocalState { .. }))` is the daemon's
   whole API. Every request must carry an `edge::Arrival` extension: the listeners in
   `edge::listen` (`serve_tcp(listener, router, arrival, ListenConfig, shutdown)`,

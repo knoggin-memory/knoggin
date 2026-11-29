@@ -36,7 +36,7 @@ A `.knoggin.toml` file with one line, `namespace = "<name>"`, in a project folde
 
 ## The master key
 
-Every snapshot is encrypted with a key of its own store, and those keys are wrapped by the master key. On the first run Knoggin makes the master key and keeps it:
+Each time a store opens it gets a new data key. Every snapshot written while it is open is encrypted with that key, and the snapshot's header keeps the key, wrapped by the master key. On the first run Knoggin makes the master key and keeps it:
 
 - on macOS, in your login keychain;
 - on Linux with a desktop session, in the Secret Service (`secret-tool`);
