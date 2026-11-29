@@ -36,8 +36,9 @@ Query = str | Callable[..., object] | None
 AUTOMATIC_TIMEOUT = 2.0
 """Seconds an automatic call may take (decorators, `inject`, hooks). It is never retried."""
 MAX_QUERY_BYTES = 4096
-MAX_SUMMARY_BYTES = 2000
 """An automatic recall cuts its query to this many bytes of UTF-8 instead of failing."""
+MAX_SUMMARY_BYTES = 2000
+"""A longer str kept by `@remember` is saved with this many bytes as its summary and the whole str as its full text."""
 RETURNS = "a str, a knoggin.NewMemory, a Pydantic model, a list of those, or None"
 # Under on_error="skip", a save that failed for one of these is logged and the value returned. A memory the
 # server refuses for what it holds (too long, too many in one list) is the function's data, not a wrong key
