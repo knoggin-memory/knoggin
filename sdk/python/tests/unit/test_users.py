@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import inspect
 import json
 import random
@@ -532,12 +533,25 @@ REACHING: list[tuple[str, Callable[[Client], Any]]] = [
 ]
 
 
+def inner_scope(namespace: str | None) -> contextlib.AbstractContextManager[Any]:
+    """Nothing, or a namespace scope opened inside the user's scope: it never lifts the user's refusals."""
+    return contextlib.nullcontext() if namespace is None else knoggin.scope(namespace=namespace)
+
+
+INNER = pytest.mark.parametrize("inner", [None, "kb"], ids=["alone", "under a namespace scope"])
+
+
+@INNER
 @pytest.mark.parametrize(("what", "call"), REACHING, ids=[r[0] for r in REACHING])
 def test_a_user_scope_refuses_calls_that_reach_other_users_without_naming_where(
-    api: respx.MockRouter, what: str, call: Callable[[Client], Any]
+    api: respx.MockRouter, what: str, call: Callable[[Client], Any], inner: str | None
 ) -> None:
     route = api.route().respond(200, json={})
-    with knoggin.scope(user="bob"), pytest.raises(ConfigurationError, match="reaches other users"):
+    with (
+        knoggin.scope(user="bob"),
+        inner_scope(inner),
+        pytest.raises(ConfigurationError, match="reaches other users"),
+    ):
         call(Client(base_url=BASE))
     assert route.call_count == 0, what
 
@@ -549,11 +563,25 @@ NAMING: list[tuple[str, Callable[[Client], Any], str, str, Any]] = [
     ("namespaces.create", lambda c: c.namespaces.create("kb"), "POST", "/v1/namespaces", NAMESPACE),
     ("namespaces.stats", lambda c: c.namespaces.stats("kb"), "GET", "/v1/namespaces/kb/stats", STATS),
     (
+        "namespaces.stats of another user",
+        lambda c: c.namespaces.stats("u-alice"),
+        "GET",
+        "/v1/namespaces/u-alice/stats",
+        {**STATS, "name": "u-alice"},
+    ),
+    (
         "namespaces.update_policy",
         lambda c: c.namespaces.update_policy("kb", NamespacePolicy.model_validate(POLICY)),
         "PUT",
         "/v1/namespaces/kb/policy",
         NAMESPACE,
+    ),
+    (
+        "namespaces.update_policy of another user",
+        lambda c: c.namespaces.update_policy("u-alice", NamespacePolicy.model_validate(POLICY)),
+        "PUT",
+        "/v1/namespaces/u-alice/policy",
+        {**NAMESPACE, "name": "u-alice"},
     ),
     (
         "namespaces.delete of a shared namespace",
@@ -568,6 +596,13 @@ NAMING: list[tuple[str, Callable[[Client], Any], str, str, Any]] = [
         "POST",
         "/v1/memories/move",
         {"moved": 1, "destinationNamespace": "kb"},
+    ),
+    (
+        "move with another user as the source",
+        lambda c: c.memories.move([ID], "u-bob", source_namespace="u-alice"),
+        "POST",
+        "/v1/memories/move",
+        {"moved": 1, "destinationNamespace": "u-bob"},
     ),
     ("forget_user of the scope's own user", lambda c: c.forget_user("bob"), "DELETE", "/v1/namespaces/u-bob", DELETED),
 ]
@@ -599,11 +634,12 @@ def test_a_user_client_keeps_refusing_what_a_user_scope_allows(api: respx.MockRo
     assert route.call_count == 0
 
 
-def test_a_user_scope_refuses_export_and_import(api: respx.MockRouter, tmp_path: Path) -> None:
+@INNER
+def test_a_user_scope_refuses_export_and_import(api: respx.MockRouter, tmp_path: Path, inner: str | None) -> None:
     route = api.route().respond(200, json={})
     (tmp_path / "in.jsonl").write_text("{}\n")
     c = Client(base_url=BASE)
-    with knoggin.scope(user="bob"):
+    with knoggin.scope(user="bob"), inner_scope(inner):
         with pytest.raises(ConfigurationError):
             c.export(tmp_path / "x.jsonl")
         with pytest.raises(ConfigurationError):
@@ -636,6 +672,10 @@ def test_a_user_scope_leaves_out_other_users_memories(api: respx.MockRouter) -> 
 
 
 def test_a_user_scope_records_a_shared_namespace_recalled_in_it(api: respx.MockRouter) -> None:
+    # Each namespace answers with its own memory, so each shows on the record only by its own call.
+    docs = api.post("/v1/recall", json__namespace="docs").respond(
+        json={"memories": [{**COMPACT, "id": ANY}], "count": 1}
+    )
     api.post("/v1/recall").respond(json={"memories": [COMPACT], "count": 1})
     api.post("/v1/memories").respond(201, json={**STORED, "namespace": "kb"})
     c = Client(base_url=BASE)
@@ -644,7 +684,8 @@ def test_a_user_scope_records_a_shared_namespace_recalled_in_it(api: respx.MockR
             c.memories.recall("q")
             c.memories.store("s")
         c.memories.recall("q", namespace="docs")
-    assert (ana.recalled.ids, [m.namespace for m in ana.stored]) == ([ID], ["kb"])
+    assert docs.call_count == 1
+    assert (ana.recalled.ids, [m.namespace for m in ana.stored]) == ([ID, ANY], ["kb"])
     assert (kb.recalled.ids, [m.namespace for m in kb.stored]) == ([ID], ["kb"])
 
 

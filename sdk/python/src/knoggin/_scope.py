@@ -127,10 +127,10 @@ def scope(
             )
 
 
-def open_target() -> Target | None:
-    """The target of the innermost open scope that has one."""
+def open_target(*, user: bool = False) -> Target | None:
+    """The target of the innermost open scope that has one; with `user`, of the innermost end user's scope."""
     for s in reversed(_scopes.get()):
-        if s.target is not None:
+        if s.target is not None and (s.target.user or not user):
             return s.target
     return None
 
@@ -180,7 +180,9 @@ def resolve(op: Op[Any], *, pin: Target | None, require_scope: bool) -> Target |
                 raise ConfigurationError(SPANS.format(what=f"the namespace {name!r}"))
         return pin
     target = open_target()
-    if target is not None and target.user and op.role is None and _unnamed_reach(op, target):
+    # A scope opened inside a user's scope picks the memory, but never lifts the user's refusals.
+    user = open_target(user=True)
+    if user is not None and op.role is None and _unnamed_reach(op, user):
         raise ConfigurationError(IN_USER_SCOPE.format(what=f"{op.method} {op.path}"))
     if target is None and require_scope and op.touches and not covers(op):
         raise ConfigurationError(REQUIRED)
@@ -223,12 +225,11 @@ def place(op: Op[Any], *, pin: Target | None, require_scope: bool, fixed: Target
 
 def whole_store(what: str, *, pin: Target | None, require_scope: bool) -> None:
     """Refuses a call that reaches the whole store (export, import) where one end user's memory is meant."""
-    target = open_target()
     if pin is not None:
         raise ConfigurationError(SPANS.format(what=what))
-    if target is not None and target.user:
+    if open_target(user=True) is not None:
         raise ConfigurationError(IN_USER_SCOPE.format(what=what))
-    if target is None and require_scope:
+    if open_target() is None and require_scope:
         raise ConfigurationError(REQUIRED)
 
 
