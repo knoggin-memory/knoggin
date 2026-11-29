@@ -49,7 +49,7 @@ class FirstSeen:
 
     Process-local: a run resumed in another process has no entry, and its call is saved. Entries are
     dropped by count only, never by age: the table holds at most 10,000, and a new one pushes out the
-    oldest, whose call is then saved. Any other entry stays until its call runs, however old, so a call
+    oldest, whose call is then saved. Any other entry stays until it is popped, however old, so a call
     first seen longer ago than the largest limit (24 hours) is still found and is too late. If the framework
     adds a time to its run state, read that instead.
     """
@@ -67,6 +67,11 @@ class FirstSeen:
             if len(self._seen) >= FIRST_SEEN_LIMIT:
                 del self._seen[next(iter(self._seen))]  # noted oldest first
             self._seen[call_id] = now
+
+    def get(self, call_id: str) -> datetime | None:
+        """When the call was first seen, or None; keeps it."""
+        with self._lock:
+            return self._seen.get(call_id)
 
     def pop(self, call_id: str) -> datetime | None:
         """When the call was first seen, or None; forgets it."""

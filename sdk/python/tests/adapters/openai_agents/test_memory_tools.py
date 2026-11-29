@@ -278,6 +278,20 @@ def test_a_save_approved_too_late_is_not_made_and_says_so(
     assert TEXT not in caplog.text
 
 
+def test_the_same_run_state_approved_again_after_it_came_too_late_is_still_not_saved(
+    memory: Watched, clock: Clock
+) -> None:
+    model = ScriptedModel([[function_call(*save(), call_id="call-0")], *[[assistant_message("done")]] * 2])
+    a = Agent(name="assistant", model=model, tools=memory_tools(client=memory.client, needs_approval=True))
+    saved = run(a, "Remember where my passport is").to_state().to_json()  # what the app keeps meanwhile
+    clock.now = T0 + timedelta(hours=2)
+    for _ in range(2):  # a double click, or a retry after a later failure
+        state = asyncio.run(RunState.from_json(a, saved))
+        state.approve(state.get_interruptions()[0])
+        assert outputs(run(a, state)) == [_tools.TOO_LATE]
+    assert memory.writes == [] and memory.fake.stored == []
+
+
 def test_a_held_call_that_left_out_optional_arguments_is_timed_too(memory: Watched, clock: Clock) -> None:
     a, result = held(memory, ("store_memory", {"summary": TEXT}))
     state = result.to_state()
@@ -290,7 +304,8 @@ def test_a_held_call_that_left_out_optional_arguments_is_timed_too(memory: Watch
 def test_a_run_state_resumed_elsewhere_has_no_age_and_its_save_is_made(memory: Watched, clock: Clock) -> None:
     _, result = held(memory)
     saved = result.to_state().to_json()
-    # Another process: new tools, which never saw the call, and a run state read back from its JSON.
+    # New tools, as an agent built per request or another process makes them, never saw the call; the run
+    # state is read back from its JSON.
     elsewhere = agent(memory_tools(client=memory.client, needs_approval=True))
     state = asyncio.run(RunState.from_json(elsewhere, saved))
     clock.now = T0 + timedelta(days=2)

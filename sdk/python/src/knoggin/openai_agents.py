@@ -17,8 +17,10 @@ When a person should approve each save, turn on the framework's own approval wit
 call ID. The save then shows up in `result.interruptions`, and nothing reaches Knoggin until
 `state.approve(...)`. A save approved more than `pending_timeout` seconds after the model asked for it
 (default 1 hour, 1 minute to 24 hours) is not made. The Agents SDK keeps no time in its run state, so the
-time is noted in this process when the call is first seen: a run state resumed in another process has no
-age, and its save is made. Tools run on the run's event loop, so `knoggin.scope()` reaches them.
+tools note the time when they first see the call, and keep it until the save is made. The limit holds when
+the run resumes with the same `memory_tools()` list in the same process; tools made again (an agent built
+per request, or another process) never saw the call, so it has no age and its save is made. Tools run on
+the run's event loop, so `knoggin.scope()` reaches them.
 
 `mcp_server()` gives an agent Knoggin's MCP tools, held to one namespace:
 
@@ -138,13 +140,17 @@ def memory_tools(
         tags: list[str] | None = None,
         entities: list[str] | None = None,
     ) -> str:
-        requested_at = seen.pop(ctx.tool_call_id)
+        requested_at = seen.get(ctx.tool_call_id)
         try:
             c = memory(ctx)
         except Exception as e:
             _tools.log_failure(e, saving=True)
             return _tools.UNAVAILABLE
-        return await _tools.astore(c, summary, full_text, tags, entities, requested_at=requested_at, timeout=timeout)
+        answer = await _tools.astore(c, summary, full_text, tags, entities, requested_at=requested_at, timeout=timeout)
+        if answer == _tools.SAVED:
+            # Forgotten only once saved: the same run state resumed again after a refusal is still timed.
+            seen.pop(ctx.tool_call_id)
+        return answer
 
     async def ask(ctx: RunContextWrapper[Any], arguments: dict[str, Any], call_id: str) -> bool:
         """The framework's approval question: notes when the call was first seen, then answers as asked."""
