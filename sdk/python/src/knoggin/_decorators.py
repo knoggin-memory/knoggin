@@ -4,7 +4,8 @@
 Both are automatic memory: 2 seconds, no retries, and a recall never counts as use (`record_access=False`).
 With `on_error="skip"` (the default) an outage never breaks the decorated function: a recall gives empty
 memories and a save is dropped, each with one WARNING. A read-only key stops the saves after one WARNING
-per process. A wrong or expired key and a wrong setting always raise. No log line holds the memory text,
+per process. A memory the server refuses for what it holds is logged at ERROR, and the function's value
+still returned. A wrong or expired key and a wrong setting always raise. No log line holds the memory text,
 the query or the key.
 """
 
@@ -19,10 +20,10 @@ from typing import Any, Literal, ParamSpec, TypeVar, cast, overload
 
 from pydantic import BaseModel
 
-from . import _scope, _tools, typed
+from . import _fake, _scope, _tools, typed
 from ._async_client import AsyncClient
 from ._client import Client
-from .errors import CODE_CLASSES, ConfigurationError, KnogginError, WriteOutcomeUnknown
+from .errors import CODE_CLASSES, ConfigurationError, InvalidRequestError, KnogginError, WriteOutcomeUnknown
 from .models import BatchResult, NewMemory, Recalled
 
 __all__ = ["recall", "remember"]
@@ -37,6 +38,10 @@ AUTOMATIC_TIMEOUT = 2.0
 MAX_QUERY_BYTES = 4096
 """An automatic recall cuts its query to this many bytes of UTF-8 instead of failing."""
 RETURNS = "a str, a knoggin.NewMemory, a Pydantic model, a list of those, or None"
+# Under on_error="skip", a save that failed for one of these is logged and the value returned. A memory the
+# server refuses for what it holds (too long, too many in one list) is the function's data, not a wrong key
+# or setting, so it never costs the caller the value.
+_LOGGED = (WriteOutcomeUnknown, InvalidRequestError, *_tools.OUTAGE)
 
 log = logging.getLogger("knoggin")
 _warned = False  # whether a decorator said that a read-only key stopped its saves
@@ -222,12 +227,14 @@ def _merge(have: list[str], more: tuple[str, ...]) -> list[str]:
 
 
 def _items(value: object, tags: tuple[str, ...], entities: tuple[str, ...]) -> list[NewMemory]:
-    """What a decorated function returned, as the memories to save."""
+    """What a decorated function returned, as the memories to save. A blank str is nothing to save."""
     if value is None:
         return []
     out: list[NewMemory] = []
     for v in cast(list[object], value) if isinstance(value, list) else [value]:
         if isinstance(v, str):
+            if not v.strip():
+                continue
             item = NewMemory(summary=v)
         elif isinstance(v, NewMemory):
             item = v
@@ -273,13 +280,13 @@ def _skips(c: Client | AsyncClient, on_error: OnError) -> bool:
 
 
 def _unsaved(c: Client | AsyncClient, e: Exception, on_error: OnError) -> None:
-    """A save that failed: under "skip" a read-only key, a full store, an outage and an unknown outcome
-    are logged; anything else, and everything under "raise", is raised."""
+    """A save that failed: under "skip" a read-only key, a full store, an outage, an unknown outcome and a
+    memory refused for what it holds are logged; anything else, and everything under "raise", is raised."""
     if on_error == "skip":
         if _tools.read_only(e):
             _stopped(c)
             return
-        if isinstance(e, (WriteOutcomeUnknown, *_tools.OUTAGE)):
+        if isinstance(e, _LOGGED):
             _tools.log_failure(e, saving=True)
             return
     raise e
@@ -313,15 +320,21 @@ def remember(
     ```
 
     Return a str (the summary), a `knoggin.NewMemory`, a Pydantic model (kept as a typed memory, as
-    `store_model` keeps it), a list of those, or None (nothing is saved). `tags` and `entities` are added
-    to each. The save is one request with one idempotency key, after the function returns and before the
-    caller gets the value. With `on_error="skip"` a read-only key saves nothing and says so once per
-    process, then sends no more saves; an outage, a full store or an unknown outcome is logged and the
-    value returned. A wrong or expired key and a wrong setting raise either way. A generator function
-    raises `TypeError` when the decorator is applied.
+    `store_model` keeps it), a list of those, or None (nothing is saved). A blank str saves nothing.
+    `tags` and `entities` are added to each. The save is one request with one idempotency key, after the
+    function returns and before the caller gets the value. With `on_error="skip"` a read-only key saves
+    nothing and says so once per process, then sends no more saves; an outage, a full store, an unknown
+    outcome, or a memory the server refuses for what it holds (a summary over 2,000 bytes, a list of more
+    than 100) is logged at ERROR and the value returned. A wrong or expired key and a wrong setting raise
+    either way: `tags` or `entities` the server would refuse, and a generator function, raise when the
+    decorator is applied.
     """
     tags = _strings("tags", tags)
     entities = _strings("entities", entities)
+    try:  # the server's documented limits, so a refusal at a call is about what the function returned
+        _fake.check_labels({"tags": list(tags), "entities": list(entities)})
+    except _fake.Refused as e:
+        raise ConfigurationError(e.message) from None
     _options(on_error, client)
 
     def decorate(fn: Callable[P, R]) -> Callable[P, R]:

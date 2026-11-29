@@ -322,6 +322,25 @@ def test_a_list_of_entities_must_be_strings() -> None:
         knoggin.remember(entities="Maya")
 
 
+REFUSED_LABELS: list[dict[str, Any]] = [
+    {"tags": ["Bad Tag!"]},
+    {"tags": ["x" * 129]},
+    {"tags": [""]},
+    {"tags": [f"t{i}" for i in range(65)]},
+    {"entities": ["x" * 122]},
+    {"entities": [f"e{i}" for i in range(33)]},
+]
+
+
+@pytest.mark.parametrize(
+    "options", REFUSED_LABELS, ids=["bad tag", "long tag", "empty tag", "65 tags", "long entity", "33 entities"]
+)
+def test_labels_the_server_would_refuse_fail_when_written(options: dict[str, Any]) -> None:
+    with pytest.raises(knoggin.ConfigurationError, match=next(iter(options))):
+        knoggin.remember(**options)
+    knoggin.remember(tags=["Travel", "a/b.c:d-e_f"], entities=["x" * 121])  # what the server takes
+
+
 # Fail open for outages only.
 
 OUTAGES: dict[str, Any] = {
@@ -453,7 +472,7 @@ def test_remember_saves_each_kind_of_value_and_passes_it_through(api: respx.Mock
 
 
 @KINDS
-@pytest.mark.parametrize("value", [None, []])
+@pytest.mark.parametrize("value", [None, [], "", " \n", ["", " "]])
 def test_nothing_returned_saves_nothing(api: respx.MockRouter, kind: str, value: Any) -> None:
     route = api.post("/v1/memories/batch").respond(json=batch())
     assert run(keeping(kind, value, client=make(kind))("t")) == value
@@ -494,6 +513,8 @@ SAVE_ROWS: list[tuple[str, Any, int]] = [
     ("store locked", failing("store_locked"), logging.WARNING),
     ("outcome unknown", failing("unavailable"), logging.WARNING),
     ("no answer", httpx.ConnectError("refused"), logging.WARNING),
+    ("refused argument", failing("invalid_argument"), logging.ERROR),
+    ("too large", failing("payload_too_large"), logging.ERROR),
 ]
 
 
@@ -511,8 +532,8 @@ def test_a_save_that_fails_is_logged_and_the_value_returned(
     assert [r.levelno for r in caplog.records] == [level]
 
 
-# A save refused with no reason is the read-only key, below.
-SAVE_FAULTS = {k: v for k, v in FAULTS.items() if k != "not allowed"}
+# A save refused with no reason is the read-only key, below; one refused for what it holds is logged, above.
+SAVE_FAULTS = {k: v for k, v in FAULTS.items() if k not in ("not allowed", "refused argument")}
 
 
 @KINDS
@@ -527,7 +548,9 @@ def test_a_save_refused_for_its_key_or_request_raises(
 
 
 @KINDS
-def test_a_memory_the_server_refuses_in_a_list_raises(api: respx.MockRouter, kind: str) -> None:
+def test_a_memory_the_server_refuses_in_a_list_is_logged_or_raised(
+    api: respx.MockRouter, kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
     refused = {"code": "invalid_argument", "message": f"too long: {TEXT}", "field": "summary"}
     api.post("/v1/memories/batch").respond(
         json={
@@ -539,9 +562,28 @@ def test_a_memory_the_server_refuses_in_a_list_raises(api: respx.MockRouter, kin
             "errors": 1,
         }
     )
+    value = [TEXT, "x" * 3000]
+    caplog.set_level(logging.DEBUG, "knoggin")
+    assert run(keeping(kind, value, client=make(kind))("t")) is value
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR and "1 of 2 memories were not saved" in record.getMessage()
+    assert TEXT not in record.getMessage()
     with pytest.raises(knoggin.InvalidRequestError, match="1 of 2 memories were not saved") as e:
-        run(keeping(kind, [TEXT, "x" * 3000], client=make(kind))("t"))
+        run(keeping(kind, value, client=make(kind), on_error="raise")("t"))
     assert (e.value.code, e.value.field) == ("invalid_argument", "summary")
+
+
+@KINDS
+def test_the_fake_refusing_what_a_function_returned_costs_no_value(kind: str, caplog: pytest.LogCaptureFixture) -> None:
+    long, many, blanks = "x" * 3000, [TEXT] * 101, [" ", TEXT, ""]
+    caplog.set_level(logging.DEBUG, "knoggin")
+    with fake() as memory:
+        assert run(keeping(kind, "")("t")) == ""
+        assert run(keeping(kind, long)("t")) is long  # a summary over 2,000 bytes
+        assert run(keeping(kind, many)("t")) is many  # more than 100 memories in one request
+        assert run(keeping(kind, blanks)("t")) is blanks  # the blank ones are left out
+        assert [m.summary for m in memory.stored] == [TEXT]
+    assert [r.levelno for r in caplog.records] == [logging.ERROR, logging.ERROR]
 
 
 @KINDS
@@ -555,6 +597,9 @@ def test_with_raise_a_failed_save_raises(api: respx.MockRouter, kind: str) -> No
     assert len(requests(route)) == 2
     answers(route, failing("rate_limited"))
     with pytest.raises(knoggin.RateLimitedError):
+        run(f("t"))
+    answers(route, failing("invalid_argument"))
+    with pytest.raises(knoggin.InvalidRequestError):
         run(f("t"))
 
 
@@ -711,7 +756,7 @@ def test_no_log_line_holds_the_memory_the_query_or_the_key(
     api: respx.MockRouter, kind: str, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG, "knoggin")
-    for answer in [*OUTAGES.values(), failing("permission_denied")]:
+    for answer in [*OUTAGES.values(), failing("permission_denied"), failing("invalid_argument")]:
         answers(api.post("/v1/memories/batch"), answer)
         answers(api.post("/v1/recall"), answer)
         c = make(kind)
