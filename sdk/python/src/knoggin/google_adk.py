@@ -24,8 +24,8 @@ text) through `client.ingest`, and save them at once; without `ingest=` they rai
 one it ingested in this process, and keys each save by the first of those events, so the same events
 added again within 24 hours save nothing new. A new process knows no last event and sends the session
 from its start; that saves nothing new when the session was added whole within 24 hours. A failure there
-is logged and the run stands, and a read-only key stops the calls of the extraction model after one
-WARNING.
+(an outage, a model that times out) is logged and the run stands, and the next add of the session sends
+those events again. A read-only key stops the calls of the extraction model after one WARNING.
 
 `memory_tools()` gives the model ADK's own `load_memory` and a `store_memory` tool; both reach the
 runner's memory service, so the runner needs `KnogginMemoryService`. A save is made at once: Knoggin
@@ -185,12 +185,26 @@ class KnogginMemoryService(BaseMemoryService):
         events = list(session.events)
         last = self._last.get(key)
         start = next((i + 1 for i in range(len(events) - 1, -1, -1) if events[i].id == last), 0)
-        if new := events[start:]:
-            self._last.pop(key, None)
-            if len(self._last) >= SESSIONS:
-                del self._last[next(iter(self._last))]  # the session added longest ago
-            self._last[key] = new[-1].id
-        await self._ingest(self.ingest, session.app_name, session.user_id, new)
+        if not (new := events[start:]):
+            return
+        self._mark(key, new[-1].id)  # before the model call: an add of this session meanwhile starts after these
+        if (
+            not await self._ingest(self.ingest, session.app_name, session.user_id, new)
+            and self._last.get(key) == new[-1].id
+        ):
+            # ponytail: put back only when no later add of the session has moved on, so two adds at once never
+            # send the same events twice; the first of two at once failing loses its events. Keep a list of
+            # unsent events per session if that ever matters.
+            self._mark(key, last)  # the next add sends these events again
+
+    def _mark(self, key: tuple[str, str, str], event_id: str | None) -> None:
+        """Notes the last event ingested of one session; None forgets the session."""
+        self._last.pop(key, None)
+        if event_id is None:
+            return
+        if len(self._last) >= SESSIONS:
+            del self._last[next(iter(self._last))]  # the session added longest ago
+        self._last[key] = event_id
 
     async def add_events_to_memory(
         self,
@@ -205,25 +219,27 @@ class KnogginMemoryService(BaseMemoryService):
             raise ConfigurationError(NO_MODEL)
         await self._ingest(self.ingest, app_name, user_id, list(events))
 
-    async def _ingest(self, model: Model, app_name: str, user_id: str, events: list[Event]) -> None:
-        """Turns `events` into memories with `model` and saves them; automatic memory, so it never raises."""
+    async def _ingest(self, model: Model, app_name: str, user_id: str, events: list[Event]) -> bool:
+        """Turns `events` into memories with `model` and saves them; automatic memory, so it never raises.
+        False when it failed and logged why, so the events are worth sending again; a read-only key is a stop,
+        not a failure."""
         messages = [
             {"role": "user" if e.author == "user" else "assistant", "content": text}
             for e in events
             if not e.partial and (text := _text(e.content))
         ]
         if not messages:
-            return
+            return True
         try:
             c = self._of(user_id, automatic=True)
         except Exception as e:
             _tools.log_failure(e, saving=True)
-            return
+            return False
         if c is None:
             _tools._no_user()
-            return
+            return True
         if c._read_only.is_set():
-            return
+            return True
         # Keyed by the first event, not the session: the same events added again save nothing new, and the
         # next turn of the session, even one with as many messages, starts at another event, so its saves
         # are never taken for this one's.
@@ -232,6 +248,8 @@ class KnogginMemoryService(BaseMemoryService):
             await c.ingest(messages, model=model, conversation_id=conversation)
         except Exception as e:
             _tools._failed(c, e, saving=True)  # a read-only key: one WARNING, and no more model calls
+            return _tools.read_only(e)
+        return True
 
     async def _store(
         self,

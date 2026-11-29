@@ -504,6 +504,37 @@ def test_a_failing_ingest_is_logged_and_raises_nothing(memory: FakeMemory, caplo
     assert all(TEXT not in r.getMessage() for r in caplog.records)
 
 
+def test_the_events_of_a_failed_ingest_are_sent_again_with_the_next_add(
+    memory: FakeMemory, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, "knoggin")
+    shown: list[list[dict[str, str]]] = []
+
+    async def model(messages: list[dict[str, str]]) -> str:
+        shown.append(json.loads(messages[-1]["content"])["conversation"])
+        if len(shown) == 1:
+            raise TimeoutError  # the extraction model times out once
+        return extracted(TEXT)
+
+    service = KnogginMemoryService(client=memory.client, ingest=model)
+    c = chat(Scripted(turns=[says("Noted."), says("Booked.")]), [], service)
+    c.say("My passport is in the blue drawer")
+    memory.fail_next("unavailable")  # the recall before the model call: an outage
+    asyncio.run(service.add_session_to_memory(c.stored_session()))
+    asyncio.run(service.add_session_to_memory(c.stored_session()))  # the model times out
+    c.say("Book me a Friday flight")
+    asyncio.run(service.add_session_to_memory(c.stored_session()))  # both turns
+    asyncio.run(service.add_session_to_memory(c.stored_session()))  # nothing new: no model call
+    first = [
+        {"role": "user", "content": "My passport is in the blue drawer"},
+        {"role": "assistant", "content": "Noted."},
+    ]
+    second = [{"role": "user", "content": "Book me a Friday flight"}, {"role": "assistant", "content": "Booked."}]
+    assert shown == [first, first + second]
+    assert [(m.namespace, m.summary) for m in memory.stored] == [("u-maya", TEXT)]
+    assert [logging.getLevelName(n) for n in levels(caplog)] == ["WARNING", "ERROR"]
+
+
 # --- Approval: ADK's own tool confirmation, and the time limit ---------------------------------------
 
 
