@@ -21,7 +21,7 @@ import knoggin
 from knoggin import AsyncClient, Client, ConfigurationError, NewMemory, NotFoundError, _scope
 from knoggin.models import NamespacePolicy
 
-from .conftest import BASE, COMPACT, CONTEXT, ID, MEMORY, NAMESPACE, POLICY, STORED, error, requests
+from .conftest import BASE, COMPACT, CONTEXT, ID, MEMORY, NAMESPACE, POLICY, STATS, STORED, error, requests
 
 ANY = "0193a1f2-7c3e-7b1a-9f00-2b6f3c1d9e11"
 
@@ -525,22 +525,78 @@ def test_a_list_made_outside_a_required_scope_raises_when_called(api: respx.Mock
 
 
 REACHING: list[tuple[str, Callable[[Client], Any]]] = [
-    ("move", lambda c: c.memories.move([ID], "u-alice")),
-    ("namespaces.list", lambda c: c.namespaces.list()),
-    ("namespaces.stats", lambda c: c.namespaces.stats("u-alice")),
-    ("namespaces.delete", lambda c: c.namespaces.delete("u-alice", force=True)),
-    ("forget_user", lambda c: c.forget_user("alice")),
+    ("move without a source", lambda c: c.memories.move([ID], "u-bob")),
+    ("namespaces.delete of another user", lambda c: c.namespaces.delete("u-alice", force=True)),
+    ("namespaces.delete of another hashed user", lambda c: c.namespaces.delete("UH-" + "a" * 40)),
+    ("forget_user of another user", lambda c: c.forget_user("alice")),
 ]
 
 
 @pytest.mark.parametrize(("what", "call"), REACHING, ids=[r[0] for r in REACHING])
-def test_a_user_scope_refuses_calls_that_reach_other_users(
+def test_a_user_scope_refuses_calls_that_reach_other_users_without_naming_where(
     api: respx.MockRouter, what: str, call: Callable[[Client], Any]
 ) -> None:
     route = api.route().respond(200, json={})
     with knoggin.scope(user="bob"), pytest.raises(ConfigurationError, match="reaches other users"):
         call(Client(base_url=BASE))
     assert route.call_count == 0, what
+
+
+DELETED = {"name": "u-bob", "deleted": True, "memoriesDeleted": 0, "edgesRemoved": 0}
+# (name, call, method, path, answer): a call that names where it goes is the caller's choice.
+NAMING: list[tuple[str, Callable[[Client], Any], str, str, Any]] = [
+    ("namespaces.list", lambda c: c.namespaces.list(), "GET", "/v1/namespaces", {"items": [NAMESPACE]}),
+    ("namespaces.create", lambda c: c.namespaces.create("kb"), "POST", "/v1/namespaces", NAMESPACE),
+    ("namespaces.stats", lambda c: c.namespaces.stats("kb"), "GET", "/v1/namespaces/kb/stats", STATS),
+    (
+        "namespaces.update_policy",
+        lambda c: c.namespaces.update_policy("kb", NamespacePolicy.model_validate(POLICY)),
+        "PUT",
+        "/v1/namespaces/kb/policy",
+        NAMESPACE,
+    ),
+    (
+        "namespaces.delete of a shared namespace",
+        lambda c: c.namespaces.delete("kb", force=True),
+        "DELETE",
+        "/v1/namespaces/kb",
+        {**DELETED, "name": "kb"},
+    ),
+    (
+        "move with a source",
+        lambda c: c.memories.move([ID], "kb", source_namespace="u-bob"),
+        "POST",
+        "/v1/memories/move",
+        {"moved": 1, "destinationNamespace": "kb"},
+    ),
+    ("forget_user of the scope's own user", lambda c: c.forget_user("bob"), "DELETE", "/v1/namespaces/u-bob", DELETED),
+]
+
+
+@pytest.mark.parametrize(("what", "call", "method", "path", "answer"), NAMING, ids=[r[0] for r in NAMING])
+def test_a_user_scope_allows_calls_that_name_where_they_go(
+    api: respx.MockRouter, what: str, call: Callable[[Client], Any], method: str, path: str, answer: Any
+) -> None:
+    route = api.route(method=method, path=path).respond(json=answer)
+    with knoggin.scope(user="bob"):
+        call(Client(base_url=BASE))
+    assert route.call_count == 1, what
+    # Not about one memory, so the scope adds nothing to it.
+    assert where(requests(route)[-1])["header"] is None, what
+
+
+def test_a_user_client_keeps_refusing_what_a_user_scope_allows(api: respx.MockRouter) -> None:
+    route = api.route().respond(200, json={})
+    bob = Client(base_url=BASE).for_user("bob")
+    for call in (
+        lambda: bob.namespaces.list(),
+        lambda: bob.namespaces.stats("kb"),
+        lambda: bob.memories.move([ID], "kb", source_namespace="u-bob"),
+        lambda: bob.forget_user("bob"),
+    ):
+        with pytest.raises(ConfigurationError, match="belongs to one end user"):
+            call()
+    assert route.call_count == 0
 
 
 def test_a_user_scope_refuses_export_and_import(api: respx.MockRouter, tmp_path: Path) -> None:
@@ -568,7 +624,7 @@ def test_require_scope_covers_moves_and_whole_store_calls(api: respx.MockRouter,
     assert moved.call_count == 1
 
 
-def test_a_scope_records_only_its_own_namespace(api: respx.MockRouter) -> None:
+def test_a_user_scope_leaves_out_other_users_memories(api: respx.MockRouter) -> None:
     api.post("/v1/recall").respond(json={"memories": [COMPACT], "count": 1})
     api.post("/v1/memories").respond(201, json={**STORED, "namespace": "u-alice"})
     alice = Client(base_url=BASE).for_user("alice")
@@ -577,6 +633,27 @@ def test_a_scope_records_only_its_own_namespace(api: respx.MockRouter) -> None:
         alice.memories.store("s")
     assert (bob.recalled.ids, bob.stored) == ([], [])
     assert (everything.recalled.ids, [m.namespace for m in everything.stored]) == ([ID], ["u-alice"])
+
+
+def test_a_user_scope_records_a_shared_namespace_recalled_in_it(api: respx.MockRouter) -> None:
+    api.post("/v1/recall").respond(json={"memories": [COMPACT], "count": 1})
+    api.post("/v1/memories").respond(201, json={**STORED, "namespace": "kb"})
+    c = Client(base_url=BASE)
+    with knoggin.scope(user="ana") as ana:
+        with knoggin.scope(namespace="kb") as kb:
+            c.memories.recall("q")
+            c.memories.store("s")
+        c.memories.recall("q", namespace="docs")
+    assert (ana.recalled.ids, [m.namespace for m in ana.stored]) == ([ID], ["kb"])
+    assert (kb.recalled.ids, [m.namespace for m in kb.stored]) == ([ID], ["kb"])
+
+
+def test_a_namespace_scope_records_everything(api: respx.MockRouter) -> None:
+    api.post("/v1/recall").respond(json={"memories": [COMPACT], "count": 1})
+    c = Client(base_url=BASE)
+    with knoggin.scope(namespace="kb") as kb:
+        c.for_user("alice").memories.recall("q")
+    assert kb.recalled.ids == [ID]
 
 
 @pytest.mark.parametrize(

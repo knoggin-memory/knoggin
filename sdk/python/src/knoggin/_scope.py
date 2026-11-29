@@ -180,11 +180,27 @@ def resolve(op: Op[Any], *, pin: Target | None, require_scope: bool) -> Target |
                 raise ConfigurationError(SPANS.format(what=f"the namespace {name!r}"))
         return pin
     target = open_target()
-    if target is not None and target.user and op.role is None:
+    if target is not None and target.user and op.role is None and _unnamed_reach(op, target):
         raise ConfigurationError(IN_USER_SCOPE.format(what=f"{op.method} {op.path}"))
     if target is None and require_scope and op.touches and not covers(op):
         raise ConfigurationError(REQUIRED)
     return target
+
+
+def is_user_namespace(name: str) -> bool:
+    """Whether a namespace name is an end user's by the `user_namespace` convention."""
+    return name.lower().startswith(("u-", "uh-"))
+
+
+def _unnamed_reach(op: Op[Any], target: Target) -> bool:
+    """Whether a call that is not about one memory can reach another end user's memory inside a user's
+    scope: a move that names no source namespace, or deleting another end user's namespace. A call that
+    names its namespace is the caller's choice, which beats the scope."""
+    if op.path == "/v1/memories/move":
+        return not op.namespaces
+    if op.method == "DELETE" and op.path.startswith("/v1/namespaces/"):
+        return any(is_user_namespace(n) and n.lower() != target.namespace.lower() for n in op.namespaces)
+    return False
 
 
 def place(op: Op[Any], *, pin: Target | None, require_scope: bool, fixed: Target | _Open | None = OPEN) -> Placed:
@@ -238,12 +254,17 @@ def missing_namespace(error: Exception) -> bool:
 
 
 def _matches(s: Scope, namespace: str | None) -> bool:
-    return s.target is None or (namespace is not None and namespace.lower() == s.target.namespace.lower())
+    """Whether a scope notes a result from `namespace`: every scope notes everything, except that a user's
+    scope leaves out other end users' namespaces."""
+    if s.target is None or not s.target.user or namespace is None:
+        return True
+    return not is_user_namespace(namespace) or namespace.lower() == s.target.namespace.lower()
 
 
 def record(result: object) -> None:
-    """Notes a recall's hits and a save's memories on every open scope whose namespace they are in (a
-    scope with no namespace notes everything)."""
+    """Notes a recall's hits and a save's memories on every open scope: a user's scope leaves out what
+    came from another end user's namespace, so a shared namespace recalled for the user shows and another
+    user's memories do not."""
     scopes = _scopes.get()
     if not scopes:
         return
