@@ -10,7 +10,7 @@ Sign-in is one setting, `auth.mode`: `none` or `oauth`. With `oauth`, people and
 | Who uses it | Locally, only your own programs, through the Unix socket, or agents with an API key. On a server, **anyone who can reach the address**, as one user who is an admin | People who sign in at the provider, and agents with their tokens or an API key |
 | What you set | Nothing | `server.public_url`, `auth.issuer`, `auth.web_client_id`, `auth.web_client_secret`, and the allow-list |
 
-A server with sign-in off logs a warning at every start, and its web UI says that anyone with the address has access. A server that already has users who signed in refuses to start with sign-in off. Turn it back on, or remove those users first. Switching sign-in on retires the API keys made while it was off: they belong to the one local user, who has no place on a server with sign-in, and are refused from then on. Sign in and make new ones.
+A server with sign-in off logs a warning at every start, and its web UI says that anyone with the address has access. A server that already has users who signed in refuses to start with sign-in off. Turn it back on, or remove those users first. Switching sign-in on retires the API keys made while it was off: they belong to the one local user, who has no place on a server with sign-in, and are refused from then on. That user's memories stay behind too, so before you switch, save each store with `GET /v1/export` (one call per app, with that app's key); after the switch, sign in, make keys again and load each file with `POST /v1/import`.
 
 ## What each credential reaches
 
