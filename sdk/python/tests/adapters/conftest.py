@@ -21,9 +21,10 @@ import respx
 
 from knoggin import _transport
 
+from ..contract.conftest import Live
 from ..contract.conftest import client as client
 from ..contract.conftest import live as live
-from ..contract.conftest import via as via
+from ..contract.conftest import target as target
 from ..unit.conftest import BASE
 from ..unit.conftest import clean_env as clean_env
 
@@ -41,6 +42,15 @@ def _local(sock: socket.socket, address: Any) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return host == "localhost"
+
+
+@pytest.fixture(params=["socket", "url"])
+def via(request: pytest.FixtureRequest) -> str:
+    """The adapters' live tests run against a daemon only: the fake has tests of its own."""
+    live: Live = request.getfixturevalue("live")
+    if request.param == "socket" and live.daemon is None:
+        pytest.skip("the socket needs a daemon this run started")
+    return str(request.param)
 
 
 @pytest.fixture(autouse=True)

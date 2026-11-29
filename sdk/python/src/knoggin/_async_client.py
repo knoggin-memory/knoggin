@@ -18,13 +18,12 @@ import httpx
 from pydantic import BaseModel
 
 from . import _ops, _transport, typed
-from ._config import UNSET, _Unset, resolve, with_options
+from ._config import UNSET, Settings, _Unset, resolve, with_options
 from ._transport import (
     Attempt,
     Op,
     api_error,
-    async_transport,
-    before_send,
+    async_wire,
     client_args,
     no_answer,
     note_expiry,
@@ -163,9 +162,20 @@ class AsyncClient(_Runner):
         timeout: float = 30.0,
         max_retries: int = 2,
     ) -> None:
-        self._settings = resolve(base_url, api_key, namespace, timeout, max_retries, socket_path)
+        self._open(resolve(base_url, api_key, namespace, timeout, max_retries, socket_path))
+
+    @classmethod
+    def _of(cls, settings: Settings) -> Self:
+        """A client of exactly these settings, which reads nothing from the environment."""
+        client = cls.__new__(cls)
+        client._open(settings)
+        return client
+
+    def _open(self, settings: Settings) -> None:
+        self._settings = settings
+        self._wire = async_wire(settings)
         try:
-            self._http = httpx.AsyncClient(transport=async_transport(self._settings), **client_args(self._settings))
+            self._http = httpx.AsyncClient(transport=self._wire.transport, **client_args(settings))
         except (ImportError, ValueError) as e:
             raise proxy_error(e) from None
         self._attach()
@@ -198,7 +208,7 @@ class AsyncClient(_Runner):
             with os.fdopen(fd, "wb") as f:
                 attempt = Attempt(Op("GET", "/v1/export", lambda d: None), self._settings.max_retries)
                 while True:
-                    before_send(self._settings)
+                    self._wire.check(self._settings)
                     try:
                         async with self._http.stream(
                             "GET", "/v1/export", headers=request_headers(self._settings), timeout=self._long_timeout()
@@ -225,7 +235,7 @@ class AsyncClient(_Runner):
         self, path: str | os.PathLike[str], *, on_conflict: Literal["skip", "error"] = "skip"
     ) -> ImportResult:
         """Streams an export file into the store. Sent once and never retried; sending the same file again skips what is there."""
-        before_send(self._settings)
+        self._wire.check(self._settings)
         with open(path, "rb") as f:
             try:
                 r = await self._http.post(
@@ -260,7 +270,7 @@ class AsyncClient(_Runner):
     async def _run(self, op: Op[T]) -> T:
         attempt = Attempt(op, self._settings.max_retries)
         while True:
-            before_send(self._settings)
+            self._wire.check(self._settings)
             headers = {**request_headers(self._settings), **attempt.request_headers()}
             try:
                 r = await self._http.request(

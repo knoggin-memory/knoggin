@@ -89,7 +89,7 @@ missing, so `uvx knoggin mcp` is a working stdio MCP server.
 ## Develop
 
 ```sh
-uv run --locked pytest       # unit tests, and contract tests against a daemon in test mode
+uv run --locked pytest       # unit tests, and contract tests against a daemon in test mode and the fake
 uv run ruff check . && uv run ruff format --check . && uv run pyright && uv run mypy
 uv build
 ```
@@ -102,8 +102,9 @@ uv run --locked --group pydantic-ai pytest tests/adapters/pydantic_ai
 uv run --locked --group pydantic-ai pyright -p pyright-adapters.json src/knoggin/pydantic_ai.py tests/adapters/*.py tests/adapters/pydantic_ai
 ```
 
-The contract tests start `knoggin daemon` in test mode in a temporary home, from `KNOGGIN_BIN` or the
-repository's `target/debug/knoggin` (`cargo build -p knoggin`), and skip without one. With
-`KNOGGIN_TEST_URL` and `KNOGGIN_TEST_API_KEY` they run against that address instead.
+The contract tests run against three targets: `knoggin daemon` in test mode in a temporary home, over its
+socket and over its address, and the in-memory fake of `knoggin.testing`. The daemon comes from
+`KNOGGIN_BIN` or the repository's `target/debug/knoggin` (`cargo build -p knoggin`); without one only the
+fake runs. With `KNOGGIN_TEST_URL` and `KNOGGIN_TEST_API_KEY` the live target is that address instead.
 
 The Python SDK is licensed under the Apache License 2.0 (`Apache-2.0`); the rest of Knoggin is `AGPL-3.0-only`.
