@@ -14,7 +14,7 @@ use knoggin_crypto::source::{
     FileRule, Keychain, SourceError, account_name, create_key_file, read_key_file, replace_key_file,
 };
 use knoggin_crypto::{LocalKeyProvider, MasterKeySet};
-use knoggin_state::{FieldKeys, LocalFileDb, Meta, StateDb, rewrap_master_key, system_clock};
+use knoggin_state::{LocalFileDb, StateDb, rewrap_master_key, system_clock};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, Home, MasterKeyChoice};
@@ -330,12 +330,12 @@ pub(crate) fn import(config: &Config, home: &Home, file: &Path) -> anyhow::Resul
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Rotated {
     pub(crate) kek_id: String,
-    pub(crate) stores: usize,
 }
 
 /// `knoggin key rotate`, with the daemon stopped: a new key becomes `current` (the old ones
-/// stay in the set), then every store's data key, the field key and the state file's own
-/// key are wrapped again, and the record names the new key.
+/// stay in the set, so older snapshots still open), then the field key and the state file's
+/// own key are wrapped again, and the record names the new key. Each store's next open
+/// makes its data key under the new key.
 pub(crate) async fn rotate(config: &Config, home: &Home) -> anyhow::Result<Rotated> {
     let lock_home = home.clone();
     let _lock = tokio::task::spawn_blocking(move || hold_daemon_lock(&lock_home))
@@ -370,11 +370,10 @@ pub(crate) async fn rotate(config: &Config, home: &Home) -> anyhow::Result<Rotat
         .await?
         .ok_or_else(|| anyhow!("the state file went away"))?;
     let db: Arc<LocalFileDb> = Arc::new(db);
-    let fields: Arc<FieldKeys> = Arc::new(Meta::new(db.clone()).field_keys(&provider).await?);
-    let stores = rewrap_master_key(db.clone() as Arc<dyn StateDb>, fields, &provider).await?;
+    rewrap_master_key(db.clone() as Arc<dyn StateDb>, &provider).await?;
     db.rewrap(&provider).await?;
     write_record(&config.local.data_dir, &new_record)?;
-    Ok(Rotated { kek_id, stores })
+    Ok(Rotated { kek_id })
 }
 
 #[cfg(test)]

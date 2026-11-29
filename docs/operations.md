@@ -55,7 +55,7 @@ Admin commands run where the router runs, with its config, and act on the state 
 | `admin snapshots --store <id>` | Lists a store's snapshots, with why each is kept |
 | `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot. `--cancel` takes a restore back |
 | `admin retire-before now` | Parks the containers started before now, a few at a time. Also an RFC 3339 time, or `clear` |
-| `admin rotate-master-key` | Wraps every key again under a new master key (one host) |
+| `admin rotate-master-key` | Makes a new master key, which wraps every key from then on (one host) |
 | `admin internal-cert --out-dir <dir>` | Makes the routers' shared internal certificate and key |
 | `admin snapshot inspect <file>`, `admin snapshot export <file> --out <file>` | Reads a downloaded snapshot (below) |
 
@@ -108,7 +108,9 @@ Only on AWS with `undelete_days` above 0 ([Deploy on AWS](deploy-aws.md#restore)
 - **Master key, local install:** `knoggin key rotate`, with the daemon stopped.
 - **API keys:** users rotate their own in the web UI ([Apps and API keys](apps-and-keys.md)).
 
-Rotation does not help against a key that has already leaked: the store keys stay the same. Export each affected store, import it into a new store, and delete the old one.
+Rotation does not make older snapshots unreadable to a master key that leaked: they stay wrapped under it until thinning removes them.
+
+**After a container compromise,** run `admin retire-before now`. It ends every container's keys within minutes: every open of a store makes a new data key, so the containers that follow write under keys the old ones never had. Without it, a container's keys end at its next park, at the latest after `containers.max_lifetime_hours` (24).
 
 ## Recovering a store from the bucket
 

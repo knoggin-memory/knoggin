@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! `LocalBackend`: snapshot files under `<data dir>/stores/<store id>/`, data keys wrapped
-//! by the local key provider and kept in the store records of the local state file.
+//! `LocalBackend`: snapshot files under `<data dir>/stores/<store id>/`, each sealed with
+//! the data key of the open that wrote it, which its header carries wrapped by the local
+//! key provider. Every open makes a new data key.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -14,11 +15,12 @@ use async_trait::async_trait;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_crypto::{KeyError, KeyProvider};
+use knoggin_crypto::container::{self, ContainerError, Header};
+use knoggin_crypto::{KeyError, KeyProvider, KeyScope};
 use knoggin_state::record::Newest;
 use knoggin_state::{StateError, Stores};
 
-use super::backend::{BackendError, OpenedStore, SealedSnapshot, SnapshotSource};
+use super::backend::{BackendError, OpenedStore, SealedSnapshot, SnapshotSource, header_key};
 use crate::error::LockReason;
 
 /// How many of a store's newest files are always kept.
@@ -172,34 +174,33 @@ impl super::backend::StoreBackend for LocalBackend {
         if record.deleted_at_ms.is_some() {
             return Err(BackendError::Deleted);
         }
-        let wrapped = record.wrapped().map_err(|e| state_error(&e))?;
-        let key = self
-            .keys
-            .unwrap(
-                knoggin_crypto::KeyScope {
-                    store,
-                    generation: 0,
-                },
-                &wrapped,
-            )
-            .await
-            .map_err(|e| match e {
-                KeyError::UnknownMasterKey { .. } | KeyError::Unwrap => {
-                    BackendError::Locked(LockReason::MasterKeyMissing)
-                }
-                _ => BackendError::Unavailable,
-            })?;
         let floor = record
             .newest
             .and_then(|n| SnapshotName::new(n.generation, n.sequence).ok());
         let dir = self.store_dir(store);
-        let (generation, snapshot) = tokio::task::spawn_blocking(move || pick(&dir, floor, after))
-            .await
-            .map_err(|e| joined(&e))??;
+        let (generation, snapshot, header) =
+            tokio::task::spawn_blocking(move || pick(&dir, floor, after))
+                .await
+                .map_err(|e| joined(&e))??;
+        let key_failed = |e: KeyError| match e {
+            KeyError::UnknownMasterKey { .. } => BackendError::Locked(LockReason::MasterKeyMissing),
+            _ => BackendError::Unavailable,
+        };
+        // The key that reads the snapshot comes from its own header.
+        let read_key = match (snapshot.as_ref().map(|s| s.name), header) {
+            (Some(name), Some(header)) => header_key(&*self.keys, store, name, &header)
+                .await
+                .map_err(key_failed)?,
+            _ => None,
+        };
+        // A new data key for what this open writes.
+        let scope = KeyScope { store, generation };
+        let (key, wrapped) = self.keys.generate(scope).await.map_err(key_failed)?;
         self.remember_open(store, record.user_id, floor);
         Ok(OpenedStore {
             key,
             wrapped,
+            read_key,
             generation,
             next_sequence: 1,
             restore: false,
@@ -290,13 +291,13 @@ fn names(dir: &Path) -> io::Result<Vec<SnapshotName>> {
     Ok(out)
 }
 
-/// The generation of this open and the snapshot to load, including when a snapshot is
-/// missing on a local install.
+/// The generation of this open, the snapshot to load and its header (`None` when it does
+/// not parse), including when a snapshot is missing on a local install.
 fn pick(
     dir: &Path,
     floor: Option<SnapshotName>,
     after: Option<SnapshotName>,
-) -> Result<(u64, Option<SnapshotSource>), BackendError> {
+) -> Result<(u64, Option<SnapshotSource>, Option<Header>), BackendError> {
     let io_error = |e: io::Error| {
         tracing::warn!(kind = ?e.kind(), "reading the store folder failed");
         BackendError::Unavailable
@@ -316,15 +317,23 @@ fn pick(
         if after.is_some() || floor.is_some() {
             return Err(BackendError::Locked(LockReason::SnapshotUnreadable));
         }
-        return Ok((generation, None));
+        return Ok((generation, None, None));
     };
-    let file = File::open(dir.join(name.file_name())).map_err(io_error)?;
+    let mut file = File::open(dir.join(name.file_name())).map_err(io_error)?;
+    // The host reads the header again from the start.
+    let header = match container::read_header_from(&mut file) {
+        Ok(header) => Some(header),
+        Err(ContainerError::Io(e)) => return Err(io_error(e)),
+        Err(_) => None,
+    };
+    file.rewind().map_err(io_error)?;
     Ok((
         generation,
         Some(SnapshotSource {
             name,
             reader: Box::new(BufReader::new(file)),
         }),
+        header,
     ))
 }
 
@@ -417,12 +426,12 @@ mod tests {
     fn pick_takes_the_newest_at_or_above_the_floor_and_below_after() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        assert!(matches!(pick(dir, None, None), Ok((1, None))));
+        assert!(matches!(pick(dir, None, None), Ok((1, None, None))));
         let a = touch(dir, 1, 1);
         let b = touch(dir, 1, 2);
         let c = touch(dir, 2, 1);
         fs::write(dir.join("0000000002-0000000002.kgs.tmp"), b"x").unwrap();
-        let (generation, snap) = pick(dir, None, None).unwrap();
+        let (generation, snap, _) = pick(dir, None, None).unwrap();
         assert_eq!((generation, snap.unwrap().name), (3, c));
         assert!(!dir.join("0000000002-0000000002.kgs.tmp").exists());
         assert_eq!(pick(dir, None, Some(c)).unwrap().1.unwrap().name, b);

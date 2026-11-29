@@ -5,11 +5,8 @@
 use std::fmt;
 use std::str::FromStr;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_crypto::WrappedKey;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -262,10 +259,6 @@ pub struct StoreRecord {
     pub created_ms: i64,
     /// Set when the store is marked deleted.
     pub deleted_at_ms: Option<i64>,
-    /// The data key, wrapped; base64url without padding.
-    pub wrapped_key: String,
-    /// Names the master key that wrapped it.
-    pub kek_id: String,
     /// Memories at the last commit.
     pub memory_count: u64,
     /// Namespaces at the last commit.
@@ -295,14 +288,7 @@ impl Record for StoreRecord {
 
 impl StoreRecord {
     /// A new store with no snapshot yet.
-    pub fn new(
-        id: StoreId,
-        user_id: UserId,
-        kind: StoreKind,
-        name: String,
-        wrapped: &WrappedKey,
-        now: i64,
-    ) -> Self {
+    pub fn new(id: StoreId, user_id: UserId, kind: StoreKind, name: String, now: i64) -> Self {
         Self {
             id,
             user_id,
@@ -310,8 +296,6 @@ impl StoreRecord {
             name: Sensitive::new(name),
             created_ms: now,
             deleted_at_ms: None,
-            wrapped_key: URL_SAFE_NO_PAD.encode(&wrapped.blob),
-            kek_id: wrapped.kek_id.clone(),
             memory_count: 0,
             namespace_count: 0,
             last_write_ms: None,
@@ -332,22 +316,6 @@ impl StoreRecord {
         } else {
             Slot::User(self.user_id)
         }
-    }
-
-    /// The wrapped data key, for `KeyProvider::unwrap`.
-    pub fn wrapped(&self) -> Result<WrappedKey, StateError> {
-        Ok(WrappedKey {
-            kek_id: self.kek_id.clone(),
-            blob: URL_SAFE_NO_PAD
-                .decode(&self.wrapped_key)
-                .map_err(|_| StateError::Corrupt("a wrapped key"))?,
-        })
-    }
-
-    /// Replaces the wrapped data key (master-key rotation).
-    pub fn set_wrapped(&mut self, wrapped: &WrappedKey) {
-        self.wrapped_key = URL_SAFE_NO_PAD.encode(&wrapped.blob);
-        self.kek_id = wrapped.kek_id.clone();
     }
 }
 

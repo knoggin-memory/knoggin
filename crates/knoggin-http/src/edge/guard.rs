@@ -121,7 +121,6 @@ mod tests {
     use std::sync::Arc;
 
     use knoggin_core::{Sensitive, StoreId, UserId};
-    use knoggin_crypto::KeyProvider;
     use knoggin_state::testing::{TestClock, test_field_keys};
     use knoggin_state::{LocalFileDb, NewStore, NewUser, StateDb};
     use uuid::Uuid;
@@ -249,20 +248,12 @@ mod tests {
         let clock = TestClock::new();
         let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
         let users = Users::new(db, Arc::new(test_field_keys()));
-        let keys = knoggin_crypto::testing::test_provider();
-        crate::local::ensure_local_user(&users, &keys, clock.now())
+        crate::local::ensure_local_user(&users, clock.now())
             .await
             .unwrap();
         let none = server(AuthMode::None, "https://m.example", false);
         router_users(&none, &users).await.unwrap();
         let store = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = keys
-            .generate(knoggin_crypto::KeyScope {
-                store,
-                generation: 0,
-            })
-            .await
-            .unwrap();
         users
             .create(
                 NewUser {
@@ -276,7 +267,6 @@ mod tests {
                 NewStore {
                     id: store,
                     name: Sensitive::new("Personal".into()),
-                    wrapped,
                 },
                 clock.now(),
             )

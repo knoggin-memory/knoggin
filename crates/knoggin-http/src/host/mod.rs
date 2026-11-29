@@ -41,7 +41,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-pub use backend::{BackendError, OpenedStore, SealedSnapshot, SnapshotSource, StoreBackend};
+pub use backend::{
+    BackendError, OpenedStore, SealedSnapshot, SnapshotSource, StoreBackend, header_key,
+};
 pub use embedder::{EmbedWaits, Embedder, Providers};
 pub use local::LocalBackend;
 pub use ops::Reply;
@@ -664,6 +666,7 @@ impl StoreHost {
             let OpenedStore {
                 key,
                 wrapped,
+                read_key,
                 generation,
                 next_sequence,
                 restore,
@@ -672,12 +675,13 @@ impl StoreHost {
             let name = snapshot.as_ref().map(|s| s.name);
             let model = self.config.model.clone();
             let max_len = self.config.memory_budget.unwrap_or(u64::MAX);
-            let read_key = key.clone();
             let loaded = tokio::task::spawn_blocking(move || {
                 let now = now();
                 let (mut store, snapshot_bytes) = match snapshot {
                     None => (Store::create(id, model.clone(), now), None),
                     Some(source) => {
+                        // No key from its header: unreadable, like a chunk that fails.
+                        let read_key = read_key.ok_or(LoadError::Corrupt)?;
                         let (store, len) = read_snapshot(id, source, &read_key, max_len)?;
                         (store, Some(len))
                     }

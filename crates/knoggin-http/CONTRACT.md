@@ -12,7 +12,7 @@ how to use it.
 | `trace` | `MakeRequestUuidV7` (for `SetRequestIdLayer` on `Knoggin-Request-Id`), `request_id(&Request)`, `route(&Request)`, `request_span(&Request)`, `observe` (middleware: span, one log line, `knoggin_requests_total` / `knoggin_request_seconds`) |
 | `panic` | `log_location(&PanicHookInfo)` (the hook body; `main` installs it), `location_line` |
 | `settings` | `StoreLimits` (`limits.body_bytes`, `request_timeout_ms`, `store_concurrency`), `DEFAULT_BODY_BYTES`, `IMPORT_LINE_BYTES` |
-| `host` | `StoreHost`, `HostConfig`, `SnapshotTiming`, `StoreBackend` + `OpenedStore`, `SnapshotSource`, `SealedSnapshot`, `BackendError`, `LocalBackend`, `Embedder`, `Providers`, `EmbedWaits`, `Reply<T>`, `request_hash`, `StoreStatus`/`StoreState`, `HostReport`, `HostCounters` |
+| `host` | `StoreHost`, `HostConfig`, `SnapshotTiming`, `StoreBackend` + `OpenedStore` (a new data key per open, and `read_key` from the loaded snapshot's header), `header_key`, `SnapshotSource`, `SealedSnapshot`, `BackendError`, `LocalBackend`, `Embedder`, `Providers`, `EmbedWaits`, `Reply<T>`, `request_hash`, `StoreStatus`/`StoreState`, `HostReport`, `HostCounters` |
 | `store_api` | `store_layer(Arc<StoreHost>) -> Router`, `export_file_name(name, date)`; `store_api::ui` (the `/v1/ui/*` read models: `wire` holds the answer types, `shape` the shaping over `&Store`, `tests` the TypeScript export) |
 | `mcp` | `McpConfig` (`source_url`, in `HostConfig::mcp`). `/mcp` and `/mcp/plugin` are mounted by `store_layer` itself |
 | `testing` | `TestHost` (host over a `LocalBackend` in a folder you own, fake model, one user and personal store, `ctx`, `ctx_for`, `new_store`, `make_ready`), `fake_config`, `fake_model_state`; `testing::issuer` (the test issuer, below) |
@@ -127,9 +127,9 @@ the MCP client names an open store has seen (at most 32, with when), for `/v1/ui
 ## The edge layer (`edge`, `local`)
 
 - `EdgeState::new(EdgeConfig, EdgeParts)`: the settings (`EdgeConfig::local(own_url, version)`
-  for the daemon's defaults) and the state database, field keys, key provider, clock, and on
-  the daemon the store host and `LocalSessions`. The one `local` user must exist first:
-  `local::ensure_local_user(users, keys, now)`.
+  for the daemon's defaults) and the state database, field keys, clock, and on the daemon the
+  store host and `LocalSessions`. The edge holds no key provider. The one `local` user must
+  exist first: `local::ensure_local_user(users, now)`.
 - `edge_layer(edge, store_layer(host), local::mode_routes(LocalState { .. }))` is the daemon's
   whole API. Every request must carry an `edge::Arrival` extension: the listeners in
   `edge::listen` (`serve_tcp(listener, router, arrival, ListenConfig, shutdown)`,

@@ -270,7 +270,7 @@ pub(crate) async fn snapshot_export(
         .unwrap(
             knoggin_crypto::KeyScope {
                 store: header.store_id,
-                generation: 0,
+                generation: header.generation,
             },
             &header.wrapped_key(),
         )

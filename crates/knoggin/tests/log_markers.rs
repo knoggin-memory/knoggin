@@ -129,7 +129,7 @@ fn key_bytes(home: &Home) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
                 .block_on(provider.unwrap(
                     knoggin_crypto::KeyScope {
                         store: header.store_id,
-                        generation: 0,
+                        generation: header.generation,
                     },
                     &header.wrapped_key(),
                 ))

@@ -146,10 +146,6 @@ impl World {
         let new = NewStore {
             id,
             name: knoggin_core::Sensitive::new(id.to_string()),
-            wrapped: knoggin_crypto::WrappedKey {
-                kek_id: "local:0000000000000001".into(),
-                blob: vec![0; 60],
-            },
         };
         stores
             .create_app(owner, new, self.clock.now())

@@ -14,6 +14,10 @@
 //! holder, the lease whose container last opened a store, may save it (snapshots, commit
 //! and the blob route); a store that changes slot waits in `open` until its old holder
 //! has parked.
+//!
+//! Every `open` makes a new data key, so a key taken from one container opens nothing
+//! that the next one writes. The key that reads a snapshot comes from that snapshot's own
+//! header; the store record holds no key.
 
 pub mod api;
 mod blob;
@@ -32,10 +36,13 @@ use axum::extract::{Extension, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, post};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{StoreId, Timestamp};
-use knoggin_crypto::{KeyError, KeyProvider};
+use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, container};
 use knoggin_http::error::{Code, LockReason};
+use knoggin_http::host::header_key;
 use knoggin_state::record::{Holder, Lease, LeaseState, Newest, ParkReason, Slot, StoreRecord};
 use knoggin_state::{Clock, Leases, StateError, Stores, Versioned};
 use serde::Serialize;
@@ -58,6 +65,10 @@ use crate::storage::{ObjectStorage, SignedRequest, StorageError, names};
 
 /// Counts in a commit must not pass this.
 const MAX_COUNT: u64 = 1_000_000_000;
+/// The bytes `open` reads of a snapshot for its header, which is at most 2,148.
+const HEADER_BYTES: usize = 4096;
+/// How long that read may take, answer and bytes.
+const HEADER_READ_TIME: Duration = Duration::from_secs(10);
 /// The longest `lastWriteClient` a commit may carry, in characters.
 const MAX_CLIENT_CHARS: usize = 64;
 
@@ -85,7 +96,7 @@ pub struct BrokerConfig {
     pub leases: Leases,
     /// Store records.
     pub stores: Stores,
-    /// Unwraps data keys.
+    /// Makes each open's data key and unwraps the key in a snapshot's header.
     pub keys: Arc<dyn KeyProvider>,
     /// The bucket.
     pub storage: Arc<dyn ObjectStorage>,
@@ -491,24 +502,23 @@ async fn open(
             found
         }
     };
-    let wrapped = record.value.wrapped().map_err(state_failed)?;
-    let key = broker
+    // The key that reads the chosen snapshot comes from its own header.
+    let read_key = match chosen {
+        Some((name, _)) => header_read_key(&broker, store_id, name).await?,
+        None => None,
+    };
+    // A new data key for what this open writes: a key taken from one container opens
+    // nothing the next one writes.
+    let scope = KeyScope {
+        store: store_id,
+        generation,
+    };
+    let (key, wrapped) = broker
         .config
         .keys
-        .unwrap(
-            knoggin_crypto::KeyScope {
-                store: store_id,
-                generation: 0,
-            },
-            &wrapped,
-        )
+        .generate(scope)
         .await
-        .map_err(|e| match e {
-            KeyError::UnknownMasterKey { .. } | KeyError::Unwrap => {
-                BrokerError::locked(LockReason::MasterKeyMissing)
-            }
-            _ => BrokerError::unavailable(),
-        })?;
+        .map_err(key_failed)?;
     let next_sequence = listed
         .iter()
         .filter(|(n, _)| n.generation() == generation)
@@ -559,11 +569,93 @@ async fn open(
         generation,
         next_sequence,
         data_key: KeyText(key.to_base64url()),
-        wrapped_key: record.value.wrapped_key.clone(),
-        kek_id: record.value.kek_id.clone(),
+        wrapped_key: URL_SAFE_NO_PAD.encode(&wrapped.blob),
+        kek_id: wrapped.kek_id,
+        read_key: read_key.map(|k| KeyText(k.to_base64url())),
         restore: restore_from.is_some(),
         snapshot,
     }))
+}
+
+/// A key error in `open`: a master key the key set lacks locks the store; anything else is
+/// an outage.
+fn key_failed(e: KeyError) -> BrokerError {
+    if let KeyError::UnknownMasterKey { .. } = e {
+        return BrokerError::locked(LockReason::MasterKeyMissing);
+    }
+    tracing::warn!(kind = "key", "the key provider failed in a broker call");
+    BrokerError::unavailable()
+}
+
+/// The key that reads snapshot `name` of `store`, from that snapshot's own header: a ranged
+/// GET of its first [`HEADER_BYTES`], straight to the bucket. `None`, logged and counted as
+/// a failed snapshot, when the header does not parse, names another snapshot, or holds a
+/// key that does not unwrap for this store and the name's generation; an empty object
+/// (416) has no header. A read that breaks in transit, or any other bucket answer, is an
+/// outage: a snapshot is never declared unreadable for want of an answer.
+async fn header_read_key(
+    broker: &Broker,
+    store: StoreId,
+    name: SnapshotName,
+) -> Result<Option<DataKey>, BrokerError> {
+    let object = names::snapshot_key(store, name);
+    let signed = broker
+        .config
+        .storage
+        .presign_get(&object, broker.config.link_ttl, broker.now())
+        .await
+        .map_err(storage_failed)?;
+    let mut request = broker
+        .bucket
+        .get(&signed.url)
+        .timeout(HEADER_READ_TIME)
+        .header(header::RANGE, format!("bytes=0-{}", HEADER_BYTES - 1));
+    for (n, v) in &signed.headers {
+        request = request.header(n.as_str(), v.as_str());
+    }
+    let broken = |_| {
+        tracing::warn!(kind = "bucket", "a snapshot header could not be read");
+        BrokerError::unavailable()
+    };
+    let mut answer = request.send().await.map_err(broken)?;
+    let mut bytes = Vec::new();
+    match answer.status().as_u16() {
+        200 | 206 => {
+            while bytes.len() < HEADER_BYTES {
+                match answer.chunk().await.map_err(broken)? {
+                    Some(chunk) => bytes.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+            bytes.truncate(HEADER_BYTES);
+        }
+        // An empty object: no header.
+        416 => {}
+        code => {
+            tracing::warn!(
+                kind = "bucket",
+                status = code,
+                "the bucket refused a snapshot header read"
+            );
+            return Err(BrokerError::unavailable());
+        }
+    }
+    let key = match container::read_header(&bytes) {
+        Ok((h, _)) => header_key(&*broker.config.keys, store, name, &h)
+            .await
+            .map_err(key_failed)?,
+        Err(_) => None,
+    };
+    if key.is_none() {
+        tracing::warn!(
+            store_id = %store,
+            snapshot = %name,
+            kind = "header_key",
+            "a snapshot's header gives no key"
+        );
+        metrics::counter!("knoggin_snapshot_failures_total").increment(1);
+    }
+    Ok(key)
 }
 
 /// Whether a store's holder may still have unsaved writes: its lease is not parked and

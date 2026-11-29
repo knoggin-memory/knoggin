@@ -3,6 +3,7 @@
 //! moves, the fake model, and requests tagged with the listener they arrive on.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -11,7 +12,7 @@ use knoggin_core::embed::EmbeddingProvider;
 use knoggin_core::ops::ModelStatus;
 use knoggin_core::testing::FakeProvider;
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_crypto::KeyProvider;
+use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, WrappedKey};
 use knoggin_http::edge::{Arrival, EdgeConfig, EdgeParts, EdgeState, Rate, edge_layer};
 use knoggin_http::host::{Embedder, HostConfig, LocalBackend, Providers, StoreHost};
 use knoggin_http::local::{LocalSessions, LocalState, ensure_local_user, mode_routes};
@@ -44,12 +45,33 @@ pub fn web() -> Arrival {
     }
 }
 
+/// The test key provider, counting every call.
+#[derive(Debug)]
+pub struct CountingKeys {
+    inner: knoggin_crypto::LocalKeyProvider,
+    pub calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl KeyProvider for CountingKeys {
+    async fn generate(&self, scope: KeyScope) -> Result<(DataKey, WrappedKey), KeyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.generate(scope).await
+    }
+
+    async fn unwrap(&self, scope: KeyScope, wrapped: &WrappedKey) -> Result<DataKey, KeyError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.unwrap(scope, wrapped).await
+    }
+}
+
 /// A daemon's edge in one process.
 pub struct EdgeEnv {
     pub clock: TestClock,
     pub db: Arc<dyn StateDb>,
     pub fields: Arc<FieldKeys>,
-    pub keys: Arc<dyn KeyProvider>,
+    /// The key provider of the store backend.
+    pub keys: Arc<CountingKeys>,
     pub users: Users,
     pub stores: Stores,
     pub host: Arc<StoreHost>,
@@ -73,14 +95,15 @@ impl EdgeEnv {
     pub async fn with(f: impl FnOnce(&mut EdgeConfig)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let clock = TestClock::new();
-        let keys: Arc<dyn KeyProvider> = Arc::new(knoggin_crypto::testing::test_provider());
+        let keys = Arc::new(CountingKeys {
+            inner: knoggin_crypto::testing::test_provider(),
+            calls: AtomicUsize::new(0),
+        });
         let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
         let fields = Arc::new(test_field_keys());
         let users = Users::new(db.clone(), fields.clone());
         let stores = Stores::new(db.clone(), fields.clone());
-        let user = ensure_local_user(&users, &*keys, clock.now())
-            .await
-            .unwrap();
+        let user = ensure_local_user(&users, clock.now()).await.unwrap();
         let personal = users
             .get(user)
             .await
@@ -108,7 +131,6 @@ impl EdgeEnv {
         let parts = EdgeParts {
             db: db.clone(),
             field_keys: fields.clone(),
-            keys: keys.clone(),
             clock: clock.clock(),
             host: Some(host.clone()),
             local: Some(local.clone()),
@@ -231,14 +253,6 @@ impl EdgeEnv {
     /// A second user, made directly in the database, with its personal store.
     pub async fn other_user(&self, subject: &str) -> (UserId, StoreId) {
         let store = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = self
-            .keys
-            .generate(knoggin_crypto::KeyScope {
-                store,
-                generation: 0,
-            })
-            .await
-            .unwrap();
         let (u, _) = self
             .users
             .create(
@@ -253,7 +267,6 @@ impl EdgeEnv {
                 NewStore {
                     id: store,
                     name: Sensitive::new("Personal".into()),
-                    wrapped,
                 },
                 self.clock.now(),
             )

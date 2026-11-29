@@ -9,17 +9,18 @@ use async_trait::async_trait;
 use knoggin_core::StoreId;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::time::Timestamp;
-use knoggin_crypto::container::Sealer;
-use knoggin_crypto::{DataKey, WrappedKey};
+use knoggin_crypto::container::{Header, Sealer};
+use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, WrappedKey};
 
 use crate::error::LockReason;
 
 /// Opens and saves stores. Used as `Arc<dyn StoreBackend>`.
 #[async_trait]
 pub trait StoreBackend: Send + Sync + fmt::Debug {
-    /// The data key, the generation, the next sequence and the snapshot to load. With
-    /// `after`, the newest snapshot below that name, because the newest one could not be
-    /// read. Never a snapshot below the one the store's record names as newest.
+    /// A new data key for this open's snapshots, the generation, the next sequence, the
+    /// snapshot to load and the key that reads it. With `after`, the newest snapshot below
+    /// that name, because the newest one could not be read. Never a snapshot below the one
+    /// the store's record names as newest.
     async fn open(
         &self,
         store: StoreId,
@@ -32,10 +33,14 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
 
 /// What `open` hands the host.
 pub struct OpenedStore {
-    /// The store's data key.
+    /// The data key of this open, new at every open: it seals every snapshot this open
+    /// writes.
     pub key: DataKey,
     /// Its wrapped form; every snapshot header carries it and its `kek_id`.
     pub wrapped: WrappedKey,
+    /// The key of the snapshot to load, from that snapshot's own header. `None` when the
+    /// header gives none: the host treats the snapshot as unreadable.
+    pub read_key: Option<DataKey>,
     /// The generation of this open: lease generation on the server, open counter locally.
     pub generation: u64,
     /// The first sequence to write.
@@ -54,6 +59,29 @@ impl fmt::Debug for OpenedStore {
             .field("restore", &self.restore)
             .field("snapshot", &self.snapshot.as_ref().map(|s| s.name))
             .finish_non_exhaustive()
+    }
+}
+
+/// The key that reads snapshot `name` of `store`, from that snapshot's own header: `None`
+/// when the header names another store, generation or sequence, or when its key does not
+/// unwrap for this store and the name's generation. Other key errors are the caller's.
+pub async fn header_key(
+    keys: &dyn KeyProvider,
+    store: StoreId,
+    name: SnapshotName,
+    header: &Header,
+) -> Result<Option<DataKey>, KeyError> {
+    if header.expect(store, name).is_err() {
+        return Ok(None);
+    }
+    let scope = KeyScope {
+        store,
+        generation: name.generation(),
+    };
+    match keys.unwrap(scope, &header.wrapped_key()).await {
+        Ok(key) => Ok(Some(key)),
+        Err(KeyError::Unwrap) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

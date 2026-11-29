@@ -243,14 +243,6 @@ impl Rig {
     pub async fn account(&self) -> Account {
         let user = UserId::from_uuid(Uuid::now_v7());
         let store = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = self
-            .keys
-            .generate(knoggin_crypto::KeyScope {
-                store,
-                generation: 0,
-            })
-            .await
-            .unwrap();
         self.users
             .create(
                 NewUser {
@@ -264,7 +256,6 @@ impl Rig {
                 NewStore {
                     id: store,
                     name: Sensitive::new("Personal".into()),
-                    wrapped,
                 },
                 self.clock.now(),
             )
@@ -276,21 +267,12 @@ impl Rig {
     /// Another store (an app) of the user.
     pub async fn app(&self, user: UserId, name: &str) -> StoreId {
         let store = StoreId::from_uuid(Uuid::now_v7());
-        let (_, wrapped) = self
-            .keys
-            .generate(knoggin_crypto::KeyScope {
-                store,
-                generation: 0,
-            })
-            .await
-            .unwrap();
         self.stores
             .create_app(
                 user,
                 NewStore {
                     id: store,
                     name: Sensitive::new(name.into()),
-                    wrapped,
                 },
                 self.clock.now(),
             )

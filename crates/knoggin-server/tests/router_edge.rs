@@ -23,7 +23,6 @@ use axum::response::Response;
 use http::{Method, StatusCode, header};
 use http_body_util::BodyExt;
 use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
-use knoggin_crypto::KeyProvider;
 use knoggin_crypto::testing::test_provider;
 use knoggin_http::edge::listen::Peer;
 use knoggin_http::edge::{Arrival, AuthMode, EdgeConfig, EdgeParts, EdgeState, Rate, Role, guard};
@@ -62,9 +61,8 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
     clock.advance(1_800_000_000_000);
     let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
     let fields = Arc::new(test_field_keys());
-    let provider: Arc<dyn KeyProvider> = Arc::new(test_provider());
     let users = Users::new(db.clone(), fields.clone());
-    let user = knoggin_http::local::ensure_local_user(&users, &*provider, clock.now())
+    let user = knoggin_http::local::ensure_local_user(&users, clock.now())
         .await
         .unwrap();
     let store = users
@@ -87,7 +85,6 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
         EdgeParts {
             db: db.clone(),
             field_keys: fields.clone(),
-            keys: provider,
             clock: clock.clock(),
             host: None,
             local: None,
@@ -544,13 +541,6 @@ async fn in_mode_none_the_router_refuses_a_state_database_with_another_user() {
     edge.role = Role::Server;
     edge.auth_mode = AuthMode::None;
     assert!(guard::router_users(&edge, &users).await.is_ok());
-    let (_, wrapped) = test_provider()
-        .generate(knoggin_crypto::KeyScope {
-            store: StoreId::from_uuid(Uuid::now_v7()),
-            generation: 0,
-        })
-        .await
-        .unwrap();
     users
         .create(
             NewUser {
@@ -564,7 +554,6 @@ async fn in_mode_none_the_router_refuses_a_state_database_with_another_user() {
             NewStore {
                 id: StoreId::from_uuid(Uuid::now_v7()),
                 name: Sensitive::new("Personal".into()),
-                wrapped,
             },
             a.clock.now(),
         )

@@ -303,7 +303,7 @@ pub(crate) async fn open_install(
     meta.check_schema().await?;
     let fields = Arc::new(meta.field_keys(provider.as_ref()).await?);
     let users = Users::new(db.clone(), fields.clone());
-    local::ensure_local_user(&users, provider.as_ref(), now_ms()).await?;
+    local::ensure_local_user(&users, now_ms()).await?;
     Ok(Ok(Unlocked {
         db,
         keys: provider,
@@ -480,7 +480,6 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
         EdgeParts {
             db: db.clone(),
             field_keys: u.fields.clone(),
-            keys,
             clock: system_clock(),
             host: Some(host.clone()),
             local: Some(w.sessions.clone()),

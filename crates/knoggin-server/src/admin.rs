@@ -345,14 +345,15 @@ pub async fn snapshot_list(
 
 /// `admin rotate-master-key` on one host, with the router stopped: adds a new master key
 /// to the key set file as `current` (written to a temporary file, synced and renamed over
-/// the old one, mode 0444 like the other secret files), then wraps the field key and every
-/// store's data key again under it. The file comes first: if the second step stops, the
-/// set still holds the old key, and running the command again finishes the work. Returns
-/// the new key's `kek_id` and the number of stores re-wrapped.
+/// the old one, mode 0444 like the other secret files), then wraps the field key again
+/// under it. Every open of a store from then on makes its data key under the new key; the
+/// old keys stay in the set, so older snapshots still open. The file comes first: if the
+/// second step stops, the set still holds the old key, and running the command again
+/// finishes the work. Returns the new key's `kek_id`.
 pub async fn rotate_master_key(
     db: Arc<dyn StateDb>,
     key_file: &Path,
-) -> Result<(String, usize), AdminError> {
+) -> Result<String, AdminError> {
     let keys_err = |e: &dyn std::fmt::Display| AdminError::Keys(e.to_string());
     let path = key_file.to_owned();
     let set = tokio::task::spawn_blocking(move || {
@@ -368,14 +369,8 @@ pub async fn rotate_master_key(
     .map_err(|e| keys_err(&e))?;
     let kek_id = set.current_kek_id();
     let provider = LocalKeyProvider::new(set);
-    let fields = Arc::new(
-        Meta::new(db.clone())
-            .field_keys(&provider)
-            .await
-            .map_err(|e| keys_err(&e))?,
-    );
-    let count = knoggin_state::rewrap_master_key(db, fields, &provider).await?;
-    Ok((kek_id, count))
+    knoggin_state::rewrap_master_key(db, &provider).await?;
+    Ok(kek_id)
 }
 
 /// One of the six checks of the bucket self-test.

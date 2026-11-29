@@ -52,7 +52,6 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::UserId;
-use knoggin_crypto::KeyProvider;
 use knoggin_state::{
     ApiKeys, Clock, FieldKeys, Leases, Sessions, StateDb, StateError, Stores, Users,
 };
@@ -209,7 +208,6 @@ pub(crate) struct Inner {
     pub(crate) api_keys: ApiKeys,
     pub(crate) sessions: Sessions,
     pub(crate) leases: Leases,
-    pub(crate) keys: Arc<dyn KeyProvider>,
     pub(crate) fields: Arc<FieldKeys>,
     pub(crate) oauth: Option<Arc<Provider>>,
     pub(crate) clock: Clock,
@@ -240,8 +238,6 @@ pub struct EdgeParts {
     pub db: Arc<dyn StateDb>,
     /// The field keys, unwrapped at start.
     pub field_keys: Arc<FieldKeys>,
-    /// Makes the data key of a new store.
-    pub keys: Arc<dyn KeyProvider>,
     /// Milliseconds since 1970; tests pass a clock they move.
     pub clock: Clock,
     /// The daemon's store host: deleted stores are dropped from it, and the Store shape
@@ -304,7 +300,6 @@ impl EdgeState {
             sessions: Sessions::new(parts.db.clone(), parts.field_keys.clone()),
             leases: Leases::new(parts.db.clone()),
             users,
-            keys: parts.keys,
             clock: parts.clock,
             host: parts.host,
             local: parts.local,

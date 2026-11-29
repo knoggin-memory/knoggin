@@ -18,9 +18,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_crypto::{
-    KeyProvider, KeyScope, LocalKeyProvider, testing::test_key_set, testing::test_provider,
-};
+use knoggin_crypto::{LocalKeyProvider, testing::test_key_set, testing::test_provider};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -144,17 +142,10 @@ async fn raw(db: &dyn StateDb, pk: &str, sk: &str) -> Value {
     db.get(pk, sk).await.unwrap().expect("item exists").doc
 }
 
-async fn new_store(name: &str) -> NewStore {
-    let id = sid();
-    let scope = KeyScope {
-        store: id,
-        generation: 0,
-    };
-    let (_, wrapped) = test_provider().generate(scope).await.unwrap();
+fn new_store(name: &str) -> NewStore {
     NewStore {
-        id,
+        id: sid(),
         name: s(name),
-        wrapped,
     }
 }
 
@@ -172,10 +163,7 @@ async fn make_user(
         email_verified: true,
         name: Some(s(&format!("marker-name-{subject}"))),
     };
-    let (u, created) = users
-        .create(new, new_store("Personal").await, now)
-        .await
-        .unwrap();
+    let (u, created) = users.create(new, new_store("Personal"), now).await.unwrap();
     assert!(created);
     u
 }
@@ -662,7 +650,7 @@ async fn users(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock) 
         email_verified: false,
         name: None,
     };
-    let other = new_store("Personal").await;
+    let other = new_store("Personal");
     let other_id = other.id;
     let (got, created) = users.create(again.clone(), other, now).await.unwrap();
     assert!(!created);
@@ -674,7 +662,7 @@ async fn users(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock) 
     let mut tasks = Vec::new();
     for _ in 0..2 {
         let users = users.clone();
-        let store = new_store("Personal").await;
+        let store = new_store("Personal");
         tasks.push(tokio::spawn(async move {
             let new = NewUser {
                 id: uid(),
@@ -776,7 +764,7 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
         .await
         .value;
 
-    let notes = new_store("marker-app-Notes").await;
+    let notes = new_store("marker-app-Notes");
     let nid = notes.id;
     let created = stores.create_app(carol.id, notes, now).await.unwrap();
     assert_eq!(created.version, 1);
@@ -791,7 +779,7 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
             .contains("marker")
     );
     for dup in ["marker-app-notes", "MARKER-APP-NOTES"] {
-        let r = stores.create_app(carol.id, new_store(dup).await, now).await;
+        let r = stores.create_app(carol.id, new_store(dup), now).await;
         assert!(matches!(r, Err(StateError::AlreadyExists)), "{dup}: {r:?}");
     }
     let list = stores.list(carol.id).await.unwrap();
@@ -888,7 +876,7 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
     assert_eq!(renamed.value.name.expose(), "JOURNAL");
     assert_eq!(db.query(&names_pk, "", 10, None).await.unwrap().len(), 2);
     stores
-        .create_app(carol.id, new_store("marker-app-Notes").await, now)
+        .create_app(carol.id, new_store("marker-app-Notes"), now)
         .await
         .unwrap();
 
@@ -898,15 +886,8 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
         .value;
     let mut seed = Vec::new();
     for i in 0..MAX_APPS - 1 {
-        let new = new_store(&format!("app {i}")).await;
-        let mut rec = StoreRecord::new(
-            new.id,
-            dave.id,
-            StoreKind::App,
-            format!("app {i}"),
-            &new.wrapped,
-            now,
-        );
+        let new = new_store(&format!("app {i}"));
+        let mut rec = StoreRecord::new(new.id, dave.id, StoreKind::App, format!("app {i}"), now);
         if i == 0 {
             // Deleted apps count too. A mark far ahead keeps the erase cases from erasing it.
             rec.deleted_at_ms = Some(now + 1000 * MILLIS_PER_DAY);
@@ -917,12 +898,10 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
         db.write(chunk.to_vec()).await.unwrap();
     }
     stores
-        .create_app(dave.id, new_store("one more").await, now)
+        .create_app(dave.id, new_store("one more"), now)
         .await
         .unwrap();
-    let r = stores
-        .create_app(dave.id, new_store("too many").await, now)
-        .await;
+    let r = stores.create_app(dave.id, new_store("too many"), now).await;
     assert!(matches!(r, Err(StateError::LimitReached)), "{r:?}");
     // Remove the seeded records again, so that the later cases stay small.
     let wipe: Vec<Write> = seed
@@ -1101,7 +1080,7 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
         .unwrap();
 
     // At most 1,000 key records per store, revoked ones included.
-    let app = new_store("keys app").await;
+    let app = new_store("keys app");
     let app_id = app.id;
     stores.create_app(erin.id, app, now).await.unwrap();
     let seed: Vec<Write> = (0..crate::api_keys::MAX_KEY_RECORDS)
@@ -1509,7 +1488,7 @@ async fn a_store_record_names_its_slot(
         ("slot-isolated", true, false),
         ("slot-shared", false, true),
     ] {
-        let new = new_store(name).await;
+        let new = new_store(name);
         let id = new.id;
         stores.create_app(owner.id, new, now).await.unwrap();
         let holder = Holder {
@@ -1628,7 +1607,7 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
         .await
         .value;
     let personal = gina.personal_store_id;
-    let app = new_store("marker-app-gina").await;
+    let app = new_store("marker-app-gina");
     let app_id = app.id;
     stores.create_app(gina.id, app, t0).await.unwrap();
     let (_, hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
@@ -1821,7 +1800,7 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
     assert_eq!((report.stores_erased, report.users_erased), (1, 0));
     let local = users.get(local.value.id).await.unwrap().unwrap();
     assert!(stores.list(local.value.id).await.unwrap().is_empty());
-    let fresh = new_store("Personal").await;
+    let fresh = new_store("Personal");
     let fresh_id = fresh.id;
     let local = users
         .replace_personal_store(&local, fresh, t1 + grace + 2)
@@ -1835,7 +1814,6 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
 }
 
 async fn rewrap(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>) {
-    let old = test_provider();
     let mut set = test_key_set();
     set.rotate().unwrap();
     let new_kek = set.current_kek_id();
@@ -1847,32 +1825,13 @@ async fn rewrap(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>) {
         for u in users.list(1000, None).await.unwrap() {
             out.extend(stores.list(u.value.id).await.unwrap());
         }
-        out
+        out.into_iter().map(|s| s.value).collect::<Vec<_>>()
     };
     let before = all_stores().await;
     assert!(!before.is_empty());
-    let n = rewrap_master_key(db.clone(), keys.clone(), &rotated)
-        .await
-        .unwrap();
-    assert_eq!(n, before.len());
-    let after = all_stores().await;
-    let scope = |store| KeyScope {
-        store,
-        generation: 0,
-    };
-    for (b, a) in before.iter().zip(&after) {
-        assert_eq!(a.value.kek_id, new_kek);
-        let old_key = old
-            .unwrap(scope(b.value.id), &b.value.wrapped().unwrap())
-            .await
-            .unwrap();
-        let new_key = rotated
-            .unwrap(scope(a.value.id), &a.value.wrapped().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(old_key.expose(), new_key.expose());
-        assert_eq!(a.value.name, b.value.name);
-    }
+    rewrap_master_key(db.clone(), &rotated).await.unwrap();
+    // Store records hold no key: rotation leaves them as they were.
+    assert_eq!(all_stores().await, before);
     let rec = raw(&**db, "meta", "field-key").await;
     assert_eq!(rec["kek_id"], json!(new_kek));
     let reopened = Meta::new(db.clone()).field_keys(&rotated).await.unwrap();

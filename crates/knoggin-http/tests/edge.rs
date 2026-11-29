@@ -14,11 +14,12 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use http::{Method, StatusCode};
 use knoggin_core::StoreId;
 use knoggin_core::time::MILLIS_PER_DAY;
-use knoggin_http::edge::{EdgeParts, EdgeState, edge_layer};
+use knoggin_http::edge::{Arrival, EdgeParts, EdgeState, edge_layer};
 use knoggin_http::error::Code;
 use knoggin_http::local::{LocalSessions, erase_step, locked_router};
 use knoggin_http::{LockReason, store_layer};
@@ -81,6 +82,31 @@ async fn the_socket_needs_no_credential_and_reaches_everything() {
     assert_eq!(r.headers["x-content-type-options"], "nosniff");
     assert_eq!(r.headers["x-frame-options"], "DENY");
     assert_eq!(r.headers["referrer-policy"], "no-referrer");
+}
+
+/// Making the local user or an app asks the key provider nothing: a store holds no key, and
+/// each open of it makes its own.
+#[tokio::test]
+async fn store_creation_makes_no_key_call() {
+    let env = EdgeEnv::new().await;
+    let app = env.app("notes").await;
+    assert_eq!(env.keys.calls.load(Ordering::SeqCst), 0);
+    let store = app.to_string();
+    let r = env
+        .call(
+            Arrival::Socket,
+            Method::GET,
+            "/v1/memories",
+            None,
+            &[("knoggin-store", &store)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        env.keys.calls.load(Ordering::SeqCst),
+        1,
+        "the first open makes the store's first data key"
+    );
 }
 
 #[tokio::test]
@@ -1204,7 +1230,6 @@ async fn local_web_sessions() {
         EdgeParts {
             db: env.db.clone(),
             field_keys: env.fields.clone(),
-            keys: env.keys.clone(),
             clock: env.clock.clock(),
             host: Some(env.host.clone()),
             local: Some(Arc::new(LocalSessions::new(format!("http://{WEB}")))),

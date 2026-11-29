@@ -36,7 +36,7 @@ A `.knoggin.toml` file with one line, `namespace = "<name>"`, in a project folde
 
 ## The master key
 
-Every snapshot is encrypted with a key of its own store, and those keys are wrapped by the master key. On the first run Knoggin makes the master key and keeps it:
+Each time a store opens it gets a new data key. Every snapshot written while it is open is encrypted with that key, and the snapshot's header keeps the key, wrapped by the master key. On the first run Knoggin makes the master key and keeps it:
 
 - on macOS, in your login keychain;
 - on Linux with a desktop session, in the Secret Service (`secret-tool`);
@@ -56,7 +56,7 @@ The file has mode 0600. Anyone with this file and your data folder can read your
 
 **Restore it** on a new machine, or after the keychain item was lost: copy the data folder back, then run `knoggin key import <file>` with the daemon stopped.
 
-**Rotate it** with `knoggin key rotate`, with the daemon stopped. It makes a new key and wraps every store key again. Rotation does not help against a key that has already leaked, because the store keys stay the same. After a leak, export each store, import it into a new app, and delete the old one.
+**Rotate it** with `knoggin key rotate`, with the daemon stopped. It makes a new key, which wraps every data key from then on. The old key stays in the set, so older snapshots still open. Every time a store opens it gets a new data key, so a data key that leaked reads only the snapshots of that one open. Rotation does not make older snapshots unreadable to a master key that leaked: they stay wrapped under it until retention removes them.
 
 ## What local encryption covers
 

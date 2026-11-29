@@ -142,7 +142,6 @@ impl S {
             EdgeParts {
                 db: e.db.clone(),
                 field_keys: e.fields.clone(),
-                keys: e.keys.clone(),
                 clock: e.clock.clock(),
                 host: Some(e.host.clone()),
                 local: Some(e.local.clone()),

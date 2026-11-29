@@ -95,6 +95,8 @@ pub struct SeenRequest {
     pub key: String,
     /// The names of the headers it carried, lower case.
     pub header_names: Vec<String>,
+    /// Its `Range` header.
+    pub range: Option<String>,
     /// The status it was answered with.
     pub status: u16,
 }
@@ -511,11 +513,17 @@ async fn handle(shared: &Shared, req: Request<Incoming>) -> Response<Full<Bytes>
         .keys()
         .map(|n| n.as_str().to_owned())
         .collect();
+    let range = req
+        .headers()
+        .get(http::header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let response = answer(shared, req).await;
     lock(&shared.seen).push(SeenRequest {
         method: method.as_str().to_owned(),
         key,
         header_names,
+        range,
         status: response.status().as_u16(),
     });
     response
@@ -551,12 +559,31 @@ async fn answer(shared: &Shared, req: Request<Incoming>) -> Response<Full<Bytes>
     }
     match *req.method() {
         Method::GET => match lock(&shared.objects).get(&key) {
-            Some(stored) => Response::new(Full::new(stored.bytes.clone())),
+            Some(stored) => ranged(&stored.bytes, req.headers().get(http::header::RANGE)),
             None => status(StatusCode::NOT_FOUND),
         },
         Method::PUT => put(shared, key, req, now).await,
         _ => status(StatusCode::METHOD_NOT_ALLOWED),
     }
+}
+
+/// A whole object, or with `Range: bytes=<first>-<last>` that part of it (206), as S3
+/// answers; a range that starts past the end is 416. Any other `Range` is ignored.
+fn ranged(bytes: &Bytes, range: Option<&http::HeaderValue>) -> Response<Full<Bytes>> {
+    let parsed = range
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.split_once('-'))
+        .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)));
+    let Some((first, last)) = parsed.filter(|(a, b)| a <= b) else {
+        return Response::new(Full::new(bytes.clone()));
+    };
+    if first >= bytes.len() {
+        return status(StatusCode::RANGE_NOT_SATISFIABLE);
+    }
+    let mut r = Response::new(Full::new(bytes.slice(first..=last.min(bytes.len() - 1))));
+    *r.status_mut() = StatusCode::PARTIAL_CONTENT;
+    r
 }
 
 /// Checks a request's signature and expiry; the status to refuse it with.

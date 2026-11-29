@@ -47,7 +47,7 @@ Every secret is a file in `./secrets`, mounted read-only into only the services 
 
 | File | Used by | What it is |
 | --- | --- | --- |
-| `master_key` | router | Wraps every store's key |
+| `master_key` | router | Wraps every snapshot's data key |
 | `state_key` | router, lifecycle | Seals every record in Postgres |
 | `postgres_url`, `postgres_url_lifecycle`, `postgres_url_backup`, `postgres_superuser_password` | router, lifecycle, backup, db | Database logins. The lifecycle login can only read and delete; the backup login can only read |
 | `s3_credentials`, `s3_credentials_lifecycle` | router, lifecycle | Bucket keys |
@@ -103,7 +103,7 @@ docker compose run --rm --user "$(id -u):$(id -g)" -v ./secrets:/rotate \
 docker compose start router
 ```
 
-It writes the new key set to `secrets/master_key` and wraps every store's key again. Copy the new file away from the host. Rotation does not help against a key that has already leaked; see [Security](security.md).
+It writes the new key set to `secrets/master_key` and wraps the state database's field key again. Every store's next open makes its data key under the new key; the old keys stay in the set, so older snapshots still open. Copy the new file away from the host. Rotation does not help against a key that has already leaked; see [Security](security.md).
 
 ## Sandbox user containers with gVisor (optional)
 
