@@ -56,10 +56,18 @@ def save(kind: str, client: Any, summary: str = TEXT, **kwargs: Any) -> str:
 
 
 def failing(code: str, reason: str | None = None) -> dict[str, Any]:
-    """An error answer whose message quotes the memory and the query, as a server message might: neither may
-    reach a log line."""
+    """An error answer whose message quotes the memory, the query and the key, as a server message might:
+    none of them may reach a log line."""
     extra = {"reason": reason} if reason else {}
-    return {"status_code": STATUS[code], "json": error(code, f"refused: {TEXT} {QUERY}", **extra)}
+    return {"status_code": STATUS[code], "json": error(code, f"refused: {TEXT} {QUERY} {KEY}", **extra)}
+
+
+# Refusals of the key itself: never a quiet outage, never mistaken for a read-only key.
+REFUSED_KEYS = {
+    "expired key": failing("unauthenticated"),
+    "removed account": failing("permission_denied", "account_removed"),
+    "refused email": failing("permission_denied", "not_allowed"),
+}
 
 
 def answers(route: respx.Route, answer: Any) -> None:
@@ -84,6 +92,16 @@ def test_two_tools_or_one_without_save(kind: str) -> None:
     client = make(kind)
     assert list(tools(client)) == ["recall_memories", "store_memory"]
     assert list(tools(client, save=False)) == ["recall_memories"]
+    assert len(tools(client, limit=1)) == len(tools(client, limit=100)) == 2
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize(
+    "option", [{"limit": v} for v in (0, -1, 101, "5", 5.0, True, None)] + [{"save": v} for v in ("no", 1, None)]
+)
+def test_a_wrong_option_fails_when_the_tools_are_made(kind: str, option: dict[str, Any]) -> None:
+    with pytest.raises(knoggin.ConfigurationError, match=next(iter(option))):
+        make(kind).tools(**option)
 
 
 @pytest.mark.parametrize("kind", ["sync", "async"])
@@ -143,7 +161,7 @@ STORE_ROWS: list[tuple[str, Any, str, int]] = [
     ("store locked", failing("store_locked"), "Memory is unavailable right now.", logging.WARNING),
     ("outcome unknown", failing("unavailable"), "Memory is unavailable right now.", logging.ERROR),
     ("no answer", httpx.ConnectError("refused"), "Memory is unavailable right now.", logging.ERROR),
-    ("expired key", failing("unauthenticated"), "Memory is unavailable right now.", logging.ERROR),
+    *((name, answer, "Memory is unavailable right now.", logging.ERROR) for name, answer in REFUSED_KEYS.items()),
     ("refused argument", failing("invalid_argument"), "Memory is unavailable right now.", logging.ERROR),
 ]
 
@@ -183,15 +201,20 @@ def test_a_failed_recall_answers_unavailable(
 
 
 @pytest.mark.parametrize("kind", ["sync", "async"])
-def test_a_wrong_key_is_logged_every_time(api: respx.MockRouter, kind: str, caplog: pytest.LogCaptureFixture) -> None:
-    answers(api.post("/v1/memories"), failing("unauthenticated"))
-    answers(api.post("/v1/recall"), failing("unauthenticated"))
+@pytest.mark.parametrize("refusal", list(REFUSED_KEYS.values()), ids=list(REFUSED_KEYS))
+def test_a_wrong_key_is_logged_every_time(
+    api: respx.MockRouter, kind: str, refusal: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    saves = api.post("/v1/memories")
+    answers(saves, refusal)
+    answers(api.post("/v1/recall"), refusal)
     caplog.set_level(logging.DEBUG, "knoggin")
     t = tools(make(kind))
     for _ in range(2):
         assert run(t["store_memory"](TEXT)) == "Memory is unavailable right now."
         assert run(t["recall_memories"](QUERY)) == "Memory is unavailable right now."
     assert [r.levelno for r in caplog.records] == [logging.ERROR] * 4
+    assert len(requests(saves)) == 2  # every save still asks the server
 
 
 @pytest.mark.parametrize("kind", ["sync", "async"])
@@ -215,9 +238,10 @@ def test_a_read_only_client_warns_once_and_then_sends_no_saves(
     api.post("/v1/recall").respond(json={"memories": [COMPACT], "count": 1})
     caplog.set_level(logging.DEBUG, "knoggin")
     client = make(kind)
+    before = [client.for_user("maya"), client.with_options(timeout=5)]
     assert run(tools(client)["store_memory"](TEXT)) == "Not saved: this connection is read-only."
     # The memo holds for the client and for every copy of it, made before or after.
-    for c in (client, client.for_user("maya"), client.with_options(timeout=5)):
+    for c in (client, *before, client.for_user("maya"), client.with_options(timeout=5)):
         assert run(tools(c)["store_memory"](TEXT)) == "Not saved: this connection is read-only."
     assert len(requests(route)) == 1
     assert [r.levelno for r in caplog.records] == [logging.WARNING]
@@ -297,6 +321,8 @@ EVERY_FAILURE: list[Any] = [
     *(failing(code, reason) for code, reason in REASON_CLASSES),
     httpx.ConnectError("refused"),
     httpx.ReadTimeout("slow"),
+    # An error with no code, as a proxy might send: its message is still the server's, not the SDK's.
+    {"status_code": 400, "json": {"error": {"message": f"refused: {TEXT} {QUERY} {KEY}"}}},
     {"status_code": 200, "json": {"not": "the shape"}},  # answers the client cannot read
     {"status_code": 200, "content": b"not json"},
 ]

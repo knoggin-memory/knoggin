@@ -64,18 +64,17 @@ def test_first_seen_keeps_the_first_time_and_forgets_on_pop(clock: Clock) -> Non
     assert seen.pop("never-seen") is None
 
 
-def test_first_seen_drops_entries_older_than_a_day(clock: Clock) -> None:
+def test_first_seen_keeps_an_entry_until_its_call_runs_however_old(clock: Clock) -> None:
     seen = _pending.FirstSeen()
-    seen.note("old")
-    seen.note("edge")
-    clock.now = T0 + timedelta(seconds=_pending.MAX_TIMEOUT)
-    seen.note("now")  # "old" and "edge" are exactly a day old: kept
-    assert seen.pop("edge") == T0
-    clock.now = T0 + timedelta(seconds=_pending.MAX_TIMEOUT + 1)
-    seen.note("later")
-    assert seen.pop("old") is None
-    assert seen.pop("now") == T0 + timedelta(seconds=_pending.MAX_TIMEOUT)
-    assert seen.pop("later") == clock.now
+    seen.note("held")
+    # Other calls come and go for two days; the held call is still known, so its save is too late.
+    for i in range(48):
+        clock.now = T0 + timedelta(hours=i + 1)
+        seen.note(f"call-{i}")
+        assert seen.pop(f"call-{i}") == clock.now
+    requested_at = seen.pop("held")
+    assert requested_at == T0
+    assert _pending.too_late(requested_at, _pending.MAX_TIMEOUT)
 
 
 def test_first_seen_holds_at_most_ten_thousand(clock: Clock) -> None:

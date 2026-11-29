@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import _pending
 from .errors import (
+    ConfigurationError,
     KnogginConnectionError,
     KnogginError,
     KnogginTimeoutError,
@@ -62,22 +63,34 @@ Args:
 
 # Slow, down, rate limited or a server error: the host carries on without memory.
 OUTAGE = (KnogginConnectionError, KnogginTimeoutError, RateLimitedError, ServerError, StoreUnavailableError)
+MAX_LIMIT = 100  # the most memories the server returns from one recall
+
+
+def check_options(limit: int, save: bool) -> None:
+    """`ConfigurationError` for a wrong `limit` or `save`, when the tools are made rather than at the
+    model's first call."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_LIMIT:  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ConfigurationError(f"limit must be a whole number from 1 to {MAX_LIMIT}")
+    if not isinstance(save, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ConfigurationError("save must be True or False")
 
 
 def _why(e: Exception) -> str:
     """What a log line says about an error: the SDK's own words when no answer came or a setting is wrong,
-    else the server's code and request ID. Never a server message, which may quote what the request carried."""
+    else the answer's status, code and request ID. Never a server message, which may quote what the request
+    carried, even when the answer has no code."""
     if not isinstance(e, KnogginError):
         return type(e).__name__
-    if e.code is None:
+    if e.status is None:
         return f"{type(e).__name__}: {e.message}"
-    return f"{type(e).__name__} (code={e.code}, reason={e.reason}, request_id={e.request_id})"
+    return f"{type(e).__name__} (status={e.status}, code={e.code}, reason={e.reason}, request_id={e.request_id})"
 
 
 def _failed(client: "Client | AsyncClient", e: Exception, *, saving: bool) -> str:
     """The sentence for a failed call, after one log line at the level the case calls for."""
-    if saving and isinstance(e, PermissionDeniedError):
-        # A read-only key is how saving is stopped: say it once, then send no more saves.
+    if saving and isinstance(e, PermissionDeniedError) and e.reason is None:
+        # A read-only key is how saving is stopped: say it once, then send no more saves. A refusal with a
+        # reason (an account an admin removed, an email the allow-list refuses) is a refused key instead.
         client._read_only.set()
         log.warning("Knoggin did not save: this connection is read-only, so later saves of this client are skipped")
         return READ_ONLY
@@ -178,6 +191,7 @@ async def astore(
 
 def tools(client: "Client", *, limit: int, save: bool) -> list[Callable[..., str]]:
     """`client.tools()`."""
+    check_options(limit, save)
 
     def recall_memories(query: str) -> str:
         return recall(client, query, limit=limit)
@@ -193,6 +207,7 @@ def tools(client: "Client", *, limit: int, save: bool) -> list[Callable[..., str
 
 def async_tools(client: "AsyncClient", *, limit: int, save: bool) -> list[Callable[..., Coroutine[Any, Any, str]]]:
     """`AsyncClient.tools()`."""
+    check_options(limit, save)
 
     async def recall_memories(query: str) -> str:
         return await arecall(client, query, limit=limit)

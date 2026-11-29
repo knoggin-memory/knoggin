@@ -266,7 +266,7 @@ class Client(_Runner):
         framework's `tools=`; with `save=False` only `recall_memories`.
 
         They use this client, so `client.for_user(id).tools()` gives one end user's tools. `recall_memories`
-        answers the notes block of up to `limit` memories; `store_memory` saves at once. Neither raises: a
+        answers the notes block of up to `limit` memories (1 to 100); `store_memory` saves at once. Neither raises: a
         failure answers a fixed sentence and is logged. `knoggin.INSTRUCTIONS` tells a model when to call them.
         """
         return _tools.tools(self, limit=limit, save=save)

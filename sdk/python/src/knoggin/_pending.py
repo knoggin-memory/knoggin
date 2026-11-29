@@ -47,9 +47,10 @@ def too_late(requested_at: datetime | None, timeout: float) -> bool:
 class FirstSeen:
     """When each waiting tool call was first seen, for a framework whose paused run carries no time.
 
-    Process-local: a run resumed in another process has no entry, and its call is saved. So is a call
-    first seen more than 24 hours ago, or pushed out by 10,000 newer ones that never ran. If the framework
-    adds a time to its run state, read that instead.
+    Process-local: a run resumed in another process has no entry, and its call is saved. An entry stays
+    until its call runs, however old, so a call held past its limit is too late; only when 10,000 newer
+    calls are waiting is the oldest dropped, and then its call is saved. If the framework adds a time to
+    its run state, read that instead.
     """
 
     def __init__(self) -> None:
@@ -57,17 +58,13 @@ class FirstSeen:
         self._lock = threading.Lock()
 
     def note(self, call_id: str) -> None:
-        """Keeps the first time a call was seen; drops entries older than 24 hours; holds at most 10,000."""
+        """Keeps the first time a call was seen; holds at most 10,000, dropping the oldest first."""
         now = _now()
         with self._lock:
             if call_id in self._seen:
                 return
-            # Oldest first, as they were noted.
-            while self._seen:
-                oldest = next(iter(self._seen))
-                if len(self._seen) < FIRST_SEEN_LIMIT and (now - self._seen[oldest]).total_seconds() <= MAX_TIMEOUT:
-                    break
-                del self._seen[oldest]
+            if len(self._seen) >= FIRST_SEEN_LIMIT:
+                del self._seen[next(iter(self._seen))]  # noted oldest first
             self._seen[call_id] = now
 
     def pop(self, call_id: str) -> datetime | None:
