@@ -210,6 +210,18 @@ def _labels(values: list[str] | None, field: str) -> list[str]:
     return out[: _fake.LABELS[field]]
 
 
+def _fit(candidate: _Candidate) -> _Candidate:
+    """A model's memory with its text kept to what the server accepts: a summary over the limit is cut, and
+    the whole of it starts the full text."""
+    from ._decorators import MAX_SUMMARY_BYTES, _cut  # here for the reason given in `extract`
+
+    summary, full_text = candidate.summary, candidate.full_text or None
+    if len(summary.encode(errors="surrogatepass")) > MAX_SUMMARY_BYTES:
+        summary, full_text = _cut(summary, MAX_SUMMARY_BYTES), "\n\n".join(t for t in (summary, full_text) if t)
+    full_text = _cut(full_text, _fake.FULL_TEXT_BYTES) if full_text else None
+    return candidate.model_copy(update={"summary": summary, "full_text": full_text})
+
+
 def extract(
     messages: Sequence[Mapping[str, Any]],
     *,
@@ -255,14 +267,14 @@ def extract(
     return [
         ExtractedMemory(
             summary=c.summary,
-            full_text=c.full_text or None,
+            full_text=c.full_text,
             tags=_labels(c.tags, "tags"),
             entities=_labels(c.entities, "entities"),
             created_at=at,
             # A number that names no memory shown is dropped: the memory is added.
             supersedes=shown[c.replaces - 1].id if c.replaces is not None and 1 <= c.replaces <= len(shown) else None,
         )
-        for c in candidates[:max_memories]
+        for c in map(_fit, candidates[:max_memories])
     ]
 
 

@@ -346,6 +346,23 @@ def test_tags_and_entities_are_kept_to_what_the_server_accepts() -> None:
     assert saved.entities == ["Maya Lopez", "Lisbon"]
 
 
+@KINDS
+def test_a_long_summary_is_cut_and_kept_whole_in_the_full_text(kind: str) -> None:
+    long = "€" * 1000  # 3,000 bytes: the cut at 2,000 falls inside a character
+    model = Stub(
+        answer({"summary": long}, {"summary": long, "full_text": "Booked in May."}, {"full_text": "x" * 70000})
+    )
+    with fake() as memory:
+        client = memory.client if kind == "sync" else memory.async_client
+        found = run(client.extract(MESSAGES, model=model))
+        assert len(run(client.ingest(MESSAGES, model=model))) == 3
+        saved = memory.stored
+    assert [m.summary for m in found] == [m.summary for m in saved] == ["€" * 666, "€" * 666, TEXT]
+    assert (
+        [m.full_text for m in found] == [m.full_text for m in saved] == [long, f"{long}\n\nBooked in May.", "x" * 65536]
+    )
+
+
 # --- the model -------------------------------------------------------------------------------------
 
 

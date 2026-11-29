@@ -56,6 +56,7 @@ NAMESPACE = r"(?P<name>[^/]+)"
 EXPORT_FORMAT = "knoggin-export"
 LABELS = {"tags": 64, "entities": 32, "topics": 32, "emotions": 32}
 LABEL_BYTES = {"entities": 121, "topics": 122, "emotions": 120}  # each 128 bytes less its label prefix
+FULL_TEXT_BYTES = 65536
 
 
 class Refused(Exception):
@@ -323,7 +324,9 @@ class FakeServer:
         if not isinstance(summary, str) or not 1 <= len(summary.encode()) <= 2000:
             raise invalid("summary must be 1 to 2,000 bytes", "summary")
         full_text = item.get("fullText")
-        if full_text is not None and (not isinstance(full_text, str) or not 1 <= len(full_text.encode()) <= 65536):
+        if full_text is not None and (
+            not isinstance(full_text, str) or not 1 <= len(full_text.encode()) <= FULL_TEXT_BYTES
+        ):
             raise invalid("fullText must be 1 to 65,536 bytes", "fullText")
         labels = check_labels(item)
         name = item.get("namespace") or namespace
