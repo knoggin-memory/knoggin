@@ -245,11 +245,12 @@ class _PeerChecked(httpcore.NetworkBackend):
 
 
 class _AsyncPeerChecked(httpcore.AsyncNetworkBackend):
-    """`_PeerChecked` for `AsyncClient`."""
+    """`_PeerChecked` for `AsyncClient`, over `inner`: by default httpcore's own backend; the MCP client of
+    the OpenAI Agents adapter passes httpcore2's, which has the same methods."""
 
-    def __init__(self) -> None:
+    def __init__(self, inner: Any = None) -> None:
         # httpcore names AnyIOBackend at its top level through a fallback that type checkers read.
-        self._inner = cast(httpcore.AsyncNetworkBackend, httpcore.AnyIOBackend())
+        self._inner = cast(httpcore.AsyncNetworkBackend, inner or httpcore.AnyIOBackend())
 
     async def connect_unix_socket(
         self, path: str, timeout: float | None = None, socket_options: Any = None

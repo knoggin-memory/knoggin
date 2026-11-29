@@ -210,14 +210,24 @@ pip install "knoggin[openai-agents]"
 
 ```python
 from agents import Agent, Runner
-from knoggin.openai_agents import mcp_server
+from knoggin.openai_agents import memory_tools
 
-async with mcp_server("https://memory.example.com") as server:   # reads KNOGGIN_API_KEY
-    agent = Agent(name="assistant", mcp_servers=[server])
-    result = await Runner.run(agent, "What do you remember about the Lisbon trip?")
+agent = Agent(name="assistant", tools=memory_tools(user=lambda ctx: ctx.context.user_id))
+result = await Runner.run(agent, "What do you remember about the Lisbon trip?", context=me)
 ```
 
-`mcp_server` returns the Agents SDK's streamable-HTTP MCP server pointed at Knoggin's `/mcp`, with approval required for every tool that writes. It needs an address: an MCP client cannot use the daemon's socket, so a local install is reached at `http://127.0.0.1:7690` with an API key.
+`memory_tools()` gives the agent two tools, `recall_memories` and `store_memory`, over the default client: the local daemon's socket, or `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY`; pass `client=` to give it your own. A save is made at once. `user` (an end user's ID) or `namespace` is a string or a function of the run context; the model never chooses it, and a function that returns nothing gives the model no memory for that call. `save=False` leaves out the save tool, and `limit` (default 5) is how many memories a recall brings back.
+
+When a person should approve each save, turn on the Agents SDK's own approval: `memory_tools(needs_approval=True)`, or your own function of the run context, the arguments and the call ID. The save then shows up in `result.interruptions`, and nothing reaches Knoggin until you approve it with `state.approve(...)` and run again. A save approved more than `pending_timeout` seconds after the model asked for it (default 3600, from 60 to 86,400) is not made, and the model is told so. The Agents SDK keeps no time in its run state, so the adapter notes the time in your process: a run state resumed in another process has no age, and its save is made when approved.
+
+```python
+from knoggin.openai_agents import mcp_server
+
+async with mcp_server(user="u_123") as knoggin:          # over the local socket
+    agent = Agent(name="assistant", mcp_servers=[knoggin])
+```
+
+`mcp_server` gives the agent Knoggin's MCP tools for one namespace: an end user's (`user=`, a `for_user` client or an open `knoggin.scope(user=...)`), one you name, or the default namespace. The tools appear without a namespace argument, and every call is made in that namespace whatever the model sends; listing, creating, moving and deleting namespaces is not offered. Without an address it reaches the local daemon over its socket; `mcp_server("https://memory.example.com")` reads `KNOGGIN_API_KEY`. It sets no approval: `require_approval=` goes to the Agents SDK as you give it.
 
 The socket is the default: `Client()` uses it, and an MCP client can run the stdio command `knoggin mcp`, which reaches the daemon over the socket (in the Agents SDK, `MCPServerStdio`).
 
