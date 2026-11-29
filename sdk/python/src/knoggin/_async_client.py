@@ -12,13 +12,25 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any, BinaryIO, Concatenate, Literal, ParamSpec, Self, TypeVar
+from typing import Any, BinaryIO, Concatenate, Literal, ParamSpec, Self, TypeVar, cast
 
 import httpx
 from pydantic import BaseModel
 
 from . import _ops, _transport, typed
 from ._config import UNSET, Settings, _Unset, resolve, with_options
+from ._scope import (
+    OPEN,
+    SPANS,
+    Target,
+    _Open,
+    missing_namespace,
+    place,
+    record,
+    user_namespace,
+    whole_store,
+)
+from ._scope import resolve as resolve_target
 from ._transport import (
     Attempt,
     Op,
@@ -32,8 +44,8 @@ from ._transport import (
     query,
     request_headers,
 )
-from .errors import WriteOutcomeUnknown
-from .models import ImportResult, Memory, TagCount
+from .errors import ConfigurationError, NotFoundError, WriteOutcomeUnknown
+from .models import ImportResult, Memory, NamespaceDeleted, TagCount
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -41,7 +53,7 @@ M = TypeVar("M", bound=BaseModel)
 
 
 class _Runner:
-    async def _run(self, op: Op[T]) -> T:
+    async def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
         raise NotImplementedError
 
 
@@ -59,8 +71,11 @@ class _Part(_Runner):
     def __init__(self, client: AsyncClient) -> None:
         self._client = client
 
-    async def _run(self, op: Op[T]) -> T:
-        return await self._client._run(op)  # pyright: ignore[reportPrivateUsage]
+    async def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
+        return await self._client._run(op, fixed)  # pyright: ignore[reportPrivateUsage]
+
+    def _resolve(self, op: Op[Any]) -> Target | None:
+        return self._client._resolve(op)  # pyright: ignore[reportPrivateUsage]
 
 
 class AsyncMemories(_Part):
@@ -82,7 +97,7 @@ class AsyncMemories(_Part):
         """Recalls memories saved with `store_model` from class `as_`, parsed into it."""
         return typed.parse_models(await self._run(typed.recall_models_op(query, as_, **kwargs)), as_)
 
-    async def list(
+    def list(
         self,
         *,
         namespace: str | None = None,
@@ -93,25 +108,35 @@ class AsyncMemories(_Part):
         include_full_text: bool = False,
         limit: int | None = 50,
     ) -> AsyncIterator[Memory]:
-        """Every memory that matches, newest first, `limit` per request; follows the cursors."""
-        cursor = None
-        while True:
-            page, cursor = await self._run(
-                _ops.list_page(
-                    namespace=namespace,
-                    tags=tags,
-                    phase=phase,
-                    created_after=created_after,
-                    created_before=created_before,
-                    include_full_text=include_full_text,
-                    limit=limit,
-                    cursor=cursor,
-                )
+        """Every memory that matches, newest first, `limit` per request; follows the cursors.
+
+        Whose memory it lists is settled now, when `list` is called, not when the pages are read.
+        """
+
+        def page(cursor: str | None) -> Op[tuple[builtins.list[Memory], str | None]]:
+            return _ops.list_page(
+                namespace=namespace,
+                tags=tags,
+                phase=phase,
+                created_after=created_after,
+                created_before=created_before,
+                include_full_text=include_full_text,
+                limit=limit,
+                cursor=cursor,
             )
-            for m in page:
-                yield m
-            if not cursor:
-                return
+
+        fixed = self._resolve(page(None))
+
+        async def pages() -> AsyncIterator[Memory]:
+            cursor = None
+            while True:
+                items, cursor = await self._run(page(cursor), fixed)
+                for m in items:
+                    yield m
+                if not cursor:
+                    return
+
+        return pages()
 
 
 class AsyncNamespaces(_Part):
@@ -127,16 +152,25 @@ class AsyncNamespaces(_Part):
 class AsyncTags(_Part):
     """`client.tags`."""
 
-    async def list(self, *, namespace: str | None = None, prefix: str | None = None) -> AsyncIterator[TagCount]:
-        """Every plain tag with its count, by count then tag; follows the cursors."""
-        cursor = None
-        while True:
-            data = await self._run(_ops.tags_page(namespace=namespace, prefix=prefix, cursor=cursor))
-            for t in data["items"]:
-                yield TagCount.model_validate(t)
-            cursor = data.get("nextCursor")
-            if not cursor:
-                return
+    def list(self, *, namespace: str | None = None, prefix: str | None = None) -> AsyncIterator[TagCount]:
+        """Every plain tag with its count, by count then tag; follows the cursors. Whose tags is settled now."""
+
+        def page(cursor: str | None) -> Op[Any]:
+            return _ops.tags_page(namespace=namespace, prefix=prefix, cursor=cursor)
+
+        fixed = self._resolve(page(None))
+
+        async def pages() -> AsyncIterator[TagCount]:
+            cursor = None
+            while True:
+                data = await self._run(page(cursor), fixed)
+                for t in data["items"]:
+                    yield TagCount.model_validate(t)
+                cursor = data.get("nextCursor")
+                if not cursor:
+                    return
+
+        return pages()
 
 
 async def _chunks(f: BinaryIO) -> AsyncIterator[bytes]:
@@ -161,8 +195,9 @@ class AsyncClient(_Runner):
         socket_path: str | os.PathLike[str] | None = None,
         timeout: float = 30.0,
         max_retries: int = 2,
+        require_scope: bool = False,
     ) -> None:
-        self._open(resolve(base_url, api_key, namespace, timeout, max_retries, socket_path))
+        self._open(resolve(base_url, api_key, namespace, timeout, max_retries, socket_path, require_scope))
 
     @classmethod
     def _of(cls, settings: Settings) -> Self:
@@ -173,6 +208,7 @@ class AsyncClient(_Runner):
 
     def _open(self, settings: Settings) -> None:
         self._settings = settings
+        self._pin: Target | None = None
         self._wire = async_wire(settings)
         try:
             self._http = httpx.AsyncClient(transport=self._wire.transport, **client_args(settings))
@@ -193,6 +229,8 @@ class AsyncClient(_Runner):
         max_retries: int | _Unset = UNSET,
     ) -> Self:
         """A copy with other settings. It shares this client's connection pool, so it is cheap, and closing either closes both."""
+        if self._pin is not None and not isinstance(namespace, _Unset):
+            raise ConfigurationError(SPANS.format(what="another default namespace"))
         copy = _copy.copy(self)
         copy._settings = with_options(self._settings, namespace, timeout, max_retries)
         copy._attach()
@@ -200,8 +238,36 @@ class AsyncClient(_Runner):
 
     context = _call(_ops.context)
 
+    def for_user(self, id: str) -> Self:
+        """The same client, pinned to one end user's memory: namespace `knoggin.user_namespace(id)`.
+
+        Every call carries that namespace, by-ID calls as a check; the first save creates it, and a read
+        before then answers empty. Calls that span users (the namespace routes, a move, export, import,
+        another `for_user`, a call naming another namespace) raise `ConfigurationError` and send nothing.
+        """
+        if self._pin is not None:
+            raise ConfigurationError(SPANS.format(what="for_user"))
+        copy = _copy.copy(self)
+        copy._pin = Target(user_namespace(id), user=True)
+        copy._attach()
+        return copy
+
+    async def forget_user(self, id: str) -> NamespaceDeleted:
+        """Deletes one end user's namespace and every memory in it. A user with no namespace answers
+        `deleted=False`."""
+        if self._pin is not None:
+            raise ConfigurationError(SPANS.format(what="forget_user"))
+        name = user_namespace(id)
+        try:
+            return await self.namespaces.delete(name, force=True)
+        except NotFoundError as e:
+            if not missing_namespace(e):
+                raise
+            return NamespaceDeleted(name=name, deleted=False, memories_deleted=0, edges_removed=0)
+
     async def export(self, path: str | os.PathLike[str]) -> None:
         """Streams the whole store to a new file at `path`, with mode 0600. An existing file is never overwritten."""
+        whole_store("export", pin=self._pin, require_scope=self._settings.require_scope)
         target = Path(path)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -235,6 +301,7 @@ class AsyncClient(_Runner):
         self, path: str | os.PathLike[str], *, on_conflict: Literal["skip", "error"] = "skip"
     ) -> ImportResult:
         """Streams an export file into the store. Sent once and never retried; sending the same file again skips what is there."""
+        whole_store("import_", pin=self._pin, require_scope=self._settings.require_scope)
         self._wire.check(self._settings)
         with open(path, "rb") as f:
             try:
@@ -251,7 +318,7 @@ class AsyncClient(_Runner):
                     raise err from None  # no connection was made, so nothing was sent
                 raise WriteOutcomeUnknown(f"The import may or may not have been applied: {err.message}") from err
         if r.is_success:
-            return parse(Op("POST", "/v1/import", ImportResult.model_validate), r, self._settings)
+            return parse(Op("POST", "/v1/import", ImportResult.model_validate), r, None)
         note_expiry(r)
         raise api_error(r)
 
@@ -267,11 +334,34 @@ class AsyncClient(_Runner):
     def _long_timeout(self) -> httpx.Timeout:
         return httpx.Timeout(self._settings.timeout, read=None)
 
-    async def _run(self, op: Op[T]) -> T:
+    def _resolve(self, op: Op[Any]) -> Target | None:
+        """The target of a call by the precedence line, read now."""
+        return resolve_target(op, pin=self._pin, require_scope=self._settings.require_scope)
+
+    async def _run(self, op: Op[T], fixed: Target | _Open | None = OPEN) -> T:
+        placed = place(op, pin=self._pin, require_scope=self._settings.require_scope, fixed=fixed)
+        target = placed.target
+        namespace = target.namespace if target is not None else self._settings.namespace
+        try:
+            result: T = await self._send(placed.op, placed.headers, namespace)
+        except NotFoundError as e:
+            # An end user with no namespace yet has no memories.
+            if not (target is not None and target.user and placed.own and missing_namespace(e)):
+                raise
+            if op.empty_op is not None:
+                result = cast(T, await self._send(op.empty_op(target.namespace), {}, namespace))
+            elif op.empty is not None:
+                result = cast(T, op.empty(target.namespace))
+            else:
+                raise
+        record(result)
+        return result
+
+    async def _send(self, op: Op[T], extra: dict[str, str], namespace: str | None) -> T:
         attempt = Attempt(op, self._settings.max_retries)
         while True:
             self._wire.check(self._settings)
-            headers = {**request_headers(self._settings), **attempt.request_headers()}
+            headers = {**request_headers(self._settings), **extra, **attempt.request_headers()}
             try:
                 r = await self._http.request(
                     op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=self._settings.timeout
@@ -280,7 +370,7 @@ class AsyncClient(_Runner):
                 again, wait = attempt.outcome(None, no_answer(e, self._settings))
             else:
                 if r.is_success:
-                    return parse(op, r, self._settings)
+                    return parse(op, r, namespace)
                 again, wait = attempt.outcome(r, None)
             if not again:
                 raise attempt.failure()

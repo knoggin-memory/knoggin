@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Generic, TypeVar, cast
+from typing import Any, Generic, Literal, TypeVar, cast
 
 import httpcore
 import httpx
@@ -59,6 +59,19 @@ class Op(Generic[T]):
     json: Any = None
     write: bool = False
     idempotency_key: str = field(default_factory=lambda: str(uuid.uuid4()))
+    role: Literal["save", "read", "check"] | None = None
+    """How the call names one namespace: a save into it, a read of it, a by-ID call whose namespace is
+    only a check (sent in `check_in`), or None for a call across namespaces (the namespace list, a
+    move, the namespace routes)."""
+    namespaces: tuple[str, ...] = ()
+    """The namespaces the call's own arguments name."""
+    touches: bool = True
+    """Whether the call reads or changes memories (the namespace list does not)."""
+    check_in: Literal["params", "json"] | None = None
+    empty: Callable[[str], Any] | None = None
+    """A read's answer for a namespace that does not exist yet."""
+    empty_op: Callable[[str], Op[Any]] | None = None
+    """Or the request to send instead, for an answer the client cannot make up alone."""
 
 
 def query(**values: Any) -> httpx.QueryParams:
@@ -377,12 +390,13 @@ class Attempt:
         return last
 
 
-def parse(op: Op[T], response: httpx.Response, settings: Settings) -> T:
+def parse(op: Op[T], response: httpx.Response, namespace: str | None) -> T:
+    """Reads a success. `namespace` is the one the call used when its arguments named none."""
     note_expiry(response)
     result = op.parse(response.json() if response.content else None)
     if isinstance(result, Recalled):
-        # The namespace the recall asked for: its own argument, else the client's default.
-        update = {"namespace": result.namespace or settings.namespace}
+        # The namespace the recall asked for: its own argument, else the scope's or the client's default.
+        update = {"namespace": result.namespace or namespace}
         if request_id := response.headers.get("Knoggin-Request-Id"):
             update["request_id"] = request_id
         return cast(T, result.model_copy(update=update))

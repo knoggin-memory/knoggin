@@ -35,6 +35,7 @@ def test_only_the_address_and_the_key_are_positional(cls: type[Client] | type[As
         "socket_path",
         "timeout",
         "max_retries",
+        "require_scope",
     ]
     with pytest.raises(TypeError):
         cls(BASE, KEY, "work")  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]
