@@ -32,8 +32,10 @@ async with mcp_server(user="u_123") as knoggin:     # one end user's memory, ove
 Without an address it reaches the local daemon over its Unix socket. It offers the tools that act on one
 namespace's memories, without a namespace argument, and sends every call with that namespace: an end
 user's (`user`, a `for_user` client or an open `knoggin.scope(user=...)`), a namespace you name, or the
-default one. Listing, creating, moving and deleting namespaces is not offered. It sets no approval:
-`require_approval=` is passed to the Agents SDK as given.
+default one. An open scope is read when the server is made: a call made later inside a scope that names
+other memory is refused. Listing, creating, moving and deleting namespaces is not offered. It sets no
+approval: `require_approval=` is passed to the Agents SDK as given. Inside `knoggin.testing.fake()` it does
+not connect, because the fake does not serve MCP.
 """
 
 from __future__ import annotations
@@ -84,6 +86,14 @@ TOOLS = (
 """The MCP tools `mcp_server()` offers: those that act on the memories of one namespace."""
 DEFAULT_NAMESPACE = "default"
 STORE_ARGUMENTS = frozenset({"summary", "full_text", "tags", "entities"})
+IN_FAKE = (
+    "mcp_server() does not connect inside knoggin.testing.fake(): the fake does not serve MCP. "
+    "Test the agent with memory_tools() instead."
+)
+MOVED = (
+    "This MCP server reads its memory from the knoggin.scope() open when it is made, and the scope open now "
+    "names another: make the server inside this scope, or give it user= or namespace=."
+)
 
 
 def memory_tools(
@@ -227,10 +237,13 @@ def mcp_server(
     Where: `client`'s settings, else `base_url`, `api_key` and `socket_path`, else the open scope's client,
     else `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY`, else the local daemon's socket. Whose memory: `user` (an
     end user's ID), else `namespace`, else `client`'s end user, else the open scope's, else the client's
-    default namespace or `KNOGGIN_NAMESPACE`, else the default namespace. `timeout` (default the client's, or
+    default namespace or `KNOGGIN_NAMESPACE`, else the default namespace. The open scope is read here, once:
+    unless `user`, `namespace` or a `for_user` client given as `client` named the memory, a call made later
+    inside a scope that names other memory raises `ConfigurationError`. `timeout` (default the client's, or
     30 seconds) bounds each request and the MCP session's wait for an answer. Other keyword arguments, such
     as `require_approval`, go to `MCPServerStreamableHttp` unchanged.
     """
+    given = client
     if client is not None:
         if not isinstance(client, Client | AsyncClient):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ConfigurationError("client must be a knoggin Client or AsyncClient")
@@ -263,7 +276,9 @@ def mcp_server(
         headers["Authorization"] = f"Bearer {settings.api_key}"
     return _OneNamespace(
         held,
+        settings,
         create=target is not None and target.user,
+        named=user is not None or namespace is not None or (given is not None and given._pin is not None),
         params={
             "url": f"{settings.base_url or 'http://localhost'}/mcp",
             "headers": headers,
@@ -277,13 +292,18 @@ def mcp_server(
 
 class _OneNamespace(MCPServerStreamableHttp):
     """Knoggin's MCP server held to one namespace: only the tools of `TOOLS`, shown without a namespace
-    argument, and every call made in that namespace whatever the model sent."""
+    argument, and every call made in that namespace whatever the model sent.
 
-    def __init__(self, namespace: str, *, create: bool, **kwargs: Any) -> None:
+    The client's checks run before each send here too: inside the MCP transport their error would reach the
+    caller only as a cancellation or a closed connection. `named`: the namespace came from `user`,
+    `namespace` or a `for_user` client, which an open scope does not move."""
+
+    def __init__(self, namespace: str, settings: Settings, *, create: bool, named: bool, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._namespace, self._create = namespace, create
+        self._namespace, self._settings, self._create, self._named = namespace, settings, create, named
 
     async def connect(self) -> None:
+        _check(self._settings)
         await super().connect()  # type: ignore[no-untyped-call]
         if self._create:
             # An end user's namespace is made on the first connection, so that reads find it empty and the
@@ -292,6 +312,7 @@ class _OneNamespace(MCPServerStreamableHttp):
                 await super().call_tool("create_namespace", {"name": self._namespace})
 
     async def list_tools(self, run_context: RunContextWrapper[Any] | None = None, agent: Any = None) -> list[MCPTool]:
+        _check(self._settings)
         tools: list[MCPTool] = []
         for tool in await super().list_tools(run_context, agent):
             if tool.name in TOOLS:
@@ -308,6 +329,11 @@ class _OneNamespace(MCPServerStreamableHttp):
     ) -> CallToolResult:
         if tool_name not in TOOLS:
             raise ConfigurationError(f"{tool_name} is not offered: this connection reaches one namespace")
+        if not self._named and (now := _scope_now()) is not None and now.namespace.lower() != self._namespace.lower():
+            # The server took its memory from the scope open when it was made; a call in another one would
+            # land in the wrong memory. The message reaches the model, so it names no namespace.
+            raise ConfigurationError(MOVED)
+        _check(self._settings)
         args = dict(arguments or {})
         if tool_name == "store_memories":
             items: list[Any] = args.get("memories") or []
@@ -317,6 +343,19 @@ class _OneNamespace(MCPServerStreamableHttp):
         if tool_name == "get_context":
             args["namespaces"] = False
         return await super().call_tool(tool_name, args, meta)
+
+
+def _scope_now() -> Target | None:
+    """The memory an open scope names now: its client's end user, else its user or namespace."""
+    c = _scope.open_client()
+    return (c._pin if c is not None else None) or _scope.open_target()
+
+
+def _check(settings: Settings) -> None:
+    """The client's checks before a request, and a refusal inside a fake, which does not serve MCP."""
+    if _transport.doubles:
+        raise ConfigurationError(IN_FAKE)
+    _transport.before_send(settings)
 
 
 def _http_client(settings: Settings) -> Callable[..., Any]:
@@ -329,7 +368,7 @@ def _http_client(settings: Settings) -> Callable[..., Any]:
     core: Any = importlib.import_module("httpcore2" if v2 else "httpcore")
 
     async def check(request: Any) -> None:
-        _transport.before_send(settings)
+        _check(settings)
 
     def factory(headers: dict[str, str] | None = None, timeout: Any = None, auth: Any = None) -> Any:
         transport = None

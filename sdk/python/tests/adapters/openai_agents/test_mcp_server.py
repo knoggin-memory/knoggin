@@ -18,6 +18,7 @@ from mcp import Tool as MCPTool
 import knoggin
 from knoggin import AsyncClient, Client, ConfigurationError, _transport
 from knoggin.openai_agents import TOOLS, mcp_server
+from knoggin.testing import fake
 
 from ...unit.conftest import BASE, KEY
 from ...unit.test_client import Server
@@ -87,11 +88,64 @@ def test_without_an_address_it_reaches_the_daemon_socket_with_the_client_the_ins
     assert b"authorization" not in home.received.lower()
 
 
+def connect(server: MCPServerStreamableHttp) -> None:
+    async def go() -> None:
+        async with server:
+            pass
+
+    asyncio.run(go())
+
+
 def test_the_daemon_folders_are_checked_before_each_request(home: Server, folder: Path) -> None:
     server = mcp_server()
     (folder / "k").chmod(0o777)
     with pytest.raises(ConfigurationError, match="cannot write"):
         send(server)
+    assert home.received == b""
+
+
+def test_a_daemon_that_is_not_running_fails_the_connection_with_its_own_error(
+    folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (folder / "k").mkdir(mode=0o700)
+    monkeypatch.setenv("KNOGGIN_HOME", str(folder / "k"))
+    with pytest.raises(ConfigurationError, match="not running"):
+        connect(mcp_server(timeout=5))
+
+
+def test_the_daemon_folders_are_checked_with_their_own_error_before_connecting_listing_and_each_call(
+    home: Server, folder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[str] = []
+
+    async def list_tools(self: Any, run_context: Any = None, agent: Any = None) -> list[MCPTool]:
+        sent.append("list_tools")
+        return []
+
+    async def call_tool(self: Any, tool_name: str, arguments: dict[str, Any] | None, meta: Any = None) -> Any:
+        sent.append(tool_name)
+
+    monkeypatch.setattr(MCPServerStreamableHttp, "list_tools", list_tools)
+    monkeypatch.setattr(MCPServerStreamableHttp, "call_tool", call_tool)
+    server = mcp_server()
+    (folder / "k").chmod(0o777)
+    with pytest.raises(ConfigurationError, match="cannot write"):
+        connect(server)
+    with pytest.raises(ConfigurationError, match="cannot write"):
+        asyncio.run(server.list_tools())
+    with pytest.raises(ConfigurationError, match="cannot write"):
+        asyncio.run(server.call_tool("recall_memories", {"query": "q"}))
+    assert sent == [] and home.received == b""
+
+
+def test_inside_a_fake_it_does_not_connect_and_nothing_reaches_a_real_knoggin(home: Server) -> None:
+    with fake() as memory:
+        for server in (mcp_server(user="maya"), mcp_server(client=memory.async_client)):
+            with pytest.raises(ConfigurationError, match="fake"):
+                connect(server)
+        with pytest.raises(ConfigurationError, match="fake"):
+            send(mcp_server())  # a request sent anyway is refused too
+        assert memory.stored == []
     assert home.received == b""
 
 
@@ -139,6 +193,17 @@ def test_an_address_keeps_the_key_rule() -> None:
         mcp_server("http://memory.example.com", KEY)
 
 
+def test_an_address_gives_the_mcp_url_and_only_the_key_and_namespace_headers() -> None:
+    server = mcp_server(BASE, KEY, "w")
+    assert server.params["url"] == f"{BASE}/mcp"
+    assert server.params.get("headers") == {"Authorization": f"Bearer {KEY}", "Knoggin-Namespace": "w"}
+    assert server.name == "knoggin"
+    assert mcp_server(BASE, KEY).params.get("headers") == {
+        "Authorization": f"Bearer {KEY}",
+        "Knoggin-Namespace": "default",
+    }
+
+
 def test_it_sets_no_approval_and_passes_require_approval_through_unchanged() -> None:
     assert mcp_server(BASE, KEY)._needs_approval_policy is False
     policies: list[Any] = ["always", {"always": {"tool_names": ["store_memory"]}}, {"forget_memory": "always"}]
@@ -179,6 +244,39 @@ def test_whose_memory_follows_the_precedence_line(monkeypatch: pytest.MonkeyPatc
     with knoggin.scope(client=Client(BASE, KEY).for_user("cy")):
         server = mcp_server()
         assert held(server) == "u-cy" and server.params.get("headers", {})["Authorization"] == f"Bearer {KEY}"
+
+
+def test_a_call_in_a_scope_that_names_other_memory_is_refused_unless_the_memory_was_named(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    async def call_tool(self: Any, tool_name: str, arguments: dict[str, Any] | None, meta: Any = None) -> Any:
+        calls.append(arguments or {})
+
+    monkeypatch.setattr(MCPServerStreamableHttp, "call_tool", call_tool)
+    outside = mcp_server(BASE, KEY)  # made at start-up, outside any scope: the default namespace
+    with knoggin.scope(user="ann"):
+        in_ann = mcp_server(BASE, KEY)
+    named = [mcp_server(BASE, KEY, user="maya"), mcp_server(BASE, KEY, "team")]
+    named.append(mcp_server(client=Client(BASE, KEY).for_user("maya")))
+
+    async def go() -> None:
+        for scope in (knoggin.scope(user="bob"), knoggin.scope(client=Client(BASE, KEY).for_user("bob"))):
+            with scope:
+                for server in (outside, in_ann):
+                    with pytest.raises(ConfigurationError, match="names another"):
+                        await server.call_tool("store_memory", {"summary": "bob's"})
+                for server in named:
+                    await server.call_tool("recall_memories", {"query": "q"})
+        with knoggin.scope(user="ann"):
+            await in_ann.call_tool("store_memory", {"summary": "ann's"})
+        with knoggin.scope(namespace="DEFAULT"):
+            await outside.call_tool("recall_memories", {"query": "q"})
+        await in_ann.call_tool("recall_memories", {"query": "q"})  # no scope open: the memory it was made for
+
+    asyncio.run(go())
+    assert [c["namespace"] for c in calls] == [*["u-maya", "team", "u-maya"] * 2, "u-ann", "default", "u-ann"]
 
 
 def a_user(ctx: object) -> str:
