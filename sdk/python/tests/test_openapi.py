@@ -21,8 +21,8 @@ OTHER_NAMES = {
     "NewMemory": ["StoreMemoryItem"],
     "Recalled": ["CompactRecall", "FullRecall"],
 }
-# Fields the SDK adds from the request it sent; the server's answer does not carry them.
-SDK_FIELDS = {"Recalled": {"query", "namespace", "requestId"}}
+# Fields the SDK adds from the request it sent, or a hit's number in the notes block; the server's answer does not carry them.
+SDK_FIELDS = {"Recalled": {"query", "namespace", "requestId"}, "CompactHit": {"ref"}, "FullHit": {"ref"}}
 # Fields the server always sends that a model may leave out, and why: `Recalled()` is an empty answer.
 OPTIONAL_HERE = {"Recalled": {"memories", "count"}}
 

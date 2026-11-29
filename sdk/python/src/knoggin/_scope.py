@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from . import _render
 from ._transport import Op
 from .errors import ConfigurationError
 from .models import BatchResult, CompactHit, FullHit, Recalled, StoredMemory
@@ -75,15 +76,16 @@ class Scope:
 
     @property
     def recalled(self) -> Recalled:
-        """Everything recalled in the block, in order, each memory once."""
+        """Everything recalled in the block, in order, each memory once, numbered across the block."""
         seen: set[str] = set()
         hits: list[CompactHit | FullHit] = []
         for h in self._hits:
             if h.id not in seen:
                 seen.add(h.id)
                 hits.append(h)
+        # Numbered across the block, so `cited` reads an answer made from everything recalled in it.
         return Recalled.model_construct(
-            memories=hits, count=len(hits), query="", namespace=None, request_id=None, degraded=None
+            memories=_render.number(hits), count=len(hits), query="", namespace=None, request_id=None, degraded=None
         )
 
 
