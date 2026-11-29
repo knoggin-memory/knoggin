@@ -64,6 +64,23 @@ There are no admin or account methods: the SDK is for memories. Apps and keys ar
 
 A recall returns a `Recalled`: iterate over it for the hits, `len()` counts them, and `ids` lists their IDs. It returns 25 memories by default, the best 5 with full text. Pass `limit` and `full_text_count` to change that. `get`, `forget`, `forget_many`, `supersede`, `reinforce` and `similar` take `namespace=`: the server then answers `not_found` for a memory in any other namespace. `list` follows the pages for you.
 
+## Per end user
+
+A namespace per end user of your product is a convention that the SDK keeps, not an access control. Your app's key can list, read and export every namespace of the app; the separation rests on the SDK sending the namespace check on every call and asking `context` for no namespace list. When customers need real separation, give each customer organisation an app of its own. All end users of one app share that app's storage allowance and its one container, which suits thousands of light users per app, not millions.
+
+```python
+maya = client.for_user(request.user.id)   # the same client, pinned to that user's memory
+maya.memories.store("Allergic to peanuts")
+maya.memories.recall("dietary restrictions")
+client.forget_user(request.user.id)       # a deletion request, in one call
+```
+
+`client.for_user(id)` uses the namespace `knoggin.user_namespace(id)`: `u-<id>` for an ID of 1 to 60 lower-case letters, digits, `_` and `-`, and `uh-` with the first 40 hex digits of the ID's SHA-256 for any other ID. Namespace names are equal ignoring letter case, so IDs that differ only in case would share a namespace if they were used as names; the hashed form keeps them apart. Every call of a user's client carries that namespace, by-ID calls as a check, so a memory of another user answers `not_found`. The first save creates the namespace, and a read before it answers empty. Calls that span users (the namespace routes, `move`, `export`, `import_`, another `for_user`, a namespace other than the user's own) raise `ConfigurationError` and send nothing. `client.forget_user(id)` deletes the user's namespace and everything in it; a person can undo it for 24 hours by restoring an earlier snapshot.
+
+`knoggin.scope(user=...)` (or `namespace=...`) is a `with` block: plain client calls in it use that memory unless a call names its own namespace, and `s.recalled` and `s.stored` record what happened in it. Scopes nest, and the inner one wins. The order is always the same: a call's own namespace or a user's client, then the open scope, then the client's default namespace, then `KNOGGIN_NAMESPACE`, then the server's default namespace. A scope follows `await`, tasks and `asyncio.to_thread`, but not a bare thread pool.
+
+`Client(require_scope=True)` (or `KNOGGIN_REQUIRE_SCOPE=1`) drops the last three steps: a memory call that names no namespace, outside a scope and not for one user, raises `ConfigurationError` before sending, so a lost scope can never write to a shared namespace. `knoggin.use(client)` sets the client that decorators use, once per process.
+
 ## Errors and retries
 
 Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError` (with the narrower `StorageFull` and `SnapshotLimit`, picked by `reason`), `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.

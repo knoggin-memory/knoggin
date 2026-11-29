@@ -316,8 +316,9 @@ class FakeServer:
         del self.memories[memory_id]
         self.edges = [e for e in self.edges if memory_id not in (e["source"], e["target"])]
 
-    def new_memory(self, item: Json, namespace: str) -> Json:
-        """Checks an item and saves it; nothing is saved when a check fails."""
+    def new_memory(self, item: Json, namespace: str, *, create: bool = False) -> Json:
+        """Checks an item and saves it; nothing is saved when a check fails. With `create`
+        (`Knoggin-Create-Namespace: true`), a namespace that does not exist is made, last."""
         summary = item.get("summary")
         if not isinstance(summary, str) or not 1 <= len(summary.encode()) <= 2000:
             raise invalid("summary must be 1 to 2,000 bytes", "summary")
@@ -325,7 +326,13 @@ class FakeServer:
         if full_text is not None and (not isinstance(full_text, str) or not 1 <= len(full_text.encode()) <= 65536):
             raise invalid("fullText must be 1 to 65,536 bytes", "fullText")
         labels = check_labels(item)
-        ns = self.namespace(item.get("namespace") or namespace)
+        name = item.get("namespace") or namespace
+        if create and name.lower() not in self.namespaces:
+            if not NAME.fullmatch(name):
+                raise invalid("namespace must be 1 to 64 bytes of ASCII letters, digits, - and _", "namespace")
+            ns: Json = {"name": name, "policy": DEFAULT_POLICY}  # made below, once every check passed
+        else:
+            ns = self.namespace(name)
         parent = item.get("parentId")
         if parent is not None:
             parent = check_id(parent, "parentId")
@@ -335,6 +342,8 @@ class FakeServer:
         created = item.get("createdAt")
         if created is not None:
             check_created_at(created)
+        if name.lower() not in self.namespaces:
+            ns = self.add_namespace(name)
         self.seq += 1
         m: Json = {
             "id": str(uuid.uuid4()),
@@ -420,7 +429,9 @@ class FakeServer:
             "namespaces": [
                 {"name": n["name"], "memoryCount": len(self.live(n["name"]))}
                 for n in sorted(self.namespaces.values(), key=lambda n: n["name"])
-            ],
+            ]
+            if r.query("namespaces") != "false"
+            else [],
             "memories": [self.compact(m, with_text=False) for m in hits],
             "model": {"state": "ready", "identity": "fake", "name": "In-memory fake"},
             "embedding": {"pending": 0, "total": len(self.memories)},
@@ -429,7 +440,7 @@ class FakeServer:
 
     def store(self, r: Request) -> tuple[int, Json]:
         body = r.json()
-        m = self.new_memory(body, r.default_namespace)
+        m = self.new_memory(body, r.default_namespace, create=r.create_namespace)
         extra = {"nearDuplicates": self.near_duplicates(m)} if body.get("checkDuplicates") else {}
         return 201, self.stored(m, **extra)
 
@@ -440,7 +451,7 @@ class FakeServer:
         results: list[Json] = []
         for i, item in enumerate(items):
             try:
-                m = self.new_memory(item, r.default_namespace)
+                m = self.new_memory(item, r.default_namespace, create=r.create_namespace)
                 results.append({"index": i, "status": "ok", "memory": self.stored(m)})
             except Refused as e:
                 err = {"code": e.code, "message": e.message, **({"field": e.field} if e.field else {})}
@@ -827,6 +838,7 @@ class Request:
         self._r = request
         self.content = request.content
         self.default_namespace = request.headers.get("Knoggin-Namespace") or "default"
+        self.create_namespace = request.headers.get("Knoggin-Create-Namespace") == "true"
 
     def query(self, name: str) -> str | None:
         value: str | None = self._r.url.params.get(name)

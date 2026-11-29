@@ -46,9 +46,37 @@ def _time(value: datetime | None, name: str) -> str | None:
     return value.isoformat()
 
 
-def context(topic: str | None = None, namespace: str | None = None, limit: int | None = 10) -> Op[Context]:
-    """The start-of-session call: the namespaces, the newest memories (or a recall for `topic`) and the model's state."""
-    return Op("GET", "/v1/context", Context.model_validate, query(topic=topic, namespace=namespace, limit=limit))
+def _named(namespace: str | None) -> tuple[str, ...]:
+    return (namespace,) if namespace else ()
+
+
+def context(
+    topic: str | None = None, *, namespace: str | None = None, limit: int | None = 10, namespaces: bool = True
+) -> Op[Context]:
+    """The start-of-session call: the namespaces, the newest memories (or a recall for `topic`) and the model's state.
+
+    With `namespaces=False` the answer's namespace list is empty; a client for one end user always asks so.
+    """
+    return Op(
+        "GET",
+        "/v1/context",
+        Context.model_validate,
+        query(topic=topic, namespace=namespace, limit=limit, namespaces=None if namespaces else False),
+        role="read",
+        namespaces=_named(namespace),
+        empty_op=_empty_context,
+    )
+
+
+def _empty_context(namespace: str) -> Op[Context]:
+    """The context of a namespace that does not exist yet: the model's state from the default namespace, with
+    no memories and no namespace list."""
+    return Op(
+        "GET",
+        "/v1/context",
+        lambda d: Context.model_validate({**d, "defaultNamespace": namespace, "memories": [], "namespaces": []}),
+        query(namespace="default", limit=1, namespaces=False),
+    )
 
 
 def store(
@@ -80,13 +108,23 @@ def store(
             checkDuplicates=check_duplicates or None,
         ),
         write=True,
+        role="save",
+        namespaces=_named(namespace),
     )
 
 
 def store_many(items: Sequence[NewMemory]) -> Op[BatchResult]:
     """Saves 1 to 100 memories in one call. Each item succeeds or fails on its own."""
     memories = [m.model_dump(mode="json", by_alias=True, exclude_none=True) for m in items]
-    return Op("POST", "/v1/memories/batch", BatchResult.model_validate, json={"memories": memories}, write=True)
+    return Op(
+        "POST",
+        "/v1/memories/batch",
+        BatchResult.model_validate,
+        json={"memories": memories},
+        write=True,
+        role="save",
+        namespaces=tuple(m.namespace for m in items if m.namespace),
+    )
 
 
 def supersede(
@@ -117,6 +155,9 @@ def supersede(
             namespace=namespace,
         ),
         write=True,
+        role="check",
+        namespaces=_named(namespace),
+        check_in="json",
     )
 
 
@@ -146,6 +187,9 @@ def recall(
         "POST",
         "/v1/recall",
         lambda d: Recalled.model_validate({**d, "query": query, "namespace": namespace}),
+        role="read",
+        namespaces=_named(namespace),
+        empty=lambda ns: Recalled(query=query, namespace=ns),
         json=body(
             query=query,
             namespace=namespace,
@@ -174,6 +218,9 @@ def get(
         f"/v1/memories/{_seg(id)}",
         Memory.model_validate,
         query(namespace=namespace, recordAccess=record_access, includeHistory=include_history or None),
+        role="check",
+        namespaces=_named(namespace),
+        check_in="params",
     )
 
 
@@ -203,6 +250,9 @@ def list_page(
             limit=limit,
             cursor=cursor,
         ),
+        role="read",
+        namespaces=_named(namespace),
+        empty=lambda ns: ([], None),
     )
 
 
@@ -214,13 +264,25 @@ def reinforce(id: str, quality: int = 3, *, namespace: str | None = None) -> Op[
         Reinforced.model_validate,
         json=body(quality=quality, namespace=namespace),
         write=True,
+        role="check",
+        namespaces=_named(namespace),
+        check_in="json",
     )
 
 
 def forget(id: str, *, namespace: str | None = None) -> Op[Forgotten]:
     """Erases one memory from the live store. `deleted` is False when there was no such memory, or with
     `namespace`, none in it."""
-    return Op("DELETE", f"/v1/memories/{_seg(id)}", Forgotten.model_validate, query(namespace=namespace), write=True)
+    return Op(
+        "DELETE",
+        f"/v1/memories/{_seg(id)}",
+        Forgotten.model_validate,
+        query(namespace=namespace),
+        write=True,
+        role="check",
+        namespaces=_named(namespace),
+        check_in="params",
+    )
 
 
 def forget_many(ids: Strings, *, namespace: str | None = None, dry_run: bool = False) -> Op[ForgetManyResult]:
@@ -232,6 +294,9 @@ def forget_many(ids: Strings, *, namespace: str | None = None, dry_run: bool = F
         ForgetManyResult.model_validate,
         json=body(ids=tuple(ids), namespace=namespace, dryRun=dry_run or None),
         write=True,
+        role="check",
+        namespaces=_named(namespace),
+        check_in="json",
     )
 
 
@@ -256,6 +321,9 @@ def similar(
         f"/v1/memories/{_seg(id)}/similar",
         lambda d: [SimilarHit.model_validate(h) for h in items(d)],
         json=body(namespace=namespace, limit=limit, minScore=min_score),
+        role="check",
+        namespaces=_named(namespace),
+        check_in="json",
     )
 
 
@@ -307,4 +375,12 @@ def namespaces_delete(name: str, *, force: bool = False, dry_run: bool = False) 
 
 def tags_page(*, namespace: str | None = None, prefix: str | None = None, cursor: str | None = None) -> Op[Any]:
     """One page of `GET /v1/tags`; `tags.list` follows the cursors."""
-    return Op("GET", "/v1/tags", lambda d: d, query(namespace=namespace, prefix=prefix, limit=200, cursor=cursor))
+    return Op(
+        "GET",
+        "/v1/tags",
+        lambda d: d,
+        query(namespace=namespace, prefix=prefix, limit=200, cursor=cursor),
+        role="read",
+        namespaces=_named(namespace),
+        empty=lambda ns: {"items": [], "nextCursor": None},
+    )

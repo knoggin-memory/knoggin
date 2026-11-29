@@ -12,13 +12,14 @@ from collections.abc import AsyncIterator, Callable, Coroutine, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any, BinaryIO, Concatenate, Literal, ParamSpec, Self, TypeVar
+from typing import Any, BinaryIO, Concatenate, Literal, ParamSpec, Self, TypeVar, cast
 
 import httpx
 from pydantic import BaseModel
 
 from . import _ops, _transport, typed
 from ._config import UNSET, Settings, _Unset, resolve, with_options
+from ._scope import SPANS, Target, missing_namespace, place, record, user_namespace
 from ._transport import (
     Attempt,
     Op,
@@ -32,8 +33,8 @@ from ._transport import (
     query,
     request_headers,
 )
-from .errors import WriteOutcomeUnknown
-from .models import ImportResult, Memory, TagCount
+from .errors import ConfigurationError, NotFoundError, WriteOutcomeUnknown
+from .models import ImportResult, Memory, NamespaceDeleted, TagCount
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -161,8 +162,9 @@ class AsyncClient(_Runner):
         socket_path: str | os.PathLike[str] | None = None,
         timeout: float = 30.0,
         max_retries: int = 2,
+        require_scope: bool = False,
     ) -> None:
-        self._open(resolve(base_url, api_key, namespace, timeout, max_retries, socket_path))
+        self._open(resolve(base_url, api_key, namespace, timeout, max_retries, socket_path, require_scope))
 
     @classmethod
     def _of(cls, settings: Settings) -> Self:
@@ -173,6 +175,7 @@ class AsyncClient(_Runner):
 
     def _open(self, settings: Settings) -> None:
         self._settings = settings
+        self._pin: Target | None = None
         self._wire = async_wire(settings)
         try:
             self._http = httpx.AsyncClient(transport=self._wire.transport, **client_args(settings))
@@ -193,6 +196,8 @@ class AsyncClient(_Runner):
         max_retries: int | _Unset = UNSET,
     ) -> Self:
         """A copy with other settings. It shares this client's connection pool, so it is cheap, and closing either closes both."""
+        if self._pin is not None and not isinstance(namespace, _Unset):
+            raise ConfigurationError(SPANS.format(what="another default namespace"))
         copy = _copy.copy(self)
         copy._settings = with_options(self._settings, namespace, timeout, max_retries)
         copy._attach()
@@ -200,8 +205,35 @@ class AsyncClient(_Runner):
 
     context = _call(_ops.context)
 
+    def for_user(self, id: str) -> Self:
+        """The same client, pinned to one end user's memory: namespace `knoggin.user_namespace(id)`.
+
+        Every call carries that namespace, by-ID calls as a check; the first save creates it, and a read
+        before then answers empty. Calls that span users (the namespace routes, a move, export, import,
+        another `for_user`, a call naming another namespace) raise `ConfigurationError` and send nothing.
+        """
+        if self._pin is not None:
+            raise ConfigurationError(SPANS.format(what="for_user"))
+        copy = _copy.copy(self)
+        copy._pin = Target(user_namespace(id), user=True)
+        copy._attach()
+        return copy
+
+    async def forget_user(self, id: str) -> NamespaceDeleted:
+        """Deletes one end user's namespace and every memory in it. A user with no namespace answers
+        `deleted=False`. A person can undo it for 24 hours by restoring an earlier snapshot."""
+        if self._pin is not None:
+            raise ConfigurationError(SPANS.format(what="forget_user"))
+        name = user_namespace(id)
+        try:
+            return await self.namespaces.delete(name, force=True)
+        except NotFoundError:
+            return NamespaceDeleted(name=name, deleted=False, memories_deleted=0, edges_removed=0)
+
     async def export(self, path: str | os.PathLike[str]) -> None:
         """Streams the whole store to a new file at `path`, with mode 0600. An existing file is never overwritten."""
+        if self._pin is not None:
+            raise ConfigurationError(SPANS.format(what="export"))
         target = Path(path)
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -235,6 +267,8 @@ class AsyncClient(_Runner):
         self, path: str | os.PathLike[str], *, on_conflict: Literal["skip", "error"] = "skip"
     ) -> ImportResult:
         """Streams an export file into the store. Sent once and never retried; sending the same file again skips what is there."""
+        if self._pin is not None:
+            raise ConfigurationError(SPANS.format(what="import_"))
         self._wire.check(self._settings)
         with open(path, "rb") as f:
             try:
@@ -251,7 +285,7 @@ class AsyncClient(_Runner):
                     raise err from None  # no connection was made, so nothing was sent
                 raise WriteOutcomeUnknown(f"The import may or may not have been applied: {err.message}") from err
         if r.is_success:
-            return parse(Op("POST", "/v1/import", ImportResult.model_validate), r, self._settings)
+            return parse(Op("POST", "/v1/import", ImportResult.model_validate), r, None)
         note_expiry(r)
         raise api_error(r)
 
@@ -268,10 +302,29 @@ class AsyncClient(_Runner):
         return httpx.Timeout(self._settings.timeout, read=None)
 
     async def _run(self, op: Op[T]) -> T:
+        placed = place(op, pin=self._pin, require_scope=self._settings.require_scope)
+        target = placed.target
+        namespace = target.namespace if target is not None else self._settings.namespace
+        try:
+            result: T = await self._send(placed.op, placed.headers, namespace)
+        except NotFoundError as e:
+            # An end user with no namespace yet has no memories.
+            if not (target is not None and target.user and missing_namespace(e)):
+                raise
+            if op.empty_op is not None:
+                result = cast(T, await self._send(op.empty_op(target.namespace), {}, namespace))
+            elif op.empty is not None:
+                result = cast(T, op.empty(target.namespace))
+            else:
+                raise
+        record(result)
+        return result
+
+    async def _send(self, op: Op[T], extra: dict[str, str], namespace: str | None) -> T:
         attempt = Attempt(op, self._settings.max_retries)
         while True:
             self._wire.check(self._settings)
-            headers = {**request_headers(self._settings), **attempt.request_headers()}
+            headers = {**request_headers(self._settings), **extra, **attempt.request_headers()}
             try:
                 r = await self._http.request(
                     op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=self._settings.timeout
@@ -280,7 +333,7 @@ class AsyncClient(_Runner):
                 again, wait = attempt.outcome(None, no_answer(e, self._settings))
             else:
                 if r.is_success:
-                    return parse(op, r, self._settings)
+                    return parse(op, r, namespace)
                 again, wait = attempt.outcome(r, None)
             if not again:
                 raise attempt.failure()

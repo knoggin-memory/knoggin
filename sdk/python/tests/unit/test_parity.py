@@ -18,7 +18,7 @@ RENAMED = {"close": "aclose", "__enter__": "__aenter__", "__exit__": "__aexit__"
 
 
 # The names that are plain functions on both: they send nothing.
-SYNC_ON_BOTH = {"with_options"}
+SYNC_ON_BOTH = {"with_options", "for_user"}
 
 
 def public(obj: object) -> dict[str, Any]:

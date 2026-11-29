@@ -29,6 +29,8 @@ class Settings:
     home: Path
     socket_path: Path | None = None
     """The key-only local socket, when given. Without it and without `base_url`: the daemon's own socket."""
+    require_scope: bool = False
+    """A memory call that names no namespace, outside a scope and not for one end user, raises before sending."""
 
     @property
     def socket(self) -> Path:
@@ -63,6 +65,7 @@ def resolve(
     timeout: float,
     max_retries: int,
     socket_path: str | os.PathLike[str] | None = None,
+    require_scope: bool = False,
 ) -> Settings:
     if socket_path is not None:
         if not api_key and not os.environ.get("KNOGGIN_API_KEY"):
@@ -81,6 +84,7 @@ def resolve(
         max_retries=max_retries,
         home=knoggin_home(),
         socket_path=Path(socket_path) if socket_path is not None else None,
+        require_scope=require_scope or os.environ.get("KNOGGIN_REQUIRE_SCOPE") == "1",
     )
     if settings.base_url is None:
         if sys.platform == "win32":

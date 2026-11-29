@@ -3,6 +3,7 @@
 
 from ._async_client import AsyncClient
 from ._client import Client
+from ._scope import scope, use, user_namespace
 from ._transport import VERSION as __version__
 from .errors import (
     AuthenticationError,
@@ -87,4 +88,7 @@ __all__ = [
     "TagCount",
     "WriteOutcomeUnknown",
     "__version__",
+    "scope",
+    "use",
+    "user_namespace",
 ]
