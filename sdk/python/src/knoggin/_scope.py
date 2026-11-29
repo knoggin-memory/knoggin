@@ -98,7 +98,7 @@ def scope(
 
     Decorators, tools, adapters and plain client calls inside use that memory, unless a call names its own
     namespace. With neither `user` nor `namespace` the block only records. Scopes nest: the inner one wins,
-    and what it records shows on the outer ones too. It is a plain `with` block that works in async code;
+    and what it records shows on the outer ones too, except that a user's scope leaves out other users' namespaces. It is a plain `with` block that works in async code;
     it follows the code across `await`, tasks and `asyncio.to_thread`, but not into a bare thread pool.
     """
     if user is not None and namespace is not None:
@@ -183,7 +183,10 @@ def resolve(op: Op[Any], *, pin: Target | None, require_scope: bool) -> Target |
     # A scope opened inside a user's scope picks the memory, but never lifts the user's refusals.
     user = open_target(user=True)
     if user is not None and op.role is None and _unnamed_reach(op, user):
-        raise ConfigurationError(IN_USER_SCOPE.format(what=f"{op.method} {op.path}"))
+        message = IN_USER_SCOPE.format(what=f"{op.method} {op.path}")
+        if op.path == "/v1/memories/move":
+            message += " Name source_namespace and the call goes ahead."
+        raise ConfigurationError(message)
     if target is None and require_scope and op.touches and not covers(op):
         raise ConfigurationError(REQUIRED)
     return target

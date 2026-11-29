@@ -608,16 +608,45 @@ NAMING: list[tuple[str, Callable[[Client], Any], str, str, Any]] = [
 ]
 
 
+@INNER
 @pytest.mark.parametrize(("what", "call", "method", "path", "answer"), NAMING, ids=[r[0] for r in NAMING])
 def test_a_user_scope_allows_calls_that_name_where_they_go(
-    api: respx.MockRouter, what: str, call: Callable[[Client], Any], method: str, path: str, answer: Any
+    api: respx.MockRouter,
+    what: str,
+    call: Callable[[Client], Any],
+    method: str,
+    path: str,
+    answer: Any,
+    inner: str | None,
 ) -> None:
     route = api.route(method=method, path=path).respond(json=answer)
-    with knoggin.scope(user="bob"):
+    with knoggin.scope(user="bob"), inner_scope(inner):
         call(Client(base_url=BASE))
     assert route.call_count == 1, what
     # Not about one memory, so the scope adds nothing to it.
     assert where(requests(route)[-1])["header"] is None, what
+
+
+def test_the_innermost_user_scope_decides_what_is_refused(api: respx.MockRouter) -> None:
+    route = api.route(method="DELETE", path="/v1/namespaces/u-alice").respond(json={**DELETED, "name": "u-alice"})
+    other = api.route(method="DELETE", path="/v1/namespaces/u-bob").respond(json=DELETED)
+    c = Client(base_url=BASE)
+    with knoggin.scope(user="bob"), knoggin.scope(user="alice"):
+        c.forget_user("alice")
+        with pytest.raises(ConfigurationError, match="reaches other users"):
+            c.forget_user("bob")
+    assert (route.call_count, other.call_count) == (1, 0)
+
+
+def test_a_move_with_no_source_says_naming_one_lets_it_go_ahead(api: respx.MockRouter) -> None:
+    route = api.route().respond(200, json={})
+    with knoggin.scope(user="bob"), pytest.raises(ConfigurationError) as refused:
+        Client(base_url=BASE).memories.move([ID], "u-bob")
+    assert str(refused.value) == (
+        "POST /v1/memories/move reaches other users' memories, so it is refused inside knoggin.scope(user=...)."
+        " Name source_namespace and the call goes ahead."
+    )
+    assert route.call_count == 0
 
 
 def test_a_user_client_keeps_refusing_what_a_user_scope_allows(api: respx.MockRouter) -> None:
