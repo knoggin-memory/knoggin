@@ -1709,6 +1709,18 @@ async fn a_namespace_check_on_by_id_calls_answers_like_an_unknown_id() {
         let r = call_in(&env, Method::POST, at(b), own, None).await;
         assert!(r.status.is_success(), "{path}: {}", r.json);
     }
+    // forget-many never fills its namespace in from the header: with the request's default
+    // namespace `work` and no namespace in the body, the memory in `default` is found.
+    let r = call_in(
+        &env,
+        Method::POST,
+        "/v1/memories/forget".into(),
+        json!({ "ids": [a], "dryRun": true }),
+        Some("work"),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["results"][0]["deleted"], true);
     // forget-many: an ID outside the namespace is reported as not found and kept.
     let r = call_in(
         &env,

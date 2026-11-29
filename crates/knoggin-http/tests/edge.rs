@@ -1879,3 +1879,48 @@ async fn the_session_tells_a_key_its_expiry_and_its_app() {
         assert!(!c.contains_key(field), "{field}");
     }
 }
+
+#[tokio::test]
+async fn the_create_namespace_header_reaches_a_save_through_the_credential_check() {
+    let env = EdgeEnv::new().await;
+    let (secret, _) = env
+        .key(env.personal, json!(["memory:read", "memory:write"]), 30)
+        .await;
+    let auth = format!("Bearer {secret}");
+    let save = |create: Option<&'static str>, namespace: &'static str| {
+        let mut headers = vec![("authorization", auth.as_str())];
+        if let Some(v) = create {
+            headers.push(("knoggin-create-namespace", v));
+        }
+        let body = json!({ "summary": "s", "namespace": namespace });
+        let env = &env;
+        async move {
+            env.call(fixed(), Method::POST, SAVE, Some(body), &headers)
+                .await
+        }
+    };
+    // Without the header, or with `false`: no such namespace.
+    for create in [None, Some("false")] {
+        let r = save(create, "u-1").await;
+        assert_eq!(r.error(), Code::NotFound, "{create:?}: {}", r.json);
+        assert_eq!(r.json["error"]["field"], "namespace");
+    }
+    // A value other than true or false is refused on this route.
+    let r = save(Some("yes"), "u-1").await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    assert_eq!(r.json["error"]["field"], "Knoggin-Create-Namespace");
+    // With it: created and saved.
+    let r = save(Some("true"), "u-1").await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["namespace"], "u-1");
+    let list = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/namespaces", None)
+        .await;
+    let names: Vec<&str> = list.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["default", "u-1"]);
+}

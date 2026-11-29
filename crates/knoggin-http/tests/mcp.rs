@@ -1643,3 +1643,41 @@ async fn a_request_past_the_timeout_is_a_timeout_error() {
         );
     }
 }
+
+/// An MCP save never creates a namespace, even when the request's context has the switch
+/// on: a model must not make one by misspelling a name.
+#[tokio::test]
+async fn an_mcp_save_never_creates_its_namespace() {
+    let env = Env::new(true).await;
+    let mut ctx = env.t.ctx(RW);
+    ctx.create_namespace = true;
+    for (path, legacy) in [("/mcp", false), ("/mcp/plugin", false), ("/mcp", true)] {
+        let c = if legacy {
+            Client::legacy(&env, ctx.clone(), path, "c").await
+        } else {
+            Client::modern(&env, ctx.clone(), path)
+        };
+        let (code, field) = c
+            .fails(
+                "store_memory",
+                json!({ "summary": "s", "namespace": "u-new" }),
+            )
+            .await;
+        assert_eq!(
+            (code, field.as_deref()),
+            (Code::NotFound, Some("namespace")),
+            "{path}"
+        );
+        let names = c.ok("list_namespaces", json!({})).await;
+        assert_eq!(
+            names["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["default"],
+            "{path}"
+        );
+    }
+}
