@@ -16,6 +16,10 @@ than `pending_timeout` saves nothing: the middleware stamps the time on the mode
 process too. A graph without the middleware uses `ToolNode(memory_tools())`; its calls carry no time,
 so a held one is saved whenever it is approved.
 
+With `ingest=` (a LiteLLM model name, or a function given the messages and answering the model's text)
+each finished run's new turn, the last user message and the answers after it, goes through
+`client.ingest` and is saved at once.
+
 `user` and `namespace` are a string, or a function of the run's `Runtime` (the tools get LangChain's
 `ToolRuntime`; both carry the `context=` of the run). A function that returns nothing means no memory
 for that run. Checked against langchain 1.5 and langgraph 1.2: the stamp is in `ToolRuntime.state`
@@ -36,9 +40,10 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.runtime import Runtime
 
-from . import _decorators, _pending, _render, _scope, _tools
+from . import _decorators, _flows, _pending, _render, _scope, _tools
 from ._async_client import AsyncClient
 from ._client import Client
+from ._flows import Model
 from .errors import ConfigurationError
 from .models import Recalled
 
@@ -199,6 +204,16 @@ def _stamped(response: ModelResponse[Any]) -> ModelResponse[Any]:
     )
 
 
+def _last_turn(messages: Sequence[BaseMessage]) -> list[dict[str, str]]:
+    """The run's new turn as `client.ingest` takes it: the last user message and the model's answers after it."""
+    start = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=0)
+    return [
+        {"role": "user" if isinstance(m, HumanMessage) else "assistant", "content": str(m.text)}
+        for m in messages[start:]
+        if isinstance(m, HumanMessage | AIMessage)
+    ]
+
+
 def _noted(message: HumanMessage, found: Recalled) -> dict[str, Any] | None:
     """The state update that puts the notes block at the start of the user's turn (the same message, by ID)."""
     block = found.as_prompt()
@@ -222,6 +237,10 @@ class KnogginMiddleware(AgentMiddleware[AgentState[Any], Any, Any]):
     - `inject`: also recall for each new user turn before the model runs, and put the notes block at the
       start of that turn (once, never in the system message). It is automatic memory: 2 seconds, no
       retries, and it never counts as use.
+    - `ingest`: a model (a LiteLLM model name, or a function given the messages and answering the model's
+      text) that turns each finished run's new turn into memories, saved at once with `client.ingest`.
+      Automatic memory too: a failure is logged and the run's result stands, and a read-only key stops it
+      calling the model after one WARNING.
     - `pending_timeout`: seconds a `store_memory` call held for approval may wait (60 to 86,400).
 
     It raises no interrupt of its own.
@@ -236,12 +255,15 @@ class KnogginMiddleware(AgentMiddleware[AgentState[Any], Any, Any]):
         limit: int = 5,
         save: bool = True,
         inject: bool = False,
+        ingest: Model | None = None,
         pending_timeout: float = _pending.DEFAULT_TIMEOUT,
     ) -> None:
         self._memory = _memory(client, user, namespace, limit, save)
         if not isinstance(inject, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise ConfigurationError("inject must be True or False")
-        self.inject = inject
+        if ingest is not None:
+            _flows._check([], ingest, None, None, 1)  # a wrong model, or a model name without LiteLLM
+        self.inject, self.ingest = inject, ingest
         self.pending_timeout = _pending.check_timeout(pending_timeout)
         self.tools = _tools_of(self._memory, save=save, timeout=self.pending_timeout)
 
@@ -297,6 +319,42 @@ class KnogginMiddleware(AgentMiddleware[AgentState[Any], Any, Any]):
             _tools.log_failure(e, saving=False)
             return None
         return _noted(last, found)
+
+    def _ingesting(
+        self, state: AgentState[Any], runtime: Runtime[Any], kind: type[C]
+    ) -> tuple[C, str | None, list[dict[str, str]]] | None:
+        """What `ingest` saves from: the client, the namespace and the run's new turn. None when there is
+        nothing to do: there is no identity, or the key is known to be read-only."""
+        if (t := self._memory.target(kind, runtime, automatic=True)) is None:
+            return None
+        if t[0] is None:
+            _tools._no_user()
+            return None
+        if t[0]._read_only.is_set():
+            return None
+        return t[0], t[1], _last_turn(state["messages"])
+
+    def after_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> dict[str, Any] | None:
+        if self.ingest is None or (job := self._ingesting(state, runtime, Client)) is None:
+            return None
+        c, namespace, turn = job
+        try:
+            with _scope.scope(namespace=namespace):  # the middleware's own namespace beats an open scope
+                c.ingest(turn, model=self.ingest)
+        except Exception as e:
+            _tools._failed(c, e, saving=True)  # a read-only key: one WARNING, and no more model calls
+        return None
+
+    async def aafter_agent(self, state: AgentState[Any], runtime: Runtime[Any]) -> dict[str, Any] | None:
+        if self.ingest is None or (job := self._ingesting(state, runtime, AsyncClient)) is None:
+            return None
+        c, namespace, turn = job
+        try:
+            with _scope.scope(namespace=namespace):
+                await c.ingest(turn, model=self.ingest)
+        except Exception as e:
+            _tools._failed(c, e, saving=True)
+        return None
 
 
 def recalled(result: Mapping[str, Any] | Sequence[BaseMessage]) -> Recalled:

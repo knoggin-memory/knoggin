@@ -9,6 +9,7 @@ moved by the tests.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import pickle
 from collections.abc import Iterator, Sequence
@@ -260,6 +261,8 @@ def test_a_failing_user_function_is_an_error_every_time_and_the_run_goes_on(
         {"limit": 101},
         {"save": "yes"},
         {"inject": 1},
+        {"ingest": 3},
+        {"ingest": ""},
         {"client": "https://memory.example.com"},
         {"pending_timeout": 59},
         {"pending_timeout": 86_401},
@@ -341,6 +344,105 @@ def test_inject_with_no_user_or_an_outage_goes_on_without_notes(
     assert [str(shown[1].content) for shown in model.shown] == ["Is Maya vegetarian?"] * 2
     assert memory.recalls == []
     assert [r.levelname for r in caplog.records] == ["DEBUG", "WARNING"]
+
+
+# --- `ingest`: each finished run's new turn, saved at once ---------------------------------------------
+
+
+def extracted(*summaries: str) -> str:
+    """An extraction model's answer that adds each summary as a memory."""
+    memories: list[dict[str, Any]] = [
+        {"summary": s, "full_text": None, "entities": [], "tags": [], "replaces": None} for s in summaries
+    ]
+    return json.dumps({"memories": memories})
+
+
+def extractor(kind: str, answer: str) -> tuple[list[list[dict[str, str]]], Any]:
+    """An extraction model, plain or async to match the run, and the conversation it was shown each time."""
+    shown: list[list[dict[str, str]]] = []
+
+    def model(messages: list[dict[str, str]]) -> str:
+        shown.append(json.loads(messages[-1]["content"])["conversation"])
+        return answer
+
+    async def amodel(messages: list[dict[str, str]]) -> str:
+        return model(messages)
+
+    return shown, model if kind == "sync" else amodel
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_ingest_saves_each_finished_runs_new_turn_at_once(kind: str, memory: FakeMemory) -> None:
+    shown, model = extractor(kind, extracted("Maya flies on Fridays"))
+    chat = Scripted(responses=[calls("store_memory", summary=TEXT), AIMessage("Done."), AIMessage("Booked.")])
+    whose = KnogginMiddleware(client=memory.client, user="maya", ingest=model)
+    a = agent(chat, whose, checkpointer=InMemorySaver())
+    run(kind, a, ask("Maya is vegetarian and flies on Fridays"), config=THREAD)
+    assert [(m.namespace, m.summary) for m in memory.stored] == [("u-maya", TEXT), ("u-maya", "Maya flies on Fridays")]
+    run(kind, a, ask("Book Maya a seat"), config=THREAD)
+    # Each run sends its own turn once: the user's message and the model's answers, without tool calls.
+    assert shown == [
+        [
+            {"role": "user", "content": "Maya is vegetarian and flies on Fridays"},
+            {"role": "assistant", "content": "Done."},
+        ],
+        [{"role": "user", "content": "Book Maya a seat"}, {"role": "assistant", "content": "Booked."}],
+    ]
+    assert len(memory.stored) == 3
+
+
+def test_ingest_saves_in_the_middlewares_namespace_inside_an_open_scope(memory: FakeMemory) -> None:
+    memory.seed("team note", namespace="team")
+    _, model = extractor("sync", extracted("Maya flies on Fridays"))
+    by_team = KnogginMiddleware(client=memory.client, namespace=lambda rt: rt.context.user_id, ingest=model)
+    with knoggin.scope(user="maya") as s:
+        agent(Scripted(responses=[AIMessage("Noted.")]), by_team).invoke(ask(), context=Context("team"))
+    assert [(m.namespace, m.summary) for m in memory.stored] == [("team", "Maya flies on Fridays")]
+    assert [m.namespace for m in s.stored] == ["team"]
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_ingest_with_a_read_only_key_stops_calling_its_model_after_one_warning(
+    kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, "knoggin")
+    shown, model = extractor(kind, extracted("Maya flies on Fridays"))
+    with fake(read_only=True) as memory:
+        a = agent(Scripted(responses=[AIMessage("Noted.")]), KnogginMiddleware(client=memory.client, ingest=model))
+        for _ in range(3):
+            assert run(kind, a, ask())["messages"][-1].content == "Noted."
+        assert memory.stored == []
+    assert len(shown) == 1
+    assert [r.levelname for r in caplog.records] == ["WARNING"]
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_ingest_with_no_user_does_nothing(
+    kind: str, memory: FakeMemory, writes: list[str], caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, "knoggin")
+    shown, model = extractor(kind, extracted("Maya flies on Fridays"))
+    whose = KnogginMiddleware(client=memory.client, user=lambda rt: rt.context.user_id, ingest=model)
+    result = run(kind, agent(Scripted(responses=[AIMessage("Noted.")]), whose), ask(), context=Context(None))
+    assert result["messages"][-1].content == "Noted."
+    assert shown == [] and writes == [] and memory.recalls == []
+    assert [r.levelname for r in caplog.records] == ["DEBUG"]
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_failing_ingest_is_logged_and_the_run_stands(
+    kind: str, memory: FakeMemory, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, "knoggin")
+    shown, model = extractor(kind, f"not the JSON: {TEXT}")
+    a = agent(Scripted(responses=[AIMessage("Noted.")]), KnogginMiddleware(client=memory.client, ingest=model))
+    assert run(kind, a, ask())["messages"][-1].content == "Noted."
+    assert len(shown) == 2  # asked once more, then given up
+    memory.fail_next("unavailable")  # the recall before the model call; automatic memory is never retried
+    assert run(kind, a, ask())["messages"][-1].content == "Noted."
+    assert len(shown) == 2 and memory.stored == []
+    assert [r.levelname for r in caplog.records] == ["ERROR", "WARNING"]
+    assert all(TEXT not in r.getMessage() for r in caplog.records)
 
 
 # --- Approval: LangChain's own middleware, and the time limit ------------------------------------------
