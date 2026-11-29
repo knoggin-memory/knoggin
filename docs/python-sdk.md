@@ -100,7 +100,7 @@ def test_remembers_seat():
 
 `memory.stored` holds every memory saved in the block and `memory.recalls` every recall. `memory.seed(...)` saves a memory that a later recall can find. `memory.fail_next("not_found")` makes the next request fail with that code; the client retries `rate_limited`, `unavailable`, `upgrading` and `timeout` as it would against a server, so queue one such failure per attempt to see it raised. `fake(read_only=True)` refuses every write as a read-only key does. `memory.client` and `memory.async_client` are ready clients that ignore the `KNOGGIN_*` variables.
 
-The fake keeps the API's shapes, codes and documented limits, and its export file is a server's: a server imports it, and it imports a server's. Its recall ranks by shared words, not by meaning: seed what a recall should find and assert on what was stored, never on ranking. An open fake serves the whole process, threads and async tasks alike, so run tests that open fakes one at a time.
+The fake keeps the API's shapes, codes and documented limits, and its export file is a server's: a server imports it, and it imports a server's. It does not refuse agent tool-call markup in a summary or full text, which a server does. Its recall ranks by shared words, not by meaning: seed what a recall should find and assert on what was stored, never on ranking. An open fake serves the whole process, threads and async tasks alike, so run tests that open fakes one at a time.
 
 Call `knoggin.testing.block_real_clients()` once, in `conftest.py`, and a client made outside `fake()` raises `ConfigurationError` when it is made or, if it was made earlier, before it sends anything, so a test cannot reach your real `~/.knoggin` store by accident. Nothing in `knoggin.testing` loads by itself.
 
