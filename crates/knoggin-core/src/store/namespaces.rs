@@ -383,7 +383,21 @@ mod tests {
             .map(|n| n.id)
     }
 
+    /// The ordered index holds exactly the namespaces, each under its exact name.
+    fn ordered_matches(s: &Store) {
+        let mut want: Vec<(String, crate::NamespaceId)> = s
+            .namespaces
+            .values()
+            .map(|n| (n.name.clone(), n.id))
+            .collect();
+        want.sort();
+        let got: Vec<(String, crate::NamespaceId)> =
+            s.ordered.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        assert_eq!(got, want);
+    }
+
     fn agrees(s: &Store, probes: &[String]) {
+        ordered_matches(s);
         for name in probes {
             assert_eq!(
                 s.namespace_by_name(name).map(|n| n.id),
@@ -440,51 +454,97 @@ mod tests {
         }
     }
 
+    /// A store after `ops`, as itself, after a snapshot load and after an import.
+    fn three_ways(ops: &[(bool, String)]) -> Vec<Store> {
+        let mut s = store();
+        for (create_it, name) in ops {
+            if *create_it {
+                let _ = create(&mut s, json!({ "name": name }));
+            } else {
+                let _ = delete(&mut s, name, true, false);
+            }
+        }
+        let loaded = Store::decode(crate::snapshot::WRITE_CONTENT_FORMAT, &s.encode()).unwrap();
+        let mut fresh = store();
+        let mut after = None;
+        loop {
+            let page = s.export_page(after, 100, t(T0));
+            for record in page.records {
+                if !matches!(record, crate::transfer::TransferRecord::Header(_)) {
+                    fresh
+                        .import_record(record, crate::transfer::OnConflict::Skip, t(T0))
+                        .unwrap();
+                }
+            }
+            match page.next {
+                Some(c) => after = Some(c),
+                None => break,
+            }
+        }
+        vec![s, loaded, fresh]
+    }
+
+    /// Every page of the list after `cursor`, followed to the end.
+    fn paged(s: &Store, prefix: &str, limit: u32, cursor: Option<String>) -> Vec<String> {
+        let mut got = Vec::new();
+        let mut cursor = cursor;
+        loop {
+            let page = s
+                .list_namespaces_page(&crate::ops::ListNamespaces {
+                    prefix: Some(prefix.to_owned()),
+                    limit: Some(limit),
+                    cursor: cursor.clone(),
+                })
+                .unwrap();
+            assert!(page.items.len() <= limit as usize);
+            got.extend(page.items.into_iter().map(|n| n.name));
+            match page.next_cursor {
+                Some(c) => cursor = Some(c),
+                None => return got,
+            }
+        }
+    }
+
     proptest::proptest! {
         #[test]
         fn a_paged_namespace_list_is_the_filtered_list_in_pages(
-            names in proptest::collection::btree_set("[aAbB_-][aAbB0-]{0,2}", 0..25),
+            ops in proptest::collection::vec(
+                (proptest::bool::weighted(0.7), "[aAbB_-][aAbB0-]{0,2}"),
+                0..40,
+            ),
             prefix in "[aAbB_-]{0,2}",
             limit in 1u32..5,
+            made_up in "[aAbB0_-]{0,3}",
         ) {
-            let mut s = store();
-            for name in &names {
-                let _ = create(&mut s, json!({ "name": name }));
-            }
-            let mut expected: Vec<String> = s
-                .list_namespaces()
-                .into_iter()
-                .map(|n| n.name)
-                .filter(|n| n.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()))
-                .collect();
-            expected.sort();
-            let mut got = Vec::new();
-            let mut cursor = None;
-            loop {
-                let page = s
+            use base64::Engine;
+            for s in three_ways(&ops) {
+                ordered_matches(&s);
+                let mut expected: Vec<String> = s
+                    .list_namespaces()
+                    .into_iter()
+                    .map(|n| n.name)
+                    .filter(|n| n.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()))
+                    .collect();
+                expected.sort();
+                proptest::prop_assert_eq!(&paged(&s, &prefix, limit, None), &expected);
+                // A cursor no page gave out, at any place in the order, pages from just after it.
+                let cursor =
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(made_up.as_bytes());
+                let after: Vec<String> =
+                    expected.iter().filter(|n| n.as_str() > made_up.as_str()).cloned().collect();
+                proptest::prop_assert_eq!(&paged(&s, &prefix, limit, Some(cursor)), &after);
+                let whole = s
                     .list_namespaces_page(&crate::ops::ListNamespaces {
                         prefix: Some(prefix.clone()),
-                        limit: Some(limit),
-                        cursor: cursor.clone(),
+                        ..Default::default()
                     })
                     .unwrap();
-                proptest::prop_assert!(page.items.len() <= limit as usize);
-                got.extend(page.items.into_iter().map(|n| n.name));
-                match page.next_cursor {
-                    Some(c) => cursor = Some(c),
-                    None => break,
-                }
+                proptest::prop_assert_eq!(
+                    whole.items.into_iter().map(|n| n.name).collect::<Vec<_>>(),
+                    expected
+                );
+                proptest::prop_assert_eq!(whole.next_cursor, None);
             }
-            proptest::prop_assert_eq!(&got, &expected);
-            let whole = s
-                .list_namespaces_page(&crate::ops::ListNamespaces {
-                    prefix: Some(prefix.clone()),
-                    ..Default::default()
-                })
-                .unwrap();
-            proptest::prop_assert_eq!(whole.items.into_iter().map(|n| n.name).collect::<Vec<_>>(), expected);
-            proptest::prop_assert_eq!(whole.next_cursor, None);
-            proptest::prop_assert_eq!(s.ordered.len(), s.namespaces.len());
         }
     }
 }
