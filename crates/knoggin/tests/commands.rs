@@ -164,6 +164,14 @@ fn apps_keys_export_import_and_reembed() {
 
     // Rotation makes a new current key and keeps the old one; the next start reads
     // everything, and what it writes from then on is wrapped under the new key.
+    let store_snapshots = || -> Vec<(PathBuf, Vec<u8>)> {
+        let stores = home.data().join("stores");
+        home.data_bytes()
+            .into_iter()
+            .filter(|(p, _)| p.starts_with(&stores) && p.extension().is_some_and(|e| e == "kgs"))
+            .collect()
+    };
+    let old: Vec<PathBuf> = store_snapshots().into_iter().map(|(p, _)| p).collect();
     let before: Value =
         serde_json::from_slice(&std::fs::read(home.data().join("key-source.json")).unwrap())
             .unwrap();
@@ -181,13 +189,21 @@ fn apps_keys_export_import_and_reembed() {
     let wrote = home.sock("POST", "/v1/memories", &[], Some(&after));
     assert_eq!(wrote.status, 201, "{}", wrote.text());
     d.stop();
-    let keks: Vec<String> = home
-        .data_bytes()
+    let new: Vec<(PathBuf, String)> = store_snapshots()
         .into_iter()
-        .filter(|(p, _)| p.extension().is_some_and(|e| e == "kgs"))
-        .map(|(_, b)| knoggin_crypto::container::read_header(&b).unwrap().0.kek_id)
+        .filter(|(p, _)| !old.contains(p))
+        .map(|(p, b)| {
+            let kek = knoggin_crypto::container::read_header(&b).unwrap().0.kek_id;
+            (p, kek)
+        })
         .collect();
-    assert!(keks.iter().any(|k| r["kekId"] == k.as_str()), "{keks:?}");
+    assert!(
+        !new.is_empty(),
+        "no store snapshot was written after the rotation"
+    );
+    for (p, kek) in &new {
+        assert_eq!(r["kekId"], kek.as_str(), "{}", p.display());
+    }
 }
 
 #[test]
