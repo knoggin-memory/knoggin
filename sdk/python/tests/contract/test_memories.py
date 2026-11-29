@@ -33,14 +33,23 @@ def wait_embedded(client: Client, memory_id: str) -> None:
 
 
 def test_store_get_list_recall_context_similar(client: Client) -> None:
-    a = client.memories.store(
-        "Maya prefers window seats",
-        full_text="Said so while booking the Lisbon trip.",
-        tags=["travel"],
-        entities=["Maya"],
-        topics=["seating"],
-        emotions=["calm"],
-    )
+    # `a` is saved with an earlier time than `b`'s, so the order of the list below is fixed even when both
+    # land in the same millisecond.
+    [saved] = client.memories.store_many(
+        [
+            models.NewMemory(
+                summary="Maya prefers window seats",
+                full_text="Said so while booking the Lisbon trip.",
+                tags=["travel"],
+                entities=["Maya"],
+                topics=["seating"],
+                emotions=["calm"],
+                created_at=datetime.now(UTC) - timedelta(minutes=5),
+            )
+        ]
+    ).results
+    a = saved.memory
+    assert a is not None
     b = client.memories.store(
         "Maya books trains to Porto", tags=["travel", "rail"], parent_id=a.id, check_duplicates=True
     )
