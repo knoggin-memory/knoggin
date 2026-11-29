@@ -562,7 +562,7 @@ def test_a_memory_the_server_refuses_in_a_list_is_logged_or_raised(
             "errors": 1,
         }
     )
-    value = [TEXT, "x" * 3000]
+    value = [TEXT, "x" * 70_000]
     caplog.set_level(logging.DEBUG, "knoggin")
     assert run(keeping(kind, value, client=make(kind))("t")) is value
     [record] = caplog.records
@@ -574,12 +574,40 @@ def test_a_memory_the_server_refuses_in_a_list_is_logged_or_raised(
 
 
 @KINDS
+def test_a_str_over_the_summary_limit_keeps_the_whole_text_as_full_text(kind: str) -> None:
+    straddle = "x" * 1999 + "é" * 5  # the second byte of the first é is byte 2,000
+    cases = {
+        "x" * 2000: ("x" * 2000, None),
+        "x" * 2001: ("x" * 2000, "x" * 2001),
+        straddle: ("x" * 1999, straddle),
+    }
+    with fake() as memory:
+        for value, _ in cases.items():
+            assert run(keeping(kind, value)("t")) is value
+        got = [(m.summary, m.full_text) for m in memory.stored]
+    assert got == list(cases.values())
+    assert len((got[2][0] or "").encode()) == 1999  # valid UTF-8, cut before the character
+
+
+@KINDS
+def test_a_str_over_the_full_text_limit_is_logged_and_saves_nothing(
+    kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    value = "x" * 65_537
+    caplog.set_level(logging.DEBUG, "knoggin")
+    with fake() as memory:
+        assert run(keeping(kind, value)("t")) is value
+        assert memory.stored == []
+    assert [r.levelno for r in caplog.records] == [logging.ERROR]
+
+
+@KINDS
 def test_the_fake_refusing_what_a_function_returned_costs_no_value(kind: str, caplog: pytest.LogCaptureFixture) -> None:
-    long, many, blanks = "x" * 3000, [TEXT] * 101, [" ", TEXT, ""]
+    long, many, blanks = "x" * 70_000, [TEXT] * 101, [" ", TEXT, ""]
     caplog.set_level(logging.DEBUG, "knoggin")
     with fake() as memory:
         assert run(keeping(kind, "")("t")) == ""
-        assert run(keeping(kind, long)("t")) is long  # a summary over 2,000 bytes
+        assert run(keeping(kind, long)("t")) is long  # a str over 65,536 bytes
         assert run(keeping(kind, many)("t")) is many  # more than 100 memories in one request
         assert run(keeping(kind, blanks)("t")) is blanks  # the blank ones are left out
         assert [m.summary for m in memory.stored] == [TEXT]

@@ -36,6 +36,7 @@ Query = str | Callable[..., object] | None
 AUTOMATIC_TIMEOUT = 2.0
 """Seconds an automatic call may take (decorators, `inject`, hooks). It is never retried."""
 MAX_QUERY_BYTES = 4096
+MAX_SUMMARY_BYTES = 2000
 """An automatic recall cuts its query to this many bytes of UTF-8 instead of failing."""
 RETURNS = "a str, a knoggin.NewMemory, a Pydantic model, a list of those, or None"
 # Under on_error="skip", a save that failed for one of these is logged and the value returned. A memory the
@@ -94,7 +95,12 @@ def _question(query: str | Callable[..., object], bound: inspect.BoundArguments,
     value = query(*args, **kwargs) if callable(query) else bound.arguments[query]
     if not isinstance(value, str) or not value.strip():
         return None
-    return value.encode(errors="surrogatepass")[:MAX_QUERY_BYTES].decode(errors="ignore")
+    return _cut(value, MAX_QUERY_BYTES)
+
+
+def _cut(value: str, limit: int) -> str:
+    """`value` cut to `limit` UTF-8 bytes, never inside a character."""
+    return value.encode(errors="surrogatepass")[:limit].decode(errors="ignore")
 
 
 def _degraded(e: Exception, text: str, on_error: OnError) -> Recalled:
@@ -235,7 +241,10 @@ def _items(value: object, tags: tuple[str, ...], entities: tuple[str, ...]) -> l
         if isinstance(v, str):
             if not v.strip():
                 continue
-            item = NewMemory(summary=v)
+            if len(v.encode(errors="surrogatepass")) > MAX_SUMMARY_BYTES:  # the whole str stays as the full text
+                item = NewMemory(summary=_cut(v, MAX_SUMMARY_BYTES), full_text=v)
+            else:
+                item = NewMemory(summary=v)
         elif isinstance(v, NewMemory):
             item = v
         elif isinstance(v, BaseModel):
@@ -320,11 +329,13 @@ def remember(
     ```
 
     Return a str (the summary), a `knoggin.NewMemory`, a Pydantic model (kept as a typed memory, as
-    `store_model` keeps it), a list of those, or None (nothing is saved). A blank str saves nothing.
+    `store_model` keeps it), a list of those, or None (nothing is saved). A blank str saves nothing. A str
+    over 2,000 bytes is saved with its first 2,000 bytes (cut at a character) as the summary and the whole
+    str as the full text, which the server limits to 65,536 bytes.
     `tags` and `entities` are added to each. The save is one request with one idempotency key, after the
     function returns and before the caller gets the value. With `on_error="skip"` a read-only key saves
     nothing and says so once per process, then sends no more saves; an outage, a full store, an unknown
-    outcome, or a memory the server refuses for what it holds (a summary over 2,000 bytes, a list of more
+    outcome, or a memory the server refuses for what it holds (a str over 65,536 bytes, a list of more
     than 100) is logged at ERROR and the value returned. A wrong or expired key and a wrong setting raise
     either way: `tags` or `entities` the server would refuse, and a generator function, raise when the
     decorator is applied.
