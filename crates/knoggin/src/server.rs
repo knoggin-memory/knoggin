@@ -161,7 +161,8 @@ const STATE_KEY_WRONG: &str = "the state database does not open with the current
      if a key rotation was interrupted, run \"knoggin admin rotate-master-key\" again";
 
 /// Connects, trying Postgres for up to 60 seconds, then reads the schema record, which must
-/// open with the state key. `router`: Postgres is migrated, and an empty DynamoDB table gets
+/// open with the state key. A read that fails for another reason (no table yet, before the
+/// router's first migration) is no refusal: the role goes on and meets it again later. `router`: Postgres is migrated, and an empty DynamoDB table gets
 /// its state key. DynamoDB needs `keys`, which unwraps (and for the router makes) that key.
 pub(crate) async fn connect_state(
     s: &StateSetting,
@@ -191,9 +192,16 @@ pub(crate) async fn connect_state(
         .schema_opens()
         .await
     {
-        Ok(_) => Ok(state),
         Err(knoggin_state::StateError::Corrupt(_)) => Err(anyhow!(STATE_KEY_WRONG)),
-        Err(e) => Err(anyhow!("the state database: {e}")),
+        Ok(()) => Ok(state),
+        Err(e) => {
+            tracing::warn!(
+                kind = "state",
+                error = %e,
+                "the schema record could not be read at start"
+            );
+            Ok(state)
+        }
     }
 }
 

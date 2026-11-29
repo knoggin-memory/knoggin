@@ -549,15 +549,30 @@ async fn state_writer_cannot_take_over(s: &Stack, a: &stack::User, admin: &stack
         a.id, ax
     ));
     refused(memories(s, ax_key).await, "deletion mark");
-    let run = s.compose(&["run", "--rm", "--no-deps", "lifecycle", "lifecycle"]);
+    // One pass, its log read from the container itself (`docker logs`), so that the
+    // answer does not depend on how `compose run` forwards a pseudo-terminal.
+    let name = format!("{}-lifecycle-check", s.project);
+    let run = s.compose(&[
+        "run",
+        "-T",
+        "--no-deps",
+        "--name",
+        &name,
+        "lifecycle",
+        "lifecycle",
+    ]);
+    let log = text(&docker(&["logs", &name]));
+    let _ = docker(&["rm", "-f", &name]);
     assert!(
         !run.status.success(),
-        "the lifecycle run went on: {}",
+        "the lifecycle run went on ({:?}): {}{log}",
+        run.status.code(),
         text(&run)
     );
     assert!(
-        text(&run).contains("a lifecycle pass failed"),
-        "{}",
+        log.contains("a lifecycle pass failed") && log.contains("\"failed\":\"state\""),
+        "the lifecycle run ({:?}): {}{log}",
+        run.status.code(),
         text(&run)
     );
     // Put A's app record back as it was: every snapshot is still there.
