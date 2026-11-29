@@ -76,6 +76,11 @@ target-version = "py311"
 select = ["E", "F", "W", "I", "B", "UP", "A", "S", "SIM", "RUF"]
 ignore = ["A002", "E501", "S101", "S603", "S607"]  # A002: the API names its argument `id`
 
+# `Recalled` is frozen, so `memories: Recalled = Recalled()`, the form `@knoggin.recall` asks for, shares
+# nothing that can change.
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["knoggin.Recalled", "knoggin.models.Recalled"]
+
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S", "A002"]
 

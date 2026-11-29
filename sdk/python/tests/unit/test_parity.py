@@ -19,7 +19,13 @@ RENAMED = {"close": "aclose", "__enter__": "__aenter__", "__exit__": "__aexit__"
 
 # The names that are plain functions on both: they send nothing.
 # Plain functions on both: they send nothing when called (`list` settles whose memory now, then pages).
-SYNC_ON_BOTH = {("client", "with_options"), ("client", "for_user"), ("memories", "list"), ("tags", "list")}
+SYNC_ON_BOTH = {
+    ("client", "with_options"),
+    ("client", "for_user"),
+    ("client", "tools"),
+    ("memories", "list"),
+    ("tags", "list"),
+}
 
 
 def public(obj: object) -> dict[str, Any]:

@@ -3,7 +3,9 @@
 
 from ._async_client import AsyncClient
 from ._client import Client
+from ._decorators import recall, remember
 from ._scope import scope, use, user_namespace
+from ._tools import INSTRUCTIONS
 from ._transport import VERSION as __version__
 from .errors import (
     AuthenticationError,
@@ -48,6 +50,7 @@ from .models import (
 )
 
 __all__ = [
+    "INSTRUCTIONS",
     "AsyncClient",
     "AuthenticationError",
     "BatchResult",
@@ -88,6 +91,8 @@ __all__ = [
     "TagCount",
     "WriteOutcomeUnknown",
     "__version__",
+    "recall",
+    "remember",
     "scope",
     "use",
     "user_namespace",

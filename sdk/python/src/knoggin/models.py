@@ -8,11 +8,13 @@ Unknown fields in an answer are ignored, so a newer server does not break an old
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 from pydantic.alias_generators import to_camel
+
+from . import _render
 
 __all__ = [
     "AccessEvent",
@@ -157,6 +159,13 @@ class CompactHit(_Model):
     date: str
     summary: str
     full_text: str | None = None
+    ref: int = 0
+    """Its number in the notes block, from 1; 0 outside an answer."""
+
+    @property
+    def day(self) -> str:
+        """The UTC date it was made, `YYYY-MM-DD`."""
+        return self.date.split()[-1]
 
 
 class Related(_Model):
@@ -171,6 +180,13 @@ class FullHit(Memory):
     score: float
     related: list[Related]
     explanation: dict[str, Any] | None = None
+    ref: int = 0
+    """Its number in the notes block, from 1; 0 outside an answer."""
+
+    @property
+    def day(self) -> str:
+        """The UTC date it was made, `YYYY-MM-DD`."""
+        return self.created_at.astimezone(UTC).date().isoformat()
 
 
 class Recalled(_Model):
@@ -178,7 +194,7 @@ class Recalled(_Model):
 
     It reads like the list of its hits: iterate over it, index it, take its `len()`, test its truth.
     `Recalled()` is an empty answer. `query` and `namespace` are what the recall asked for, and
-    `request_id` is the server's ID of the request.
+    `request_id` is the server's ID of the request. Each hit's `ref` is its number in the notes block.
     """
 
     memories: list[CompactHit] | list[FullHit] = []
@@ -186,12 +202,38 @@ class Recalled(_Model):
     query: str = ""
     namespace: str | None = None
     request_id: str | None = None
-    degraded: Literal["model_unavailable"] | None = None
+    degraded: Literal["model_unavailable", "unavailable"] | None = None
+    """`model_unavailable`: the server found these without its model. `unavailable`: an automatic recall
+    failed for an outage, so this is empty."""
+
+    @field_validator("memories")
+    @classmethod
+    def _number(cls, hits: list[CompactHit] | list[FullHit]) -> list[CompactHit] | list[FullHit]:
+        return _render.number(hits)  # type: ignore[return-value]  # pyright: ignore[reportReturnType]
 
     @property
     def ids(self) -> list[str]:
         """The IDs of the hits, in order."""
         return [m.id for m in self.memories]
+
+    def as_prompt(self, *, max_chars: int = 6000, cite: bool = False) -> str:
+        """The hits as one notes block for a model to read: summaries only, `<`, `>` and `&` escaped, cut
+        at `max_chars` by dropping hits from the end. Empty when there are no hits. With `cite` it asks
+        the model to cite the notes it uses by number, like `[2]`, for `cited` to read."""
+        return _render.render(self.memories, max_chars=max_chars, cite=cite)
+
+    def __str__(self) -> str:
+        return self.as_prompt()
+
+    def cited(self, text: str) -> list[CompactHit | FullHit]:
+        """The hits an answer points at by their `[n]` numbers, in their order. This is the model's own
+        account: it can be wrong or missing. What was shown is all of the hits."""
+        return _render.cited([*self.memories], text)
+
+    def as_search_results(self) -> list[dict[str, Any]]:
+        """The hits as Claude `search_result` content blocks (source `knoggin:<id>`, citations on), to put
+        in a user message so that Claude's own citations say which memory a sentence used."""
+        return _render.search_results(self.memories)
 
     def __iter__(self) -> Iterator[CompactHit | FullHit]:  # type: ignore[override]  # pyright: ignore[reportIncompatibleMethodOverride]
         return iter(self.memories)
@@ -235,6 +277,15 @@ class Context(_Model):
     embedding: EmbeddingProgress
     web_url: str | None = None
     degraded: Literal["model_unavailable"] | None = None
+
+    @field_validator("memories")
+    @classmethod
+    def _number(cls, hits: list[CompactHit]) -> list[CompactHit]:
+        return _render.number(hits)
+
+    def as_prompt(self, *, max_chars: int = 6000, cite: bool = False) -> str:
+        """The memories as one notes block, the same as `Recalled.as_prompt`."""
+        return _render.render(self.memories, max_chars=max_chars, cite=cite)
 
 
 class Reinforced(_Model):

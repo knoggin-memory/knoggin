@@ -7,6 +7,7 @@ import builtins
 import copy as _copy
 import functools
 import os
+import threading
 from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -16,7 +17,7 @@ from typing import Any, Concatenate, Literal, ParamSpec, Self, TypeVar, cast
 import httpx
 from pydantic import BaseModel
 
-from . import _ops, _transport, typed
+from . import _ops, _tools, _transport, typed
 from ._config import UNSET, Settings, _Unset, resolve, with_options
 from ._scope import (
     OPEN,
@@ -201,6 +202,9 @@ class Client(_Runner):
     def _open(self, settings: Settings) -> None:
         self._settings = settings
         self._pin: Target | None = None
+        # Set once a save of the model's tool was refused as read-only; shared with every copy of this
+        # client, so later tool saves send nothing.
+        self._read_only = threading.Event()
         self._wire = wire(settings)
         try:
             self._http = httpx.Client(transport=self._wire.transport, **client_args(settings))
@@ -256,6 +260,16 @@ class Client(_Runner):
             if not missing_namespace(e):
                 raise
             return NamespaceDeleted(name=name, deleted=False, memories_deleted=0, edges_removed=0)
+
+    def tools(self, *, limit: int = 5, save: bool = True) -> list[Callable[..., str]]:
+        """The model's two tools, `recall_memories` and `store_memory`, as plain typed functions for a
+        framework's `tools=`; with `save=False` only `recall_memories`.
+
+        They use this client, so `client.for_user(id).tools()` gives one end user's tools. `recall_memories`
+        answers the notes block of up to `limit` memories (1 to 100); `store_memory` saves at once. Neither raises: a
+        failure answers a fixed sentence and is logged. `knoggin.INSTRUCTIONS` tells a model when to call them.
+        """
+        return _tools.tools(self, limit=limit, save=save)
 
     def export(self, path: str | os.PathLike[str]) -> None:
         """Streams the whole store to a new file at `path`, with mode 0600. An existing file is never overwritten."""

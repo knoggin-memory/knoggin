@@ -13,7 +13,7 @@ from pydantic import BaseModel, ValidationError
 
 from . import _ops
 from ._transport import Op
-from .models import Recalled, StoredMemory
+from .models import NewMemory, Recalled, StoredMemory
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -29,11 +29,21 @@ def _with_tag(tags: Any, tag: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys((*tags, tag)))
 
 
+def _summary(obj: BaseModel, text: str) -> str:
+    return f"{type(obj).__name__} {text[:200]}"
+
+
 def store_model(obj: BaseModel, *, summary: str | None = None, **kwargs: Any) -> Op[StoredMemory]:
     """Saves `obj` as JSON in the full text, tagged with its type. The summary defaults to the class name and the start of the JSON."""
     text = obj.model_dump_json()
     tags = _with_tag(kwargs.pop("tags", ()), type_tag(type(obj)))
-    return _ops.store(summary or f"{type(obj).__name__} {text[:200]}", full_text=text, tags=tags, **kwargs)
+    return _ops.store(summary or _summary(obj, text), full_text=text, tags=tags, **kwargs)
+
+
+def new_memory(obj: BaseModel) -> NewMemory:
+    """`obj` as one item of `memories.store_many`, kept as `store_model` keeps it."""
+    text = obj.model_dump_json()
+    return NewMemory(summary=_summary(obj, text), full_text=text, tags=[type_tag(type(obj))])
 
 
 def recall_models_op(query: str, as_: type[BaseModel], **kwargs: Any) -> Op[Recalled]:

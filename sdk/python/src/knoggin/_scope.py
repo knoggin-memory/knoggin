@@ -15,13 +15,16 @@ from __future__ import annotations
 import contextvars
 import hashlib
 import re
+import threading
+import weakref
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import httpx
 
+from . import _render, _transport
 from ._transport import Op
 from .errors import ConfigurationError
 from .models import BatchResult, CompactHit, FullHit, Recalled, StoredMemory
@@ -30,7 +33,9 @@ if TYPE_CHECKING:
     from ._async_client import AsyncClient
     from ._client import Client
 
-__all__ = ["Scope", "Target", "place", "record", "scope", "use", "user_namespace"]
+__all__ = ["Scope", "Target", "client_of", "place", "record", "scope", "use", "user_namespace"]
+
+C = TypeVar("C", bound="Client | AsyncClient")
 
 PLAIN_ID = re.compile(r"[a-z0-9_-]{1,60}")
 
@@ -75,15 +80,16 @@ class Scope:
 
     @property
     def recalled(self) -> Recalled:
-        """Everything recalled in the block, in order, each memory once."""
+        """Everything recalled in the block, in order, each memory once, numbered across the block."""
         seen: set[str] = set()
         hits: list[CompactHit | FullHit] = []
         for h in self._hits:
             if h.id not in seen:
                 seen.add(h.id)
                 hits.append(h)
+        # Numbered across the block, so `cited` reads an answer made from everything recalled in it.
         return Recalled.model_construct(
-            memories=hits, count=len(hits), query="", namespace=None, request_id=None, degraded=None
+            memories=_render.number(hits), count=len(hits), query="", namespace=None, request_id=None, degraded=None
         )
 
 
@@ -306,3 +312,33 @@ def default_client() -> Client | AsyncClient | None:
     """The client of the innermost scope that names one, else the one given to `use`, else None (the caller
     then makes one from the environment)."""
     return open_client() or _default
+
+
+_made: dict[type[Any], tuple[object, Client | AsyncClient]] = {}
+_twins: weakref.WeakKeyDictionary[Client | AsyncClient, Client | AsyncClient] = weakref.WeakKeyDictionary()
+_lock = threading.Lock()
+
+
+def client_of(kind: type[C], given: Client | AsyncClient | None = None) -> C:
+    """The client a decorator uses, of the kind its function needs (`Client` or `AsyncClient`): `given`,
+    else the default client. The default is made from the environment on first use, one per kind, and
+    made again inside each `knoggin.testing.fake()`, so the fake serves it there.
+
+    A client of the other kind is stood in for by one of this kind with the same settings, the same end
+    user and the same read-only memo, so one `knoggin.use` serves sync and async functions alike.
+    """
+    client = given if given is not None else default_client()
+    with _lock:
+        if client is None:
+            double = _transport.doubles[-1] if _transport.doubles else None
+            made = _made.get(kind)
+            if made is None or made[0] is not double:
+                made = _made[kind] = (double, kind())
+            client = made[1]
+        if isinstance(client, kind):
+            return client
+        twin = _twins.get(client)
+        if twin is None:
+            twin = _twins[client] = kind._of(client._settings)
+            twin._pin, twin._read_only = client._pin, client._read_only
+        return cast(C, twin)
