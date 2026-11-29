@@ -3,10 +3,15 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
+import langsmith.utils
 import pytest
-from langsmith.utils import get_env_var, tracing_is_enabled
 
 from ..frameworks import check_group, check_no_network
+
+# LangSmith's helpers are not fully typed in every release.
+_LANGSMITH: Any = cast(Any, langsmith.utils)
 
 
 def test_the_group_installs_the_extra_and_import_knoggin_leaves_it_out() -> None:
@@ -19,8 +24,8 @@ def test_no_connection_leaves_the_machine(no_network: list[str]) -> None:
 
 def test_langsmith_traces_nothing_whatever_the_environment_says(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LANGCHAIN_TRACING", "true")  # the variable LangSmith reads last
-    get_env_var.cache_clear()  # LangSmith keeps what it read
+    _LANGSMITH.get_env_var.cache_clear()  # LangSmith keeps what it read
     try:
-        assert tracing_is_enabled() is False
+        assert _LANGSMITH.tracing_is_enabled() is False
     finally:
-        get_env_var.cache_clear()
+        _LANGSMITH.get_env_var.cache_clear()
