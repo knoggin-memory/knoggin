@@ -710,9 +710,9 @@ jobs:
       - run: uv python install "$UV_PYTHON"
       - run: uv run --locked --group google-adk ${KNOGGIN_ADAPTER_FLOOR:+--with "$KNOGGIN_ADAPTER_FLOOR"} pytest tests/adapters/google_adk
       - if: matrix.versions == 'newest'
-        run: uv run --locked --group google-adk pyright -p pyright-adapters.json tests/adapters/*.py tests/adapters/google_adk
+        run: uv run --locked --group google-adk pyright -p pyright-adapters.json src/knoggin/google_adk.py tests/adapters/*.py tests/adapters/google_adk
       - if: matrix.versions == 'newest'
-        run: uv run --locked --group google-adk mypy tests/adapters/*.py tests/adapters/google_adk/*.py
+        run: uv run --locked --group google-adk mypy src/knoggin/google_adk.py tests/adapters/*.py tests/adapters/google_adk/*.py
 
   deps:
     # Dependency review needs GitHub Advanced Security on a private repository,

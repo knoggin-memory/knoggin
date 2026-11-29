@@ -94,6 +94,7 @@ exclude = [
     "src/knoggin/openai_agents.py",
     "src/knoggin/langchain.py",
     "src/knoggin/litellm.py",
+    "src/knoggin/google_adk.py",
     "tests/adapters",
 ]
 typeCheckingMode = "strict"
@@ -104,7 +105,7 @@ reportPrivateUsage = false
 strict = true
 python_version = "3.11"
 files = ["src", "tests"]
-exclude = ['^src/knoggin/(pydantic_ai|openai_agents|langchain|litellm)\.py$', '^tests/adapters/']
+exclude = ['^src/knoggin/(pydantic_ai|openai_agents|langchain|litellm|google_adk)\.py$', '^tests/adapters/']
 
 # A bare `pytest` runs the core tests. The adapter tests run one framework at a time:
 # `uv run --locked --group <framework> pytest tests/adapters/<framework>`.
