@@ -106,6 +106,28 @@ for hit in memories.cited(reply):
 
 `cite=True` adds one line that asks the model to cite notes by number, like `[2]`, and `cited(text)` reads those numbers back. For Claude, `memories.as_search_results()` gives `search_result` content blocks (source `knoggin:<id>`, citations on) to put in a user message, so that Claude's own citations say which memory a sentence used.
 
+## Tools for a model
+
+```python
+import knoggin
+
+tools = client.for_user(request.user.id).tools()   # [recall_memories, store_memory]
+agent = Agent(instructions=knoggin.INSTRUCTIONS, tools=tools)   # any framework that takes functions as tools
+```
+
+`client.tools(limit=5, save=True)` returns the model's two tools as plain typed functions with Google-style docstrings, coroutines on `AsyncClient`. Their names are the MCP tool names. `recall_memories(query)` answers the notes block of up to `limit` memories, or an empty string when nothing matches. `store_memory(summary, full_text=None, tags=None, entities=None)` saves at once and answers `Saved.`. With `save=False` the model gets `recall_memories` only. Neither tool takes a user or a namespace, so the model never chooses whose memory: the tools use their client, `client.for_user(id).tools()` gives one end user's tools, and inside `knoggin.scope(...)` they follow the scope like any call. `knoggin.INSTRUCTIONS` is a short text that tells a model when to call them.
+
+A tool never raises into the framework's loop. It answers one fixed sentence and writes one line on the `knoggin` logger, which never holds the memory text, the query or the key:
+
+| Situation | Answer | Log |
+| --- | --- | --- |
+| The key is read-only | `Not saved: this connection is read-only.` | WARNING, once: later saves through that client and its copies send nothing |
+| The store is full | `Not saved: the memory store is full.` | ERROR |
+| Slow, down, rate limited, a server error | `Memory is unavailable right now.` | WARNING; ERROR when a save may or may not have been applied |
+| A wrong or expired key, a wrong setting | `Memory is unavailable right now.` | ERROR, every time |
+
+A read-only key is the way to stop an agent from saving; `save=False` only hides the tool. If your framework asks a person before it runs a tool, the call waits in the framework: nothing reaches Knoggin until they say yes, and a no saves nothing.
+
 ## Errors and retries
 
 Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError` (with the narrower `StorageFull` and `SnapshotLimit`, picked by `reason`), `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.
