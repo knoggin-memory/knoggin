@@ -422,6 +422,7 @@ impl Store {
         self.counts.insert(namespace.id, NamespaceCounts::default());
         self.names
             .insert(namespace.name.to_ascii_lowercase(), namespace.id);
+        self.ordered.insert(namespace.name.clone(), namespace.id);
         self.namespaces.insert(namespace.id, namespace);
         true
     }
@@ -434,6 +435,7 @@ impl Store {
         self.counts.remove(&id);
         let gone = self.namespaces.remove(&id)?;
         self.names.remove(&gone.name.to_ascii_lowercase());
+        self.ordered.remove(&gone.name);
         Some(gone)
     }
 
@@ -481,6 +483,11 @@ impl Store {
             .namespaces
             .values()
             .map(|n| (n.name.to_ascii_lowercase(), n.id))
+            .collect();
+        self.ordered = self
+            .namespaces
+            .values()
+            .map(|n| (n.name.clone(), n.id))
             .collect();
         self.tags = TagIndex::new();
         self.entities = EntityIndex::new();

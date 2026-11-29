@@ -4,6 +4,8 @@
 //! host calls `record_access` afterwards: for get with the memory as `direct` (unless
 //! it is a ghost), for similar with the hits as `associative`.
 
+use std::collections::BTreeMap;
+
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use uuid::Uuid;
@@ -74,6 +76,86 @@ fn parse_tag_cursor(text: &str) -> Result<(u64, String), EngineError> {
     let text = decode_cursor(text)?;
     let (count, tag) = text.split_once('.').ok_or_else(bad_cursor)?;
     Ok((count.parse().map_err(|_| bad_cursor())?, tag.to_owned()))
+}
+
+/// Up to `want` names of `ordered` after `after`, in byte order, that start with `prefix`
+/// ignoring ASCII case. Every name that matches starts with one spelling of the prefix,
+/// and each spelling's names are one range of `ordered`; the spellings are tried in byte
+/// order, an upper-case letter before its lower-case one, and a spelling no name starts
+/// with is dropped after one range read. So a page costs about one range read per letter
+/// of the prefix per name it shows, not a walk over every namespace.
+fn names_with_prefix<'a>(
+    ordered: &'a BTreeMap<String, crate::NamespaceId>,
+    prefix: &str,
+    after: Option<&str>,
+    want: usize,
+) -> Vec<&'a str> {
+    fn first_from<'a>(
+        ordered: &'a BTreeMap<String, crate::NamespaceId>,
+        start: &str,
+        after: Option<&str>,
+    ) -> Option<&'a str> {
+        let lower = match after {
+            Some(a) if a >= start => std::ops::Bound::Excluded(a),
+            _ => std::ops::Bound::Included(start),
+        };
+        ordered
+            .range::<str, _>((lower, std::ops::Bound::Unbounded))
+            .next()
+            .map(|(k, _)| k.as_str())
+    }
+    fn walk<'a>(
+        ordered: &'a BTreeMap<String, crate::NamespaceId>,
+        rest: &[u8],
+        spelled: &mut String,
+        after: Option<&str>,
+        out: &mut Vec<&'a str>,
+        want: usize,
+    ) {
+        if out.len() >= want {
+            return;
+        }
+        let Some((&byte, tail)) = rest.split_first() else {
+            // Every name that starts with this spelling, after `after`.
+            let lower = match after {
+                Some(a) if a >= spelled.as_str() => std::ops::Bound::Excluded(a),
+                _ => std::ops::Bound::Included(spelled.as_str()),
+            };
+            for (name, _) in ordered.range::<str, _>((lower, std::ops::Bound::Unbounded)) {
+                if !name.starts_with(spelled.as_str()) || out.len() >= want {
+                    break;
+                }
+                out.push(name.as_str());
+            }
+            return;
+        };
+        let choices = if byte.is_ascii_alphabetic() {
+            vec![byte.to_ascii_uppercase(), byte.to_ascii_lowercase()]
+        } else {
+            vec![byte]
+        };
+        for choice in choices {
+            spelled.push(char::from(choice));
+            // A spelling that no name after `after` starts with is not followed.
+            if first_from(ordered, spelled, after).is_some_and(|n| n.starts_with(spelled.as_str()))
+            {
+                walk(ordered, tail, spelled, after, out, want);
+            }
+            spelled.pop();
+        }
+    }
+    let mut out = Vec::new();
+    if prefix.is_ascii() {
+        walk(
+            ordered,
+            prefix.as_bytes(),
+            &mut String::new(),
+            after,
+            &mut out,
+            want,
+        );
+    }
+    out
 }
 
 /// The first `limit` of `items`, with the cursor of the last one when more follow.
@@ -206,12 +288,19 @@ impl Store {
             .map(|l| check_limit("limit", l, MAX_PAGE_LIMIT))
             .transpose()?;
         let after = req.cursor.as_deref().map(decode_cursor).transpose()?;
-        let prefix = req.prefix.as_deref().unwrap_or("").to_ascii_lowercase();
-        let found: Vec<NamespaceView> = self
-            .list_namespaces()
-            .into_iter()
-            .filter(|n| n.name.to_ascii_lowercase().starts_with(&prefix))
-            .filter(|n| after.as_ref().is_none_or(|a| n.name > *a))
+        // One more than the page tells whether another page follows.
+        let want = limit.map_or(usize::MAX, |l| l.saturating_add(1));
+        let names = names_with_prefix(
+            &self.ordered,
+            req.prefix.as_deref().unwrap_or(""),
+            after.as_deref(),
+            want,
+        );
+        let found: Vec<NamespaceView> = names
+            .iter()
+            .filter_map(|name| self.ordered.get(*name))
+            .filter_map(|id| self.namespaces.get(id))
+            .map(|n| self.namespace_view(n))
             .collect();
         let (items, next) = match limit {
             Some(limit) => page(found, limit, |n| encode_cursor(&n.name)),

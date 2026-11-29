@@ -439,4 +439,52 @@ mod tests {
             proptest::prop_assert_eq!(fresh.names.len(), fresh.namespaces.len());
         }
     }
+
+    proptest::proptest! {
+        #[test]
+        fn a_paged_namespace_list_is_the_filtered_list_in_pages(
+            names in proptest::collection::btree_set("[aAbB_-][aAbB0-]{0,2}", 0..25),
+            prefix in "[aAbB_-]{0,2}",
+            limit in 1u32..5,
+        ) {
+            let mut s = store();
+            for name in &names {
+                let _ = create(&mut s, json!({ "name": name }));
+            }
+            let mut expected: Vec<String> = s
+                .list_namespaces()
+                .into_iter()
+                .map(|n| n.name)
+                .filter(|n| n.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase()))
+                .collect();
+            expected.sort();
+            let mut got = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = s
+                    .list_namespaces_page(&crate::ops::ListNamespaces {
+                        prefix: Some(prefix.clone()),
+                        limit: Some(limit),
+                        cursor: cursor.clone(),
+                    })
+                    .unwrap();
+                proptest::prop_assert!(page.items.len() <= limit as usize);
+                got.extend(page.items.into_iter().map(|n| n.name));
+                match page.next_cursor {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            proptest::prop_assert_eq!(&got, &expected);
+            let whole = s
+                .list_namespaces_page(&crate::ops::ListNamespaces {
+                    prefix: Some(prefix.clone()),
+                    ..Default::default()
+                })
+                .unwrap();
+            proptest::prop_assert_eq!(whole.items.into_iter().map(|n| n.name).collect::<Vec<_>>(), expected);
+            proptest::prop_assert_eq!(whole.next_cursor, None);
+            proptest::prop_assert_eq!(s.ordered.len(), s.namespaces.len());
+        }
+    }
 }

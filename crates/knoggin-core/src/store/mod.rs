@@ -89,6 +89,9 @@ pub struct Store {
     /// Every namespace by its ASCII-lower-cased name. Names are unique ignoring ASCII case,
     /// so one lookup finds a name in any letter case.
     pub(crate) names: HashMap<String, NamespaceId>,
+    /// Every namespace by its exact name, in byte order: a page of the namespace list
+    /// reads only what it shows.
+    pub(crate) ordered: BTreeMap<String, NamespaceId>,
     pub(crate) next_namespace_id: u32,
     pub(crate) memories: BTreeMap<MemoryId, Memory>,
     pub(crate) graph: Graph,
@@ -129,6 +132,7 @@ impl Store {
             model,
             namespaces: BTreeMap::new(),
             names: HashMap::new(),
+            ordered: BTreeMap::new(),
             next_namespace_id: 1,
             memories: BTreeMap::new(),
             graph: Graph::new(),
