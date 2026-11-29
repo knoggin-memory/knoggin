@@ -9,6 +9,7 @@ line holds the memory text, the query or the key.
 # No `from __future__ import annotations`: frameworks read the tools' annotations as real types.
 
 import logging
+import threading
 from collections.abc import Callable, Coroutine
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -65,6 +66,7 @@ Args:
 # Slow, down, rate limited or a server error: the host carries on without memory.
 OUTAGE = (KnogginConnectionError, KnogginTimeoutError, RateLimitedError, ServerError, StoreUnavailableError)
 MAX_LIMIT = 100  # the most memories the server returns from one recall
+_READ_ONLY_LOCK = threading.Lock()  # makes the read-only memo's test-and-set one step
 
 
 def check_options(limit: int, save: bool) -> None:
@@ -92,8 +94,12 @@ def _failed(client: "Client | AsyncClient", e: Exception, *, saving: bool) -> st
     if saving and isinstance(e, PermissionDeniedError) and e.reason is None:
         # A read-only key is how saving is stopped: say it once, then send no more saves. A refusal with a
         # reason (an account an admin removed, an email the allow-list refuses) is a refused key instead.
-        client._read_only.set()
-        log.warning("Knoggin did not save: this connection is read-only, so later saves of this client are skipped")
+        # Saves already in flight are refused too; only the first of them warns.
+        with _READ_ONLY_LOCK:
+            first = not client._read_only.is_set()
+            client._read_only.set()
+        if first:
+            log.warning("Knoggin did not save: this connection is read-only, so later saves of this client are skipped")
         return READ_ONLY
     if saving and isinstance(e, StorageFull):
         log.error("Knoggin did not save: the memory store is full (%s)", _why(e))

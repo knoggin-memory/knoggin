@@ -7,8 +7,10 @@ import asyncio
 import inspect
 import json
 import logging
+import threading
 import typing
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -283,6 +285,40 @@ def test_a_read_only_client_warns_once_and_then_sends_no_saves(
     with pytest.raises(knoggin.PermissionDeniedError):
         run(client.memories.store(TEXT))
     assert len(requests(route)) == 2
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_parallel_saves_on_a_read_only_key_warn_once(
+    api: respx.MockRouter, kind: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    n = 4
+    refusal = failing("permission_denied")
+    # The server answers no save until all of them have reached it, so every one is in flight at once.
+    barrier, abarrier = threading.Barrier(n, timeout=5), asyncio.Barrier(n)
+
+    def held(request: httpx.Request) -> httpx.Response:
+        barrier.wait()
+        return httpx.Response(**refusal)
+
+    async def aheld(request: httpx.Request) -> httpx.Response:
+        await abarrier.wait()
+        return httpx.Response(**refusal)
+
+    route = api.post("/v1/memories").mock(side_effect=held if kind == "sync" else aheld)
+    caplog.set_level(logging.DEBUG, "knoggin")
+    store = tools(make(kind))["store_memory"]
+    if kind == "sync":
+        with ThreadPoolExecutor(n) as pool:
+            got = list(pool.map(store, [TEXT] * n))
+    else:
+
+        async def together() -> list[str]:
+            return await asyncio.wait_for(asyncio.gather(*(store(TEXT) for _ in range(n))), 5)
+
+        got = asyncio.run(together())
+    assert got == ["Not saved: this connection is read-only."] * n
+    assert len(requests(route)) == n
+    assert [r.levelno for r in caplog.records] == [logging.WARNING]
 
 
 @pytest.mark.parametrize("kind", ["sync", "async"])
