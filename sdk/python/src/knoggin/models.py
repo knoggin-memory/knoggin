@@ -202,7 +202,9 @@ class Recalled(_Model):
     query: str = ""
     namespace: str | None = None
     request_id: str | None = None
-    degraded: Literal["model_unavailable"] | None = None
+    degraded: Literal["model_unavailable", "unavailable"] | None = None
+    """`model_unavailable`: the server found these without its model. `unavailable`: an automatic recall
+    failed for an outage, so this is empty."""
 
     @field_validator("memories")
     @classmethod

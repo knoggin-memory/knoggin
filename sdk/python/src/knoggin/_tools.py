@@ -66,7 +66,7 @@ Args:
 # Slow, down, rate limited or a server error: the host carries on without memory.
 OUTAGE = (KnogginConnectionError, KnogginTimeoutError, RateLimitedError, ServerError, StoreUnavailableError)
 MAX_LIMIT = 100  # the most memories the server returns from one recall
-_READ_ONLY_LOCK = threading.Lock()  # makes the read-only memo's test-and-set one step
+READ_ONLY_LOCK = threading.Lock()  # makes the read-only memo's test-and-set one step
 
 
 def check_options(limit: int, save: bool) -> None:
@@ -89,21 +89,17 @@ def _why(e: Exception) -> str:
     return f"{type(e).__name__} (status={e.status}, code={e.code}, reason={e.reason}, request_id={e.request_id})"
 
 
-def _failed(client: "Client | AsyncClient", e: Exception, *, saving: bool) -> str:
-    """The sentence for a failed call, after one log line at the level the case calls for."""
-    if saving and isinstance(e, PermissionDeniedError) and e.reason is None:
-        # A read-only key is how saving is stopped: say it once, then send no more saves. A refusal with a
-        # reason (an account an admin removed, an email the allow-list refuses) is a refused key instead.
-        # Saves already in flight are refused too; only the first of them warns.
-        with _READ_ONLY_LOCK:
-            first = not client._read_only.is_set()
-            client._read_only.set()
-        if first:
-            log.warning("Knoggin did not save: this connection is read-only, so later saves of this client are skipped")
-        return READ_ONLY
+def read_only(e: Exception) -> bool:
+    """Whether a save was refused because the key is read-only, which is how saving is stopped. A refusal
+    with a reason (an account an admin removed, an email the allow-list refuses) is a refused key instead."""
+    return isinstance(e, PermissionDeniedError) and e.reason is None
+
+
+def log_failure(e: Exception, *, saving: bool) -> None:
+    """One log line for a failed automatic call, at the level the case calls for."""
     if saving and isinstance(e, StorageFull):
         log.error("Knoggin did not save: the memory store is full (%s)", _why(e))
-        return FULL
+        return
     # A save that may or may not have been applied is logged as its last try was: an outage stays a WARNING,
     # and a full store, a wrong key or a wrong setting stays an ERROR.
     last = e.__cause__ if isinstance(e, WriteOutcomeUnknown) else e
@@ -112,7 +108,21 @@ def _failed(client: "Client | AsyncClient", e: Exception, *, saving: bool) -> st
     else:
         # A wrong or expired key, a wrong setting: every time, never quiet.
         log.error("Knoggin memory failed: %s", _why(e))
-    return UNAVAILABLE
+
+
+def _failed(client: "Client | AsyncClient", e: Exception, *, saving: bool) -> str:
+    """The sentence for a failed call, after one log line at the level the case calls for."""
+    if saving and read_only(e):
+        # Say it once, then send no more saves. Saves already in flight are refused too; only the first of
+        # them warns.
+        with READ_ONLY_LOCK:
+            first = not client._read_only.is_set()
+            client._read_only.set()
+        if first:
+            log.warning("Knoggin did not save: this connection is read-only, so later saves of this client are skipped")
+        return READ_ONLY
+    log_failure(e, saving=saving)
+    return FULL if saving and isinstance(e, StorageFull) else UNAVAILABLE
 
 
 def _no_user() -> str:
