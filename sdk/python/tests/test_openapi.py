@@ -19,10 +19,17 @@ SCHEMAS: dict[str, Any] = OPENAPI["components"]["schemas"]
 # Models whose name is not a schema's, and the schemas they stand for.
 OTHER_NAMES = {
     "NewMemory": ["StoreMemoryItem"],
+    "ExtractedMemory": ["StoreMemoryItem"],
     "Recalled": ["CompactRecall", "FullRecall"],
 }
-# Fields the SDK adds from the request it sent, or a hit's number in the notes block; the server's answer does not carry them.
-SDK_FIELDS = {"Recalled": {"query", "namespace", "requestId"}, "CompactHit": {"ref"}, "FullHit": {"ref"}}
+# Fields the SDK adds from the request it sent, a hit's number in the notes block, or the memory an extracted one
+# replaces; the server's answer does not carry them.
+SDK_FIELDS = {
+    "Recalled": {"query", "namespace", "requestId"},
+    "CompactHit": {"ref"},
+    "FullHit": {"ref"},
+    "ExtractedMemory": {"supersedes"},
+}
 # Fields the server always sends that a model may leave out, and why: `Recalled()` is an empty answer.
 OPTIONAL_HERE = {"Recalled": {"memories", "count"}}
 

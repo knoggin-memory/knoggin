@@ -402,6 +402,33 @@ def test_require_scope_without_one_saves_nothing(api: respx.MockRouter, caplog: 
     assert [r.levelno for r in caplog.records] == [logging.ERROR]
 
 
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_an_adapters_own_namespace_beats_the_open_scope_and_recalled_gives_what_was_found(
+    api: respx.MockRouter, kind: str
+) -> None:
+    stored = api.post("/v1/memories").respond(201, json={**STORED, "namespace": "team"})
+    recall = api.post("/v1/recall").respond(json={"memories": [COMPACT], "count": 1})
+    body = _tools.recalled if kind == "sync" else _tools.arecalled
+    client = make(kind)
+    with knoggin.scope(user="maya"):
+        assert save(kind, client, namespace="team") == "Saved."
+        notes, found = run(body(client, QUERY, limit=3, namespace="team"))
+    assert json.loads(requests(stored)[0].content)["namespace"] == "team"
+    assert "Knoggin-Create-Namespace" not in requests(stored)[0].headers  # only a user's own namespace is made
+    assert json.loads(requests(recall)[0].content) == {
+        "query": QUERY,
+        "namespace": "team",
+        "limit": 3,
+        "depth": 0,
+        "detail": "compact",
+    }
+    assert found == Recalled.model_validate({"memories": [COMPACT], "count": 1, "query": QUERY, "namespace": "team"})
+    assert notes == found.as_prompt()
+    api.post("/v1/recall").respond(**failing("unavailable"))
+    assert run(body(client, QUERY)) == (_tools.UNAVAILABLE, None)
+    assert run(body(None, QUERY)) == (_tools.NO_IDENTITY, None)
+
+
 EVERY_FAILURE: list[Any] = [
     *(failing(code) for code in CODE_CLASSES),
     *(failing(code, reason) for code, reason in REASON_CLASSES),

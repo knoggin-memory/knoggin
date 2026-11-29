@@ -4,6 +4,7 @@
 from ._async_client import AsyncClient
 from ._client import Client
 from ._decorators import recall, remember
+from ._flows import INGEST_PROMPT
 from ._scope import scope, use, user_namespace
 from ._tools import INSTRUCTIONS
 from ._transport import VERSION as __version__
@@ -30,6 +31,7 @@ from .models import (
     BatchResult,
     CompactHit,
     Context,
+    ExtractedMemory,
     ForgetManyResult,
     Forgotten,
     FullHit,
@@ -50,6 +52,7 @@ from .models import (
 )
 
 __all__ = [
+    "INGEST_PROMPT",
     "INSTRUCTIONS",
     "AsyncClient",
     "AuthenticationError",
@@ -59,6 +62,7 @@ __all__ = [
     "ConfigurationError",
     "ConflictError",
     "Context",
+    "ExtractedMemory",
     "ForgetManyResult",
     "Forgotten",
     "FullHit",

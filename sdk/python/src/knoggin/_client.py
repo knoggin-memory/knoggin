@@ -8,7 +8,7 @@ import copy as _copy
 import functools
 import os
 import threading
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
@@ -17,8 +17,9 @@ from typing import Any, Concatenate, Literal, ParamSpec, Self, TypeVar, cast
 import httpx
 from pydantic import BaseModel
 
-from . import _ops, _tools, _transport, typed
+from . import _flows, _ops, _tools, _transport, typed
 from ._config import UNSET, Settings, _Unset, resolve, with_options
+from ._flows import Model
 from ._scope import (
     OPEN,
     SPANS,
@@ -45,7 +46,7 @@ from ._transport import (
     wire,
 )
 from .errors import ConfigurationError, NotFoundError, WriteOutcomeUnknown
-from .models import ImportResult, Memory, NamespaceDeleted, TagCount
+from .models import ExtractedMemory, ImportResult, Memory, NamespaceDeleted, StoredMemory, TagCount
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -270,6 +271,58 @@ class Client(_Runner):
         failure answers a fixed sentence and is logged. `knoggin.INSTRUCTIONS` tells a model when to call them.
         """
         return _tools.tools(self, limit=limit, save=save)
+
+    def extract(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        model: Model,
+        at: datetime | None = None,
+        prompt: str | None = None,
+        max_memories: int = 10,
+    ) -> list[ExtractedMemory]:
+        """Turns a conversation into up to `max_memories` candidate memories with your own model. Saves nothing.
+
+        `messages` are `{"role": "user" | "assistant", "content": ...}` dicts. `model` is a LiteLLM model name
+        (needs `knoggin[litellm]`), or a function, plain or async, given the messages and answering the model's
+        text. Knoggin's notes blocks are taken out of the messages, up to 10 existing memories are recalled
+        (not counted as use) by the last user message, and the model is called once with the conversation as
+        data, those memories by number and `prompt` (by default `knoggin.INGEST_PROMPT`). It may only add a
+        memory or replace one it was shown, which sets `supersedes`. `at` is when the conversation happened
+        (default now); given, it is each memory's `created_at`. An answer that is not the JSON asked for is
+        asked for once more, then raises `IngestError` with the answer in `raw`.
+        """
+        return _flows.run(self, _flows.extract(messages, model=model, at=at, prompt=prompt, max_memories=max_memories))
+
+    def ingest(
+        self,
+        messages: Sequence[Mapping[str, Any]],
+        *,
+        model: Model,
+        at: datetime | None = None,
+        conversation_id: str | None = None,
+        prompt: str | None = None,
+        max_memories: int = 10,
+    ) -> list[StoredMemory]:
+        """`extract`, then saves each memory at once: `supersede` for one that replaces a memory, else `store`.
+
+        With `conversation_id`, each save's idempotency key comes from it, the number of messages, the
+        memory's place and where it is saved, so ingesting the same conversation at the same length again
+        within 24 hours saves nothing new: a save worded the same is answered as before, and one worded
+        differently is skipped as already ingested. Without it every call saves again.
+        """
+        return _flows.run(
+            self,
+            _flows.ingest(
+                messages,
+                model=model,
+                at=at,
+                conversation_id=conversation_id,
+                prompt=prompt,
+                max_memories=max_memories,
+                namespace=_flows.where(self),
+            ),
+        )
 
     def export(self, path: str | os.PathLike[str]) -> None:
         """Streams the whole store to a new file at `path`, with mode 0600. An existing file is never overwritten."""

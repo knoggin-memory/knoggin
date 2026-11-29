@@ -74,9 +74,10 @@ from knoggin.pydantic_ai import Memory
 agent = Agent("<model>", capabilities=[Memory()])  # a recall tool, and a remember tool that needs approval
 
 # pip install "knoggin[openai-agents]"
-from knoggin.openai_agents import mcp_server
+from agents import Agent
+from knoggin.openai_agents import memory_tools
 
-server = mcp_server("https://memory.example.com", api_key="knoggin_live_...")  # writing tools need approval
+agent = Agent(name="assistant", tools=memory_tools(user=lambda ctx: ctx.context.user_id))  # saves at once
 ```
 
 ## The `knoggin` command

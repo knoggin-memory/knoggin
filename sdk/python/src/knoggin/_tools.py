@@ -27,6 +27,7 @@ from .errors import (
     StoreUnavailableError,
     WriteOutcomeUnknown,
 )
+from .models import Recalled
 
 if TYPE_CHECKING:
     from ._async_client import AsyncClient
@@ -144,24 +145,41 @@ def _skip(client: "Client | AsyncClient", requested_at: datetime | None, timeout
     return None
 
 
-def recall(client: "Client | None", query: str, *, limit: int = 5) -> str:
+def recalled(
+    client: "Client | None", query: str, *, limit: int = 5, namespace: str | None = None
+) -> tuple[str, Recalled | None]:
+    """The body of `recall_memories` with what it found: the notes block ("" when nothing matches) and the
+    `Recalled`, or a fixed sentence and None. `namespace` is the adapter's own, which beats an open scope."""
+    if client is None:
+        return _no_user(), None
+    try:
+        found = client.memories.recall(query, namespace=namespace, limit=limit)
+    except Exception as e:
+        return _failed(client, e, saving=False), None
+    return found.as_prompt(), found
+
+
+async def arecalled(
+    client: "AsyncClient | None", query: str, *, limit: int = 5, namespace: str | None = None
+) -> tuple[str, Recalled | None]:
+    """`recalled` for `AsyncClient`."""
+    if client is None:
+        return _no_user(), None
+    try:
+        found = await client.memories.recall(query, namespace=namespace, limit=limit)
+    except Exception as e:
+        return _failed(client, e, saving=False), None
+    return found.as_prompt(), found
+
+
+def recall(client: "Client | None", query: str, *, limit: int = 5, namespace: str | None = None) -> str:
     """The body of `recall_memories`: the notes block, "" when nothing matches, or a fixed sentence."""
-    if client is None:
-        return _no_user()
-    try:
-        return client.memories.recall(query, limit=limit).as_prompt()
-    except Exception as e:
-        return _failed(client, e, saving=False)
+    return recalled(client, query, limit=limit, namespace=namespace)[0]
 
 
-async def arecall(client: "AsyncClient | None", query: str, *, limit: int = 5) -> str:
+async def arecall(client: "AsyncClient | None", query: str, *, limit: int = 5, namespace: str | None = None) -> str:
     """`recall` for `AsyncClient`."""
-    if client is None:
-        return _no_user()
-    try:
-        return (await client.memories.recall(query, limit=limit)).as_prompt()
-    except Exception as e:
-        return _failed(client, e, saving=False)
+    return (await arecalled(client, query, limit=limit, namespace=namespace))[0]
 
 
 def store(
@@ -173,15 +191,19 @@ def store(
     *,
     requested_at: datetime | None = None,
     timeout: float = _pending.DEFAULT_TIMEOUT,
+    namespace: str | None = None,
 ) -> str:
     """The body of `store_memory`. `requested_at` is when the model made the call, where the framework
-    records it; a call that waited longer than `timeout` for its approval saves nothing."""
+    records it; a call that waited longer than `timeout` for its approval saves nothing. `namespace` is the
+    adapter's own, which beats an open scope."""
     if client is None:
         return _no_user()
     try:
         if (answer := _skip(client, requested_at, timeout)) is not None:
             return answer
-        client.memories.store(summary, full_text=full_text, tags=tags or (), entities=entities or ())
+        client.memories.store(
+            summary, full_text=full_text, namespace=namespace, tags=tags or (), entities=entities or ()
+        )
     except Exception as e:
         return _failed(client, e, saving=True)
     return SAVED
@@ -196,6 +218,7 @@ async def astore(
     *,
     requested_at: datetime | None = None,
     timeout: float = _pending.DEFAULT_TIMEOUT,
+    namespace: str | None = None,
 ) -> str:
     """`store` for `AsyncClient`."""
     if client is None:
@@ -203,7 +226,9 @@ async def astore(
     try:
         if (answer := _skip(client, requested_at, timeout)) is not None:
             return answer
-        await client.memories.store(summary, full_text=full_text, tags=tags or (), entities=entities or ())
+        await client.memories.store(
+            summary, full_text=full_text, namespace=namespace, tags=tags or (), entities=entities or ()
+        )
     except Exception as e:
         return _failed(client, e, saving=True)
     return SAVED
