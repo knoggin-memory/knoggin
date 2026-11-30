@@ -120,8 +120,8 @@ pub(super) async fn blob(
         .to_owned();
     let (store, _) = names::parse_snapshot_key(&key).ok_or_else(refused)?;
     let record = held_store(&broker, &checked, &store.to_string()).await?;
-    // The hourly download budget belongs to the store's owner.
-    let owner = record.value.user_id;
+    // The hourly download budget belongs to the store's account.
+    let owner = record.value.account();
     let (query, signed_names) =
         checked_query(req.uri().query().unwrap_or(""), &method).ok_or_else(refused)?;
     let mut length = None;

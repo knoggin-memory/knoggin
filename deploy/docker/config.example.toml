@@ -30,6 +30,12 @@ open_sign_up = false
 [limits]
 # The longest lifetime, in days, anyone may give an API key: 1 to 3650.
 key_max_days = 365
+# The most one person may store over their own stores, and one shared app, in bytes;
+# 0 turns the cap off (docs/operations.md). Both default to 256 MiB.
+# stored_bytes_per_user = 268435456
+# stored_bytes_per_shared_app = 268435456
+# On a host with a small disk, lower the bytes the containers may upload in an hour.
+# upload_bytes_per_hour = 1073741824
 
 [log]
 format = "json"

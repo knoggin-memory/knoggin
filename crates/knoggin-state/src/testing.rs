@@ -28,8 +28,8 @@ use crate::db::{Clock, Cond, Item, MAX_WRITES, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::meta::ProviderCursor;
 use crate::record::{
-    Container, ContainerState, EndKind, Holder, Leader, Lease, LeaseState, ParkReason, Permission,
-    Rollout, Slot, StopReason, StoreKey, StoreKind, StoreRecord, Versioned, utc_day,
+    Account, Container, ContainerState, EndKind, Holder, Leader, Lease, LeaseState, ParkReason,
+    Permission, Rollout, Slot, StopReason, StoreKey, StoreKind, StoreRecord, Versioned, utc_day,
 };
 use crate::reseal::{self, Report};
 use crate::seal::FieldKeys;
@@ -1047,6 +1047,29 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
             .namespace_count,
         3
     );
+    // Marking a store deleted gives back its reserved room; its snapshot still counts
+    // until it is erased.
+    stores
+        .update(carol.id, nid, |r| {
+            (r.snapshot_bytes, r.reserved_bytes) = (10, 5);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(stores.used(Account::Owner(carol.id)).await.unwrap(), 15);
+    let marked = stores.mark_deleted(carol.id, nid, now).await.unwrap();
+    assert_eq!(
+        (marked.value.snapshot_bytes, marked.value.reserved_bytes),
+        (10, 0)
+    );
+    assert_eq!(stores.used(Account::Owner(carol.id)).await.unwrap(), 10);
+    stores
+        .update(carol.id, nid, |r| {
+            (r.deleted_at_ms, r.snapshot_bytes) = (None, 0);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
 
     // Rename moves the name item; a taken name is refused; a change of case keeps the item.
     let names_pk = keys::user_store_names(carol.id);
@@ -1078,6 +1101,7 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
         .await
         .value;
     let mut seed = Vec::new();
+    let mut shared = None;
     for i in 0..MAX_APPS - 1 {
         let new = new_store(&format!("app {i}"));
         let mut rec = StoreRecord::new(new.id, dave.id, StoreKind::App, format!("app {i}"), now);
@@ -1085,11 +1109,25 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
             // Deleted apps count too. A mark far ahead keeps the erase cases from erasing it.
             rec.deleted_at_ms = Some(now + 1000 * MILLIS_PER_DAY);
         }
+        (rec.snapshot_bytes, rec.reserved_bytes, rec.kept_bytes) = (3, 2, 1);
+        // A shared app counts only toward its own allowance.
+        rec.shared = i == 1;
+        if rec.shared {
+            shared = Some(rec.id);
+        }
         seed.push(store_writes(keys, &rec).unwrap().remove(0));
     }
     for chunk in seed.chunks(MAX_WRITES) {
         db.write(chunk.to_vec()).await.unwrap();
     }
+    // The usage of an account of 1,000 stores (the deleted one among them) is one query;
+    // this is what the broker's `room` reads.
+    let started = std::time::Instant::now();
+    let used = stores.used(Account::Owner(dave.id)).await.unwrap();
+    println!("the usage of 1,000 stores took {:?}", started.elapsed());
+    assert_eq!(used, (MAX_APPS as u64 - 2) * 6);
+    let shared = Account::SharedApp(shared.unwrap());
+    assert_eq!(stores.used(shared).await.unwrap(), 6);
     stores
         .create_app(dave.id, new_store("one more"), now)
         .await

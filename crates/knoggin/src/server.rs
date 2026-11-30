@@ -458,6 +458,8 @@ pub(crate) fn router_settings(config: &Config) -> anyhow::Result<RouterSettings>
                 burst: l.per_user_burst,
             },
             upload_bytes_per_hour: l.upload_bytes_per_hour,
+            stored_bytes_per_user: config.stored_bytes_per_user(),
+            stored_bytes_per_shared_app: config.stored_bytes_per_shared_app(),
         },
         storage: storage_settings(config)?,
         retention: retention(config),

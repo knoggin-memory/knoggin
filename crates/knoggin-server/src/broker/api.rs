@@ -20,6 +20,8 @@ pub mod paths {
     pub const SNAPSHOTS: &str = "/internal/v1/stores/{store_id}/snapshots";
     /// `POST` [`super::CommitRequest`].
     pub const COMMIT: &str = "/internal/v1/stores/{store_id}/snapshots/{sequence}/commit";
+    /// `POST` [`super::RoomRequest`], answers [`super::RoomAnswer`].
+    pub const ROOM: &str = "/internal/v1/stores/{store_id}/room";
     /// `POST`, no body: the container has saved and leaves.
     pub const PARKED: &str = "/internal/v1/parked";
     /// `GET` and `PUT` `<prefix><object key>`, one host only.
@@ -33,6 +35,11 @@ pub mod paths {
     /// The `snapshots` path of one store.
     pub fn snapshots(store: StoreId) -> String {
         format!("/internal/v1/stores/{store}/snapshots")
+    }
+
+    /// The `room` path of one store.
+    pub fn room(store: StoreId) -> String {
+        format!("/internal/v1/stores/{store}/room")
     }
 
     /// The `commit` path of one snapshot.
@@ -107,6 +114,10 @@ pub struct OpenAnswer {
     /// on a restore), so it never goes back.
     #[serde(default)]
     pub forget_epoch: u64,
+    /// The limit of the store's account; absent when no cap applies. With a limit the
+    /// container reserves room (`room`) before it accepts a client write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_limit_bytes: Option<u64>,
     /// The snapshot to load; `None` for a new store.
     pub snapshot: Option<SnapshotLink>,
 }
@@ -145,6 +156,30 @@ pub struct SnapshotsRequest {
     pub sequence: u64,
     /// The exact length of the sealed file.
     pub size_bytes: u64,
+}
+
+/// The body of `room`: reserve up to this many more bytes for the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RoomRequest {
+    /// At most [`MAX_ROOM_BYTES`].
+    pub bytes: u64,
+}
+
+/// The most one `room` call may ask for.
+pub const MAX_ROOM_BYTES: u64 = 64 << 20;
+
+/// The answer of `room`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomAnswer {
+    /// What was granted: the bytes asked for, less what would put the account over its
+    /// limit.
+    pub granted_bytes: u64,
+    /// The account's usage after the grant.
+    pub used_bytes: u64,
+    /// The account's limit.
+    pub limit_bytes: u64,
 }
 
 /// The answer of `snapshots`: send it exactly as given.
@@ -192,6 +227,10 @@ pub struct CommitRequest {
     /// The store's forget counter in this snapshot.
     #[serde(default)]
     pub forget_epoch: u64,
+    /// Room to keep reserved after this commit: the growth since the snapshot was encoded
+    /// and the vectors still pending. The broker keeps at most what was reserved before.
+    #[serde(default)]
+    pub keep_bytes: u64,
 }
 
 impl fmt::Debug for CommitRequest {
@@ -202,6 +241,7 @@ impl fmt::Debug for CommitRequest {
             .field("size_bytes", &self.size_bytes)
             .field("restored", &self.restored)
             .field("forget_epoch", &self.forget_epoch)
+            .field("keep_bytes", &self.keep_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -265,6 +305,7 @@ mod tests {
             read_key: Some(KeyText(Zeroizing::new("r".into()))),
             restore: false,
             forget_epoch: 4,
+            quota_limit_bytes: Some(256 << 20),
             snapshot: Some(SnapshotLink {
                 generation: 2,
                 sequence: 5,
@@ -280,6 +321,7 @@ mod tests {
         assert_eq!(json["kekId"], "local:1");
         assert_eq!(json["readKey"], "r");
         assert_eq!(json["forgetEpoch"], 4);
+        assert_eq!(json["quotaLimitBytes"], 256 << 20);
         assert_eq!(json["snapshot"]["sizeBytes"], 10);
         assert_eq!(serde_json::from_value::<OpenAnswer>(json).unwrap(), answer);
         assert!(!format!("{answer:?}").contains("https://x"));
@@ -289,6 +331,17 @@ mod tests {
         )
         .unwrap();
         assert_eq!(commit.restored.as_deref(), Some("0000000001-0000000002"));
+        assert_eq!(commit.keep_bytes, 0, "absent is nothing kept");
+        assert_eq!(
+            serde_json::to_value(RoomAnswer {
+                granted_bytes: 1,
+                used_bytes: 2,
+                limit_bytes: 3
+            })
+            .unwrap(),
+            serde_json::json!({"grantedBytes": 1, "usedBytes": 2, "limitBytes": 3})
+        );
+        assert!(serde_json::from_str::<RoomRequest>(r#"{"bytes":1,"x":2}"#).is_err());
         assert!(serde_json::from_str::<SnapshotsRequest>(r#"{"sequence":1}"#).is_err());
         assert_eq!(
             serde_json::to_value(OpenRequest {

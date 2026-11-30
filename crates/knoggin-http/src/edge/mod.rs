@@ -170,6 +170,10 @@ pub struct EdgeConfig {
     pub test_mode: bool,
     /// The `auth.*` settings; required with mode `oauth`.
     pub oauth: Option<OauthConfig>,
+    /// `limits.stored_bytes_per_user`; `None` is no cap.
+    pub stored_bytes_per_user: Option<u64>,
+    /// `limits.stored_bytes_per_shared_app`; `None` is no cap.
+    pub stored_bytes_per_shared_app: Option<u64>,
 }
 
 impl EdgeConfig {
@@ -199,6 +203,8 @@ impl EdgeConfig {
             key_max_days: 365,
             test_mode: false,
             oauth: None,
+            stored_bytes_per_user: None,
+            stored_bytes_per_shared_app: None,
         }
     }
 }

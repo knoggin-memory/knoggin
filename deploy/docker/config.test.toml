@@ -14,6 +14,11 @@ admin_emails = ["admin@test.example"]
 # The test issuer gives every subject `<subject>@test.example`.
 allowed_email_domains = ["test.example"]
 
+[limits]
+# Small storage caps, so that a test can fill an account.
+stored_bytes_per_user = 4194304
+stored_bytes_per_shared_app = 4194304
+
 [log]
 level = "debug"
 format = "json"

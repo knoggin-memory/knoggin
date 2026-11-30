@@ -7,7 +7,7 @@ use knoggin_core::{Sensitive, StoreId, UserId};
 
 use crate::db::{Cond, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
-use crate::record::{StoreKind, StoreRecord, StoreRef, UserRef, Versioned, decode};
+use crate::record::{Account, StoreKind, StoreRecord, StoreRef, UserRef, Versioned, decode};
 use crate::seal::FieldKeys;
 use crate::typed::{self, RETRIES, after_put, put, read, read_all};
 use crate::users::NewStore;
@@ -58,6 +58,21 @@ impl Stores {
             .into_iter()
             .map(|i| decode(Some(&self.keys), i))
             .collect()
+    }
+
+    /// An account's usage: the used bytes of its stores, summed. A user's account is every
+    /// store of theirs that is not shared, deleted ones included until they are erased (one
+    /// query); a shared app's is its own record.
+    pub async fn used(&self, account: Account) -> Result<u64, StateError> {
+        let records = match account {
+            Account::Owner(user) => self.list(user).await?,
+            Account::SharedApp(id) => self.get(id).await?.into_iter().collect(),
+        };
+        Ok(records
+            .iter()
+            .filter(|r| r.value.account() == account)
+            .map(|r| r.value.used_bytes())
+            .fold(0, u64::saturating_add))
     }
 
     /// Creates an app: the store, its ID index and its name item, conditional on the name
@@ -131,8 +146,8 @@ impl Stores {
         .await
     }
 
-    /// Marks the store deleted at `at`, keeping an earlier mark. Deleting a store and
-    /// removing its owner both mark it through here.
+    /// Marks the store deleted at `at`, keeping an earlier mark, and gives back the room
+    /// it had reserved. Deleting a store and removing its owner both mark it through here.
     pub async fn mark_deleted(
         &self,
         user: UserId,
@@ -141,6 +156,7 @@ impl Stores {
     ) -> Result<Versioned<StoreRecord>, StateError> {
         self.update(user, id, |s| {
             s.deleted_at_ms.get_or_insert(at);
+            s.reserved_bytes = 0;
             Ok::<_, StateError>(())
         })
         .await

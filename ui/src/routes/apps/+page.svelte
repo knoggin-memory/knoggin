@@ -13,6 +13,8 @@
   import { ApiError, post } from '$lib/api/client';
   import { queryClient } from '$lib/query';
   import { ago, count, days, daysUntil, longDate, ms } from '$lib/format';
+  import { usedOf } from '$lib/sentences';
+  import { session } from '$lib/session.svelte';
 
   const stores = storesQuery();
   const apps = $derived((stores.data ?? []).filter((s) => s.kind === 'app'));
@@ -33,7 +35,7 @@
 <Screen title="Apps">
   <PageHeader title="Apps" meta={stores.data ? `${liveCount} ${liveCount === 1 ? 'app' : 'apps'}` : undefined} />
   <div class="toolbar">
-    <p class="lede">An app is a separate memory store with its own API keys, for one specialized agent. It never sees your personal memories.</p>
+    <p class="lede">An app is a separate memory store with its own API keys, for one specialized agent. It never sees your personal memories.{#if session.value?.quota} Your storage: {usedOf(session.value.quota)}.{/if}</p>
     <div class="end"><button type="button" class="btn-primary" onclick={() => (creating = true)}>New app</button></div>
   </div>
   {#if stores.isPending}
@@ -55,7 +57,7 @@
           {#each apps as a (a.id)}
             {@const deleted = a.status === 'deleted'}
             <div class="trow" class:dim={deleted} role="row">
-              <span role="cell" class="cell-main"><span class="name-row"><a class="cell-btn" href="/apps/{a.id}">{a.name}</a><IsolatedTag app={a} /></span><span class="sub">{a.id}</span></span>
+              <span role="cell" class="cell-main"><span class="name-row"><a class="cell-btn" href="/apps/{a.id}">{a.name}</a><IsolatedTag app={a} /></span><span class="sub">{a.id}</span>{#if a.quota}<span class="sub">{usedOf(a.quota)}</span>{/if}</span>
               <span role="cell" class="val num">{count(a.memoryCount)}</span>
               <span role="cell" class="val num"><KeyCount app={a} /></span>
               <span role="cell" class="val">{a.lastWriteAt ? ago(ms(a.lastWriteAt)) : 'Never'}</span>

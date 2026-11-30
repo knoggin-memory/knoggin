@@ -18,8 +18,10 @@ use http_body_util::{BodyExt, Limited};
 use knoggin_core::StoreId;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_crypto::{DataKey, WrappedKey};
-use knoggin_http::error::{Code, LockReason};
-use knoggin_http::host::{BackendError, OpenedStore, SealedSnapshot, SnapshotSource, StoreBackend};
+use knoggin_http::error::{Code, LockReason, QUOTA};
+use knoggin_http::host::{
+    BackendError, OpenedStore, Reserved, SealedSnapshot, SnapshotSource, StoreBackend,
+};
 use knoggin_state::record::Slot;
 use tokio::sync::watch;
 use tokio_util::io::{StreamReader, SyncIoBridge};
@@ -28,7 +30,7 @@ use zeroize::Zeroizing;
 
 use crate::broker::api::{
     BrokerCode, CommitRequest, ErrorBody, ErrorEnvelope, NameParts, OpenAnswer, OpenRequest,
-    RESTORE_CHANGED, SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
+    RESTORE_CHANGED, RoomAnswer, RoomRequest, SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
 };
 use crate::link::{
     LaunchSecret, MAX_ANSWER_BYTES, RouterClient, TRANSFER_IDLE, write_container_call,
@@ -67,7 +69,8 @@ impl std::fmt::Debug for Link {
 /// What a refused broker call means, by the broker's own error code in the body; never by
 /// the bare status, which a bucket's answer could carry. Only `lease_lost`,
 /// `store_deleting`, `not_found` and a commit of a restore that changed (`conflict`,
-/// `restore_changed`) end the lease or drop a store; anything unknown is an outage.
+/// `restore_changed`) end the lease or drop a store; an upload link refused for the storage
+/// line (`resource_exhausted`, `quota`) blocks client writes; anything unknown is an outage.
 fn refusal(link: &Link, error: Option<ErrorBody>) -> BackendError {
     let Some(error) = error else {
         return BackendError::Unavailable;
@@ -91,6 +94,9 @@ fn refusal(link: &Link, error: Option<ErrorBody>) -> BackendError {
         ),
         c if c == Code::RateLimited.as_str() && reason == Some(UPLOAD_BUDGET) => {
             BackendError::OverBudget
+        }
+        c if c == Code::ResourceExhausted.as_str() && reason == Some(QUOTA) => {
+            BackendError::OverQuota
         }
         _ => BackendError::Unavailable,
     }
@@ -467,6 +473,7 @@ impl StoreBackend for RouterBackend {
             next_sequence: answer.next_sequence,
             restore: answer.restore,
             forget_epoch: answer.forget_epoch,
+            quota_limit: answer.quota_limit_bytes,
             snapshot,
         })
     }
@@ -492,6 +499,7 @@ impl StoreBackend for RouterBackend {
             last_write_client,
             restored,
             forget_epoch,
+            room,
         } = snapshot;
         let request = SnapshotsRequest {
             sequence: name.sequence(),
@@ -552,6 +560,12 @@ impl StoreBackend for RouterBackend {
         if status == StatusCode::PRECONDITION_FAILED {
             return Err(BackendError::NameTaken);
         }
+        // Under the store's room lock until the commit is answered: no reserve of the store
+        // runs while the broker sets what stays reserved.
+        let lock = match &room {
+            Some(room) => Some(room.lock().await),
+            None => None,
+        };
         let commit = CommitRequest {
             memory_count,
             namespace_count,
@@ -560,6 +574,7 @@ impl StoreBackend for RouterBackend {
             size_bytes: len,
             restored: restored.map(|n| n.to_string()),
             forget_epoch,
+            keep_bytes: lock.as_ref().map_or(0, |l| l.keep()),
         };
         let body = to_json(&commit)?;
         self.pending().insert(
@@ -569,7 +584,32 @@ impl StoreBackend for RouterBackend {
                 body: body.clone(),
             },
         );
-        self.commit(store, name, body).await
+        self.commit(store, name, body).await?;
+        if let Some(lock) = lock {
+            lock.committed();
+        }
+        Ok(())
+    }
+
+    async fn reserve(&self, store: StoreId, bytes: u64) -> Result<Reserved, BackendError> {
+        self.may_ask(store)?;
+        // Not the holder any more: drop the store.
+        let answer = self
+            .link
+            .call(
+                self.slot,
+                &paths::room(store),
+                to_json(&RoomRequest { bytes })?,
+                BackendError::Deleted,
+            )
+            .await?;
+        let answer: RoomAnswer =
+            serde_json::from_slice(&answer).map_err(|_| BackendError::Unavailable)?;
+        Ok(Reserved {
+            granted: answer.granted_bytes.min(bytes),
+            used: answer.used_bytes,
+            limit: answer.limit_bytes,
+        })
     }
 }
 
@@ -669,6 +709,7 @@ mod tests {
             last_write_client: None,
             restored: None,
             forget_epoch: 0,
+            room: None,
         };
         assert_eq!(
             backend.save(other, snapshot).await.err(),

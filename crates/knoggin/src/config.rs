@@ -320,7 +320,14 @@ pub(crate) struct Limits {
     pub(crate) store_concurrency: u32,
     pub(crate) upload_bytes_per_hour: Option<u64>,
     pub(crate) key_max_days: u32,
+    /// The most one user may store; 0 is no cap. Unset: 256 MiB on a server, 0 locally.
+    pub(crate) stored_bytes_per_user: Option<u64>,
+    /// The most one shared app may store; 0 is no cap. Unset: 256 MiB.
+    pub(crate) stored_bytes_per_shared_app: Option<u64>,
 }
+
+/// The default storage allowance of a user and of a shared app on a server: 256 MiB.
+pub(crate) const STORED_BYTES_DEFAULT: u64 = 256 << 20;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -336,6 +343,8 @@ impl Default for Limits {
             store_concurrency: 64,
             upload_bytes_per_hour: None,
             key_max_days: 365,
+            stored_bytes_per_user: None,
+            stored_bytes_per_shared_app: None,
         }
     }
 }
@@ -709,6 +718,8 @@ const KEYS: &[(&str, Kind)] = {
         ("limits.store_concurrency", Int),
         ("limits.upload_bytes_per_hour", Int),
         ("limits.key_max_days", Int),
+        ("limits.stored_bytes_per_user", Int),
+        ("limits.stored_bytes_per_shared_app", Int),
         ("model.dir", Str),
         ("model.download", Bool),
         ("local.data_dir", Str),
@@ -936,6 +947,12 @@ impl Config {
         if server {
             self.server.bind.get_or_insert(SERVER_BIND);
         }
+        // The storage cap is on by default on a server and off on the daemon.
+        let stored = if server { STORED_BYTES_DEFAULT } else { 0 };
+        self.limits.stored_bytes_per_user.get_or_insert(stored);
+        self.limits
+            .stored_bytes_per_shared_app
+            .get_or_insert(STORED_BYTES_DEFAULT);
         self.auth.mode.get_or_insert(if server {
             AuthMode::Oauth
         } else {
@@ -1011,6 +1028,17 @@ impl Config {
                 bail!("{name} must be between 1 and 3650");
             }
         }
+        for (name, v) in [
+            ("limits.stored_bytes_per_user", l.stored_bytes_per_user),
+            (
+                "limits.stored_bytes_per_shared_app",
+                l.stored_bytes_per_shared_app,
+            ),
+        ] {
+            if v.is_some_and(|v| (1..1 << 20).contains(&v)) {
+                bail!("{name} must be 0 or at least 1 MiB");
+            }
+        }
         if self.containers.max_per_user == 1 {
             bail!(
                 "containers.max_per_user must be 0 or at least 2: 0 turns the bound off, and the \
@@ -1062,6 +1090,16 @@ impl Config {
                 .map_err(|_| anyhow!("metrics.bind: {bind:?} is not an address and port"))?;
         }
         Ok(())
+    }
+
+    /// `limits.stored_bytes_per_user`, `None` when it is 0 (no cap).
+    pub(crate) fn stored_bytes_per_user(&self) -> Option<u64> {
+        self.limits.stored_bytes_per_user.filter(|v| *v > 0)
+    }
+
+    /// `limits.stored_bytes_per_shared_app`, `None` when it is 0 (no cap).
+    pub(crate) fn stored_bytes_per_shared_app(&self) -> Option<u64> {
+        self.limits.stored_bytes_per_shared_app.filter(|v| *v > 0)
     }
 
     /// The fixed listener's address: always set on a server role, and on the daemon only
@@ -1757,6 +1795,48 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.containers.max_per_user, 6);
+    }
+
+    #[test]
+    fn the_storage_caps_are_on_for_a_server_off_locally_and_at_least_one_mib() {
+        let d = tempfile::tempdir().unwrap();
+        let p = file(d.path(), "");
+        let load = |role: Role, vars: &[(&str, &str)]| {
+            Config::load(&env(d.path(), vars), role, Some(&p), &Flags::default())
+        };
+        let local = load(Role::Local, &[]).unwrap();
+        assert_eq!(local.stored_bytes_per_user(), None);
+        let router = load(Role::Router, &[]).unwrap();
+        assert_eq!(router.stored_bytes_per_user(), Some(256 << 20));
+        assert_eq!(router.stored_bytes_per_shared_app(), Some(256 << 20));
+        let set = load(
+            Role::Local,
+            &[
+                ("KNOGGIN_LIMITS__STORED_BYTES_PER_USER", "1048576"),
+                ("KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP", "0"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(set.stored_bytes_per_user(), Some(1 << 20));
+        assert_eq!(set.stored_bytes_per_shared_app(), None, "0 is no cap");
+        let off = load(
+            Role::Router,
+            &[("KNOGGIN_LIMITS__STORED_BYTES_PER_USER", "0")],
+        )
+        .unwrap();
+        assert_eq!(off.stored_bytes_per_user(), None);
+        for name in [
+            "KNOGGIN_LIMITS__STORED_BYTES_PER_USER",
+            "KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP",
+        ] {
+            for bad in ["1", "1048575"] {
+                let e = load(Role::Router, &[(name, bad)])
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(e.contains("must be 0 or at least 1 MiB"), "{e}");
+            }
+        }
     }
 
     #[test]

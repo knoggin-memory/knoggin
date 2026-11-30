@@ -63,6 +63,17 @@ export function containersPerUser(owner: boolean): string {
     : 'Too many of this app owner’s apps are open at once. Try again in a few minutes.';
 }
 
+/** A storage size as the server writes it: MiB below 1 GiB, else GiB, one decimal. */
+function storageSize(bytes: number): string {
+  const mib = bytes / (1024 * 1024);
+  return mib < 1024 ? `${mib.toFixed(1)} MiB` : `${(mib / 1024).toFixed(1)} GiB`;
+}
+
+/** An account's storage: "x of y used". */
+export function usedOf(quota: { usedBytes: number; limitBytes: number }): string {
+  return `${storageSize(quota.usedBytes)} of ${storageSize(quota.limitBytes)} used`;
+}
+
 /** The setting of an app that runs it in a container of its own, on a server. */
 export const ISOLATED = {
   label: 'Run in its own container',

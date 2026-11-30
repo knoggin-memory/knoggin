@@ -12,7 +12,7 @@ how to use it.
 | `trace` | `MakeRequestUuidV7` (for `SetRequestIdLayer` on `Knoggin-Request-Id`), `request_id(&Request)`, `route(&Request)`, `request_span(&Request)`, `observe` (middleware: span, one log line, `knoggin_requests_total` / `knoggin_request_seconds`) |
 | `panic` | `log_location(&PanicHookInfo)` (the hook body; `main` installs it), `location_line` |
 | `settings` | `StoreLimits` (`limits.body_bytes`, `request_timeout_ms`, `store_concurrency`), `DEFAULT_BODY_BYTES`, `IMPORT_LINE_BYTES` |
-| `host` | `StoreHost`, `HostConfig`, `SnapshotTiming`, `StoreBackend` + `OpenedStore` (a new data key per open, and `read_key` from the loaded snapshot's header), `header_key`, `SnapshotSource`, `SealedSnapshot`, `BackendError`, `LocalBackend`, `Embedder`, `Providers`, `EmbedWaits`, `Reply<T>`, `request_hash`, `StoreStatus`/`StoreState`, `HostReport`, `HostCounters` |
+| `host` | `StoreHost`, `HostConfig`, `SnapshotTiming`, `StoreBackend` + `OpenedStore` (a new data key per open, and `read_key` from the loaded snapshot's header; `quota_limit`), `header_key`, `SnapshotSource`, `SealedSnapshot` (with `room: Option<RoomCommit>`), `BackendError` (`OverQuota`), `Reserved`, `Room`, `RoomCommit`, `RoomLock`, `ROOM_CHUNK`, `LocalBackend`, `Embedder`, `Providers`, `EmbedWaits`, `Reply<T>`, `request_hash`, `StoreStatus`/`StoreState`, `HostReport`, `HostCounters` |
 | `store_api` | `store_layer(Arc<StoreHost>) -> Router`, `export_file_name(name, date)`; `store_api::ui` (the `/v1/ui/*` read models: `wire` holds the answer types, `shape` the shaping over `&Store`, `tests` the TypeScript export) |
 | `mcp` | `McpConfig` (`source_url`, in `HostConfig::mcp`). `/mcp` and `/mcp/plugin` are mounted by `store_layer` itself |
 | `testing` | `TestHost` (host over a `LocalBackend` in a folder you own, fake model, one user and personal store, `ctx`, `ctx_for`, `new_store`, `make_ready`), `fake_config`, `fake_model_state`; `testing::issuer` (the test issuer, below) |
@@ -100,6 +100,22 @@ and with every erase step: it thins every store folder by its record's forget ru
 purge that fell due while nobody opened the store still happens. `OpenedStore::forget_epoch`
 is the record's forget counter; the host raises the loaded store's counter to it at every open
 (one more on a restore).
+
+`LocalBackend::set_quota(limit)` sets `limits.stored_bytes_per_user` (`None`, the default, is no
+cap). With a limit, `open` answers `quota_limit`, `reserve` grants up to the limit over every
+store of the user (open stores by their figures in memory, the others by their records), and
+each save keeps reserved at most `RoomLock::keep`. There is no hard line locally.
+`flush_records` also writes `snapshot_bytes`.
+
+## Storage room (for `RouterBackend`)
+
+A store opened with `quota_limit` reserves room before it accepts a client write
+(`StoreBackend::reserve`, in chunks of `ROOM_CHUNK`); a write with none left is 507
+`resource_exhausted`, reason `quota` (`ApiError::quota`). A backend's `save` takes
+`SealedSnapshot::room`'s lock (`RoomCommit::lock`) right before its commit call, sends
+`RoomLock::keep()` as what to keep reserved, and calls `RoomLock::committed()` once the commit
+went through. `BackendError::OverQuota` from a save blocks client writes, not forgets, until a
+save goes through.
 
 ## The MCP endpoint (for `edge` and the binary)
 

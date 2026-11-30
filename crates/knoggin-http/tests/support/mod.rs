@@ -26,7 +26,8 @@ use knoggin_core::snapshot::SnapshotName;
 use knoggin_http::RequestContext;
 use knoggin_http::error::{Code, LockReason};
 use knoggin_http::host::{
-    BackendError, EmbedWaits, HostConfig, LocalBackend, OpenedStore, SealedSnapshot, StoreBackend,
+    BackendError, EmbedWaits, HostConfig, LocalBackend, OpenedStore, Reserved, SealedSnapshot,
+    StoreBackend,
 };
 use knoggin_http::store_layer;
 use knoggin_http::testing::{TestHost, fake_config};
@@ -164,6 +165,8 @@ pub struct Counting {
     pub save_entered: Notify,
     /// The next save waits until this is sent (or dropped).
     pub stall_save: Mutex<Option<oneshot::Receiver<()>>>,
+    /// The bytes each `reserve` asked for.
+    pub reserves: Mutex<Vec<u64>>,
 }
 
 impl Counting {
@@ -179,6 +182,7 @@ impl Counting {
             lock_with: Mutex::new(None),
             save_entered: Notify::new(),
             stall_save: Mutex::new(None),
+            reserves: Mutex::new(Vec::new()),
         }
     }
 
@@ -231,6 +235,11 @@ impl StoreBackend for Counting {
             .unwrap()
             .push((tokio::time::Instant::now(), store, name));
         Ok(())
+    }
+
+    async fn reserve(&self, store: StoreId, bytes: u64) -> Result<Reserved, BackendError> {
+        self.reserves.lock().unwrap().push(bytes);
+        self.inner.reserve(store, bytes).await
     }
 }
 

@@ -111,6 +111,12 @@ pub struct RouterLimits {
     pub per_user: RateSetting,
     /// `limits.upload_bytes_per_hour`; unset means 720 store budgets.
     pub upload_bytes_per_hour: Option<u64>,
+    /// `limits.stored_bytes_per_user`: the most one user may store over their stores that
+    /// are not shared; `None` is no cap.
+    pub stored_bytes_per_user: Option<u64>,
+    /// `limits.stored_bytes_per_shared_app`: the most one shared app may store; `None` is
+    /// no cap.
+    pub stored_bytes_per_shared_app: Option<u64>,
 }
 
 impl Default for RouterLimits {
@@ -125,6 +131,8 @@ impl Default for RouterLimits {
                 burst: 200.0,
             },
             upload_bytes_per_hour: None,
+            stored_bytes_per_user: None,
+            stored_bytes_per_shared_app: None,
         }
     }
 }

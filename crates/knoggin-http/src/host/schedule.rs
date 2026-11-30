@@ -13,8 +13,8 @@ use tokio::time::Instant;
 use super::embedder::QueueOutcome;
 use super::live;
 use super::{
-    BackendError, OpenStore, SWEEP_EVERY, SealedSnapshot, SnapshotTiming, StoreHost, WriteKind,
-    lock, now,
+    BackendError, OpenStore, RoomCommit, SWEEP_EVERY, SealedSnapshot, SnapshotTiming, StoreHost,
+    WriteKind, lock, now,
 };
 
 /// The longest wait between two tries of a failed snapshot.
@@ -163,6 +163,7 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
             // The one plaintext copy; the sealer owns it and wipes it after the last chunk.
             let content = guard.encode();
             let summary = guard.summary();
+            let estimated = guard.estimated_bytes();
             drop(guard);
             let created_ms = u64::try_from(now().millis()).unwrap_or(0);
             let header = Header::new(
@@ -177,12 +178,13 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
             Ok(Some((
                 counters,
                 summary,
+                estimated,
                 container::seal(header, key, content),
                 len,
             )))
         })
         .await;
-        let (counters, summary, chunks, len) = match prepared {
+        let (counters, summary, estimated, chunks, len) = match prepared {
             Ok(Ok(Some(p))) => p,
             Ok(Ok(None)) => return Ok(()),
             // A poisoned lock or a panic: the store may be half changed. Never save it.
@@ -202,6 +204,13 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
             last_write_client: summary.last_write_client,
             restored: state.restored,
             forget_epoch: counters.forgets,
+            room: open.room.limit.map(|_| RoomCommit {
+                room: open.room.clone(),
+                encoded: estimated,
+                pending_bytes: summary
+                    .pending_embeddings
+                    .saturating_mul(host.vector_bytes()),
+            }),
         };
         match host.backend.save(id, snap).await {
             Ok(()) => {
@@ -214,6 +223,7 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
                 open.restoring.store(false, Ordering::Relaxed);
                 open.last_sequence.store(name.sequence(), Ordering::Relaxed);
                 open.upload_blocked.store(false, Ordering::Relaxed);
+                open.quota_blocked.store(false, Ordering::Relaxed);
                 open.backoff.store(0, Ordering::Relaxed);
                 open.durable
                     .send_modify(|d| d.forgets = d.forgets.max(counters.forgets));
@@ -249,6 +259,8 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
                         open.upload_blocked.store(true, Ordering::Relaxed);
                         metrics::counter!("knoggin_upload_budget_refused_total").increment(1);
                     }
+                    // Unlike the upload budget, forgets are still taken: they make room.
+                    BackendError::OverQuota => open.quota_blocked.store(true, Ordering::Relaxed),
                     _ => {}
                 }
                 return Err(e);

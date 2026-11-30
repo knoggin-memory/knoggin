@@ -43,7 +43,7 @@ pub(crate) struct ErrorBody {
     /// Present only when one request field is at fault.
     #[ts(optional)]
     field: Option<String>,
-    /// A fixed word, where the code has one (`store_locked`, `permission_denied`, `unavailable`).
+    /// A fixed word, where the code has one (`store_locked`, `permission_denied`, `unavailable`, `resource_exhausted`).
     #[ts(optional)]
     reason: Option<String>,
     /// Only on `store_locked` from `GET /v1/session` on a locked local install.
@@ -68,6 +68,9 @@ pub(crate) struct ImportErrorDoc {
     line: u64,
     code: Code,
     message: String,
+    /// `quota` on a line refused for the storage allowance.
+    #[schema(value_type = Option<String>)]
+    reason: Option<String>,
 }
 
 // The stubs below only carry the store routes' annotations; `store_api` serves them.

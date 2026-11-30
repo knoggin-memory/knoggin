@@ -50,11 +50,37 @@ pub(crate) struct StoreView {
     pub(crate) delete_after: Option<Timestamp>,
     /// Served by a container of its own on a server.
     pub(crate) isolated: bool,
+    /// The size of the store's newest snapshot, in bytes.
+    pub(crate) snapshot_bytes: u64,
+    /// A shared app's own storage allowance and its usage; absent for any other store, and
+    /// when shared apps have no cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) quota: Option<QuotaView>,
+}
+
+/// An account's storage allowance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = Quota)]
+#[ts(rename = "Quota")]
+pub(crate) struct QuotaView {
+    /// The most the account may store, in bytes.
+    pub(crate) limit_bytes: u64,
+    /// What it stores now: the newest snapshot of each of its stores, the room reserved
+    /// for them while they are written, and kept snapshots.
+    pub(crate) used_bytes: u64,
 }
 
 impl StoreView {
-    /// The record's view. `live_count` is the open store's memory count on the daemon.
-    pub(crate) fn new(r: &StoreRecord, soft_delete_days: u32, live_count: Option<u64>) -> Self {
+    /// The record's view. `live_count` is the open store's memory count on the daemon;
+    /// `shared_app_limit` is `limits.stored_bytes_per_shared_app`.
+    pub(crate) fn new(
+        r: &StoreRecord,
+        soft_delete_days: u32,
+        live_count: Option<u64>,
+        shared_app_limit: Option<u64>,
+    ) -> Self {
         Self {
             id: r.id,
             kind: match r.kind {
@@ -75,6 +101,13 @@ impl StoreView {
             deleted_at: r.deleted_at_ms.map(Timestamp::from_millis),
             delete_after: r.deleted_at_ms.map(|t| delete_after(t, soft_delete_days)),
             isolated: r.isolated,
+            snapshot_bytes: r.snapshot_bytes,
+            quota: shared_app_limit
+                .filter(|_| r.shared)
+                .map(|limit| QuotaView {
+                    limit_bytes: limit,
+                    used_bytes: r.used_bytes(),
+                }),
         }
     }
 }
@@ -320,6 +353,9 @@ pub(crate) struct SessionView {
     pub(crate) key_max_days: u32,
     pub(crate) idle_seconds: Option<u64>,
     pub(crate) web_sign_in: bool,
+    /// The storage allowance of the caller's own account (an API key's: its store's), and
+    /// its usage; `null` when no cap applies or nobody is signed in.
+    pub(crate) quota: Option<QuotaView>,
 }
 
 /// `parked`, `waking`, `ready` or `locked`.

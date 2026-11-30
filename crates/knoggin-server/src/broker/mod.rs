@@ -24,6 +24,13 @@
 //! (`StoreRecord::note_forget`); a commit that completes a restore applies the undo rule
 //! (`StoreRecord::restore_committed`). `open` answers the record's counter, so the store's
 //! counter never goes back.
+//!
+//! The storage allowance of an account (a user's own stores, or one shared app) is kept by
+//! four rules on each store's counted size (newest snapshot plus reserved room): `open`
+//! counts the snapshot it hands out and nothing reserved; `room` reserves, write first and
+//! check after, and gives back what passes the limit; `snapshots` grants a link no larger
+//! than the counted size and checks a larger one against the hard line; `commit` counts the
+//! object's real size and keeps reserved at most what was reserved before.
 
 pub mod api;
 mod blob;
@@ -48,9 +55,11 @@ use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, container};
-use knoggin_http::error::{Code, LockReason};
+use knoggin_http::error::{Code, LockReason, QUOTA};
 use knoggin_http::host::header_key;
-use knoggin_state::record::{Holder, Lease, LeaseState, Newest, ParkReason, Slot, StoreRecord};
+use knoggin_state::record::{
+    Account, Holder, Lease, LeaseState, Newest, ParkReason, Slot, StoreRecord,
+};
 use knoggin_state::{Clock, Leases, StateError, Stores, Versioned};
 use serde::Serialize;
 use uuid::Uuid;
@@ -58,8 +67,8 @@ use uuid::Uuid;
 pub use limits::{PeerGuard, PeerLimits};
 
 use self::api::{
-    BrokerCode, CommitRequest, KeyText, OpenAnswer, OpenRequest, RESTORE_CHANGED, SnapshotLink,
-    SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
+    BrokerCode, CommitRequest, KeyText, MAX_ROOM_BYTES, OpenAnswer, OpenRequest, RESTORE_CHANGED,
+    RoomAnswer, RoomRequest, SnapshotLink, SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
 };
 use self::limits::{CallLimits, CallSlot, HourlyBytes};
 use crate::json;
@@ -78,6 +87,14 @@ const HEADER_BYTES: usize = 4096;
 const HEADER_READ_TIME: Duration = Duration::from_secs(10);
 /// The longest `lastWriteClient` a commit may carry, in characters.
 const MAX_CLIENT_CHARS: usize = 64;
+
+/// The line no account's live data passes, whatever its containers do: the limit plus a
+/// quarter of it, at least 64 MiB more. An honest container stays under the limit by
+/// reserving; the margin covers what reserving cannot see ahead (one request per store
+/// accepted with a little room left).
+pub fn hard_line(limit: u64) -> u64 {
+    limit.saturating_add((limit / 4).max(64 << 20))
+}
 
 /// What the router runs when a container reports `parked`: "Mark gone" without its stop
 /// (how the container ended, then the record `gone` and the lease parked in one write)
@@ -117,6 +134,10 @@ pub struct BrokerConfig {
     pub upload_bytes_per_hour: u64,
     /// `retention.days`: a restore that waited longer is dropped at open.
     pub retention_days: u32,
+    /// `limits.stored_bytes_per_user`; `None` is no cap.
+    pub stored_bytes_per_user: Option<u64>,
+    /// `limits.stored_bytes_per_shared_app`; `None` is no cap.
+    pub stored_bytes_per_shared_app: Option<u64>,
     /// One host: links are paths of the blob route, which each container sends to the
     /// router address it was started with, and the route is on.
     pub one_host: bool,
@@ -154,6 +175,45 @@ impl Broker {
     /// The largest snapshot: twice the store budget of a container.
     fn size_bound(&self) -> u64 {
         store_budget(self.config.memory_limit_bytes).saturating_mul(2)
+    }
+
+    /// The limit of an account; `None` when no cap applies.
+    fn limit_of(&self, account: Account) -> Option<u64> {
+        match account {
+            Account::Owner(_) => self.config.stored_bytes_per_user,
+            Account::SharedApp(_) => self.config.stored_bytes_per_shared_app,
+        }
+    }
+
+    /// An account's usage, read consistently: what makes "write first, check after" sound.
+    async fn used(&self, account: Account) -> Result<u64, BrokerError> {
+        self.config.stores.used(account).await.map_err(state_failed)
+    }
+
+    /// Sets a store's reserved room to what `f` makes of its record, only while the caller
+    /// holds the store. Answers how much it rose (or 0).
+    async fn change_reserved(
+        &self,
+        record: &StoreRecord,
+        me: Holder,
+        f: impl Fn(&StoreRecord) -> u64,
+    ) -> Result<u64, BrokerError> {
+        self.config
+            .stores
+            .update(record.user_id, record.id, |r| {
+                if r.deleted_at_ms.is_some() {
+                    return Err(CommitError::Deleted);
+                }
+                if r.holder != Some(me) {
+                    return Err(CommitError::NotHolder);
+                }
+                let before = r.reserved_bytes;
+                r.reserved_bytes = f(r);
+                Ok(r.reserved_bytes.saturating_sub(before))
+            })
+            .await
+            .map(|(rose, _)| rose)
+            .map_err(commit_failed)
     }
 
     /// A signed request as the container gets it: on one host the bucket's address and
@@ -296,6 +356,7 @@ pub fn broker_router(config: BrokerConfig) -> Result<Router, LinkError> {
         .route(paths::OPEN, post(open))
         .route(paths::SNAPSHOTS, post(snapshots))
         .route(paths::COMMIT, post(commit))
+        .route(paths::ROOM, post(room))
         .route(paths::PARKED, post(parked));
     if broker.config.one_host {
         router = router.route(&format!("{}{{*key}}", paths::BLOB_PREFIX), any(blob::blob));
@@ -550,6 +611,10 @@ async fn open(
             found
         }
     };
+    // Rule 1: the store counts at the size of what this open hands out, with nothing
+    // reserved.
+    next.snapshot_bytes = chosen.map_or(0, |(_, size)| size);
+    next.reserved_bytes = 0;
     // The key that reads the chosen snapshot comes from its own header.
     let read_key = match chosen {
         Some((name, _)) => header_read_key(&broker, store_id, name).await?,
@@ -617,6 +682,7 @@ async fn open(
         read_key: read_key.map(|k| KeyText(k.to_base64url())),
         restore: restore_target.is_some(),
         forget_epoch: record.value.forget_epoch,
+        quota_limit_bytes: broker.limit_of(record.value.account()),
         snapshot,
     }))
 }
@@ -769,11 +835,24 @@ async fn snapshots(
     }
     let name = SnapshotName::new(checked.lease.value.generation, request.sequence)
         .map_err(|_| BrokerError::invalid())?;
-    // The hourly budget belongs to the store's owner, whichever container saves.
-    if !broker
-        .uploads
-        .take(record.value.user_id, request.size_bytes)
+    let account = record.value.account();
+    // Rule 3: a link no larger than the counted size, or for a restore, is granted; a
+    // larger one raises the counted size to it, against the hard line.
+    if let Some(limit) = broker.limit_of(account)
+        && request.size_bytes > record.value.counted_bytes()
+        && record.value.restore.is_none()
     {
+        raise_counted(
+            &broker,
+            &record.value,
+            checked.me(),
+            request.size_bytes,
+            limit,
+        )
+        .await?;
+    }
+    // The hourly budget belongs to the store's account, whichever container saves.
+    if !broker.uploads.take(account, request.size_bytes) {
         return Err(BrokerError {
             code: BrokerCode::Api(Code::RateLimited),
             reason: Some(UPLOAD_BUDGET),
@@ -845,6 +924,33 @@ async fn commit(
         )),
         None => None,
     };
+    // Rule 4 counts the object as the bucket lists it, never the size the body claims.
+    let object = names::snapshot_key(record.value.id, name);
+    let real = broker
+        .config
+        .storage
+        .list(&object)
+        .await
+        .map_err(storage_failed)?
+        .into_iter()
+        .find(|o| o.key == object)
+        .map(|o| o.size);
+    let limit = broker.limit_of(record.value.account());
+    // Under a cap a commit without its object is refused: an object uploaded after its
+    // commit would never be counted.
+    if limit.is_some() && real.is_none() {
+        return Err(BrokerError::invalid());
+    }
+    let real = real.unwrap_or(0);
+    // An object larger than the store counts can only come from a link granted before the
+    // store's counted size fell: it is checked against the hard line like a larger link. A
+    // restore is never refused.
+    if let Some(limit) = limit
+        && real > record.value.counted_bytes()
+        && record.value.restore.is_none()
+    {
+        raise_counted(&broker, &record.value, me, real, limit).await?;
+    }
     let now_ms = (broker.config.clock)();
     let (outcome, _) = broker
         .config
@@ -889,6 +995,14 @@ async fn commit(
                 return Ok(Committed::Done(false));
             }
             r.newest = Some(Newest::from(name));
+            // Rule 4: the store counts at the object's size and keeps reserved at most the
+            // room it held beyond it. Without a cap nothing stays reserved.
+            let counted = r.counted_bytes();
+            r.snapshot_bytes = real;
+            r.reserved_bytes = match limit {
+                Some(_) => request.keep_bytes.min(counted.saturating_sub(real)),
+                None => 0,
+            };
             // Abandoned ranges now below `newest` may no longer matter.
             r.fold_due(now_ms);
             r.memory_count = request.memory_count;
@@ -905,12 +1019,7 @@ async fn commit(
             })))
         })
         .await
-        .map_err(|e| match e {
-            CommitError::Deleted => BrokerError::api(Code::StoreDeleting),
-            CommitError::NotHolder => BrokerError::api(Code::NotFound),
-            CommitError::RestoreChanged => restore_changed(),
-            CommitError::State(e) => state_failed(e),
-        })?;
+        .map_err(commit_failed)?;
     let undid = match outcome {
         Committed::Done(undid) => undid,
         Committed::Dropped(reason) => {
@@ -941,6 +1050,15 @@ enum CommitError {
     State(StateError),
 }
 
+fn commit_failed(e: CommitError) -> BrokerError {
+    match e {
+        CommitError::Deleted => BrokerError::api(Code::StoreDeleting),
+        CommitError::NotHolder => BrokerError::api(Code::NotFound),
+        CommitError::RestoreChanged => restore_changed(),
+        CommitError::State(e) => state_failed(e),
+    }
+}
+
 /// What a commit's record update did.
 enum Committed {
     /// Done; `true` when it completed a restore that undid a forget.
@@ -962,6 +1080,79 @@ impl From<StateError> for CommitError {
     fn from(e: StateError) -> Self {
         Self::State(e)
     }
+}
+
+/// Raises a store's counted size to `size`, write first and check after: when the account
+/// would then pass its hard line, the raise is taken back and the call refused with
+/// `resource_exhausted`, reason `quota`.
+async fn raise_counted(
+    broker: &Broker,
+    record: &StoreRecord,
+    me: Holder,
+    size: u64,
+    limit: u64,
+) -> Result<(), BrokerError> {
+    let rose = broker
+        .change_reserved(record, me, |r| {
+            r.reserved_bytes.max(size.saturating_sub(r.snapshot_bytes))
+        })
+        .await?;
+    if broker.used(record.account()).await? > hard_line(limit) {
+        broker
+            .change_reserved(record, me, |r| r.reserved_bytes.saturating_sub(rose))
+            .await?;
+        return Err(BrokerError {
+            code: BrokerCode::Api(Code::ResourceExhausted),
+            reason: Some(QUOTA),
+        });
+    }
+    Ok(())
+}
+
+/// Rule 2: reserves up to `bytes` more for a store its caller holds. Write first, check
+/// after: the bytes are added, then the account's usage is read, and what passes the limit
+/// is given back. Two containers of one account that ask at the same moment can both come
+/// away with less, never with more than the limit.
+async fn room(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path(store): Path<String>,
+    req: Request,
+) -> Result<Response, BrokerError> {
+    let (parts, request_body) = req.into_parts();
+    let checked = check(&broker, peer, &parts.headers).await?;
+    let record = held_store(&broker, &checked, &store).await?;
+    let request: RoomRequest = body(request_body).await?;
+    if request.bytes > MAX_ROOM_BYTES {
+        return Err(BrokerError::invalid());
+    }
+    let account = record.value.account();
+    let Some(limit) = broker.limit_of(account) else {
+        return Ok(json(&RoomAnswer {
+            granted_bytes: request.bytes,
+            used_bytes: 0,
+            limit_bytes: 0,
+        }));
+    };
+    let me = checked.me();
+    let bytes = request.bytes;
+    broker
+        .change_reserved(&record.value, me, |r| {
+            r.reserved_bytes.saturating_add(bytes)
+        })
+        .await?;
+    let used = broker.used(account).await?;
+    let back = used.saturating_sub(limit).min(bytes);
+    if back > 0 {
+        broker
+            .change_reserved(&record.value, me, |r| r.reserved_bytes.saturating_sub(back))
+            .await?;
+    }
+    Ok(json(&RoomAnswer {
+        granted_bytes: bytes - back,
+        used_bytes: used - back,
+        limit_bytes: limit,
+    }))
 }
 
 async fn parked(

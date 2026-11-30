@@ -8,8 +8,8 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
-use knoggin_core::UserId;
 use knoggin_state::Clock;
+use knoggin_state::record::Account;
 use uuid::Uuid;
 
 use crate::lock;
@@ -125,12 +125,13 @@ impl CallLimits {
     }
 }
 
-/// The bytes each user's containers moved in the last hour, uploads or downloads.
+/// The bytes moved in the last hour for each account (a user, or a shared app), uploads or
+/// downloads.
 #[derive(Debug)]
 pub(crate) struct HourlyBytes {
     clock: Now,
     limit: u64,
-    map: Mutex<HashMap<UserId, VecDeque<(i64, u64)>>>,
+    map: Mutex<HashMap<Account, VecDeque<(i64, u64)>>>,
 }
 
 impl HourlyBytes {
@@ -149,12 +150,12 @@ impl HourlyBytes {
         entries.iter().map(|e| e.1).fold(0, u64::saturating_add)
     }
 
-    /// Counts `bytes` for `user` unless that would pass the hourly limit.
-    pub(crate) fn take(&self, user: UserId, bytes: u64) -> bool {
+    /// Counts `bytes` for `account` unless that would pass the hourly limit.
+    pub(crate) fn take(&self, account: Account, bytes: u64) -> bool {
         let now = self.clock.ms();
         let mut map = lock(&self.map);
         map.retain(|_, e| e.back().is_some_and(|(at, _)| now - at < HOUR_MS));
-        let entries = map.entry(user).or_default();
+        let entries = map.entry(account).or_default();
         if Self::used(entries, now).saturating_add(bytes) > self.limit {
             return false;
         }
@@ -162,19 +163,20 @@ impl HourlyBytes {
         true
     }
 
-    /// Whether `user` still has budget left; the bytes are counted with `add` as they move.
-    pub(crate) fn has_room(&self, user: UserId) -> bool {
+    /// Whether `account` still has budget left; the bytes are counted with `add` as they
+    /// move.
+    pub(crate) fn has_room(&self, account: Account) -> bool {
         let now = self.clock.ms();
         let mut map = lock(&self.map);
-        map.get_mut(&user)
+        map.get_mut(&account)
             .is_none_or(|e| Self::used(e, now) < self.limit)
     }
 
     /// Counts bytes that moved.
-    pub(crate) fn add(&self, user: UserId, bytes: u64) {
+    pub(crate) fn add(&self, account: Account, bytes: u64) {
         let now = self.clock.ms();
         lock(&self.map)
-            .entry(user)
+            .entry(account)
             .or_default()
             .push_back((now, bytes));
     }
@@ -306,12 +308,12 @@ mod tests {
         let clock = TestClock::new();
         let budget = HourlyBytes::new(clock.clock(), 100);
         let (u, v) = (
-            UserId::from_uuid(Uuid::now_v7()),
-            UserId::from_uuid(Uuid::now_v7()),
+            Account::Owner(knoggin_core::UserId::from_uuid(Uuid::now_v7())),
+            Account::SharedApp(knoggin_core::StoreId::from_uuid(Uuid::now_v7())),
         );
         assert!(budget.take(u, 60));
         assert!(!budget.take(u, 41));
-        assert!(budget.take(v, 100), "per user");
+        assert!(budget.take(v, 100), "per account");
         clock.advance(HOUR_MS / 2);
         assert!(budget.take(u, 40));
         assert!(!budget.has_room(u));

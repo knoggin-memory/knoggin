@@ -50,7 +50,11 @@
       <Banner warn title="Temporarily unavailable. Trying again." />
     {/if}
   {:else if ind?.kind === 'full'}
-    <Banner warn title="This store is full." text="Agents cannot save new memories. Forgetting memories makes room, and whoever runs this server can raise the limit." />
+    {#if ind.message}
+      <Banner warn title="Storage is full." text={ind.message} />
+    {:else}
+      <Banner warn title="This store is full." text="Agents cannot save new memories. Forgetting memories makes room, and whoever runs this server can raise the limit." />
+    {/if}
   {:else if ind?.kind === 'model-unavailable'}
     <Banner warn title="The model is not available." text="{modelCause(ind.reason)}Saving and keyword search already work. Knoggin tries again by itself." />
   {:else if ind?.kind === 'downloading'}

@@ -205,6 +205,8 @@ pub fn broker(
         memory_limit_bytes: settings.containers.memory_limit_bytes(),
         upload_bytes_per_hour: settings.upload_bytes_per_hour(),
         retention_days: settings.retention.days,
+        stored_bytes_per_user: settings.limits.stored_bytes_per_user,
+        stored_bytes_per_shared_app: settings.limits.stored_bytes_per_shared_app,
         one_host: relay,
         peers: fleet.limits().clone(),
         on_parked,

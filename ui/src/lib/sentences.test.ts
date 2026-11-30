@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { containersPerUser, lockSentence, modelCause, signInError } from './sentences';
+import { containersPerUser, lockSentence, modelCause, signInError, usedOf } from './sentences';
 import { appConnect, setupSteps, TABS, type Tab } from './setup';
 import { dayLabel, safeReturnTo, who } from './session.svelte';
 import { resolveTheme } from './prefs.svelte';
@@ -24,6 +24,10 @@ describe('fixed sentences', () => {
     expect(signInError('not_allowed', true)).toBe('This account is not allowed to use this Knoggin server. Ask whoever runs it.');
     expect(signInError('account_removed', false)).toBe('This account was removed from this Knoggin install.');
     expect(signInError('state_mismatch', true)).toBe('This sign-in link has expired. Start again.');
+  });
+  it('storage used, in MiB below a GiB and GiB above', () => {
+    expect(usedOf({ usedBytes: 1.5 * 1024 * 1024, limitBytes: 256 * 1024 * 1024 })).toBe('1.5 MiB of 256.0 MiB used');
+    expect(usedOf({ usedBytes: 1536 * 1024 * 1024, limitBytes: 2048 * 1024 * 1024 })).toBe('1.5 GiB of 2.0 GiB used');
   });
   it('too many app containers, to the owner and to anyone else', () => {
     expect(containersPerUser(true)).toBe('Too many of your isolated and shared apps are open at once. Try again in a few minutes.');

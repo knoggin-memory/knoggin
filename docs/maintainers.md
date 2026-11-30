@@ -8,7 +8,7 @@ Knoggin ships with each of these defaults. Each one waits for the maintainers to
 
 1. **Parking with embedding work.** A container that still has embedding work waits up to 30 minutes before it parks, instead of 10 idle minutes.
 2. **Bounds on apps and keys.** At most 1,000 apps per user and 1,000 key records per store, to protect the shared parts of a server.
-3. **The container's memory is a ceiling.** No quota is set, but a user's open stores must fit in the container's memory, and writes are refused once they reach the container's budget. `containers.memory_mib` raises it.
+3. **Storage per person.** Each person may store 256 MiB over their own stores, and each shared app 256 MiB of its own (`limits.stored_bytes_per_user`, `limits.stored_bytes_per_shared_app`; [Operations](operations.md#storage-per-account)). Besides, a user's open stores must fit in the container's memory, and writes are refused once they reach the container's budget. `containers.memory_mib` raises it.
 4. **The size of one memory.** 2,000 bytes for a summary and 64 KiB for a full text saved through the API; an import may carry a full text up to its line limit of 4 MiB.
 5. **Any outside identity provider.** Sign-in works with any provider outside Knoggin that follows the standards, including one the deployer runs.
 6. **Sign-in off with users.** A server that already has users refuses to start with sign-in off, because every caller would then be an admin over them.

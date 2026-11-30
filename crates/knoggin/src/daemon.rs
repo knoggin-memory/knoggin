@@ -544,6 +544,11 @@ pub(crate) fn edge_config(
     e.key_max_days = l.key_max_days;
     e.test_mode = test_mode;
     e.oauth = oauth_config(config, role)?;
+    e.stored_bytes_per_user = config.stored_bytes_per_user();
+    // Shared apps exist only on a server.
+    if role != Role::Local {
+        e.stored_bytes_per_shared_app = config.stored_bytes_per_shared_app();
+    }
     Ok(e)
 }
 
@@ -579,6 +584,7 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
         config.retention.days,
         system_clock(),
     ));
+    backend.set_quota(config.stored_bytes_per_user());
     let embedder = Embedder::new(
         model.state.clone(),
         model.providers.clone(),
