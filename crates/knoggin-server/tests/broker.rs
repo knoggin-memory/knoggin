@@ -2638,6 +2638,130 @@ async fn a_commit_larger_than_the_counted_size_is_checked_against_the_hard_line(
     assert_eq!((r.newest.unwrap().sequence, r.counted_bytes()), (2, 10));
 }
 
+/// The same, with the commit's body held while the store's counted size falls: the
+/// commit is checked against the record it writes, not the one it read when it came in.
+#[tokio::test]
+async fn a_commit_held_while_the_counted_size_falls_is_still_checked() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 3, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    // The commit reads the record (60 MiB counted), then waits on the bucket listing.
+    rig.storage
+        .set_fault(knoggin_server::storage::Fault::Stall)
+        .await
+        .unwrap();
+    let meanwhile = async {
+        while rig.storage.stalled() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A smaller commit lowers the store to 10 bytes, and another store takes the room.
+        sizes(&rig, a.store, 10, 0).await;
+        sizes(&rig, app, 60 * MIB, 0).await;
+        rig.storage
+            .set_fault(knoggin_server::storage::Fault::None)
+            .await
+            .unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(
+        commit_sized(
+            &rig,
+            id,
+            a.slot(),
+            a.store,
+            (g, 3),
+            Some(60 * MIB),
+            60 * MIB,
+            0
+        ),
+        meanwhile
+    );
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.newest.is_none(), r.counted_bytes()), (true, 10));
+}
+
+/// While a restore waits, only the restore's own commit is spared the hard line.
+#[tokio::test]
+async fn a_restore_waiting_spares_only_its_own_commit() {
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    put_bytes(&rig, a.store, g - 1, 1, vec![0; 10]);
+    put_bytes(&rig, a.store, g - 1, 2, vec![0; 10]);
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(Newest {
+                generation: g - 1,
+                sequence: 2,
+            });
+            r.restore = Some(restore_of(g - 1, 1, now));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened(&body).restore);
+    // The account is far past its hard line through another store.
+    let app = rig.app(a.user, "big").await;
+    sizes(&rig, app, 500 * MIB, 0).await;
+    let commit = |sequence: u64, restored: Option<&str>| {
+        let mut body = serde_json::json!({
+            "memoryCount": 1,
+            "namespaceCount": 1,
+            "sizeBytes": 70 * MIB,
+            "keepBytes": 0,
+        });
+        if let Some(restored) = restored {
+            body["restored"] = restored.into();
+        }
+        put_bytes(&rig, a.store, g, sequence, vec![0; 70 * MIB as usize]);
+        let (rig, slot, path) = (&rig, a.slot(), paths::commit(a.store, sequence));
+        async move {
+            rig.broker_call(id, slot, Method::POST, &path, body.to_string())
+                .await
+        }
+    };
+    // Links are granted while the restore waits; a commit that is not the restore's is
+    // checked all the same.
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 70 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _, body) = commit(1, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    let target = SnapshotName::new(g - 1, 1).unwrap().to_string();
+    let (status, _, body) = commit(2, Some(&target)).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, 70 * MIB));
+}
+
 /// Container code that lies: it calls `room`, `snapshots` and `commit` directly across 50
 /// stores, with false sizes and `keepBytes`. The newest objects together never pass the
 /// hard line, and no granted object does.

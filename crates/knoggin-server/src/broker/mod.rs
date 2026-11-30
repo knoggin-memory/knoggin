@@ -942,84 +942,94 @@ async fn commit(
         return Err(BrokerError::invalid());
     }
     let real = real.unwrap_or(0);
-    // An object larger than the store counts can only come from a link granted before the
-    // store's counted size fell: it is checked against the hard line like a larger link. A
-    // restore is never refused.
-    if let Some(limit) = limit
-        && real > record.value.counted_bytes()
-        && record.value.restore.is_none()
-    {
-        raise_counted(&broker, &record.value, me, real, limit).await?;
-    }
     let now_ms = (broker.config.clock)();
-    let (outcome, _) = broker
-        .config
-        .stores
-        .update(record.value.user_id, record.value.id, |r| {
-            if r.deleted_at_ms.is_some() {
-                return Err(CommitError::Deleted);
-            }
-            if r.holder != Some(me) {
-                return Err(CommitError::NotHolder);
-            }
-            // What a restore cleared without its commit uploaded is never the store's, even
-            // for a later restore of the same target.
-            if r.abandoned(Newest::from(name)) {
-                return Err(CommitError::RestoreChanged);
-            }
-            match restored {
-                // The restore was cancelled or replaced since this open.
-                Some(target) if r.restore.map(|x| x.target) != Some(target) => {
+    // An object larger than the store counts can only come from a link granted before the
+    // store's counted size fell: it is checked against the hard line like a larger link,
+    // then the record is written again. The update decides on the record it writes, so a
+    // commit held open while the store's counted size falls is still checked.
+    let mut raised = false;
+    let outcome = loop {
+        let updated = broker
+            .config
+            .stores
+            .update(record.value.user_id, record.value.id, |r| {
+                if r.deleted_at_ms.is_some() {
+                    return Err(CommitError::Deleted);
+                }
+                if r.holder != Some(me) {
+                    return Err(CommitError::NotHolder);
+                }
+                // What a restore cleared without its commit uploaded is never the store's, even
+                // for a later restore of the same target.
+                if r.abandoned(Newest::from(name)) {
                     return Err(CommitError::RestoreChanged);
                 }
-                // Its target fell below the floor after the open (its first save retried
-                // through an outage past the purge): the day is over. The restore is
-                // dropped as expired, and what was uploaded for it is abandoned.
-                Some(_) if r.restore_expired(now_ms) => {
-                    r.abandon_restore(Some(now_ms));
-                    return Ok(Committed::Dropped("expired"));
+                match restored {
+                    // The restore was cancelled or replaced since this open.
+                    Some(target) if r.restore.map(|x| x.target) != Some(target) => {
+                        return Err(CommitError::RestoreChanged);
+                    }
+                    // Its target fell below the floor after the open (its first save retried
+                    // through an outage past the purge): the day is over. The restore is
+                    // dropped as expired, and what was uploaded for it is abandoned.
+                    Some(_) if r.restore_expired(now_ms) => {
+                        r.abandon_restore(Some(now_ms));
+                        return Ok(Committed::Dropped("expired"));
+                    }
+                    // A forget was committed after the restore was asked for: dropped like at
+                    // open, with or without a person's yes, so that forget is never undone.
+                    Some(_) if r.forgot_meanwhile() => {
+                        r.abandon_restore(Some(now_ms));
+                        return Ok(Committed::Dropped("forgot_meanwhile"));
+                    }
+                    Some(_) => {}
+                    // Even when the name is not above `newest`: a late commit still holds the
+                    // forget it carries.
+                    None => r.note_forget(Newest::from(name), request.forget_epoch, now_ms),
                 }
-                // A forget was committed after the restore was asked for: dropped like at
-                // open, with or without a person's yes, so that forget is never undone.
-                Some(_) if r.forgot_meanwhile() => {
-                    r.abandon_restore(Some(now_ms));
-                    return Ok(Committed::Dropped("forgot_meanwhile"));
+                // Only ever raise `newest`; a lower name is answered as done.
+                if r.newest.and_then(name_of).is_some_and(|n| n >= name) {
+                    return Ok(Committed::Done(false));
                 }
-                Some(_) => {}
-                // Even when the name is not above `newest`: a late commit still holds the
-                // forget it carries.
-                None => r.note_forget(Newest::from(name), request.forget_epoch, now_ms),
+                // Only the restore's own commit is never refused; a mismatched `restored` was
+                // refused above.
+                if limit.is_some() && restored.is_none() && real > r.counted_bytes() {
+                    return Err(CommitError::Grew);
+                }
+                r.newest = Some(Newest::from(name));
+                // Rule 4: the store counts at the object's size and keeps reserved at most the
+                // room it held beyond it. Without a cap nothing stays reserved.
+                let counted = r.counted_bytes();
+                r.snapshot_bytes = real;
+                r.reserved_bytes = match limit {
+                    Some(_) => request.keep_bytes.min(counted.saturating_sub(real)),
+                    None => 0,
+                };
+                // Abandoned ranges now below `newest` may no longer matter.
+                r.fold_due(now_ms);
+                r.memory_count = request.memory_count;
+                r.namespace_count = request.namespace_count;
+                if let Some(ms) = last_write_ms {
+                    r.last_write_ms = Some(ms);
+                    r.last_write_client = request
+                        .last_write_client
+                        .clone()
+                        .map(knoggin_core::Sensitive::new);
+                }
+                Ok(Committed::Done(restored.is_some_and(|target| {
+                    r.restore_committed(target, Newest::from(name), request.forget_epoch, now_ms)
+                })))
+            })
+            .await;
+        match (updated, limit) {
+            // Raised once and lowered again since by the holder itself: refused.
+            (Err(CommitError::Grew), Some(limit)) if !raised => {
+                raise_counted(&broker, &record.value, me, real, limit).await?;
+                raised = true;
             }
-            // Only ever raise `newest`; a lower name is answered as done.
-            if r.newest.and_then(name_of).is_some_and(|n| n >= name) {
-                return Ok(Committed::Done(false));
-            }
-            r.newest = Some(Newest::from(name));
-            // Rule 4: the store counts at the object's size and keeps reserved at most the
-            // room it held beyond it. Without a cap nothing stays reserved.
-            let counted = r.counted_bytes();
-            r.snapshot_bytes = real;
-            r.reserved_bytes = match limit {
-                Some(_) => request.keep_bytes.min(counted.saturating_sub(real)),
-                None => 0,
-            };
-            // Abandoned ranges now below `newest` may no longer matter.
-            r.fold_due(now_ms);
-            r.memory_count = request.memory_count;
-            r.namespace_count = request.namespace_count;
-            if let Some(ms) = last_write_ms {
-                r.last_write_ms = Some(ms);
-                r.last_write_client = request
-                    .last_write_client
-                    .clone()
-                    .map(knoggin_core::Sensitive::new);
-            }
-            Ok(Committed::Done(restored.is_some_and(|target| {
-                r.restore_committed(target, Newest::from(name), request.forget_epoch, now_ms)
-            })))
-        })
-        .await
-        .map_err(commit_failed)?;
+            (updated, _) => break updated.map_err(commit_failed)?.0,
+        }
+    };
     let undid = match outcome {
         Committed::Done(undid) => undid,
         Committed::Dropped(reason) => {
@@ -1047,6 +1057,8 @@ enum CommitError {
     Deleted,
     NotHolder,
     RestoreChanged,
+    /// The object is larger than the store counts.
+    Grew,
     State(StateError),
 }
 
@@ -1055,6 +1067,7 @@ fn commit_failed(e: CommitError) -> BrokerError {
         CommitError::Deleted => BrokerError::api(Code::StoreDeleting),
         CommitError::NotHolder => BrokerError::api(Code::NotFound),
         CommitError::RestoreChanged => restore_changed(),
+        CommitError::Grew => over_quota(),
         CommitError::State(e) => state_failed(e),
     }
 }
@@ -1101,12 +1114,16 @@ async fn raise_counted(
         broker
             .change_reserved(record, me, |r| r.reserved_bytes.saturating_sub(rose))
             .await?;
-        return Err(BrokerError {
-            code: BrokerCode::Api(Code::ResourceExhausted),
-            reason: Some(QUOTA),
-        });
+        return Err(over_quota());
     }
     Ok(())
+}
+
+fn over_quota() -> BrokerError {
+    BrokerError {
+        code: BrokerCode::Api(Code::ResourceExhausted),
+        reason: Some(QUOTA),
+    }
 }
 
 /// Rule 2: reserves up to `bytes` more for a store its caller holds. Write first, check

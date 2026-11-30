@@ -214,6 +214,11 @@ impl MemoryStorage {
         Ok(())
     }
 
+    /// How many calls a `Stall` holds now, so a test can act while one waits.
+    pub fn stalled(&self) -> usize {
+        self.shared.fault.receiver_count()
+    }
+
     /// Takes away one property of a real bucket, or with `None` gives it back.
     pub fn weaken(&self, weakness: Option<Weakness>) {
         *lock(&self.shared.weakness) = weakness;

@@ -511,6 +511,7 @@ async fn sealed_now(t: &TestHost, open: &Arc<OpenStore>) -> (u64, u64) {
 /// own timers.
 #[tokio::test]
 async fn the_snapshot_never_grows_past_what_was_reserved() {
+    let mut long_lines = 0_u64;
     for seed in 1..=24_u64 {
         let (_dir, t, s) = host(Some(u64::MAX / 4), true).await;
         let ctx = t.ctx(Permissions::READ_WRITE);
@@ -551,6 +552,13 @@ async fn the_snapshot_never_grows_past_what_was_reserved() {
                             .filter_map(|r| r.memory.as_ref().map(|m| m.id)),
                     );
                 }
+                // Lines of the largest full text a save takes, or near the import line
+                // limit: one such line is a batch on its own.
+                2 if rng.below(3) == 0 => {
+                    let n = 1 + rng.below(2) as usize;
+                    let text = crate::settings::IMPORT_LINE_BYTES - 1_024;
+                    long_lines += import(&t, export(n, text)).await.imported;
+                }
                 2 => {
                     let n = 1 + rng.below(5) as usize;
                     import(&t, export(n, 65_536)).await;
@@ -575,4 +583,8 @@ async fn the_snapshot_never_grows_past_what_was_reserved() {
             );
         }
     }
+    assert!(
+        long_lines > 0,
+        "no line near the import line limit was imported"
+    );
 }

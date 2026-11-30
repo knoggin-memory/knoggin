@@ -662,6 +662,101 @@ fn thin(dir: &Path, rules: &ThinRules<'_>, now_ms: i64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::backend::StoreBackend;
+    use crate::testing::{TestHost, fake_config};
+
+    const MIB: u64 = 1 << 20;
+
+    async fn local(quota: Option<u64>) -> (tempfile::TempDir, TestHost) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = TestHost::new(dir.path(), fake_config(), true, Default::default()).await;
+        t.backend.set_quota(quota);
+        (dir, t)
+    }
+
+    /// Sets a store record's figures through the state layer.
+    async fn figures(t: &TestHost, store: StoreId, snapshot: u64, reserved: u64, kept: u64) {
+        t.stores
+            .update(t.user, store, |r| {
+                (r.snapshot_bytes, r.reserved_bytes, r.kept_bytes) = (snapshot, reserved, kept);
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_sums_every_store_of_the_user_with_open_stores_overlaid() {
+        let (_dir, t) = local(Some(100 * MIB)).await;
+        // The record says 50 MiB, but the store has no file: once open it counts what this
+        // process saw, nothing, and its record's kept snapshots.
+        figures(&t, t.store, 50 * MIB, 7 * MIB, MIB).await;
+        let app = t.new_store("app").await;
+        figures(&t, app, 10 * MIB, 2 * MIB, MIB).await;
+        // A shared app is an account of its own.
+        let shared = t.new_store("shared").await;
+        t.stores
+            .update(t.user, shared, |r| {
+                (r.shared, r.snapshot_bytes) = (true, 40 * MIB);
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+        t.backend.open(t.store, None).await.unwrap();
+        let r = t.backend.reserve(t.store, MIB).await.unwrap();
+        assert_eq!((r.granted, r.used, r.limit), (MIB, 15 * MIB, 100 * MIB));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_store_counts_until_it_is_erased() {
+        let (_dir, t) = local(Some(100 * MIB)).await;
+        let app = t.new_store("deleted").await;
+        figures(&t, app, 10 * MIB, 0, 0).await;
+        t.stores
+            .mark_deleted(t.user, app, t.clock.now())
+            .await
+            .unwrap();
+        t.backend.open(t.store, None).await.unwrap();
+        let r = t.backend.reserve(t.store, MIB).await.unwrap();
+        assert_eq!((r.granted, r.used), (MIB, 11 * MIB));
+    }
+
+    #[tokio::test]
+    async fn a_grant_stops_at_the_limit() {
+        let (_dir, t) = local(Some(10 * MIB)).await;
+        let app = t.new_store("app").await;
+        figures(&t, app, 9 * MIB, 0, 0).await;
+        t.backend.open(t.store, None).await.unwrap();
+        let r = t.backend.reserve(t.store, 4 * MIB).await.unwrap();
+        assert_eq!((r.granted, r.used, r.limit), (MIB, 10 * MIB, 10 * MIB));
+        let r = t.backend.reserve(t.store, 1).await.unwrap();
+        assert_eq!((r.granted, r.used), (0, 10 * MIB));
+        // Only the grant stays reserved.
+        assert_eq!(t.backend.saves()[&t.store].reserved, MIB);
+    }
+
+    #[tokio::test]
+    async fn flush_writes_snapshot_bytes() {
+        let (_dir, t) = local(None).await;
+        let ctx = t.ctx(crate::Permissions::READ_WRITE);
+        let memory = serde_json::from_value(serde_json::json!({ "summary": "one" })).unwrap();
+        t.host.store_memory(&ctx, memory, None).await.unwrap();
+        assert!(t.host.save_all().await.is_empty());
+        let file = fs::read_dir(t.backend.store_dir(t.store))
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .next()
+            .unwrap();
+        assert!(file > 0);
+        let record = |t: &TestHost| {
+            let stores = t.stores.clone();
+            let store = t.store;
+            async move { stores.get(store).await.unwrap().unwrap().value }
+        };
+        assert_eq!(record(&t).await.snapshot_bytes, 0, "not written before");
+        t.backend.flush_records().await.unwrap();
+        assert_eq!(record(&t).await.snapshot_bytes, file);
+    }
 
     fn touch(dir: &Path, g: u64, s: u64) -> SnapshotName {
         let name = SnapshotName::new(g, s).unwrap();
