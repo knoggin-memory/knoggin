@@ -547,6 +547,9 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             router_pin: identity.pin(),
             log_level: settings.log_level,
             allow_downgrade: settings.rollout.allow_downgrade,
+            // No launcher the binary starts runs containers on Kubernetes, the only place
+            // containers run start checks.
+            namespace: None,
         },
         db.clone(),
         fields.clone(),

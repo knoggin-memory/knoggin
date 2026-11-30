@@ -207,6 +207,9 @@ impl Fleet {
         .await
         .map_err(|_| Failed::Bad)?;
         self.peers.set(id, Peer { address, pin });
+        if let Some(ns) = &self.config.namespace {
+            crate::launcher::kubernetes::report_start_warnings(&answer.warnings, ns);
+        }
         metrics::counter!("knoggin_launches_total", "outcome" => "ready").increment(1);
         Ok(())
     }

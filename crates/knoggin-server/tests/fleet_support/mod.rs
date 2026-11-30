@@ -418,6 +418,7 @@ impl Deployment {
                 .pin(),
             log_level: knoggin_server::launcher::LogLevel::Info,
             allow_downgrade: false,
+            namespace: None,
         };
         tweak(&mut config);
         Fleet::new(

@@ -91,6 +91,9 @@ pub struct FleetConfig {
     pub log_level: LogLevel,
     /// `rollout.allow_downgrade`.
     pub allow_downgrade: bool,
+    /// `launcher.kubernetes.namespace`, where user pods run; `None` off Kubernetes. When
+    /// set, the start-check warnings of a container's `hello` are counted and logged.
+    pub namespace: Option<String>,
 }
 
 /// One read of every container record, shared.

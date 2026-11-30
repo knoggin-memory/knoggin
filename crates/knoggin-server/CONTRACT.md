@@ -100,7 +100,7 @@ ServeConfig, stop) -> ServeEnd` on `container::runtime()`; `main` exits with `en
 | Module | Offers |
 | --- | --- |
 | `lease` | `Fleet::new(FleetConfig, db, field_keys, launcher, storage, clock)`; `acquire(slot, owner, wait)`, `mark_gone(id, Option<StopReason>, Caller)`, `finish_parked(id)`, `request_park(slot, reason)`, `ask_park(slot, reason)`, `status`, `park`, `limits()` (the internal listener's `PeerLimits`), `shutdown().await` (ends and joins its tasks) |
-| `pool` | `Fleet::launch(BuildSpec)` (record `starting` first, the rest as an owned task) |
+| `pool` | `Fleet::launch(BuildSpec)` (record `starting` first, the rest as an owned task); with `FleetConfig.namespace` set, a checked `hello`'s warnings go to `launcher::kubernetes::report_start_warnings` and the container is ready all the same |
 | `reconcile` | `run(fleet, events, stop)`, `Fleet::take_leadership`, `Fleet::pass(&mut Reconciler)` |
 | `provider_events` | `ProviderEvents::new(settings, issuer, test_mode, db, field_keys, clock)`, `pass()`: with `settings.provider_events` the router builds it and the reconcile leader runs it after each pass |
 | `rollout` | `at_start(meta, own, allow_downgrade)` |
