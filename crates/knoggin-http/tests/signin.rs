@@ -1691,3 +1691,424 @@ async fn a_local_issuer_record_is_not_an_admin_on_a_server() {
         Code::Unauthenticated
     );
 }
+
+/// A server where `root` is an admin and `bob` signed in: bob's cookie, ID and personal
+/// store.
+async fn with_bob() -> (S, String, String, String, String) {
+    let s = S::new(Role::Server, |o| o.admin_subjects = vec!["root".into()]).await;
+    let root = s.sign_in("root").await.unwrap();
+    let bob = s.sign_in("bob").await.unwrap();
+    let me = s.cookie(&bob, Method::GET, "/v1/session", None).await;
+    let id = me.json["user"]["id"].as_str().unwrap().to_owned();
+    let personal = me.json["personalStoreId"].as_str().unwrap().to_owned();
+    (s, root, bob, id, personal)
+}
+
+impl S {
+    /// A read-write key for `store`, made with `cookie`.
+    async fn new_key(&self, cookie: &str, store: &str) -> String {
+        let r = self
+            .cookie(
+                cookie,
+                Method::POST,
+                &format!("/v1/stores/{store}/keys"),
+                Some(json!({ "name": "agent" })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        r.json["secret"].as_str().unwrap().to_owned()
+    }
+
+    /// A new app of the person with `cookie`.
+    async fn new_app(&self, cookie: &str, name: &str) -> String {
+        let r = self
+            .cookie(
+                cookie,
+                Method::POST,
+                "/v1/stores",
+                Some(json!({ "name": name })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        r.json["id"].as_str().unwrap().to_owned()
+    }
+
+    /// `GET /v1/memories` and `tools/list` on `/mcp` with `key`.
+    async fn key_reach(&self, key: &str) -> (Resp, Resp) {
+        (
+            self.token(key, Method::GET, "/v1/memories", None).await,
+            self.tools_list("/mcp", Some(key)).await,
+        )
+    }
+}
+
+fn store_id(text: &str) -> knoggin_core::StoreId {
+    knoggin_core::StoreId::from_uuid(text.parse().unwrap())
+}
+
+fn user_id(text: &str) -> knoggin_core::UserId {
+    knoggin_core::UserId::from_uuid(text.parse().unwrap())
+}
+
+#[tokio::test]
+async fn removing_a_person_ends_their_own_keys_for_good() {
+    let (s, root, bob, bob_id, personal) = with_bob().await;
+    let app = s.new_app(&bob, "Work").await;
+    let personal_key = s.new_key(&bob, &personal).await;
+    let app_key = s.new_key(&bob, &app).await;
+    let saved = s
+        .token(
+            &personal_key,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "marker-kept-memory" })),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::CREATED, "{}", saved.json);
+    assert!(s.e.host.save_all().await.is_empty());
+    let r = s
+        .cookie(&root, Method::DELETE, &format!("/v1/users/{bob_id}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    for key in [&personal_key, &app_key] {
+        let (rest, mcp) = s.key_reach(key).await;
+        assert_eq!(rest.error(), Code::PermissionDenied, "{}", rest.json);
+        assert_eq!(reason(&rest), Some("account_removed"));
+        assert_eq!(mcp.status, StatusCode::FORBIDDEN, "{}", mcp.json);
+        assert_eq!(reason(&mcp), Some("account_removed"), "{}", mcp.json);
+    }
+    // The admin's undo brings the data back, never the keys.
+    let r = s
+        .cookie(
+            &root,
+            Method::POST,
+            &format!("/v1/users/{bob_id}/undelete"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    for key in [&personal_key, &app_key] {
+        let (rest, mcp) = s.key_reach(key).await;
+        assert_eq!(rest.error(), Code::Unauthenticated, "{}", rest.json);
+        assert_eq!(mcp.status, StatusCode::UNAUTHORIZED, "{}", mcp.json);
+    }
+    let bob = s.sign_in("bob").await.unwrap();
+    let fresh = s.new_key(&bob, &personal).await;
+    let r = s.token(&fresh, Method::GET, "/v1/memories", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(
+        r.json.to_string().contains("marker-kept-memory"),
+        "{}",
+        r.json
+    );
+    let (rest, mcp) = s.key_reach(&fresh).await;
+    assert_eq!(rest.status, StatusCode::OK, "{}", rest.json);
+    assert_eq!(mcp.status, StatusCode::OK, "{}", mcp.json);
+    let keys = s
+        .cookie(&bob, Method::GET, &format!("/v1/stores/{app}/keys"), None)
+        .await;
+    assert!(
+        keys.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|k| k["revokedAt"].is_string()),
+        "{}",
+        keys.json
+    );
+}
+
+#[tokio::test]
+async fn undoing_your_own_deletion_brings_your_keys_back() {
+    let (s, _, bob, _, personal) = with_bob().await;
+    let key = s.new_key(&bob, &personal).await;
+    let r = s
+        .cookie(
+            &bob,
+            Method::DELETE,
+            "/v1/account",
+            Some(json!({ "confirm": "delete my data" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let (rest, _) = s.key_reach(&key).await;
+    assert_eq!(rest.error(), Code::StoreDeleting, "the key stops at once");
+    let r = s
+        .cookie(&bob, Method::POST, "/v1/account/undelete", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let (rest, mcp) = s.key_reach(&key).await;
+    assert_eq!(rest.status, StatusCode::OK, "{}", rest.json);
+    assert_eq!(mcp.status, StatusCode::OK, "{}", mcp.json);
+}
+
+#[tokio::test]
+async fn a_key_follows_its_store() {
+    let (s, root, bob, bob_id, _) = with_bob().await;
+    let alice = s.sign_in("alice").await.unwrap();
+    let me = s.cookie(&alice, Method::GET, "/v1/session", None).await;
+    let alice_id = me.json["user"]["id"].as_str().unwrap().to_owned();
+    let app = s.new_app(&bob, "Team").await;
+    let key = s.new_key(&bob, &app).await;
+    // Both copies of the key now name alice, as if the store had sat under her when the
+    // key was made; the store sits under bob.
+    let copies: Vec<(String, String)> = {
+        let listed =
+            s.e.db
+                .query(&format!("store-keys#{app}"), "", 10, None)
+                .await
+                .unwrap();
+        let hash = listed[0].doc["hash"].as_str().unwrap().to_owned();
+        vec![
+            (format!("key#{hash}"), "-".into()),
+            (listed[0].pk.clone(), listed[0].sk.clone()),
+        ]
+    };
+    for (pk, sk) in &copies {
+        let mut item = s.e.db.get(pk, sk).await.unwrap().unwrap();
+        item.doc["user_id"] = json!(alice_id);
+        s.e.db
+            .write(vec![knoggin_state::Write::put(
+                item,
+                knoggin_state::Cond::Any,
+            )])
+            .await
+            .unwrap();
+    }
+    let r = s
+        .token(
+            &key,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "for the team" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let session = s.token(&key, Method::GET, "/v1/session", None).await;
+    assert_eq!(
+        session.json["user"]["id"],
+        json!(bob_id),
+        "{}",
+        session.json
+    );
+    // Removing the person the key names changes nothing; removing the store's owner stops it.
+    let r = s
+        .cookie(
+            &root,
+            Method::DELETE,
+            &format!("/v1/users/{alice_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let (rest, _) = s.key_reach(&key).await;
+    assert_eq!(rest.status, StatusCode::OK, "{}", rest.json);
+    let r = s
+        .cookie(&root, Method::DELETE, &format!("/v1/users/{bob_id}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let (rest, _) = s.key_reach(&key).await;
+    assert_eq!(reason(&rest), Some("account_removed"), "{}", rest.json);
+}
+
+/// A state database whose first listing of one partition fails, as an outage would.
+#[derive(Debug)]
+struct FailsOnce {
+    inner: std::sync::Arc<dyn knoggin_state::StateDb>,
+    pk: String,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl knoggin_state::StateDb for FailsOnce {
+    async fn get(
+        &self,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        sk_prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<knoggin_state::Item>, knoggin_state::StateError> {
+        if pk == self.pk && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(knoggin_state::StateError::Unavailable(
+                "a test's fault".into(),
+            ));
+        }
+        self.inner.query(pk, sk_prefix, limit, after).await
+    }
+
+    async fn write(
+        &self,
+        writes: Vec<knoggin_state::Write>,
+    ) -> Result<(), knoggin_state::StateError> {
+        self.inner.write(writes).await
+    }
+}
+
+/// Log lines, for the tests that read what was logged.
+#[derive(Clone, Default)]
+struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sink {
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_failed_hand_over_still_cuts_the_person_off_and_never_erases_a_shared_app() {
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let (s, _, bob, bob_id, personal) = with_bob().await;
+    let team = s.new_app(&bob, "Team").await;
+    let key = s.new_key(&bob, &personal).await;
+    // Apps cannot be shared through a route yet; the flag is set as sharing will set it.
+    s.e.stores
+        .update(user_id(&bob_id), store_id(&team), |r| {
+            r.shared = true;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    // The removal runs over a database that fails the hand-over's first read.
+    let failing: std::sync::Arc<dyn knoggin_state::StateDb> = std::sync::Arc::new(FailsOnce {
+        inner: s.e.db.clone(),
+        pk: format!("user-stores#{bob_id}"),
+        armed: std::sync::atomic::AtomicBool::new(true),
+    });
+    let edge = EdgeState::new(
+        s.config.clone(),
+        EdgeParts {
+            db: failing,
+            field_keys: s.e.fields.clone(),
+            clock: s.e.clock.clock(),
+            host: None,
+            local: None,
+        },
+    )
+    .await
+    .unwrap();
+    let e = edge
+        .mark_user_deleted(
+            user_id(&bob_id),
+            knoggin_state::record::DeletedBy::Admin,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, Code::Unavailable);
+    // The person is cut off all the same.
+    let r = s.cookie(&bob, Method::GET, "/v1/session", None).await;
+    assert_eq!(r.json["signedIn"], false, "{}", r.json);
+    let (rest, mcp) = s.key_reach(&key).await;
+    assert_eq!(reason(&rest), Some("account_removed"), "{}", rest.json);
+    assert_eq!(reason(&mcp), Some("account_removed"), "{}", mcp.json);
+    // No store was marked, the shared app least of all.
+    for store in [&team, &personal] {
+        let record = s.e.stores.get(store_id(store)).await.unwrap().unwrap();
+        assert_eq!(record.value.deleted_at_ms, None, "{store}");
+    }
+    // After the undo period the erase step erases nothing of the person.
+    s.e.clock.advance(8 * MILLIS_PER_DAY);
+    let mut asked = Vec::new();
+    let report = knoggin_state::erase(s.e.db.clone(), s.e.clock.now(), 7, |id| {
+        asked.push(id);
+        async { Ok::<(), ()>(()) }
+    })
+    .await
+    .unwrap();
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(
+        (
+            report.stores_erased,
+            report.users_erased,
+            report.stores_failed
+        ),
+        (0, 0, 1)
+    );
+    assert!(s.e.users.get(user_id(&bob_id)).await.unwrap().is_some());
+    assert!(s.e.stores.get(store_id(&team)).await.unwrap().is_some());
+    let logged = sink.text();
+    let line = logged
+        .lines()
+        .find(|l| l.contains("shared_app_not_handed_on"))
+        .unwrap_or_else(|| panic!("{logged}"));
+    assert!(
+        line.contains("ERROR") && line.contains(&bob_id) && line.contains(&team),
+        "{line}"
+    );
+}
+
+#[tokio::test]
+async fn erase_skips_a_store_that_moved_a_moment_ago() {
+    let (s, root, bob, bob_id, personal) = with_bob().await;
+    let alice = s.sign_in("alice").await.unwrap();
+    let me = s.cookie(&alice, Method::GET, "/v1/session", None).await;
+    let alice_id = me.json["user"]["id"].as_str().unwrap().to_owned();
+    let moved = s.new_app(&bob, "Moved").await;
+    let r = s
+        .cookie(&root, Method::DELETE, &format!("/v1/users/{bob_id}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    // The moment between the erase step's listing and its deletes: the app's ID index
+    // already names its new owner.
+    let mut index =
+        s.e.db
+            .get(&format!("store#{moved}"), "-")
+            .await
+            .unwrap()
+            .unwrap();
+    index.doc["user_id"] = json!(alice_id);
+    s.e.db
+        .write(vec![knoggin_state::Write::put(
+            index,
+            knoggin_state::Cond::Any,
+        )])
+        .await
+        .unwrap();
+    s.e.clock.advance(8 * MILLIS_PER_DAY);
+    let mut asked = Vec::new();
+    let report = knoggin_state::erase(s.e.db.clone(), s.e.clock.now(), 7, |id| {
+        asked.push(id);
+        async { Ok::<(), ()>(()) }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        asked,
+        vec![store_id(&personal)],
+        "only the store still under bob"
+    );
+    assert_eq!((report.stores_erased, report.users_erased), (1, 0));
+    assert!(
+        s.e.db
+            .get(&format!("user-stores#{bob_id}"), &moved)
+            .await
+            .unwrap()
+            .is_some(),
+        "the moved app's records are left alone"
+    );
+}

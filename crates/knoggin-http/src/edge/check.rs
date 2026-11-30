@@ -37,7 +37,8 @@ use crate::store_api::export_file_name;
 /// How often an export, an import or an event stream re-runs the credential check.
 const RECHECK_EVERY: Duration = Duration::from_secs(60);
 
-/// A key that expires within this many milliseconds gets `Knoggin-Key-Expires`.
+/// A key that expires within this many milliseconds, or within half its lifetime when that
+/// is shorter, gets `Knoggin-Key-Expires`.
 const EXPIRY_WARNING_MS: i64 = 14 * MILLIS_PER_DAY;
 
 const HOUR_MS: i64 = 3_600_000;
@@ -449,13 +450,35 @@ impl EdgeState {
                 return Err(not_allowed());
             }
         }
+        // An API key's store, read here for its user and by step 11 for its deletion mark.
+        let mut key_store = None;
         let mut user = match (&credential, &token, oauth) {
             (Credential::Oauth(_), Some(id), Some(o)) if !local_role => {
                 self.token_user(o, id).await?
             }
             _ => {
                 let user_id = match &credential {
-                    Credential::ApiKey(k, _) => k.value.user_id,
+                    // A key acts for its store. A shared app can change hands, so the store
+                    // names the user, and the key's own `user_id` is only a hint for the
+                    // one-read lookup.
+                    Credential::ApiKey(k, _) => {
+                        let stores = &inner.stores;
+                        let store = match stores
+                            .get_of(k.value.user_id, k.value.store_id)
+                            .await
+                            .map_err(state_error)?
+                        {
+                            Some(s) => s,
+                            None => stores
+                                .get(k.value.store_id)
+                                .await
+                                .map_err(state_error)?
+                                .ok_or_else(unauthenticated)?,
+                        };
+                        let user_id = store.value.user_id;
+                        key_store = Some(store);
+                        user_id
+                    }
                     Credential::Cookie(_, s) => s.value.user_id,
                     Credential::Local
                     | Credential::LocalSession(_)
@@ -503,16 +526,10 @@ impl EdgeState {
             return Err(not_allowed());
         }
         // Step 11 for an API key: its store must be live.
-        if let Some((k, _)) = credential.api_key() {
-            let store = inner
-                .stores
-                .get_of(user.value.id, k.value.store_id)
-                .await
-                .map_err(state_error)?
-                .ok_or_else(unauthenticated)?;
-            if store.value.deleted_at_ms.is_some() {
-                return Err(ApiError::store_deleting());
-            }
+        if let Some(store) = &key_store
+            && store.value.deleted_at_ms.is_some()
+        {
+            return Err(ApiError::store_deleting());
         }
         let is_admin = self.is_admin(&user.value);
         Ok(Some(Caller {
@@ -690,10 +707,12 @@ impl EdgeState {
         e
     }
 
-    /// Step 6's `Knoggin-Key-Expires` value, for an API key that expires within 14 days.
+    /// Step 6's `Knoggin-Key-Expires` value, for an API key that expires within 14 days, or
+    /// within half its lifetime when that is shorter.
     fn key_expires(&self, credential: &Credential) -> Option<HeaderValue> {
         let (k, _) = credential.api_key()?;
-        if k.value.key_expires_ms - self.now() > EXPIRY_WARNING_MS {
+        let lifetime = k.value.key_expires_ms - k.value.created_ms;
+        if k.value.key_expires_ms - self.now() > EXPIRY_WARNING_MS.min(lifetime / 2) {
             return None;
         }
         let text = Timestamp::from_millis(k.value.key_expires_ms).to_rfc3339()?;

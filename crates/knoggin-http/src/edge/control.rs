@@ -15,8 +15,9 @@ use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::new_api_key;
 use knoggin_state::record::{
-    DeletedBy, LeaseState, ParkReason, Permission, Slot, StoreKind, StoreRecord, User,
+    ApiKey, DeletedBy, LeaseState, Permission, Slot, StoreKind, StoreRecord, User,
 };
+use knoggin_state::removal::{self, request_deleted_park, serving_slots};
 use knoggin_state::users::LOCAL_IDENTITY;
 use knoggin_state::{NewApiKey, NewStore, StateError, Versioned};
 use serde::Serialize;
@@ -161,106 +162,25 @@ impl EdgeState {
         delete_after(at_ms, self.inner().config.soft_delete_days).millis() <= self.now()
     }
 
-    /// Sets the user's deletion mark (keeping an earlier one), writes that time into every
-    /// store that has none, ends the sessions, and asks a running container to park.
-    /// `keep` is the cookie session that asked for its own account's deletion, which stays
-    /// valid so that the owner can undo.
-    async fn mark_user_deleted(
+    /// Removes `user` (see `knoggin_state::removal::remove_user`), then on a local install
+    /// drops their open stores at once, without a save. `keep` is the cookie session that
+    /// asked for its own account's deletion, which stays valid so that the owner can undo.
+    pub async fn mark_user_deleted(
         &self,
         user: UserId,
         by: DeletedBy,
         keep: Option<&[u8; 32]>,
     ) -> Result<i64, ApiError> {
         let inner = self.inner();
-        let now = self.now();
-        let (at, _) = inner
-            .users
-            .update(user, |u: &mut User| {
-                let at = *u.deleted_at_ms.get_or_insert(now);
-                if by == DeletedBy::Admin || u.deleted_by.is_none() {
-                    u.deleted_by = Some(by);
-                }
-                Ok::<_, StateError>(at)
-            })
-            .await
-            .map_err(state_error)?;
-        // The user's own container parks, and every container that serves or still holds a
-        // store marked with this deletion, also one marked by an earlier try that failed
-        // part-way (a park request is kept once recorded, so asking again is harmless).
-        // Nothing else: a shared app of someone else's that the user only used keeps its
-        // container.
-        let mut park = vec![Slot::User(user)];
-        for store in inner.stores.list(user).await.map_err(state_error)? {
-            let mut record = store.value;
-            if record.deleted_at_ms.is_none() {
-                let (_, after) = inner
-                    .stores
-                    .update(user, record.id, |s| {
-                        s.deleted_at_ms.get_or_insert(at);
-                        Ok::<_, StateError>(())
-                    })
-                    .await
-                    .map_err(state_error)?;
-                record = after.value;
-            }
-            if record.deleted_at_ms == Some(at) {
-                for slot in self.serving_slots(&record).await? {
-                    if !park.contains(&slot) {
-                        park.push(slot);
-                    }
+        let removed = removal::remove_user(&inner.removal, user, by, keep, self.now()).await;
+        if inner.host.is_some() {
+            for store in inner.stores.list(user).await.map_err(state_error)? {
+                if store.value.deleted_at_ms.is_some() {
+                    self.drop_open(store.value.id);
                 }
             }
-            self.drop_open(record.id);
         }
-        inner
-            .sessions
-            .delete_all(user, keep)
-            .await
-            .map_err(state_error)?;
-        for slot in park {
-            self.request_deleted_park(slot, now).await?;
-        }
-        Ok(at)
-    }
-
-    /// The slots whose containers may hold a store's key: its own container if it has one,
-    /// and the holder's when that differs and its lease is still the one that opened the
-    /// store (a store in the middle of a slot change).
-    async fn serving_slots(&self, record: &StoreRecord) -> Result<Vec<Slot>, ApiError> {
-        let mut slots = Vec::new();
-        if let slot @ Slot::Store(_) = record.slot() {
-            slots.push(slot);
-        }
-        if let Some(holder) = record.holder
-            && holder.slot != record.slot()
-            && !slots.contains(&holder.slot)
-            && let Some(lease) = self
-                .inner()
-                .leases
-                .get(holder.slot)
-                .await
-                .map_err(state_error)?
-            && lease.value.state != LeaseState::Parked
-            && lease.value.generation == holder.generation
-        {
-            slots.push(holder.slot);
-        }
-        Ok(slots)
-    }
-
-    /// Records a park request `deleted` on a slot's lease that is not parked.
-    async fn request_deleted_park(&self, slot: Slot, now: i64) -> Result<(), ApiError> {
-        let leases = &self.inner().leases;
-        if let Some(lease) = leases.get(slot).await.map_err(state_error)?
-            && lease.value.state != LeaseState::Parked
-        {
-            let mut value = lease.value.clone();
-            if value.request_park(ParkReason::Deleted, now) {
-                // A conflict means the lease moved on; the reconcile loop parks it then.
-                let _ = leases.put(slot, &value, lease.cond()).await;
-            }
-        }
-        Ok(())
+        removed.map_err(state_error)
     }
 
     /// Clears the user's mark and brings back the stores deleted with it.
@@ -271,6 +191,23 @@ impl EdgeState {
         })?;
         if self.undo_window_passed(at) {
             return Err(ApiError::new(Code::Conflict, "The undo period has passed"));
+        }
+        // Before the mark is cleared. A removal by an admin or the provider ends the person's
+        // keys for good: undo brings the data back, never the keys.
+        if user.value.deleted_by == Some(DeletedBy::Admin) {
+            let now = self.now();
+            for store in inner
+                .stores
+                .list(user.value.id)
+                .await
+                .map_err(state_error)?
+            {
+                inner
+                    .api_keys
+                    .revoke_all(store.value.id, now)
+                    .await
+                    .map_err(state_error)?;
+            }
         }
         let (_, after) = inner
             .users
@@ -318,7 +255,7 @@ impl EdgeState {
         let store = self
             .inner()
             .stores
-            .get_of(k.value.user_id, k.value.store_id)
+            .get_of(caller.user.value.id, k.value.store_id)
             .await
             .map_err(state_error)?;
         Ok(Some(store.and_then(|s| match s.value.kind {
@@ -361,6 +298,7 @@ impl EdgeState {
             personal_store_id: None,
             soft_delete_days: c.soft_delete_days,
             retention_days: c.retention_days,
+            key_max_days: c.key_max_days,
             idle_seconds: c.idle_seconds,
             web_sign_in,
         };
@@ -610,20 +548,22 @@ pub(crate) async fn delete_store(
         ));
     }
     let now = edge.now();
-    let (_, after) = edge
-        .inner()
+    let inner = edge.inner();
+    let after = inner
         .stores
-        .update(c.user.value.id, store.value.id, |s| {
-            s.deleted_at_ms.get_or_insert(now);
-            Ok::<_, StateError>(())
-        })
+        .mark_deleted(c.user.value.id, store.value.id, now)
         .await
         .map_err(state_error)?;
     edge.drop_open(store.value.id);
     // ponytail: no "close one store" call to the container; add one if a deleted normal
     // app's key must leave the shared container sooner than its next save or park.
-    for slot in edge.serving_slots(&after.value).await? {
-        edge.request_deleted_park(slot, now).await?;
+    for slot in serving_slots(&inner.leases, &after.value)
+        .await
+        .map_err(state_error)?
+    {
+        request_deleted_park(&inner.leases, slot, now)
+            .await
+            .map_err(state_error)?;
     }
     ok(&edge.store_view(&after.value))
 }
@@ -694,14 +634,25 @@ pub(crate) async fn list_keys(
     })
 }
 
-fn lifetime_days(days: Option<u32>) -> Result<i64, ApiError> {
-    match days.unwrap_or(90) {
-        d @ (30 | 90 | 180 | 365) => Ok(i64::from(d)),
+/// A new key's lifetime when its maker names none.
+const DEFAULT_KEY_DAYS: u32 = 90;
+
+/// A key's lifetime in days: what was asked, else `default`, within 1..=max.
+fn lifetime_days(asked: Option<u32>, default: u32, max: u32) -> Result<i64, ApiError> {
+    match asked.unwrap_or(default.min(max)) {
+        d if (1..=max).contains(&d) => Ok(i64::from(d)),
         _ => Err(ApiError::invalid_argument(
             "expiresInDays",
-            "expiresInDays must be 30, 90, 180 or 365",
+            format!("expiresInDays must be between 1 and {max}"),
         )),
     }
+}
+
+/// A key's own lifetime in whole days, rounded up.
+fn lifetime_of(k: &ApiKey) -> u32 {
+    let day = knoggin_core::time::MILLIS_PER_DAY;
+    let ms = k.key_expires_ms.saturating_sub(k.created_ms).max(0);
+    u32::try_from(ms.saturating_add(day - 1) / day).unwrap_or(u32::MAX)
 }
 
 fn new_key(now: i64, days: i64) -> Result<(String, NewApiKey), ApiError> {
@@ -758,7 +709,11 @@ pub(crate) async fn create_key(
             ));
         }
     };
-    let days = lifetime_days(body.expires_in_days)?;
+    let days = lifetime_days(
+        body.expires_in_days,
+        DEFAULT_KEY_DAYS,
+        edge.inner().config.key_max_days,
+    )?;
     if store.value.deleted_at_ms.is_some() {
         return Err(ApiError::store_deleting());
     }
@@ -799,7 +754,6 @@ pub(crate) async fn rotate_key(
     owner_only(&edge, &c)?;
     let store = edge.own_store(c.user.value.id, &id).await?;
     let key_id = path_id(&key_id)?;
-    let days = lifetime_days(body.expires_in_days)?;
     let old = edge
         .inner()
         .api_keys
@@ -812,6 +766,12 @@ pub(crate) async fn rotate_key(
     if old.value.key.revoked_ms.is_some() {
         return Err(ApiError::new(Code::Conflict, "The key is already revoked"));
     }
+    // The new key keeps the old one's lifetime unless another is asked for.
+    let days = lifetime_days(
+        body.expires_in_days,
+        lifetime_of(&old.value.key),
+        edge.inner().config.key_max_days,
+    )?;
     if store.value.deleted_at_ms.is_some() {
         return Err(ApiError::store_deleting());
     }
@@ -1067,4 +1027,48 @@ pub(crate) async fn restore_user(State(edge): Edge, Path(id): Path<String>, q: Q
     let user = edge.other_user(&id).await?;
     let after = edge.unmark_user(&user).await?;
     ok(&edge.user_view(&after.value).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use knoggin_core::time::MILLIS_PER_DAY;
+    use knoggin_core::{Sensitive, StoreId, UserId};
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[test]
+    fn a_lifetime_is_any_whole_number_of_days_up_to_the_maximum() {
+        for d in [1, 7, 365] {
+            assert_eq!(lifetime_days(Some(d), 90, 365).unwrap(), i64::from(d));
+        }
+        for d in [0, 366] {
+            assert!(lifetime_days(Some(d), 90, 365).is_err(), "{d}");
+        }
+        assert_eq!(lifetime_days(None, 90, 365).unwrap(), 90);
+        // The default never passes a lower maximum.
+        assert_eq!(lifetime_days(None, 90, 30).unwrap(), 30);
+        assert!(lifetime_days(Some(31), 90, 30).is_err());
+    }
+
+    #[test]
+    fn a_rotation_defaults_to_the_old_keys_lifetime_rounded_up() {
+        let key = |lifetime_ms: i64| ApiKey {
+            id: Uuid::now_v7(),
+            store_id: StoreId::from_uuid(Uuid::now_v7()),
+            user_id: UserId::from_uuid(Uuid::now_v7()),
+            name: Sensitive::new("k".into()),
+            prefix: "abcdefgh".into(),
+            permissions: vec![Permission::Read],
+            created_ms: 1_000,
+            key_expires_ms: 1_000 + lifetime_ms,
+            last_used_day: None,
+            revoked_ms: None,
+        };
+        assert_eq!(lifetime_of(&key(7 * MILLIS_PER_DAY)), 7);
+        assert_eq!(lifetime_of(&key(7 * MILLIS_PER_DAY + 1)), 8);
+        let old = lifetime_of(&key(180 * MILLIS_PER_DAY));
+        assert_eq!(lifetime_days(None, old, 365).unwrap(), 180);
+        assert_eq!(lifetime_days(None, old, 90).unwrap(), 90);
+    }
 }

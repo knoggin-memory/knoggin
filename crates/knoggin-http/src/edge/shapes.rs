@@ -150,7 +150,7 @@ pub(crate) struct CreateKey {
     pub(crate) name: String,
     /// `["memory:read"]` or both (the default).
     pub(crate) permissions: Option<Vec<String>>,
-    /// 30, 90 (the default), 180 or 365.
+    /// 1 up to `keyMaxDays` of the session; 90 by default, or `keyMaxDays` when lower.
     pub(crate) expires_in_days: Option<u32>,
 }
 
@@ -160,6 +160,7 @@ pub(crate) struct CreateKey {
 #[schema(as = RotateApiKey)]
 #[ts(rename = "RotateApiKey")]
 pub(crate) struct RotateKey {
+    /// 1 up to `keyMaxDays` of the session; by default the old key's own lifetime.
     pub(crate) expires_in_days: Option<u32>,
 }
 
@@ -290,6 +291,8 @@ pub(crate) struct SessionView {
     pub(crate) personal_store_id: Option<StoreId>,
     pub(crate) soft_delete_days: u32,
     pub(crate) retention_days: u32,
+    /// The longest lifetime, in days, that a new or rotated API key may get.
+    pub(crate) key_max_days: u32,
     pub(crate) idle_seconds: Option<u64>,
     pub(crate) web_sign_in: bool,
 }
