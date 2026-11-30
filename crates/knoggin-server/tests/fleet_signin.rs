@@ -17,13 +17,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fleet_support::{Deployment, Logs, eventually, json, save};
-use knoggin_core::{Sensitive, StoreId};
+use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_http::edge::AuthMode;
 use knoggin_server::provider_events::ProviderEvents;
 use knoggin_server::reconcile::Reconciler;
 use knoggin_server::settings::{ProviderEventsSettings, SecretText};
 use knoggin_state::record::{DeletedBy, LeaseState, ParkReason, Permission, Slot};
-use knoggin_state::{ApiKeys, Meta, NewApiKey, NewStore};
+use knoggin_state::{ApiKeys, Meta, NewApiKey, NewStore, NewUser};
 use reqwest::Method;
 
 #[tokio::test]
@@ -374,6 +374,58 @@ async fn a_removal_through_the_providers_events_parks_the_persons_containers() {
             "{v}"
         );
     }
+}
+
+/// With a WorkOS API key, the router's own reconcile loop runs the sync: a person deleted
+/// there is removed with nothing else asking.
+#[tokio::test]
+async fn a_router_with_a_workos_key_removes_the_people_deleted_there() {
+    let d = Deployment::new(true).await;
+    let erin = UserId::from_uuid(uuid::Uuid::now_v7());
+    d.users()
+        .await
+        .create(
+            NewUser {
+                id: erin,
+                issuer: d.issuer.as_ref().unwrap().url().to_owned(),
+                subject: Sensitive::new("erin".into()),
+                email: Some(Sensitive::new("erin@test.example".into())),
+                email_verified: true,
+                name: None,
+            },
+            NewStore {
+                id: StoreId::from_uuid(uuid::Uuid::now_v7()),
+                name: Sensitive::new("Personal".into()),
+            },
+            (d.clock)(),
+        )
+        .await
+        .unwrap();
+    let api_url = workos_stub("erin").await;
+    let _r = d
+        .router_with("0.1.0", |t| {
+            t.settings.provider_events = Some(ProviderEventsSettings {
+                api_key: SecretText::new("sk_test"),
+                api_url,
+            });
+        })
+        .await
+        .unwrap();
+    assert!(
+        eventually(Duration::from_secs(20), || async {
+            d.users()
+                .await
+                .get(erin)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .deleted_by
+                == Some(DeletedBy::Admin)
+        })
+        .await,
+        "the router's first pass removed her"
+    );
 }
 
 #[tokio::test]
