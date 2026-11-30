@@ -822,7 +822,8 @@ impl StoreRecord {
         if self.evicted(target) {
             return Err(RestoreRefused::Evicted);
         }
-        self.fold_due(now_ms);
+        // No fold: `now_ms` is the operator's clock, and the checks read due purges as
+        // they are. The broker's next commit folds them by its own clock.
         let held = self.counts_as(target);
         if self.floor_at(now_ms).is_some_and(|f| held < f) {
             if !(below_floor && undo_forgets) {

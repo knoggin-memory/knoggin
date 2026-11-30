@@ -434,6 +434,21 @@ fn lowering_the_floor_keeps_the_undo_point_of_a_forget_in_the_same_hour() {
 }
 
 #[test]
+fn an_operators_restore_never_folds_purges_by_the_operators_clock() {
+    let mut r = record();
+    r.note_forget(n(1, 5), 1, T0);
+    let due = r.pending_purges[0].due_ms;
+    let before = r.clone();
+    // The operator's machine is an hour past the due time; the routers' clocks are not.
+    r.ask_restore(n(1, 5), false, false, due + HOUR).unwrap();
+    assert_eq!(r.pending_purges, before.pending_purges);
+    assert_eq!(r.purge_below, before.purge_below);
+    // Cancelled; an undo asked two hours before the due time is still allowed.
+    r.abandon_restore(None);
+    assert_eq!(r.ask_restore(n(1, 3), true, false, due - 2 * HOUR), Ok(()));
+}
+
+#[test]
 fn a_clock_that_goes_back_adds_no_entry_and_never_brings_a_purge_forward() {
     let mut r = record();
     r.note_forget(n(1, 2), 1, T0 + 5 * HOUR);
