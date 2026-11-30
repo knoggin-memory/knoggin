@@ -1112,10 +1112,13 @@ async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock)
         (rec.snapshot_bytes, rec.reserved_bytes, rec.kept_bytes) = (3, 2, 1);
         // A shared app counts only toward its own allowance.
         rec.shared = i == 1;
+        let mut writes = store_writes(keys, &rec).unwrap();
         if rec.shared {
+            // Its ID index too: a shared app's usage is read by its ID alone.
             shared = Some(rec.id);
+            seed.push(writes.remove(1));
         }
-        seed.push(store_writes(keys, &rec).unwrap().remove(0));
+        seed.push(writes.remove(0));
     }
     for chunk in seed.chunks(MAX_WRITES) {
         db.write(chunk.to_vec()).await.unwrap();

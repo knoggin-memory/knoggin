@@ -2196,6 +2196,10 @@ async fn link_as(
 
 /// An object of `len` bytes put at `(g, s)`, then its commit claiming `claimed` bytes and
 /// keeping `keep`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each figure of a commit a test varies"
+)]
 async fn commit_sized(
     rig: &Rig,
     id: Uuid,
