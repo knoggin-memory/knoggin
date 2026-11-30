@@ -2,7 +2,8 @@
 //! The one-host stack's lifecycle: a request
 //! claims a container, which serves and parks when idle; a container that crashes after
 //! its snapshot loses nothing, one that crashes before it loses that write and the store
-//! still loads; an admin restore brings back an older snapshot; the bucket self-test
+//! still loads; an admin restore brings back an older snapshot; a forget outlives a kill
+//! right after its answer; the bucket self-test
 //! passes against SeaweedFS; and the lifecycle task runs.
 #![allow(
     clippy::unwrap_used,
@@ -18,6 +19,7 @@ mod stack;
 
 use std::time::Duration;
 
+use reqwest::Method;
 use serde_json::Value;
 use stack::{Stack, docker, docker_ok, eventually, text};
 
@@ -132,6 +134,38 @@ async fn claim_serve_park_crash_and_restore() {
     );
     let names = snapshots(&s, &u.personal);
     assert!(names.contains(&oldest), "a restore deletes nothing");
+
+    // A forget answers once it is saved: a kill right after the answer keeps it forgotten.
+    // On another user's slot: three crashes of one slot within 10 minutes pause it. The
+    // memory is in a snapshot first, so that only the forget's own save keeps it out, and
+    // the memory saved after it may be in no other save.
+    let v = s.sign_in("mira").await;
+    let alive = s.keep_alive(vec![v.token.clone()]);
+    let doomed = s.save(&v.token, None, "forgotten memory").await;
+    assert_eq!(doomed.status, 201, "{}", doomed.body);
+    assert!(
+        eventually(limit, || async { !snapshots(&s, &v.personal).is_empty() }).await,
+        "the write was never saved"
+    );
+    assert_eq!(s.save(&v.token, None, "kept memory").await.status, 201);
+    let id = doomed.json()["id"].as_str().unwrap().to_owned();
+    let forgot = s
+        .call(
+            Method::DELETE,
+            &format!("/v1/memories/{id}"),
+            &v.token,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(forgot.status, 200, "{}", forgot.body);
+    let killed = s.container_of(&v).unwrap();
+    docker_ok(&["kill", "-s", "KILL", &killed.docker_id]);
+    drop(alive);
+    assert_eq!(
+        s.summaries(&v.token, None).await,
+        (200, vec!["kept memory".to_owned()])
+    );
 
     // The router's Compose health check (`knoggin healthcheck --url .../readyz`) passes.
     let router = s.service_id("router");

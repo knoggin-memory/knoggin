@@ -86,6 +86,10 @@ During a rollout on AWS, watch `knoggin_claims_total` with a failed `outcome`. A
 
 Do not skip a release whose notes say it changes the internal protocol.
 
+## Forgets
+
+When a forget answers, it has been saved: a snapshot without the memory has been written (on a server, uploaded and recorded as the store's newest), so a crash cannot bring the memory back. This holds for forgetting one memory, a batch forget, and deleting a namespace with its memories. If saving fails, the forget answers `unavailable` with reason `not_saved` and a `Retry-After`; send it again with the same idempotency key. The memory stays removed meanwhile, and the store keeps trying to save. While a store's hourly upload budget is used up, forgets answer `rate_limited`, like every other write.
+
 ## Restoring a store
 
 1. Find the store's ID, and pick a snapshot from `admin snapshots --store <id>` or the Server status page. Names look like `0000000003-0000000007`.

@@ -185,6 +185,9 @@ pub struct CommitRequest {
     /// `<generation>-<sequence>` of the restored snapshot, until a commit succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restored: Option<String>,
+    /// The store's forget counter in this snapshot.
+    #[serde(default)]
+    pub forget_epoch: u64,
 }
 
 impl fmt::Debug for CommitRequest {
@@ -194,6 +197,7 @@ impl fmt::Debug for CommitRequest {
             .field("namespace_count", &self.namespace_count)
             .field("size_bytes", &self.size_bytes)
             .field("restored", &self.restored)
+            .field("forget_epoch", &self.forget_epoch)
             .finish_non_exhaustive()
     }
 }

@@ -86,6 +86,8 @@ pub struct Rig {
     pub asked: Arc<Mutex<Vec<(Slot, ParkReason)>>>,
     /// While above zero, each commit is answered 503 and counts it down.
     pub fail_commits: Arc<std::sync::atomic::AtomicUsize>,
+    /// The body of every commit that reached the broker, in order.
+    pub commits: Arc<Mutex<Vec<serde_json::Value>>>,
     /// One pooled client to the broker, as a container has.
     client: RouterClient<Body>,
     _stop: oneshot::Sender<()>,
@@ -184,6 +186,8 @@ impl Rig {
         let seen = broker_calls.clone();
         let fail_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failing = fail_commits.clone();
+        let commits = Arc::new(Mutex::new(Vec::new()));
+        let committed = commits.clone();
         let router = broker_router(config)
             .unwrap()
             .layer(axum::middleware::from_fn(
@@ -198,13 +202,23 @@ impl Rig {
                                 |n| n.checked_sub(1),
                             )
                             .is_ok();
+                    let committed = committed.clone();
                     async move {
                         if fail {
                             return axum::response::IntoResponse::into_response(
                                 StatusCode::SERVICE_UNAVAILABLE,
                             );
                         }
-                        next.run(req).await
+                        if !path.ends_with("/commit") {
+                            return next.run(req).await;
+                        }
+                        let (parts, body) = req.into_parts();
+                        let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                        if let Ok(v) = serde_json::from_slice(&bytes) {
+                            committed.lock().unwrap().push(v);
+                        }
+                        next.run(Request::from_parts(parts, Body::from(bytes)))
+                            .await
                     }
                 },
             ));
@@ -234,6 +248,7 @@ impl Rig {
             parked,
             asked,
             fail_commits,
+            commits,
             client: router_client(identity.pin(), None).unwrap(),
             _stop: stop,
         }

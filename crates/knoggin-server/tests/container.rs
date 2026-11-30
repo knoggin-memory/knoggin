@@ -1102,6 +1102,46 @@ async fn a_failed_commit_is_tried_again_without_a_new_upload() {
     );
 }
 
+/// A forget answers once its snapshot is committed, and each commit carries the store's
+/// forget counter.
+#[tokio::test]
+async fn a_commit_carries_the_stores_forget_counter() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, GIB)).await;
+    let mut ids = Vec::new();
+    for summary in ["one", "two"] {
+        let body = serde_json::json!({ "summary": summary }).to_string();
+        let (status, _, saved) = c
+            .forward(a.user, a.store, Method::POST, "/v1/memories", body)
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        ids.push(saved["id"].as_str().unwrap().to_owned());
+    }
+    for (n, id) in ids.iter().enumerate() {
+        let (status, _, _) = c
+            .forward(
+                a.user,
+                a.store,
+                Method::DELETE,
+                &format!("/v1/memories/{id}"),
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let commits = rig.commits.lock().unwrap().clone();
+        assert_eq!(
+            commits.last().map(|b| b["forgetEpoch"].clone()),
+            Some(serde_json::json!(n + 1)),
+            "{commits:?}"
+        );
+    }
+}
+
 /// An isolated app's own container serves requests for that app only, whoever sends them;
 /// a user's own container serves that user only.
 #[tokio::test]

@@ -266,6 +266,16 @@ impl ApiError {
             .with_retry_after(retry_after)
     }
 
+    /// `unavailable` with reason `not_saved`: a forget whose snapshot is not saved yet.
+    pub fn not_saved(retry_after: u32) -> Self {
+        Self::new(
+            Code::Unavailable,
+            "The forget is not saved yet; send it again",
+        )
+        .with_reason("not_saved")
+        .with_retry_after(retry_after)
+    }
+
     /// `store_locked` with its reason.
     pub fn store_locked(reason: LockReason) -> Self {
         let mut e = Self::new(Code::StoreLocked, "The store cannot be opened");

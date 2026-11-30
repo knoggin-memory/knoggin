@@ -27,7 +27,9 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
         after: Option<SnapshotName>,
     ) -> Result<OpenedStore, BackendError>;
 
-    /// Writes one sealed snapshot under its name; never overwrites one.
+    /// Writes one sealed snapshot under its name; never overwrites one. Returns only once
+    /// the snapshot is saved for good: on the server uploaded and recorded as the newest,
+    /// locally linked under its name with the folder synced.
     async fn save(&self, store: StoreId, snapshot: SealedSnapshot) -> Result<(), BackendError>;
 }
 
@@ -122,6 +124,8 @@ pub struct SealedSnapshot {
     pub last_write_client: Option<String>,
     /// The restored snapshot's name, until a save after the restore has gone through.
     pub restored: Option<SnapshotName>,
+    /// The store's forget counter in this snapshot.
+    pub forget_epoch: u64,
 }
 
 impl fmt::Debug for SealedSnapshot {
@@ -131,6 +135,7 @@ impl fmt::Debug for SealedSnapshot {
             .field("len", &self.len)
             .field("memory_count", &self.memory_count)
             .field("namespace_count", &self.namespace_count)
+            .field("forget_epoch", &self.forget_epoch)
             .finish_non_exhaustive()
     }
 }

@@ -24,9 +24,11 @@ use knoggin_core::UserId;
 use knoggin_server::lease::{Caller, Marked};
 use knoggin_server::reconcile::Reconciler;
 use knoggin_server::router::run_router;
+use knoggin_server::storage::Fault;
 use knoggin_server::testing::{StubControl, serve_runner, stub_runner};
 use knoggin_state::Meta;
 use knoggin_state::record::{BuildSpec, ContainerState, LeaseState, ParkReason, Slot, StopReason};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 const LIMIT: Duration = Duration::from_secs(20);
@@ -133,6 +135,72 @@ async fn a_crash_loses_what_no_snapshot_holds_and_the_store_still_loads() {
         1,
         "the crash counts"
     );
+}
+
+/// Forgets the memory `id` through the router, with an idempotency key.
+async fn forget(r: &fleet_support::RouterHandle, id: &str) -> (u16, Option<String>, Value) {
+    let answer = r
+        .req(reqwest::Method::DELETE, &format!("/v1/memories/{id}"))
+        .header("idempotency-key", format!("forget-{id}"))
+        .send()
+        .await
+        .unwrap();
+    let retry = answer
+        .headers()
+        .get("retry-after")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let (status, body) = json(answer).await;
+    (status, retry, body)
+}
+
+#[tokio::test]
+async fn an_answered_forget_survives_a_container_crash() {
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (user, _) = local_user(&d).await;
+    assert_eq!(save(&r, None, "kept").await.0, 201);
+    let (status, saved) = save(&r, None, "forgotten").await;
+    assert_eq!(status, 201);
+    let (status, _, body) = forget(&r, saved["id"].as_str().unwrap()).await;
+    assert_eq!((status, &body["deleted"]), (200, &Value::Bool(true)));
+    // A crash right after the answer: the next request claims a new container.
+    let first = d.lease(user).await.container_id.unwrap();
+    d.launcher
+        .kill(&d.launcher.handle_of(first).unwrap(), false);
+    let (status, items) = summaries(&r, None).await;
+    assert_eq!((status, items), (200, vec!["kept".to_owned()]));
+    assert_ne!(d.lease(user).await.container_id, Some(first));
+}
+
+#[tokio::test]
+async fn a_forget_the_bucket_does_not_take_answers_not_saved() {
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (user, _) = local_user(&d).await;
+    let (status, saved) = save(&r, None, "forgotten").await;
+    assert_eq!(status, 201);
+    let id = saved["id"].as_str().unwrap();
+    d.storage.set_fault(Fault::Fail).await.unwrap();
+    let (status, retry, body) = forget(&r, id).await;
+    assert_eq!(
+        (
+            status,
+            retry.as_deref(),
+            &body["error"]["code"],
+            &body["error"]["reason"]
+        ),
+        (503, Some("1"), &json!("unavailable"), &json!("not_saved")),
+        "{body}"
+    );
+    // The bucket heals: the same request gets the first answer once the save lands, and
+    // the forget then outlives a crash.
+    d.storage.set_fault(Fault::None).await.unwrap();
+    let (status, _, body) = forget(&r, id).await;
+    assert_eq!((status, &body["deleted"]), (200, &Value::Bool(true)));
+    let first = d.lease(user).await.container_id.unwrap();
+    d.launcher
+        .kill(&d.launcher.handle_of(first).unwrap(), false);
+    assert_eq!(summaries(&r, None).await, (200, Vec::new()));
 }
 
 #[tokio::test]

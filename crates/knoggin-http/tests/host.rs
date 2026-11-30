@@ -771,3 +771,326 @@ async fn a_lost_lease_stops_serving_and_writes_nothing_more() {
         "no snapshot after the lease was lost"
     );
 }
+
+fn forget_req(id: knoggin_core::MemoryId) -> knoggin_core::ops::ForgetMemory {
+    knoggin_core::ops::ForgetMemory {
+        id,
+        namespace: None,
+    }
+}
+
+/// The summaries a new host over the same folder lists after this one stopped without a
+/// final save, as after a crash.
+async fn after_a_crash(env: &Env) -> Vec<String> {
+    env.t.host.shutdown();
+    let (host, _) = second_host(env, fake_config());
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let page = host
+        .list_memories(&ctx, serde_json::from_value(json!({})).unwrap())
+        .await
+        .unwrap();
+    page.items.into_iter().filter_map(|m| m.summary).collect()
+}
+
+/// How many memories the store lists now.
+async fn listed(env: &Env, ctx: &RequestContext) -> usize {
+    let page = env
+        .t
+        .host
+        .list_memories(ctx, serde_json::from_value(json!({})).unwrap())
+        .await
+        .unwrap();
+    page.items.len()
+}
+
+#[tokio::test]
+async fn an_answered_forget_survives_a_crash() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    save(&env, &ctx, "to keep").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let done = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap();
+    assert!(matches!(done, knoggin_http::host::Reply::Fresh(f) if f.deleted));
+    assert_eq!(after_a_crash(&env).await, ["to keep"]);
+}
+
+#[tokio::test]
+async fn a_forget_that_cannot_be_saved_answers_not_saved() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    env.counting.fail_next.store(1, Ordering::SeqCst);
+    let key = Some("forget-once".to_owned());
+    let e = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), key.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.reason, e.retry_after),
+        (Code::Unavailable, Some("not_saved"), Some(1))
+    );
+    assert_eq!(listed(&env, &ctx).await, 0, "the memory stays removed");
+    // The store task tries again by itself; the same key gets the first run's answer once
+    // that save has gone through.
+    let again = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), key)
+        .await
+        .unwrap();
+    assert!(again.is_replayed());
+    let answer: serde_json::Value = serde_json::from_slice(&again.into_json().unwrap()).unwrap();
+    assert_eq!(answer["deleted"], true);
+    assert_eq!(env.counting.failures.load(Ordering::SeqCst), 1);
+    assert!(after_a_crash(&env).await.is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_forgets_share_snapshots() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let mut ids = Vec::new();
+    for i in 0..20 {
+        ids.push(save(&env, &ctx, &format!("memory {i}")).await);
+    }
+    assert!(env.t.host.save_all().await.is_empty());
+    let before = env.counting.count();
+    // The first save is held until every forget has been applied.
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    *env.counting.stall_save.lock().unwrap() = Some(stalled);
+    let forgets: Vec<_> = ids
+        .into_iter()
+        .map(|id| {
+            let host = env.t.host.clone();
+            let ctx = ctx.clone();
+            tokio::spawn(async move { host.forget_memory(&ctx, forget_req(id), None).await })
+        })
+        .collect();
+    while listed(&env, &ctx).await > 0 {
+        sleep(Duration::from_millis(5)).await;
+    }
+    release.send(()).unwrap();
+    for f in forgets {
+        f.await.unwrap().unwrap();
+    }
+    let taken = env.counting.count() - before;
+    assert!((1..=3).contains(&taken), "{taken} snapshots");
+    assert!(after_a_crash(&env).await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forget_of_an_unknown_id_takes_no_snapshot() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let host = &env.t.host;
+    let id = save(&env, &ctx, "kept").await;
+    host.create_namespace(
+        &ctx,
+        serde_json::from_value(json!({ "name": "trip" })).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    host.store_memory(
+        &ctx,
+        serde_json::from_value(json!({ "summary": "on the trip", "namespace": "trip" })).unwrap(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(host.save_all().await.is_empty());
+    let saves = env.counting.count();
+    let unknown = knoggin_core::MemoryId::from_uuid(uuid::Uuid::now_v7());
+    let done = host
+        .forget_memory(&ctx, forget_req(unknown), Some("unknown".into()))
+        .await
+        .unwrap();
+    assert!(matches!(done, knoggin_http::host::Reply::Fresh(f) if !f.deleted));
+    let namespace = |dry_run| knoggin_core::ops::DeleteNamespace {
+        name: "trip".into(),
+        force: true,
+        dry_run,
+    };
+    // Dry runs remove nothing and answer without a snapshot.
+    let dry = serde_json::from_value(json!({ "ids": [id], "dryRun": true })).unwrap();
+    host.forget_memories(&ctx, dry, None).await.unwrap();
+    host.delete_namespace(&ctx, namespace(true), None)
+        .await
+        .unwrap();
+    assert_eq!(env.counting.count(), saves, "nothing was waited for");
+    assert_eq!(listed(&env, &ctx).await, 1);
+    // The real runs answer once a snapshot holds them.
+    let real = serde_json::from_value(json!({ "ids": [id] })).unwrap();
+    host.forget_memories(&ctx, real, None).await.unwrap();
+    assert_eq!(env.counting.count(), saves + 1);
+    host.delete_namespace(&ctx, namespace(false), None)
+        .await
+        .unwrap();
+    assert_eq!(env.counting.count(), saves + 2);
+}
+
+#[tokio::test]
+async fn a_cancelled_forget_request_does_not_cut_off_the_save() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let saves = env.counting.count();
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    *env.counting.stall_save.lock().unwrap() = Some(stalled);
+    let host = env.t.host.clone();
+    let c = ctx.clone();
+    let request = tokio::spawn(async move { host.forget_memory(&c, forget_req(gone), None).await });
+    // The forget's snapshot is being written when its request goes away.
+    while env.counting.stall_save.lock().unwrap().is_some() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    for _ in 0..400 {
+        if env.counting.count() > saves {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(env.counting.count(), saves + 1);
+    assert!(after_a_crash(&env).await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forget_while_the_upload_budget_is_used_up_answers_rate_limited() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    *env.counting.fail_with.lock().unwrap() = knoggin_http::host::BackendError::OverBudget;
+    env.counting.fail_next.store(1, Ordering::SeqCst);
+    let id = save(&env, &ctx, "one").await;
+    sleep(Duration::from_millis(600)).await;
+    assert_eq!(env.counting.failures.load(Ordering::SeqCst), 1);
+    let e = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(id), None)
+        .await
+        .unwrap_err();
+    assert_eq!((e.code, e.retry_after), (Code::RateLimited, Some(60)));
+    assert_eq!(listed(&env, &ctx).await, 1, "nothing was removed");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forget_whose_save_hangs_answers_not_saved_after_twenty_seconds() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let (_release, stalled) = tokio::sync::oneshot::channel::<()>();
+    *env.counting.stall_save.lock().unwrap() = Some(stalled);
+    let t0 = Instant::now();
+    let e = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap_err();
+    let waited = t0.elapsed();
+    assert_eq!(
+        (e.code, e.reason, e.retry_after),
+        (Code::Unavailable, Some("not_saved"), Some(1))
+    );
+    assert!(
+        waited >= Duration::from_secs(20) && waited < Duration::from_secs(21),
+        "{waited:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forget_answers_not_saved_with_the_stores_back_off() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    env.counting.fail_next.store(3, Ordering::SeqCst);
+    let key = Some("forget-backoff".to_owned());
+    // Each try sent again waits for the store task's next save, which fails and doubles
+    // the back-off.
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        let e = env
+            .t
+            .host
+            .forget_memory(&ctx, forget_req(gone), key.clone())
+            .await
+            .unwrap_err();
+        assert_eq!((e.code, e.reason), (Code::Unavailable, Some("not_saved")));
+        waits.push(e.retry_after);
+    }
+    assert_eq!(waits, [Some(1), Some(2), Some(4)]);
+    let again = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), key)
+        .await
+        .unwrap();
+    assert!(again.is_replayed());
+    assert_eq!(env.counting.failures.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_forget_waiting_for_its_save_leaves_room_for_other_requests() {
+    let mut config = fake_config();
+    config.limits.store_concurrency = 1;
+    let env = Env::with_config(config, false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    *env.counting.stall_save.lock().unwrap() = Some(stalled);
+    let host = env.t.host.clone();
+    let c = ctx.clone();
+    let forget = tokio::spawn(async move { host.forget_memory(&c, forget_req(gone), None).await });
+    while env.counting.stall_save.lock().unwrap().is_some() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    // The forget waits for its snapshot; the store's one request place is free again.
+    assert_eq!(listed(&env, &ctx).await, 0);
+    release.send(()).unwrap();
+    let done = forget.await.unwrap().unwrap();
+    assert!(matches!(done, knoggin_http::host::Reply::Fresh(f) if f.deleted));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_forget_sent_again_without_a_key_answers_once_the_first_is_saved() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let saves = env.counting.count();
+    env.counting.fail_next.store(1, Ordering::SeqCst);
+    let e = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap_err();
+    assert_eq!((e.code, e.reason), (Code::Unavailable, Some("not_saved")));
+    // Nothing is left to remove, but the answer waits for the store task's next save,
+    // which holds the first removal.
+    let again = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap();
+    assert!(matches!(again, knoggin_http::host::Reply::Fresh(f) if !f.deleted));
+    assert_eq!(env.counting.count(), saves + 1);
+    assert!(after_a_crash(&env).await.is_empty());
+}

@@ -87,18 +87,21 @@ fn client(w: &WriteContext) -> Option<&str> {
 }
 
 impl StoreHost {
-    /// One client write, idempotent when it has a key (and is not a dry run).
+    /// One client write, idempotent when it has a key (and is not a dry run). A `durable`
+    /// write answers, replayed or not, only once a saved snapshot holds every forget of the
+    /// store so far: at once when none is unsaved.
     async fn idempotent<T: Serialize + Send + 'static>(
         &self,
         ctx: &RequestContext,
         kind: WriteKind,
+        durable: bool,
         keyed: Option<(String, [u8; 32])>,
         at: Timestamp,
         op: Op<T>,
     ) -> Result<Reply<T>, ApiError> {
         let write = ctx.write_context();
-        let (open, _permit) = self.open_for(ctx).await?;
-        let (reply, events) = self
+        let (open, permit) = self.open_for(ctx).await?;
+        let (reply, events, wait) = self
             .write_on(&open, kind, move |s| {
                 let mut events = Vec::new();
                 let reply = match keyed {
@@ -110,10 +113,19 @@ impl StoreHost {
                         }),
                     None => op(s, &write, at, &mut events).map(|(t, _)| Reply::Fresh(t)),
                 };
-                reply.map(|r| (r, events)).map_err(ApiError::from)
+                let reply = reply.map_err(ApiError::from)?;
+                // The counter as it is now: it covers this run, the run a replayed answer
+                // recorded, and an earlier forget of the same memory not saved yet.
+                let wait = durable.then(|| s.changes().forgets);
+                Ok((reply, events, wait))
             })
             .await?;
         open.events().publish(events);
+        // The write is done: the wait takes none of the store's request room.
+        drop(permit);
+        if let Some(target) = wait {
+            self.wait_durable(&open, target).await?;
+        }
         Ok(reply)
     }
 
@@ -178,6 +190,7 @@ impl StoreHost {
             .idempotent(
                 ctx,
                 WriteKind::Client,
+                false,
                 keyed,
                 at,
                 Box::new(move |s, w, at, ev| {
@@ -217,6 +230,7 @@ impl StoreHost {
             .idempotent(
                 ctx,
                 WriteKind::Client,
+                false,
                 keyed,
                 at,
                 Box::new(move |s, w, at, ev| {
@@ -256,6 +270,7 @@ impl StoreHost {
             .idempotent(
                 ctx,
                 WriteKind::Client,
+                false,
                 keyed,
                 at,
                 Box::new(move |s, w, at, ev| {
@@ -285,6 +300,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             WriteKind::Client,
+            false,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
@@ -318,6 +334,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             WriteKind::MakesRoom,
+            true,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
@@ -344,11 +361,13 @@ impl StoreHost {
         } else {
             WriteKind::MakesRoom
         };
+        let durable = !req.dry_run;
         let key = key.filter(|_| !req.dry_run);
         let (req, keyed) = Self::keyed(key, "forget_memories", req).await?;
         self.idempotent(
             ctx,
             kind,
+            durable,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
@@ -380,6 +399,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             WriteKind::Client,
+            false,
             keyed,
             now(),
             Box::new(move |s, w, at, _| Ok((s.move_memories(req, w, at)?, Vec::new()))),
@@ -399,6 +419,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             WriteKind::Client,
+            false,
             keyed,
             now(),
             Box::new(move |s, w, at, _| Ok((s.create_namespace(req, w, at)?, Vec::new()))),
@@ -424,6 +445,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             kind,
+            false,
             keyed,
             now(),
             Box::new(move |s, w, at, _| Ok((s.update_namespace_policy(req, w, at)?, Vec::new()))),
@@ -445,11 +467,13 @@ impl StoreHost {
             (false, true) => WriteKind::MakesRoom,
             (false, false) => WriteKind::Client,
         };
+        let durable = !req.dry_run;
         let key = key.filter(|_| !req.dry_run);
         let (req, keyed) = Self::keyed(key, "delete_namespace", req).await?;
         self.idempotent(
             ctx,
             kind,
+            durable,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
