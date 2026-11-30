@@ -13,6 +13,7 @@ describe('fixed sentences', () => {
     expect(lockSentence('format_too_new', false).text).toBe('This store was saved by a newer version of Knoggin. Upgrade Knoggin to open it.');
     expect(lockSentence('out_of_memory', true).text).toBe('This store is larger than the memory it is allowed. Whoever runs this server can raise the limit.');
     expect(lockSentence('state_unreadable', false).text).toBe('Knoggin’s own records could not be read. Stop Knoggin, then run knoggin state use-previous.');
+    expect(lockSentence('state_rolled_back', false)).toEqual({ text: 'Knoggin’s own records are older than the newest copy this computer has seen, or it has lost track of the newest. If you restored a backup on purpose, stop Knoggin, then run knoggin state accept-restore.', guide: false });
   });
   it('ends with a link to the recovery guide where the sentence names it', () => {
     expect(lockSentence('state_missing', false)).toEqual({ text: 'Knoggin’s own records are missing, but your stores are still here. See the ', guide: true });

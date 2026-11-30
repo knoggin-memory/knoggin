@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The local master key: where it lives (a
 //! key file or the system keychain), the record of that choice in `data/key-source.json`,
-//! the first run's choice, and `knoggin key export | import | rotate`.
+//! the first run's choice, and `knoggin key export | import | rotate`. Beside the master
+//! key lives the state anchor: the highest state-file sequence this machine has written.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
@@ -11,7 +12,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
 use knoggin_crypto::source::{
-    FileRule, Keychain, SourceError, account_name, create_key_file, read_key_file, replace_key_file,
+    FileRule, Keychain, SourceError, account_name, anchor_name, create_key_file, parse_anchor,
+    read_anchor_file, read_key_file, replace_key_file, write_anchor_file,
 };
 use knoggin_crypto::{LocalKeyProvider, MasterKeySet};
 use knoggin_state::{LocalFileDb, StateDb, rewrap_master_key, system_clock};
@@ -115,6 +117,51 @@ impl Source {
                 Self::Keychain(_) => None,
             },
             kek_id: keys.current_kek_id(),
+        }
+    }
+}
+
+/// Where this machine keeps its state anchor. It follows the recorded key source: a
+/// keychain item beside the master key's, or a file beside the key file. Only the order
+/// "state file first, then anchor" is ever written, so a crash leaves the anchor behind the
+/// state, never ahead of it.
+#[derive(Debug, Clone)]
+pub(crate) enum Anchor {
+    Keychain(Keychain),
+    File(PathBuf),
+}
+
+impl Anchor {
+    /// The anchor of the key source `kind`; `None` for a keychain on a system without one.
+    pub(crate) fn of(kind: SourceKind, config: &Config, home: &Home) -> Option<Self> {
+        let name = anchor_name(home.root());
+        match kind {
+            SourceKind::KeyFile => Some(Self::File(
+                config.local.master_key_file.with_file_name(name),
+            )),
+            SourceKind::Keychain => {
+                keychain(home).map(|k| Self::Keychain(k.with_account(name, "Knoggin state anchor")))
+            }
+        }
+    }
+
+    /// The anchor; `None` when it is missing. Blocking.
+    pub(crate) fn read(&self) -> Result<Option<u64>, SourceError> {
+        match self {
+            Self::File(path) => read_anchor_file(path),
+            Self::Keychain(k) => match k.read_text() {
+                Ok(text) => parse_anchor(&text).map(Some),
+                Err(SourceError::NotFound) => Ok(None),
+                Err(e) => Err(e),
+            },
+        }
+    }
+
+    /// Replaces the anchor. Blocking.
+    pub(crate) fn write(&self, sequence: u64) -> Result<(), SourceError> {
+        match self {
+            Self::File(path) => write_anchor_file(path, sequence),
+            Self::Keychain(k) => k.write_text(&sequence.to_string()),
         }
     }
 }
@@ -287,7 +334,9 @@ pub(crate) fn export(config: &Config, home: &Home, out: &Path) -> anyhow::Result
 }
 
 /// `knoggin key import <file>`: loads the set into the recorded source, or, without a
-/// record or on a machine without that source, into the source `auto` picks.
+/// record or on a machine without that source, into the source `auto` picks. When a state
+/// file exists, the anchor beside the key becomes its sequence: this is how a data folder
+/// is restored on a new machine, or after the keychain lost its items.
 pub(crate) fn import(config: &Config, home: &Home, file: &Path) -> anyhow::Result<SourceKind> {
     let _lock = hold_daemon_lock(home)?;
     let keys = read_key_file(file, FileRule::NotWritableByOthers)
@@ -322,6 +371,15 @@ pub(crate) fn import(config: &Config, home: &Home, file: &Path) -> anyhow::Resul
         }
     };
     write_record(&config.local.data_dir, &source.record(&keys))?;
+    let state_dir = config.local.data_dir.join("state");
+    let newest = knoggin_state::local::newest_sequence(&state_dir)
+        .with_context(|| format!("reading {}", state_dir.display()))?;
+    if let Some(sequence) = newest {
+        Anchor::of(source.kind(), config, home)
+            .ok_or_else(|| anyhow!("this system has no keychain that Knoggin can use"))?
+            .write(sequence)
+            .context("writing the state anchor")?;
+    }
     Ok(source.kind())
 }
 
@@ -334,8 +392,9 @@ pub(crate) struct Rotated {
 
 /// `knoggin key rotate`, with the daemon stopped: a new key becomes `current` (the old ones
 /// stay in the set, so older snapshots still open), then the field key and the state file's
-/// own key are wrapped again, and the record names the new key. Each store's next open
-/// makes its data key under the new key.
+/// own key are wrapped again, the record names the new key, and the anchor moves up to the
+/// new state file. Each store's next open makes its data key under the new key. An install
+/// that the daemon would lock as rolled back is refused: rotating must not accept it.
 pub(crate) async fn rotate(config: &Config, home: &Home) -> anyhow::Result<Rotated> {
     let lock_home = home.clone();
     let _lock = tokio::task::spawn_blocking(move || hold_daemon_lock(&lock_home))
@@ -351,10 +410,26 @@ pub(crate) async fn rotate(config: &Config, home: &Home) -> anyhow::Result<Rotat
     let state_dir = config.local.data_dir.join("state");
     let old = LocalKeyProvider::new(old);
     // Read the state first: a rotation never starts on an install it cannot open.
-    LocalFileDb::open(&state_dir, &old, system_clock())
+    let current = *LocalFileDb::open(&state_dir, &old, system_clock())
         .await
         .context("opening the state file")?
-        .ok_or_else(|| anyhow!("there is no state file in {}", state_dir.display()))?;
+        .ok_or_else(|| anyhow!("there is no state file in {}", state_dir.display()))?
+        .sequence()
+        .borrow();
+    let anchor = Anchor::of(record.source, config, home)
+        .ok_or_else(|| anyhow!("this system has no keychain that Knoggin can use"))?;
+    let a = anchor.clone();
+    let seen = tokio::task::spawn_blocking(move || a.read())
+        .await
+        .map_err(|_| anyhow!("internal error"))?
+        .context("reading the state anchor")?;
+    if seen.is_none_or(|seen| current < seen) {
+        bail!(
+            "the state file is older than the newest one this machine has seen, or the record \
+             of it is missing; if you restored a backup on purpose, run `knoggin state \
+             accept-restore` first"
+        );
+    }
     keys.rotate()?;
     let source = Source::of(record.source, config, home)
         .ok_or_else(|| anyhow!("this system has no keychain that Knoggin can use"))?;
@@ -373,6 +448,11 @@ pub(crate) async fn rotate(config: &Config, home: &Home) -> anyhow::Result<Rotat
     rewrap_master_key(db.clone() as Arc<dyn StateDb>, &provider).await?;
     db.rewrap(&provider).await?;
     write_record(&config.local.data_dir, &new_record)?;
+    let sequence = *db.sequence().borrow();
+    tokio::task::spawn_blocking(move || anchor.write(sequence))
+        .await
+        .map_err(|_| anyhow!("internal error"))?
+        .context("writing the state anchor")?;
     Ok(Rotated { kek_id })
 }
 
@@ -414,6 +494,35 @@ mod tests {
         let rec = read_record(&c.local.data_dir).unwrap().unwrap();
         assert_eq!(rec.kek_id, first.keys.current_kek_id());
         assert_eq!(load(&c, &h, &rec).unwrap().current_kek_id(), rec.kek_id);
+    }
+
+    #[test]
+    fn the_anchor_follows_the_recorded_source() {
+        let d = tempfile::tempdir().unwrap();
+        let (c, h) = config(d.path());
+        let name = anchor_name(h.root());
+        let Some(Anchor::File(path)) = Anchor::of(SourceKind::KeyFile, &c, &h) else {
+            panic!("a key file's anchor is a file");
+        };
+        assert_eq!(path, c.local.master_key_file.with_file_name(&name));
+        assert_eq!(path.parent(), c.local.master_key_file.parent());
+        match (Anchor::of(SourceKind::Keychain, &c, &h), keychain(&h)) {
+            (Some(Anchor::Keychain(k)), Some(master)) => {
+                assert_eq!(k.account(), name);
+                assert_eq!(
+                    name.strip_prefix("state-anchor-"),
+                    master.account().strip_prefix("master-key-")
+                );
+            }
+            (None, None) => {}
+            other => panic!("the anchor does not follow the keychain: {other:?}"),
+        }
+        // A key file's anchor round-trips, and a missing one reads as `None`.
+        let anchor = Anchor::of(SourceKind::KeyFile, &c, &h).unwrap();
+        assert_eq!(anchor.read().unwrap(), None);
+        make_parent(&path).unwrap();
+        anchor.write(12).unwrap();
+        assert_eq!(anchor.read().unwrap(), Some(12));
     }
 
     #[test]

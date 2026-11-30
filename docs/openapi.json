@@ -5017,7 +5017,8 @@
           "format_too_new",
           "out_of_memory",
           "state_unreadable",
-          "state_missing"
+          "state_missing",
+          "state_rolled_back"
         ]
       },
       "Memory": {

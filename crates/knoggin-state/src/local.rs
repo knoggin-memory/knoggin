@@ -20,7 +20,7 @@ use knoggin_core::snapshot::SnapshotName;
 use knoggin_crypto::container::{self, ContainerError, Header};
 use knoggin_crypto::{DataKey, KeyProvider, KeyScope, LocalKeyProvider, WrappedKey};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 
 use crate::db::{
     Clock, Item, StateDb, StateError, Table, Write, table_apply, table_get, table_query,
@@ -63,6 +63,8 @@ struct Inner {
 pub struct LocalFileDb {
     inner: Mutex<Inner>,
     clock: Clock,
+    /// The sequence of the newest state file, once it is on disk (0 in memory).
+    sequence: watch::Sender<u64>,
 }
 
 impl fmt::Debug for LocalFileDb {
@@ -71,11 +73,13 @@ impl fmt::Debug for LocalFileDb {
     }
 }
 
-/// What `knoggin state use-previous` shows about the file it would fall back to.
+/// What `knoggin state use-previous` and `accept-restore` show about a state file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateFileSummary {
     /// The file's path.
     pub path: PathBuf,
+    /// Its sequence.
+    pub sequence: u64,
     /// When it was written.
     pub created_ms: u64,
     /// The stores it holds a record of (`store#` items).
@@ -93,6 +97,7 @@ impl LocalFileDb {
                 file: None,
             }),
             clock,
+            sequence: watch::Sender::new(0),
         }
     }
 
@@ -126,6 +131,7 @@ impl LocalFileDb {
                 file: Some(file),
             }),
             clock,
+            sequence: watch::Sender::new(0),
         };
         {
             let mut inner = db.inner.lock().await;
@@ -167,7 +173,14 @@ impl LocalFileDb {
                 file: Some(file),
             }),
             clock,
+            sequence: watch::Sender::new(sequence),
         }))
+    }
+
+    /// Follows the newest state file's sequence: set at open and create, raised by every
+    /// write once its file is durable.
+    pub fn sequence(&self) -> watch::Receiver<u64> {
+        self.sequence.subscribe()
     }
 
     /// Master-key rotation: wraps the file's own data key under the provider's current
@@ -206,6 +219,7 @@ impl LocalFileDb {
         file.sequence = sequence;
         file.wrapped = wrapped;
         inner.table = table;
+        self.sequence.send_replace(sequence);
         Ok(())
     }
 }
@@ -245,14 +259,16 @@ impl StateDb for LocalFileDb {
     }
 }
 
-/// The file `knoggin state use-previous` would fall back to: the newest but one.
-pub async fn previous_state_file(
+/// The newest state file (`back` 0), or the one `knoggin state use-previous` would fall
+/// back to (`back` 1). `None` when there is no such file.
+pub async fn state_file_summary(
     dir: &Path,
     provider: &dyn KeyProvider,
+    back: usize,
 ) -> Result<Option<StateFileSummary>, StateError> {
     let d = dir.to_owned();
     let files = blocking(move || Ok(list(&d)?.files)).await?;
-    let Some((sequence, path)) = files.iter().rev().nth(1).cloned() else {
+    let Some((sequence, path)) = files.iter().rev().nth(back).cloned() else {
         return Ok(None);
     };
     let (header, _, table) = read_state_file(path.clone(), sequence, provider).await?;
@@ -267,10 +283,20 @@ pub async fn previous_state_file(
         .count();
     Ok(Some(StateFileSummary {
         path,
+        sequence,
         created_ms: header.created_ms,
         store_ids,
         key_count,
     }))
+}
+
+/// The newest state file's sequence, from the file names alone; `None` when there is none.
+pub fn newest_sequence(dir: &Path) -> io::Result<Option<u64>> {
+    match list(dir) {
+        Ok(found) => Ok(found.files.last().map(|(sequence, _)| *sequence)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// `knoggin state use-previous`, with the daemon stopped: renames the newest state file
@@ -592,5 +618,59 @@ mod tests {
         result.unwrap();
         assert!(tmp.path().join(file_name(2)).exists());
         assert!(db.get("p", "s").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_sequence_watch_follows_open_create_and_every_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keys = test_provider();
+        let put = |sk: &str| {
+            vec![Write::put(
+                Item::new("p", sk, serde_json::json!({})),
+                Cond::Any,
+            )]
+        };
+        assert_eq!(newest_sequence(&tmp.path().join("absent")).unwrap(), None);
+        let db = LocalFileDb::create(tmp.path(), &keys, crate::system_clock())
+            .await
+            .unwrap();
+        let mut seen = db.sequence();
+        assert_eq!(*seen.borrow_and_update(), 1);
+        db.write(put("a")).await.unwrap();
+        assert!(seen.has_changed().unwrap());
+        assert_eq!(*seen.borrow_and_update(), 2);
+        // A write that changes nothing writes no file and moves nothing.
+        db.write(Vec::new()).await.unwrap();
+        assert!(!seen.has_changed().unwrap());
+        db.rewrap(&keys).await.unwrap();
+        assert_eq!(*seen.borrow_and_update(), 3);
+        assert_eq!(newest_sequence(tmp.path()).unwrap(), Some(3));
+        drop(db);
+
+        let db = LocalFileDb::open(tmp.path(), &keys, crate::system_clock())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut seen = db.sequence();
+        assert_eq!(*seen.borrow_and_update(), 3);
+        db.write(put("b")).await.unwrap();
+        assert_eq!(*seen.borrow_and_update(), 4);
+        let newest = state_file_summary(tmp.path(), &keys, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (newest.sequence, newest.path),
+            (4, tmp.path().join(file_name(4)))
+        );
+        let previous = state_file_summary(tmp.path(), &keys, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(previous.sequence, 3);
+
+        let memory = LocalFileDb::in_memory(crate::system_clock());
+        memory.write(put("c")).await.unwrap();
+        assert_eq!(*memory.sequence().borrow(), 0);
     }
 }

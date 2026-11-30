@@ -18,7 +18,7 @@ use std::sync::Arc;
 use knoggin_core::StoreId;
 use knoggin_crypto::testing::{open_snapshot, test_key_set, test_provider};
 use knoggin_crypto::{KeyError, LocalKeyProvider, MasterKeySet};
-use knoggin_state::local::{previous_state_file, set_aside_newest};
+use knoggin_state::local::{set_aside_newest, state_file_summary};
 use knoggin_state::testing::{TestClock, test_field_keys};
 use knoggin_state::{
     Cond, Item, LocalFileDb, NewStore, NewUser, StateDb, StateError, Users, Write,
@@ -339,11 +339,12 @@ async fn use_previous_sets_the_newest_file_aside() {
         open(tmp.path(), &clock).await,
         Err(StateError::Corrupt(_))
     ));
-    let prev = previous_state_file(tmp.path(), &test_provider())
+    let prev = state_file_summary(tmp.path(), &test_provider(), 1)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(prev.path, tmp.path().join(name(2)));
+    assert_eq!(prev.sequence, 2);
     assert_eq!(prev.store_ids, vec![store]);
     assert_eq!(prev.key_count, 0);
     assert_eq!(prev.created_ms, u64::try_from(clock.now() - 5).unwrap());
