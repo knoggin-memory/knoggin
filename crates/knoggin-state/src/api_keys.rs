@@ -357,3 +357,39 @@ fn new_key(
         revoked_ms: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_record_written_without_its_maker_still_opens() {
+        let id = || UserId::from_uuid(Uuid::now_v7());
+        let new = NewApiKey {
+            id: Uuid::now_v7(),
+            hash: [0; 32],
+            prefix: "abcdefgh".into(),
+            key_expires_ms: 2_000,
+        };
+        let key = new_key(
+            id(),
+            id(),
+            StoreId::from_uuid(Uuid::now_v7()),
+            &new,
+            Sensitive::new("k".into()),
+            vec![Permission::Read],
+            1_000,
+        );
+        let mut v = serde_json::to_value(&key).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("created_by").is_some());
+        let back: ApiKey = serde_json::from_value(v).unwrap();
+        assert_eq!(back.created_by, UserId::default());
+        assert_eq!(
+            ApiKey {
+                created_by: key.created_by,
+                ..back
+            },
+            key
+        );
+    }
+}

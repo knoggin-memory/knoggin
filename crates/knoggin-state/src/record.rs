@@ -341,6 +341,7 @@ pub struct ApiKey {
     /// not trusted. The store names its user.
     pub user_id: UserId,
     /// The person who made the key, or last rotated it.
+    #[serde(default)]
     pub created_by: UserId,
     /// Sealed.
     pub name: Sensitive<String>,
