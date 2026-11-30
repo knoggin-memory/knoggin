@@ -30,10 +30,12 @@ use crate::settings::{CPU_MILLIS, KubernetesSettings};
 
 mod client;
 mod pod;
+mod warnings;
 
 pub use client::ApiServer;
 use client::Kube;
 use pod::{Node, Pod, PodList, changed, info, pod_name};
+pub use warnings::report_start_warnings;
 
 /// The pod's one container.
 pub const CONTAINER_NAME: &str = "store";
