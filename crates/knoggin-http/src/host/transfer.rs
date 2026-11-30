@@ -507,7 +507,7 @@ impl StoreHost {
                         state.base.saturating_add(state.granted)
                     }
                 };
-                Some((bound, open.quota_error().await))
+                Some((bound, self.quota_error(open).await))
             }
         };
         let outcomes = self

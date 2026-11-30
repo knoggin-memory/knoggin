@@ -326,15 +326,6 @@ impl OpenStore {
             || self.quota_blocked.load(Ordering::Relaxed)
     }
 
-    /// The refusal for the storage allowance, with the figures of the last reserve.
-    async fn quota_error(&self) -> ApiError {
-        let limit = self.room.limit.unwrap_or(0);
-        match self.room.state.lock().await.last {
-            Some(r) => ApiError::quota(r.used, r.limit),
-            None => ApiError::quota(limit, limit),
-        }
-    }
-
     /// Notes what one operation changed and arms the timers for it.
     fn note(&self, before: ChangeCounters, after: ChangeCounters, store: &Store) {
         *lock(&self.current) = after;
@@ -1025,6 +1016,24 @@ impl StoreHost {
         }
     }
 
+    /// The refusal for the storage allowance, with the account's figures from the store's
+    /// last reserve. With none since the open (a save refused right after it), the figures
+    /// are asked for with an empty reserve; when that fails the write is `unavailable`.
+    async fn quota_error(&self, open: &OpenStore) -> ApiError {
+        let mut state = open.room.state.lock().await;
+        let r = match state.last {
+            Some(r) => r,
+            None => match self.backend.reserve(open.id, 0).await {
+                Ok(r) => *state.last.insert(r),
+                Err(e) => {
+                    tracing::warn!(store_id = %open.id, kind = e.kind(), "reading the storage figures failed");
+                    return ApiError::unavailable(ROOM_RETRY);
+                }
+            },
+        };
+        ApiError::quota(r.used, r.limit)
+    }
+
     /// Refuses a client write over the budget, on a read-only store, while uploads are
     /// blocked, or when the store's account has no storage room left.
     async fn admit(&self, open: &OpenStore, kind: WriteKind) -> Result<(), ApiError> {
@@ -1056,7 +1065,7 @@ impl StoreHost {
             && (open.quota_blocked.load(Ordering::Relaxed) || self.ensure_room(open, 0).await? == 0)
         {
             open.full.store(true, Ordering::Relaxed);
-            return Err(open.quota_error().await);
+            return Err(self.quota_error(open).await);
         }
         Ok(())
     }

@@ -369,6 +369,33 @@ async fn an_upload_refused_for_quota_blocks_client_writes_not_forgets() {
     assert_eq!(count(&t).await, 2);
 }
 
+/// A save refused right after an open, before any reserve: the refusal reports the
+/// account's figures, asked for with an empty reserve, not the limit as the usage.
+#[tokio::test]
+async fn a_refusal_before_any_reserve_reports_the_accounts_usage() {
+    let (_dir, t, s) = host(Some(LIMIT), false).await;
+    let id = save(&t, "saved").await.unwrap();
+    t.host.close(t.store).await.unwrap();
+    s.set_left(3 << 20);
+    let open = opened(&t).await;
+    // Only bookkeeping, then its save refused.
+    let ctx = t.ctx(Permissions::READ_WRITE);
+    let req = serde_json::from_value(json!({ "id": id.to_string() })).unwrap();
+    t.host.get_memory(&ctx, req).await.unwrap();
+    lock(&s.refuse).push_back(BackendError::OverQuota);
+    assert_eq!(
+        schedule::snapshot(&t.host, &open).await,
+        Err(BackendError::OverQuota)
+    );
+    let e = save(&t, "refused").await.unwrap_err();
+    assert_eq!((e.code, e.reason), (Code::ResourceExhausted, Some("quota")));
+    assert_eq!(
+        e.message,
+        "Storage is full: 61.0 MiB of 64.0 MiB used. Forget memories to make room."
+    );
+    assert_eq!(s.asked().last(), Some(&0), "an empty reserve");
+}
+
 #[tokio::test]
 async fn a_bookkeeping_only_store_refused_for_quota_closes_without_saving() {
     let (_dir, t, s) = host(Some(LIMIT), false).await;
