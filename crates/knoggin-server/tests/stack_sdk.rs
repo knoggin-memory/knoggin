@@ -49,10 +49,19 @@ fn run_sdk_tests(stack: &Stack, credential: &str, what: &str, only: &[&str], env
             [one] if group.is_empty() => *one,
             _ => continue,
         };
-        let status = Command::new("uv")
-            .args(["run", "--locked"])
-            .args(group)
-            .args(["pytest", path, "-q", "-p", "no:cacheprovider"])
+        let mut pytest = Command::new("uv");
+        pytest.args(["run", "--locked"]).args(group).args([
+            "pytest",
+            path,
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ]);
+        if !only.is_empty() {
+            // The live case only: the fake case would pass even if the key never reached the router.
+            pytest.args(["-k", "live"]);
+        }
+        let output = pytest
             .current_dir(format!("{ROOT}/sdk/python"))
             .env("KNOGGIN_TEST_URL", &stack.base)
             .env("KNOGGIN_TEST_API_KEY", credential)
@@ -61,12 +70,21 @@ fn run_sdk_tests(stack: &Stack, credential: &str, what: &str, only: &[&str], env
             .env_remove("KNOGGIN_API_KEY")
             .env_remove("KNOGGIN_NAMESPACE")
             .env_remove("KNOGGIN_HOME")
-            .status()
+            .output()
             .expect("uv must be on PATH to run the SDK contract tests");
+        let report = String::from_utf8_lossy(&output.stdout);
+        print!("{report}{}", String::from_utf8_lossy(&output.stderr));
         assert!(
-            status.success(),
+            output.status.success(),
             "the SDK tests in {path} failed with {what}"
         );
+        if !only.is_empty() {
+            // A skipped live test would exit 0 without ever using the key.
+            assert!(
+                report.contains("1 passed") && !report.contains("skipped"),
+                "the live test in {path} did not run with {what}: {report}"
+            );
+        }
     }
 }
 
