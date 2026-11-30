@@ -2697,6 +2697,102 @@ async fn a_commit_held_while_the_counted_size_falls_is_still_checked() {
     assert_eq!((r.newest.is_none(), r.counted_bytes()), (true, 10));
 }
 
+/// An upload granted while the store counted more and never committed: opening the store
+/// again would make it the store's data after other stores took the room. Handing it out is
+/// checked against the hard line like a larger link.
+#[tokio::test]
+async fn an_open_checks_an_upload_above_the_newest_against_the_hard_line() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 3, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    put_bytes(&rig, a.store, g, 3, vec![0; 60 * MIB as usize]);
+    // A smaller, lower commit lowers what the store counts; another store takes the room.
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 2, 10).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(&rig, id, a.slot(), a.store, (g, 2), Some(10), 10, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) =
+        commit_sized(&rig, id, a.slot(), app, (g, 1), Some(60 * MIB), 60 * MIB, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 10);
+    // Once the other store is forgotten down, the upload is handed out and counted.
+    sizes(&rig, app, 0, 0).await;
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+}
+
+/// An open that hands out an upload smaller than the newest committed snapshot keeps
+/// counting that snapshot, since a later open may still hand it out.
+#[tokio::test]
+async fn an_open_keeps_counting_the_newest_committed_snapshot() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(
+        &rig,
+        id,
+        a.slot(),
+        a.store,
+        (g, 1),
+        Some(60 * MIB),
+        60 * MIB,
+        0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // A small upload above it, never committed, and the store opened again.
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 2, 10).await.0,
+        StatusCode::OK
+    );
+    put_bytes(&rig, a.store, g, 2, vec![0; 10]);
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 10);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+    // So no other store takes that room, and an open from below the upload hands out what
+    // the store counts.
+    let (status, _) = link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    let after = format!(r#"{{"after":{{"generation":{g},"sequence":2}}}}"#);
+    let (status, body) = open(&rig, id, a, &after).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+}
+
 /// While a restore waits, only the restore's own commit is spared the hard line.
 #[tokio::test]
 async fn a_restore_waiting_spares_only_its_own_commit() {
@@ -2762,11 +2858,19 @@ async fn a_restore_waiting_spares_only_its_own_commit() {
     assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, 70 * MIB));
 }
 
-/// Container code that lies: it calls `room`, `snapshots` and `commit` directly across 50
-/// stores, with false sizes and `keepBytes`. The newest objects together never pass the
-/// hard line, and no granted object does.
+/// Container code that lies: it calls `room`, `snapshots`, `commit` and `open` directly
+/// across 50 stores, with false sizes and `keepBytes`, uploads it never commits, and opens
+/// from below its newest. What each store holds live (what its last open handed out, or
+/// its newest commit since) never passes the hard line together, and no granted object
+/// does.
 #[tokio::test]
 async fn hostile_container_code_never_passes_the_hard_line() {
+    for seed in 1..=8 {
+        hostile_run(seed).await;
+    }
+}
+
+async fn hostile_run(seed: u64) {
     let limit = 4 * MIB;
     let hard = knoggin_server::broker::hard_line(limit);
     let rig = Rig::start(Options {
@@ -2785,7 +2889,7 @@ async fn hostile_container_code_never_passes_the_hard_line() {
     for store in &stores {
         assert_eq!(open_as(&rig, id, a.slot(), *store).await.0, StatusCode::OK);
     }
-    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut x: u64 = seed;
     let mut next = move |n: u64| {
         x ^= x << 13;
         x ^= x >> 7;
@@ -2795,14 +2899,20 @@ async fn hostile_container_code_never_passes_the_hard_line() {
     let mut sequence = vec![0_u64; stores.len()];
     // Links granted and not committed yet, per store: (sequence, size).
     let mut links: Vec<Vec<(u64, u64)>> = vec![Vec::new(); stores.len()];
-    for round in 0..600 {
+    // What each store holds live.
+    let mut live = vec![0_u64; stores.len()];
+    for round in 0..800 {
         if round % 100 == 99 {
             // Past the broker's calls per minute of one container.
             rig.clock.advance(61_000);
         }
-        let i = next(stores.len() as u64) as usize;
+        // Mostly a few stores, so that one store's calls follow each other.
+        let i = match next(4) {
+            0 => next(stores.len() as u64),
+            _ => next(3),
+        } as usize;
         let store = stores[i];
-        match next(3) {
+        match next(5) {
             0 => {
                 let ask = next(64 * MIB);
                 let (status, _, _) = rig
@@ -2814,48 +2924,75 @@ async fn hostile_container_code_never_passes_the_hard_line() {
                         format!(r#"{{"bytes":{ask}}}"#),
                     )
                     .await;
-                assert_eq!(status, StatusCode::OK, "round {round}");
+                assert_eq!(status, StatusCode::OK, "seed {seed} round {round}");
             }
             1 => {
                 sequence[i] += 1;
-                let len = next(hard + MIB);
+                let len = match next(2) {
+                    0 => next(limit),
+                    _ => next(hard + MIB),
+                };
                 let (status, _) = link_as(&rig, id, a.slot(), store, sequence[i], len).await;
                 if status == StatusCode::OK {
-                    assert!(len <= hard, "round {round}: a link of {len}");
+                    assert!(len <= hard, "seed {seed} round {round}: a link of {len}");
                     links[i].push((sequence[i], len));
                 }
             }
-            // Any link still held is uploaded and committed, in any order, with a false
-            // claim and a false keep.
+            // The store opened again, from its newest or from below any object it has.
+            2 => {
+                let prefix = names::snapshot_prefix(store);
+                let listed = rig.storage.list(&prefix).await.unwrap();
+                let body = match next(listed.len() as u64 + 1) as usize {
+                    0 => String::new(),
+                    k => {
+                        let n = names::name_in(&prefix, &listed[k - 1].key).unwrap();
+                        format!(
+                            r#"{{"after":{{"generation":{},"sequence":{}}}}}"#,
+                            n.generation(),
+                            n.sequence()
+                        )
+                    }
+                };
+                let (status, _, answer) = rig
+                    .broker_call(id, a.slot(), Method::POST, &paths::open(store), body)
+                    .await;
+                if status == StatusCode::OK {
+                    live[i] = opened(&answer).snapshot.map_or(0, |s| s.size_bytes);
+                }
+            }
+            // Any link still held is uploaded, and mostly committed, in any order, with a
+            // false claim and a false keep.
             _ if !links[i].is_empty() => {
                 let pick = next(links[i].len() as u64) as usize;
                 let (s, len) = links[i].swap_remove(pick);
-                let keep = next(u64::MAX / 2);
-                let claimed = next(len + 1);
-                commit_sized(&rig, id, a.slot(), store, (g, s), Some(len), claimed, keep).await;
-            }
-            _ => {}
-        }
-        let mut newest = 0;
-        for store in &stores {
-            if let Some(n) = record(&rig, *store).await.newest {
-                let name = SnapshotName::new(n.generation, n.sequence).unwrap();
-                let key = names::snapshot_key(*store, name);
-                newest += rig.storage.get(&key).map_or(0, |b| b.len() as u64);
-                // Thinning's part, so that the test's bucket stays small: only the newest.
-                if *store == stores[i] {
-                    let prefix = names::snapshot_prefix(*store);
-                    for o in rig.storage.list(&prefix).await.unwrap() {
-                        if o.key != key {
-                            rig.storage.remove(&o.key);
-                        }
+                if next(3) == 0 {
+                    put_bytes(&rig, store, g, s, vec![0; len as usize]);
+                } else {
+                    let keep = next(u64::MAX / 2);
+                    let claimed = next(len + 1);
+                    let before = record(&rig, store).await.newest;
+                    commit_sized(&rig, id, a.slot(), store, (g, s), Some(len), claimed, keep).await;
+                    if record(&rig, store).await.newest != before {
+                        live[i] = len;
                     }
                 }
             }
+            _ => {}
         }
+        // Thinning's part, so that the test's bucket stays small: nothing below the newest.
+        if let Some(n) = record(&rig, store).await.newest {
+            let newest = SnapshotName::new(n.generation, n.sequence).unwrap();
+            let prefix = names::snapshot_prefix(store);
+            for o in rig.storage.list(&prefix).await.unwrap() {
+                if names::name_in(&prefix, &o.key).is_some_and(|n| n < newest) {
+                    rig.storage.remove(&o.key);
+                }
+            }
+        }
+        let held: u64 = live.iter().sum();
         assert!(
-            newest <= hard,
-            "round {round}: the newest objects hold {newest}"
+            held <= hard,
+            "seed {seed} round {round}: the stores hold {held}"
         );
     }
 }

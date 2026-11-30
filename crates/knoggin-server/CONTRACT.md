@@ -204,8 +204,12 @@ serve_tls(listener, tls, router, move |peer| {
 - The storage allowance: each store record's counted size is `snapshot_bytes +
   reserved_bytes`; an account (`StoreRecord::account`: a shared app its own, else its owner's
   stores that are not shared) uses the sum with `kept_bytes` (`Stores::used`). `open` sets
-  `snapshot_bytes` to the loaded snapshot's listed size and `reserved_bytes` to 0 and answers
-  `quotaLimitBytes`; `room` (`{"bytes"}`, at most 64 MiB; holder only) adds, reads the account
+  `snapshot_bytes` to the loaded snapshot's listed size and `reserved_bytes` to 0 (under a cap,
+  to what the newest committed snapshot is larger by, since a later open may still load it)
+  and answers `quotaLimitBytes`; an upload above the newest committed snapshot that is larger
+  than the counted size (no restore loaded) is checked against `hard_line(limit)` after the
+  record write, and over it the open counts the newest committed snapshot and is refused 507
+  `resource_exhausted`, reason `quota`; `room` (`{"bytes"}`, at most 64 MiB; holder only) adds, reads the account
   and gives back what passes the limit; `snapshots` checks a link larger than the counted size
   (no restore waiting) against `hard_line(limit)` and refuses it 507 `resource_exhausted`,
   reason `quota`; `commit` reads the object's size from the bucket (a commit whose object is

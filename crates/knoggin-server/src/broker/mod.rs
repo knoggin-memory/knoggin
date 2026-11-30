@@ -612,9 +612,28 @@ async fn open(
         }
     };
     // Rule 1: the store counts at the size of what this open hands out, with nothing
-    // reserved.
+    // reserved. Under a cap it also keeps counting its newest committed snapshot, which a
+    // later open may still hand out.
+    let limit = broker.limit_of(record.value.account());
+    let committed_bytes = listed
+        .iter()
+        .find(|(n, _)| Some(*n) == floor)
+        .map_or(0, |(_, size)| *size);
     next.snapshot_bytes = chosen.map_or(0, |(_, size)| size);
-    next.reserved_bytes = 0;
+    next.reserved_bytes = match limit {
+        Some(_) => committed_bytes.saturating_sub(next.snapshot_bytes),
+        None => 0,
+    };
+    // An upload above the newest that is larger than the store counts can only come from a
+    // link granted before the store's counted size fell: handing it out is checked against
+    // the hard line like a larger link, once the record is written. A restore is never
+    // refused.
+    let hard = limit.filter(|_| {
+        restore_target.is_none()
+            && chosen.is_some_and(|(n, size)| {
+                floor.is_none_or(|f| n > f) && size > record.value.counted_bytes()
+            })
+    });
     // The key that reads the chosen snapshot comes from its own header.
     let read_key = match chosen {
         Some((name, _)) => header_read_key(&broker, store_id, name).await?,
@@ -653,6 +672,23 @@ async fn open(
                 OpenError::State(e) => state_failed(e),
             })?;
     }
+    if let Some(limit) = hard
+        && broker.used(record.value.account()).await? > hard_line(limit)
+    {
+        // Nothing was handed out: the store counts its newest committed snapshot.
+        broker
+            .config
+            .stores
+            .update(record.value.user_id, store_id, |r| {
+                if r.holder == Some(me) {
+                    (r.snapshot_bytes, r.reserved_bytes) = (committed_bytes, 0);
+                }
+                Ok::<_, StateError>(())
+            })
+            .await
+            .map_err(state_failed)?;
+        return Err(over_quota());
+    }
     let snapshot = match chosen {
         None => None,
         Some((name, size)) => {
@@ -682,7 +718,7 @@ async fn open(
         read_key: read_key.map(|k| KeyText(k.to_base64url())),
         restore: restore_target.is_some(),
         forget_epoch: record.value.forget_epoch,
-        quota_limit_bytes: broker.limit_of(record.value.account()),
+        quota_limit_bytes: limit,
         snapshot,
     }))
 }
