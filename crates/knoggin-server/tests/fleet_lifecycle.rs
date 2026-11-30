@@ -824,6 +824,42 @@ async fn a_container_whose_hello_names_the_other_test_mode_is_stopped() {
 }
 
 #[tokio::test]
+async fn a_router_started_with_a_namespace_reports_its_containers_start_check_warnings() {
+    // The router's tasks run on this test's thread, so they see the local recorder.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let logs = fleet_support::Logs::capture();
+    let d = Deployment::new(false).await;
+    let control = Arc::new(StubControl::default());
+    *control.warnings.lock().unwrap() = vec!["cluster_api_reachable".into()];
+    d.launcher
+        .set_runner(stub_runner("0.1.0", true, control.clone()));
+    let r = d
+        .router_with("0.1.0", |t| *t.namespace = Some("knoggin-users".into()))
+        .await
+        .unwrap();
+    // A request claims a container, which says hello with the warning first.
+    save(&r, None, "kept").await;
+    assert!(
+        eventually(LIMIT, || async {
+            metrics
+                .render()
+                .contains("knoggin_isolation_warnings_total{check=\"cluster_api_reachable\"} 1")
+        })
+        .await,
+        "{}",
+        metrics.render()
+    );
+    let log = logs.take();
+    assert!(
+        log.lines().any(|l| l.contains(" WARN ")
+            && l.contains("NetworkPolicy is not enforced in namespace knoggin-users")),
+        "{log}"
+    );
+}
+
+#[tokio::test]
 async fn a_container_whose_parked_call_fails_still_exits_and_the_loop_frees_its_lease() {
     let d = Deployment::new(false).await;
     let r = d.router("0.1.0").await;

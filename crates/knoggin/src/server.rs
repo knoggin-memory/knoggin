@@ -581,6 +581,14 @@ fn kubernetes_launcher(config: &Config, env: &Env) -> anyhow::Result<KubernetesL
     .map_err(|e| anyhow!(e))
 }
 
+/// Where user pods run, whose start-check warnings the router reports:
+/// `launcher.kubernetes.namespace` with `launcher.kind = "kubernetes"`, none for the other
+/// launchers, whose containers make no start checks.
+fn user_pod_namespace(config: &Config) -> Option<String> {
+    (config.launcher.kind == Some(LauncherKind::Kubernetes))
+        .then(|| config.launcher.kubernetes.namespace.clone())
+}
+
 /// The trial user pod at start ([`KubernetesLauncher::dry_run`]), tried again while the
 /// cluster's API cannot be reached, for up to `limit`. A refusal is printed on standard error
 /// as well as logged, and stops the start.
@@ -710,6 +718,7 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         None => (None, None, None),
     };
     let (stop, _watching) = stop_signal()?;
+    let namespace = user_pod_namespace(config);
     // On one host the launcher service's client and its `attach`; on AWS ECS, whose spec is
     // the router's own task definition; on Kubernetes the launcher, whose spec it builds
     // from its settings, and the router's address for pods.
@@ -828,6 +837,7 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
             before_rollout: Some(before_rollout),
             backends,
             timing: Timing::default(),
+            namespace,
         },
         stopped(stop),
     )
@@ -841,7 +851,9 @@ fn exit_code(code: i32) -> u8 {
 
 /// `knoggin serve`, inside a user container: five environment values and the model.
 pub(crate) async fn serve(config: &Config, env: &Env) -> anyhow::Result<u8> {
-    use knoggin_server::container::{ServeConfig, ServeModel, ServeTimings, serve};
+    use knoggin_server::container::{
+        ServeConfig, ServeModel, ServeTimings, StartChecks, memory_max, serve, swap_enabled,
+    };
     let container_env = ContainerEnv::from_lookup(|k| env.vars.get(k).map(|v| v.expose().clone()))
         .map_err(|e| anyhow!("{e}: knoggin serve runs in a container a launcher started"))?;
     // The sender must outlive the role (a dropped sender makes the host's wait spin).
@@ -855,6 +867,19 @@ pub(crate) async fn serve(config: &Config, env: &Env) -> anyhow::Result<u8> {
             Some(m),
         )
     };
+    // The start checks run on Kubernetes only; the memory limit is read everywhere.
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let checks = match &env.kubernetes_host {
+        Some(host) => StartChecks::kubernetes(
+            host,
+            env.kubernetes_port.as_deref(),
+            swap_enabled(
+                read("/sys/fs/cgroup/memory.swap.max").as_deref(),
+                read("/proc/meminfo").as_deref(),
+            ),
+        ),
+        None => StartChecks::default(),
+    };
     let (stop, _watching) = stop_signal()?;
     let end = serve(
         SocketAddr::from(([0, 0, 0, 0], 8443)),
@@ -865,6 +890,8 @@ pub(crate) async fn serve(config: &Config, env: &Env) -> anyhow::Result<u8> {
             local_address: None,
             model,
             timings: ServeTimings::default(),
+            checks,
+            memory_max: memory_max(read("/sys/fs/cgroup/memory.max").as_deref()),
         },
         stopped(stop),
     )
@@ -1036,6 +1063,18 @@ mod tests {
             trial_pod(&k, &pod_env(), limit).await,
             Err("the cluster refused a trial user pod in namespace users: violates PodSecurity \"restricted:latest\"".into())
         );
+    }
+
+    #[test]
+    fn a_router_on_kubernetes_reports_start_checks_for_its_users_namespace() {
+        let mut config = Config::default();
+        config.launcher.kubernetes.namespace = "knoggin-users".into();
+        for kind in [None, Some(LauncherKind::Docker), Some(LauncherKind::Ecs)] {
+            config.launcher.kind = kind;
+            assert_eq!(user_pod_namespace(&config), None, "{kind:?}");
+        }
+        config.launcher.kind = Some(LauncherKind::Kubernetes);
+        assert_eq!(user_pod_namespace(&config), Some("knoggin-users".into()));
     }
 
     #[test]

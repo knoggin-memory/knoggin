@@ -20,7 +20,7 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use knoggin_core::snapshot::SnapshotName;
-use knoggin_server::container::{EndReason, ServeTimings};
+use knoggin_server::container::{EndReason, ServeTimings, StartChecks};
 use knoggin_server::link::api::{ContainerPhase, paths};
 use knoggin_server::link::{CertPin, Nonce, Peer, ServerIdentity};
 use knoggin_server::storage::{Fault, names};
@@ -59,6 +59,7 @@ async fn hello_claim_and_the_router_token() {
     let first = first.unwrap();
     assert!(first.test_mode);
     assert_eq!(first.protocols, [2]);
+    assert!(first.warnings.is_empty(), "no start checks, no warnings");
     assert!(c.hello(&nonce).await.0.is_none(), "a replayed nonce");
     let other = Nonce::random().unwrap();
     assert!(!c.launch.check_proof(&other, &cert, &first.proof));
@@ -174,6 +175,44 @@ async fn hello_claim_and_the_router_token() {
     let req = c.request(a.user, a.store, Method::GET, "/v1/memories", Body::empty());
     assert!(fresh.request(req).await.is_err());
     let _: CertPin = impostor.pin();
+}
+
+#[tokio::test]
+async fn hello_waits_for_the_start_checks_and_reports_what_they_found() {
+    let rig = Rig::start(Options::default()).await;
+    // A local listener stands in for the cluster API and stays reachable; the metadata
+    // address is a closed port.
+    let api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metadata = closed.local_addr().unwrap();
+    drop(closed);
+    let checks = StartChecks {
+        must_not_reach: vec![
+            ("cluster_api_reachable", api.local_addr().unwrap()),
+            ("metadata_reachable", metadata),
+        ],
+        swap_enabled: true,
+    };
+    let started = std::time::Instant::now();
+    let c = rig.unchecked_container(quick(), checks, None).await;
+    let (status, _, _) = c.hello_reply(&Nonce::random().unwrap()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "not yet");
+    let answer = loop {
+        let (status, answer, _) = c.hello_reply(&Nonce::random().unwrap()).await;
+        if status == StatusCode::OK {
+            break answer.unwrap();
+        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the checks never end"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    // Ten rounds a second apart while the address stays reachable.
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(9), "{took:?}");
+    assert_eq!(answer.warnings, ["cluster_api_reachable", "swap_enabled"]);
 }
 
 #[tokio::test]
@@ -977,6 +1016,32 @@ async fn the_memory_budget_refuses_writes_and_locks_a_store_that_cannot_fit() {
     assert_eq!(v["error"]["reason"], "out_of_memory");
     let status = small.status().await;
     assert_eq!(status.locks.len(), 1);
+}
+
+#[tokio::test]
+async fn a_cgroup_limit_below_the_claim_sets_the_memory_budget() {
+    const MODEL: u64 = 928 * 1024 * 1024;
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    // The claiming router's setting is a GiB more than this container's cgroup allows,
+    // as in a size rollout: the cgroup's 40,000 bytes of budget hold.
+    let c = rig.limited_container(quick(), Some(MODEL + 100_000)).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, MODEL + GIB)).await;
+    let mut refused = false;
+    for i in 0..400 {
+        let summary = format!("memory number {i} with some words to take room in the store");
+        match c.save(a, &summary).await {
+            StatusCode::CREATED => {}
+            StatusCode::INSUFFICIENT_STORAGE => {
+                refused = true;
+                break;
+            }
+            other => panic!("{other}"),
+        }
+    }
+    assert!(refused, "the cgroup limit never refused a write");
 }
 
 #[tokio::test]

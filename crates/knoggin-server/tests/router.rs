@@ -113,6 +113,7 @@ impl World {
             router_pin: pin,
             log_level: LogLevel::Info,
             allow_downgrade: false,
+            namespace: None,
         };
         f(&mut config);
         Fleet::new(
@@ -238,6 +239,107 @@ async fn two_routers_race_to_claim_one_user_and_both_are_served() {
     let lease = w.lease(u).await;
     assert_eq!(lease.claims(w.clock.now()), 1, "exactly one claim won");
     assert_eq!(w.count(ContainerState::Claimed).await, 1);
+}
+
+/// Log lines written into a shared buffer.
+#[derive(Clone, Default)]
+struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Sink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_hello_with_start_check_warnings_still_gives_a_ready_container() {
+    // The current-thread runtime runs the fleet's tasks on this thread, so they see the
+    // local recorder and subscriber.
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let count = |check: &str| {
+        let prefix = format!("knoggin_isolation_warnings_total{{check=\"{check}\"}} ");
+        metrics
+            .render()
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix.as_str())?.parse::<u64>().ok())
+    };
+    let lines = || {
+        let text = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        text.lines()
+            .filter(|l| l.contains(" WARN ") && l.contains("isolation_not_enforced"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    let w = World::new().await;
+    *w.control.warnings.lock().unwrap() =
+        vec!["cluster_api_reachable".into(), "swap_enabled".into()];
+    let f = w.fleet(BUILD, true, |c| c.namespace = Some("knoggin-users".into()));
+    // Two containers start with the same warnings, within one log window.
+    for _ in 0..2 {
+        let spec = BuildSpec {
+            build: BUILD.into(),
+            spec: String::new(),
+        };
+        assert!(f.launch(spec).await.unwrap());
+    }
+    wait_ready(&w, 2).await;
+    assert_eq!(w.count(ContainerState::Ready).await, 2);
+    // The report runs right after the record turns ready; let the launch tasks finish.
+    for _ in 0..80 {
+        if count("swap_enabled") == Some(2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(count("cluster_api_reachable"), Some(2));
+    assert_eq!(count("swap_enabled"), Some(2));
+    assert_eq!(count("metadata_reachable"), None);
+    let logged = lines();
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    assert!(
+        logged[0].contains(
+            "a user container can reach the cluster API. NetworkPolicy is not enforced in \
+             namespace knoggin-users"
+        ),
+        "{logged:?}"
+    );
+    assert!(
+        logged[1].contains("a user container may swap."),
+        "{logged:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_router_off_kubernetes_ignores_start_check_warnings() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let w = World::new().await;
+    *w.control.warnings.lock().unwrap() = vec!["cluster_api_reachable".into()];
+    let f = w.fleet(BUILD, true, |_| {});
+    warm(&f, user()).await;
+    assert_eq!(w.count(ContainerState::Claimed).await, 1);
+    assert!(
+        !metrics
+            .render()
+            .contains("knoggin_isolation_warnings_total"),
+        "{}",
+        metrics.render()
+    );
 }
 
 #[tokio::test]

@@ -395,6 +395,10 @@ pub struct RouterStart {
     pub backends: Backends,
     /// The router's waits; `Timing::default()` outside tests.
     pub timing: forward::Timing,
+    /// `launcher.kubernetes.namespace` when the launcher runs user pods on Kubernetes,
+    /// `None` for every other launcher. When set, the start-check warnings of a
+    /// container's `hello` are counted and logged.
+    pub namespace: Option<String>,
 }
 
 impl std::fmt::Debug for RouterStart {
@@ -438,6 +442,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         before_rollout,
         backends,
         timing,
+        namespace,
     } = start;
     let rate = |r: crate::settings::RateSetting| knoggin_http::edge::Rate {
         per_second: r.rps,
@@ -547,6 +552,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             router_pin: identity.pin(),
             log_level: settings.log_level,
             allow_downgrade: settings.rollout.allow_downgrade,
+            namespace,
         },
         db.clone(),
         fields.clone(),

@@ -13,7 +13,7 @@ mod routes;
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,7 +25,7 @@ use knoggin_core::ops::{ModelState, ModelStatus};
 use knoggin_core::testing::FakeProvider;
 use knoggin_http::host::{BackendError, Providers, StoreHost};
 use knoggin_state::record::Slot;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OnceCell, Semaphore, watch};
 use tokio::time::Instant;
 
@@ -45,6 +45,17 @@ const EMBED_ALLOWANCE: Duration = Duration::from_secs(30 * 60);
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// The longest pause between two tries of the final snapshots after a stop signal.
 const MAX_SAVE_PAUSE: Duration = Duration::from_secs(60);
+/// The cloud metadata address a fenced container must not reach.
+const METADATA: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80);
+/// How long one connect of the reach check may take; a timeout counts as blocked.
+const REACH_TIMEOUT: Duration = Duration::from_secs(1);
+/// The pause between two rounds of the reach check.
+const REACH_PAUSE: Duration = Duration::from_secs(1);
+/// Rounds of the reach check while something is reachable. A new pod can be open for a
+/// moment until its network policies land, so one reachable round is not yet a warning.
+// ponytail: fixed at 10 rounds (about 10 s per pod start on an unfenced cluster); make it a
+// setting if start time on unfenced clusters turns out to matter.
+const REACH_ROUNDS: u32 = 10;
 
 /// The embedding model as the role gets it: the binary's model loop, or the fake one of
 /// test mode.
@@ -127,6 +138,54 @@ impl Default for ServeTimings {
     }
 }
 
+/// Start checks whose results `hello` reports as warnings. Nothing is refused for them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartChecks {
+    /// Addresses a fenced container must not reach: (warning name, address).
+    pub must_not_reach: Vec<(&'static str, SocketAddr)>,
+    /// True when the cgroup allows swap and the node has swap.
+    pub swap_enabled: bool,
+}
+
+impl StartChecks {
+    /// The checks of a container on Kubernetes: the cluster API at `host` and `port`
+    /// (`KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`, 443 when the port is not
+    /// given) and the cloud metadata address.
+    pub fn kubernetes(host: &str, port: Option<&str>, swap_enabled: bool) -> Self {
+        let port = port.and_then(|p| p.parse().ok()).unwrap_or(443);
+        let api = host
+            .parse()
+            .ok()
+            .map(|ip| ("cluster_api_reachable", SocketAddr::new(ip, port)));
+        Self {
+            must_not_reach: api
+                .into_iter()
+                .chain([("metadata_reachable", METADATA)])
+                .collect(),
+            swap_enabled,
+        }
+    }
+}
+
+/// Whether the container may swap: the cgroup's `memory.swap.max` is there and not `0`,
+/// and `/proc/meminfo` shows a `SwapTotal` above 0. A missing file means no.
+pub fn swap_enabled(swap_max: Option<&str>, meminfo: Option<&str>) -> bool {
+    let cgroup = swap_max.is_some_and(|t| t.trim() != "0");
+    let node = meminfo.is_some_and(|m| {
+        m.lines()
+            .filter_map(|l| l.strip_prefix("SwapTotal:"))
+            .filter_map(|v| v.split_whitespace().next()?.parse::<u64>().ok())
+            .any(|kib| kib > 0)
+    });
+    cgroup && node
+}
+
+/// The cgroup memory limit in bytes from the text of `memory.max`; `None` for `max` or a
+/// missing file.
+pub fn memory_max(text: Option<&str>) -> Option<u64> {
+    text?.trim().parse().ok()
+}
+
 /// What the container role is started with. No role function reads the environment.
 #[derive(Debug)]
 pub struct ServeConfig {
@@ -142,6 +201,10 @@ pub struct ServeConfig {
     pub model: ServeModel,
     /// The park sequence's waits.
     pub timings: ServeTimings,
+    /// Start checks whose results `hello` reports. Empty outside Kubernetes.
+    pub checks: StartChecks,
+    /// The cgroup memory limit in bytes, when there is one.
+    pub memory_max: Option<u64>,
 }
 
 /// Why a container role ended.
@@ -212,6 +275,10 @@ pub(crate) struct Shared {
     model: ServeModel,
     cert_der: Vec<u8>,
     timings: ServeTimings,
+    /// The cgroup memory limit; the memory budget follows the smaller of it and the claim's.
+    memory_max: Option<u64>,
+    /// The start checks' warnings, once they are done; `hello` answers 503 until then.
+    warnings: OnceLock<Vec<String>>,
     link: Arc<Link>,
     phase: Mutex<Phase>,
     claim: OnceLock<Arc<Claim>>,
@@ -274,6 +341,23 @@ impl Shared {
 
     fn lease_lost(&self) -> bool {
         *self.link.lost.borrow()
+    }
+
+    /// Records the start checks' result: the names still reachable, and `swap_enabled`.
+    fn checked(&self, reachable: Vec<&'static str>, swap_enabled: bool) {
+        let mut warnings: Vec<String> = reachable.into_iter().map(String::from).collect();
+        if swap_enabled {
+            warnings.push("swap_enabled".into());
+        }
+        if !warnings.is_empty() {
+            tracing::warn!(
+                kind = "isolation_not_enforced",
+                container_id = %self.env.container_id,
+                warnings = %warnings.join(", "),
+                "the start checks found that this container is not fenced as it should be"
+            );
+        }
+        let _ = self.warnings.set(warnings);
     }
 
     /// When an idle park is due, given the last failed park.
@@ -354,11 +438,23 @@ pub async fn serve(
 /// [`serve`] on a listener the caller bound (the fleet tests bind port 0 and read it).
 pub async fn serve_on(
     listener: TcpListener,
-    config: ServeConfig,
+    mut config: ServeConfig,
     stop: impl Future<Output = ()> + Send,
 ) -> ServeEnd {
+    let checks = std::mem::take(&mut config.checks);
     let Some((shared, tls)) = build(config) else {
         return ServeEnd::of(EndReason::Failed);
+    };
+    // Without addresses to try the result is known at once, before `hello` can be asked.
+    let checking = if checks.must_not_reach.is_empty() {
+        shared.checked(Vec::new(), checks.swap_enabled);
+        None
+    } else {
+        let s = shared.clone();
+        Some(tokio::spawn(async move {
+            let reachable = reach_check(&checks.must_not_reach).await;
+            s.checked(reachable, checks.swap_enabled);
+        }))
     };
     let (stop_server, server_stopped) = tokio::sync::oneshot::channel::<()>();
     let mut server = tokio::spawn(serve_tls(
@@ -371,6 +467,9 @@ pub async fn serve_on(
         },
     ));
     let end = drive(&shared, stop).await;
+    if let Some(checking) = checking {
+        checking.abort();
+    }
     if let Some(claim) = shared.claim.get() {
         claim.host.shutdown();
     }
@@ -402,6 +501,8 @@ fn build(config: ServeConfig) -> Option<(Arc<Shared>, Arc<rustls::ServerConfig>)
         local_address,
         model,
         timings,
+        checks: _,
+        memory_max,
     } = config;
     let identity = ServerIdentity::for_container(env.container_id).ok()?;
     let tls = server_config(&identity).ok()?;
@@ -427,6 +528,8 @@ fn build(config: ServeConfig) -> Option<(Arc<Shared>, Arc<rustls::ServerConfig>)
         model,
         cert_der: identity.cert_der().to_vec(),
         timings,
+        memory_max,
+        warnings: OnceLock::new(),
         link,
         phase: Mutex::new(Phase::Ready),
         claim: OnceLock::new(),
@@ -441,6 +544,30 @@ fn build(config: ServeConfig) -> Option<(Arc<Shared>, Arc<rustls::ServerConfig>)
         nonces: Mutex::new(VecDeque::new()),
     });
     Some((shared, tls))
+}
+
+/// Tries a TCP connect to every address at once, each bounded by a second. Only a completed
+/// connect counts as reachable. Done at the first round where nothing is reachable;
+/// otherwise again after a second, at most [`REACH_ROUNDS`] rounds. Returns the names still
+/// reachable in the last round.
+async fn reach_check(targets: &[(&'static str, SocketAddr)]) -> Vec<&'static str> {
+    let mut round = 1;
+    loop {
+        let reachable: Vec<&'static str> =
+            futures_util::future::join_all(targets.iter().map(|&(name, address)| async move {
+                let connect = tokio::time::timeout(REACH_TIMEOUT, TcpStream::connect(address));
+                matches!(connect.await, Ok(Ok(_))).then_some(name)
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        if reachable.is_empty() || round == REACH_ROUNDS {
+            return reachable;
+        }
+        round += 1;
+        tokio::time::sleep(REACH_PAUSE).await;
+    }
 }
 
 /// The main loop: waits for a claim, then for a park trigger, and runs the park sequence:
@@ -525,5 +652,94 @@ async fn park(s: &Arc<Shared>, claim: &Claim, stopping: bool) -> bool {
         }
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(MAX_SAVE_PAUSE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn swap_needs_both_the_cgroup_and_the_node() {
+        let swap =
+            "MemTotal:        8000000 kB\nSwapTotal:       2097148 kB\nSwapFree: 2097148 kB\n";
+        let no_swap = "MemTotal:        8000000 kB\nSwapTotal:             0 kB\n";
+        assert!(swap_enabled(Some("max\n"), Some(swap)));
+        assert!(swap_enabled(Some("1048576\n"), Some(swap)));
+        assert!(
+            !swap_enabled(Some("0\n"), Some(swap)),
+            "the cgroup allows none"
+        );
+        assert!(
+            !swap_enabled(None, Some(swap)),
+            "no swap file in the cgroup"
+        );
+        assert!(
+            !swap_enabled(Some("max\n"), Some(no_swap)),
+            "the node has none"
+        );
+        assert!(!swap_enabled(Some("max\n"), None));
+        assert!(!swap_enabled(None, None));
+    }
+
+    #[test]
+    fn memory_max_is_a_number_or_nothing() {
+        assert_eq!(memory_max(Some("1610612736\n")), Some(1_610_612_736));
+        assert_eq!(memory_max(Some("max\n")), None);
+        assert_eq!(memory_max(None), None);
+    }
+
+    #[test]
+    fn on_kubernetes_the_cluster_api_and_the_metadata_address_are_checked() {
+        let checks = StartChecks::kubernetes("10.96.0.1", Some("6443"), true);
+        assert_eq!(
+            checks.must_not_reach,
+            [
+                ("cluster_api_reachable", "10.96.0.1:6443".parse().unwrap()),
+                ("metadata_reachable", "169.254.169.254:80".parse().unwrap()),
+            ]
+        );
+        assert!(checks.swap_enabled);
+        let checks = StartChecks::kubernetes("fd00::1", None, false);
+        assert_eq!(
+            checks.must_not_reach[0],
+            ("cluster_api_reachable", "[fd00::1]:443".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_closed_port_is_blocked_at_once() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        let started = Instant::now();
+        assert!(
+            reach_check(&[("metadata_reachable", address)])
+                .await
+                .is_empty()
+        );
+        assert!(started.elapsed() < REACH_PAUSE, "no second round");
+    }
+
+    #[tokio::test]
+    async fn an_address_that_closes_after_two_rounds_gives_no_warning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let _ = listener.accept().await;
+            }
+        });
+        let started = Instant::now();
+        assert!(
+            reach_check(&[("cluster_api_reachable", address)])
+                .await
+                .is_empty()
+        );
+        let took = started.elapsed();
+        assert!(took >= REACH_PAUSE * 2, "three rounds, {took:?}");
+        assert!(took < REACH_PAUSE * 4, "{took:?}");
     }
 }

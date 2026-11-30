@@ -62,7 +62,8 @@ Outside the crate: `knoggin_http::ctx::headers::{CONTAINER_ID, INTERNAL_STATUS}`
   `SignedRequest` exactly as given (method, URL, every header). `names::snapshot_key(store,
   name)` is the only way to build a key.
 - **Memory budget.** `settings::store_budget(memory_limit_bytes)` on both sides; the broker's
-  `sizeBytes` bound is twice `store_budget(containers.memory_limit_bytes())`.
+  `sizeBytes` bound is twice `store_budget(containers.memory_limit_bytes())`. A container
+  budgets on the smaller of its claim's `memory_limit_bytes` and its own cgroup limit.
 
 ## The router side
 
@@ -86,6 +87,7 @@ let code: i32 = router::run_router(RouterStart {
                                // on Kubernetes the trial pod (KubernetesLauncher::dry_run) in place of attach
     backends: Backends { state_db, key_provider, launcher },
     timing: Timing::default(),
+    namespace,                 // launcher.kubernetes.namespace on Kubernetes, None for docker and ecs
 }, shutdown_signal).await;
 ```
 
@@ -99,7 +101,7 @@ ServeConfig, stop) -> ServeEnd` on `container::runtime()`; `main` exits with `en
 | Module | Offers |
 | --- | --- |
 | `lease` | `Fleet::new(FleetConfig, db, field_keys, launcher, storage, clock)`; `acquire(slot, owner, wait)`, `mark_gone(id, Option<StopReason>, Caller)`, `finish_parked(id)`, `request_park(slot, reason)`, `ask_park(slot, reason)`, `status`, `park`, `limits()` (the internal listener's `PeerLimits`), `shutdown().await` (ends and joins its tasks) |
-| `pool` | `Fleet::launch(BuildSpec)` (record `starting` first, the rest as an owned task) |
+| `pool` | `Fleet::launch(BuildSpec)` (record `starting` first, the rest as an owned task); with `FleetConfig.namespace` set, a checked `hello`'s warnings go to `launcher::kubernetes::report_start_warnings` and the container is ready all the same |
 | `reconcile` | `run(fleet, events, stop)`, `Fleet::take_leadership`, `Fleet::pass(&mut Reconciler)` |
 | `provider_events` | `ProviderEvents::new(settings, issuer, test_mode, db, field_keys, clock)`, `pass()`: with `settings.provider_events` the router builds it and the reconcile leader runs it after each pass |
 | `rollout` | `at_start(meta, own, allow_downgrade)` |
@@ -131,12 +133,15 @@ let end: ServeEnd = container::serve_on(listener, ServeConfig {
     local_address: None,       // Some(127.0.0.x) in the fleet tests on Linux
     model: ServeModel::fake(), // or ServeModel::new(identity, state_rx, providers) in main
     timings: ServeTimings::default(),
+    checks: StartChecks::default(), // main: StartChecks::kubernetes(..) when KUBERNETES_SERVICE_HOST is set
+    memory_max: None,          // main: container::memory_max(text of /sys/fs/cgroup/memory.max)
 }, stop_signal).await;         // `serve(addr, ..)` binds first; main uses `container::runtime()`
 // end.exit_code: 0 after a park or an unclaimed stop, 1 after lease_lost or a failed start;
 // end.reason: EndReason::{Parked, Stopped, LeaseLost, Failed}.
 ```
 
-The role answers `hello` (needs `Knoggin-Protocol`; a nonce is answered once), `claim`
+The role answers `hello` (needs `Knoggin-Protocol`; a nonce is answered once; 503 until the
+model is ready and the start checks are done, whose warnings it then lists), `claim`
 (409 `conflict` on a second one), `park` (202) and `status` behind the router token, and any
 other path as a forwarded store request (`RequestContext::write_internal_headers` plus
 `write_router_call`). While parking it answers 503 with `Knoggin-Internal-Status: parking`.

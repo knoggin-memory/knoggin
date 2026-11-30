@@ -37,7 +37,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use uuid::Uuid;
 
-use crate::container::{ServeConfig, ServeModel, ServeTimings, serve_on};
+use crate::container::{ServeConfig, ServeModel, ServeTimings, StartChecks, serve_on};
 use crate::launcher::{
     ContainerEnv, ContainerInfo, ContainerSpec, EndReason, Ended, LaunchError, LaunchHandle,
     Launcher, RunState,
@@ -404,6 +404,8 @@ pub fn serve_runner(build: &str, test_mode: bool, timings: ServeTimings) -> Runn
                 local_address,
                 model: ServeModel::fake(),
                 timings,
+                checks: StartChecks::default(),
+                memory_max: None,
             };
             Box::pin(async move {
                 let end = serve_on(listener, config, async {
@@ -468,6 +470,8 @@ pub struct StubControl {
     pub status_sent: Arc<AtomicUsize>,
     /// `park` calls with the router token, so far.
     pub parks: AtomicUsize,
+    /// The start-check warnings `hello` reports.
+    pub warnings: Mutex<Vec<String>>,
 }
 
 impl Default for StubControl {
@@ -480,6 +484,7 @@ impl Default for StubControl {
             hang_park: AtomicBool::new(false),
             status_sent: Arc::new(AtomicUsize::new(0)),
             parks: AtomicUsize::new(0),
+            warnings: Mutex::new(Vec::new()),
         }
     }
 }
@@ -533,6 +538,7 @@ async fn hello(State(s): State<Stub>, Query(q): Query<HelloQuery>) -> Response {
                 .hello_proof(&nonce, &s.cert_der)
                 .expose()
                 .to_owned(),
+            warnings: s.control.warnings.lock().unwrap().clone(),
         },
     )
 }

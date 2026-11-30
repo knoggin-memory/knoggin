@@ -123,6 +123,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
             router_pin: ServerIdentity::for_container(Uuid::now_v7()).unwrap().pin(),
             log_level: LogLevel::Info,
             allow_downgrade: false,
+            namespace: None,
         },
         db.clone(),
         fields.clone(),
