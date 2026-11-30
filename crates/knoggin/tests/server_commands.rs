@@ -215,6 +215,52 @@ fn the_router_on_aws_refuses_each_missing_setting_before_it_connects() {
     );
 }
 
+/// Kubernetes: the launcher's settings at load, then a router outside a cluster. Nothing
+/// reaches a cluster.
+#[test]
+fn the_router_on_kubernetes_refuses_each_missing_setting_and_to_run_outside_a_cluster() {
+    let home = Home::new();
+    let mut config = "[launcher]\nkind = \"kubernetes\"\n[launcher.kubernetes]\n".to_owned();
+    let step = |config: &mut String, add: &str, needle: &str| {
+        *config = config.replace(
+            "[launcher.kubernetes]\n",
+            &format!("[launcher.kubernetes]\n{add}"),
+        );
+        refused(&home, config, &["router"], 1, needle);
+    };
+    step(&mut config, "", "launcher.kubernetes.namespace must be set");
+    step(
+        &mut config,
+        "namespace = \"knoggin-users\"\n",
+        "launcher.kubernetes.image must be <repository>@sha256:<64 hex digits>",
+    );
+    step(
+        &mut config,
+        &format!(
+            "image = \"ghcr.io/knoggin-memory/knoggin@sha256:{}\"\n",
+            "0".repeat(64)
+        ),
+        "internal.router_url must be set with launcher.kind = \"kubernetes\"",
+    );
+    config.insert_str(
+        0,
+        "[internal]\nrouter_url = \"https://knoggin-internal.knoggin.svc:8443\"\n",
+    );
+    step(
+        &mut config,
+        "",
+        "launcher.kind = \"kubernetes\" needs to run inside a cluster (KUBERNETES_SERVICE_HOST is not set)",
+    );
+    let inside = Home::new().with("KUBERNETES_SERVICE_HOST", "10.96.0.1");
+    refused(
+        &inside,
+        &config,
+        &["router"],
+        1,
+        "launcher.kind = \"kubernetes\" needs to run inside a cluster (KUBERNETES_SERVICE_PORT is not set)",
+    );
+}
+
 #[test]
 fn the_other_roles_refuse_what_they_miss_and_wrong_usage_exits_2() {
     let home = Home::new();

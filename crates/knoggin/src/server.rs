@@ -18,10 +18,13 @@ use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_http::edge;
 use knoggin_server::admin::{AdminError, ItemKey, cannot_write, finish_key_set, replace_key_set};
 use knoggin_server::kms::KmsKeyProvider;
-use knoggin_server::launcher::{BuildInfo, ContainerEnv, DockerLauncher, EcsLauncher, Launcher};
-use knoggin_server::link::InternalSecret;
+use knoggin_server::launcher::kubernetes::{ApiServer, DryRunError};
+use knoggin_server::launcher::{
+    BuildInfo, ContainerEnv, DockerLauncher, EcsLauncher, KubernetesLauncher, Launcher,
+};
+use knoggin_server::link::{InternalSecret, ServerIdentity};
 use knoggin_server::router::{
-    Backends, Listeners, RouterStart, forward::Timing, reserve, run_router,
+    Backends, Listeners, RouterStart, forward::Timing, pods_router_url, reserve, run_router,
 };
 use knoggin_server::settings::{
     Cidr, ContainerSettings, EcsSettings, InternalSettings, LauncherServiceSettings,
@@ -415,6 +418,7 @@ fn containers(config: &Config) -> anyhow::Result<ContainerSettings> {
         max_lifetime_hours: c.max_lifetime_hours,
         claim_wait_ms: c.claim_wait_ms,
         max_per_user: c.max_per_user,
+        start_seconds: c.start_seconds,
     })
 }
 
@@ -492,13 +496,22 @@ enum LauncherSetting {
     Docker(DockerLauncher),
     /// AWS: ECS.
     Ecs(EcsSettings),
+    /// Kubernetes: the client of the cluster's API server.
+    Kubernetes(KubernetesLauncher),
 }
 
-/// `launcher.*`: on one host the launcher service's client, on AWS the ECS settings.
-fn launcher_setting(config: &Config) -> anyhow::Result<LauncherSetting> {
+/// `launcher.*`: on one host the launcher service's client, on AWS the ECS settings, on
+/// Kubernetes the launcher, which reads the service account's CA certificate and connects
+/// to nothing yet.
+fn launcher_setting(config: &Config, env: &Env) -> anyhow::Result<LauncherSetting> {
     match config.launcher.kind {
-        None => bail!("launcher.kind is required on a server: docker (one host) or ecs (AWS)"),
+        None => bail!(
+            "launcher.kind is required on a server: docker (one host), ecs (AWS) or kubernetes"
+        ),
         Some(LauncherKind::Ecs) => return ecs_settings(config).map(LauncherSetting::Ecs),
+        Some(LauncherKind::Kubernetes) => {
+            return kubernetes_launcher(config, env).map(LauncherSetting::Kubernetes);
+        }
         Some(LauncherKind::Docker) => {}
     }
     let token = config
@@ -543,6 +556,62 @@ fn ecs_settings(config: &Config) -> anyhow::Result<EcsSettings> {
     })
 }
 
+/// `launcher.kubernetes.*` with the cluster's API server from the pod's environment.
+fn kubernetes_launcher(config: &Config, env: &Env) -> anyhow::Result<KubernetesLauncher> {
+    let inside = |name: &str, value: &Option<String>| {
+        value.clone().ok_or_else(|| {
+            anyhow!(
+                "launcher.kind = \"kubernetes\" needs to run inside a cluster ({name} is not set)"
+            )
+        })
+    };
+    let host = inside("KUBERNETES_SERVICE_HOST", &env.kubernetes_host)?;
+    let port = inside("KUBERNETES_SERVICE_PORT", &env.kubernetes_port)?;
+    let api = ApiServer::in_cluster(&host, &port)
+        .context("reading the service account's CA certificate")?;
+    let c = &config.containers;
+    KubernetesLauncher::new(
+        api,
+        config.launcher.kubernetes.settings()?,
+        c.memory_mib,
+        &c.runtime,
+        env.test_mode,
+        system_clock(),
+    )
+    .map_err(|e| anyhow!(e))
+}
+
+/// The trial user pod at start ([`KubernetesLauncher::dry_run`]), tried again while the
+/// cluster's API cannot be reached, for up to `limit`. A refusal is printed on standard error
+/// as well as logged, and stops the start.
+#[allow(clippy::print_stderr)]
+async fn trial_pod(
+    launcher: &KubernetesLauncher,
+    env: &ContainerEnv,
+    limit: Duration,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match launcher.dry_run(env).await {
+            Ok(()) => return Ok(()),
+            Err(DryRunError::Unavailable) if tokio::time::Instant::now() < deadline => {
+                tracing::warn!(kind = "start", "the cluster API cannot be reached yet");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(DryRunError::Unavailable) => {
+                return Err(format!(
+                    "the trial user pod: the cluster API could not be reached in {} seconds",
+                    limit.as_secs()
+                ));
+            }
+            Err(DryRunError::Refused(text)) => {
+                eprintln!("knoggin: {text}");
+                return Err(text);
+            }
+        }
+    }
+}
+
 /// A task that ends when this is dropped, so that a role's helpers end with it.
 pub(crate) struct Owned(tokio::task::JoinHandle<()>);
 
@@ -576,7 +645,7 @@ async fn stopped(mut rx: watch::Receiver<bool>) {
 /// `knoggin router`.
 pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
     // Every setting first, then the connections.
-    let launcher = launcher_setting(config)?;
+    let launcher = launcher_setting(config, env)?;
     if matches!(launcher, LauncherSetting::Docker(_)) && config.containers.max == 0 {
         bail!(
             "with launcher.kind = \"docker\" containers.max must be set: one host has a fixed amount of memory"
@@ -607,6 +676,7 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         launcher: match launcher {
             LauncherSetting::Docker(_) => "docker",
             LauncherSetting::Ecs(_) => "ecs",
+            LauncherSetting::Kubernetes(_) => "kubernetes",
         },
     };
     let keys = key_provider(&keys).await?;
@@ -641,31 +711,65 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
     };
     let (stop, _watching) = stop_signal()?;
     // On one host the launcher service's client and its `attach`; on AWS ECS, whose spec is
-    // the router's own task definition.
-    let (docker, launcher, one_host, spec): (_, Arc<dyn Launcher>, _, _) = match launcher {
-        LauncherSetting::Docker(d) => {
-            let d = Arc::new(d);
-            (
-                Some(d.clone()),
-                d,
-                // Named in each launch; the launcher service gives every container the
-                // router's address on the container's own network instead.
-                Some("https://router:8443".to_owned()),
-                String::new(),
-            )
-        }
-        LauncherSetting::Ecs(e) => {
-            let spec = e.task_definition.clone();
-            (
-                None,
-                Arc::new(EcsLauncher::new(&aws_config().await, e)),
-                None,
-                spec,
-            )
-        }
-    };
+    // the router's own task definition; on Kubernetes the launcher, whose spec it builds
+    // from its settings, and the router's address for pods.
+    let (docker, kubernetes, launcher, one_host, relay, spec): (_, _, Arc<dyn Launcher>, _, _, _) =
+        match launcher {
+            LauncherSetting::Docker(d) => {
+                let d = Arc::new(d);
+                (
+                    Some(d.clone()),
+                    None,
+                    d,
+                    true,
+                    // Named in each launch; the launcher service gives every container the
+                    // router's address on the container's own network instead.
+                    Some("https://router:8443".to_owned()),
+                    String::new(),
+                )
+            }
+            LauncherSetting::Ecs(e) => {
+                let spec = e.task_definition.clone();
+                (
+                    None,
+                    None,
+                    Arc::new(EcsLauncher::new(&aws_config().await, e)),
+                    false,
+                    None,
+                    spec,
+                )
+            }
+            LauncherSetting::Kubernetes(k) => {
+                // Checked at config load.
+                let url = settings.internal.router_url.clone().unwrap_or_default();
+                let url = pods_router_url(&url).await.map_err(|e| anyhow!(e))?;
+                let identity = ServerIdentity::from_pem(
+                    &settings.internal.cert,
+                    settings.internal.key.expose(),
+                )
+                .map_err(|e| anyhow!("internal.cert and internal.key: {e}"))?;
+                // What a launch gives a pod; the trial pod takes a container ID of its own and
+                // names the launch secret only by reference.
+                let env = ContainerEnv {
+                    container_id: uuid::Uuid::nil(),
+                    launch_secret: settings.internal.secret.launch_secret(uuid::Uuid::nil()),
+                    router_url: url.clone(),
+                    router_cert_sha256: identity.pin(),
+                    log_level: settings.log_level,
+                };
+                let spec = k.own_spec();
+                (
+                    None,
+                    Some((k.clone(), env)),
+                    Arc::new(k),
+                    false,
+                    Some(url),
+                    spec,
+                )
+            }
+        };
     // After discovery, before the rollout record: the bucket self-test, then on one host the
-    // launcher's `attach`.
+    // launcher's `attach`, on Kubernetes the trial user pod.
     let before_rollout = {
         let (bucket, clock) = (bucket.clone(), clock.clone());
         let router_may_delete = settings.storage.router_may_delete;
@@ -682,6 +786,9 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
             )
             .await
             .map_err(|e| e.to_string())?;
+            if let Some((launcher, env)) = kubernetes {
+                return trial_pod(&launcher, &env, START_TRIES).await;
+            }
             let Some(launcher) = docker else {
                 return Ok(());
             };
@@ -704,6 +811,7 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
             edge,
             settings,
             one_host,
+            relay,
             build: BuildInfo::new(env!("CARGO_PKG_VERSION")),
             spec,
             db,
@@ -840,7 +948,95 @@ pub(crate) async fn launcher(config: &Config, env: &Env) -> anyhow::Result<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use axum::Json;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use knoggin_server::link::CertPin;
+    use serde_json::{Value, json};
+
     use super::*;
+
+    /// A launcher whose API server answers each pod create with `answer(n, body)`, `n` the
+    /// call's number from 0.
+    async fn launcher_answering(
+        dir: &std::path::Path,
+        answer: fn(usize, Value) -> (StatusCode, Value),
+    ) -> KubernetesLauncher {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/namespaces/users/pods",
+                axum::routing::post(
+                    move |State(calls): State<Arc<AtomicUsize>>, Json(body): Json<Value>| async move {
+                        let (status, body) = answer(calls.fetch_add(1, Ordering::SeqCst), body);
+                        (status, Json(body))
+                    },
+                ),
+            )
+            .with_state(calls);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let token = dir.join("token");
+        std::fs::write(&token, "t0ken").unwrap();
+        let settings = serde_json::from_value(json!({
+            "namespace": "users",
+            "image": format!("ghcr.io/knoggin-memory/knoggin@sha256:{}", "a".repeat(64)),
+        }))
+        .unwrap();
+        let api = ApiServer {
+            url,
+            ca_pem: None,
+            token_file: token,
+        };
+        KubernetesLauncher::new(api, settings, 1536, "", false, system_clock()).unwrap()
+    }
+
+    fn pod_env() -> ContainerEnv {
+        ContainerEnv {
+            container_id: uuid::Uuid::nil(),
+            launch_secret: InternalSecret::from_bytes([7; 32]).launch_secret(uuid::Uuid::nil()),
+            router_url: "https://10.96.0.7:8443".into(),
+            router_cert_sha256: CertPin::of(b"router"),
+            log_level: knoggin_server::launcher::LogLevel::Info,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_trial_pod_waits_for_the_cluster_api_and_a_refusal_stops_the_start() {
+        let d = tempfile::tempdir().unwrap();
+        let limit = Duration::from_secs(30);
+        // Not answering at first, then the pod comes back unchanged.
+        let k = launcher_answering(d.path(), |n, body| match n {
+            0 => (StatusCode::SERVICE_UNAVAILABLE, json!({})),
+            _ => (StatusCode::CREATED, body),
+        })
+        .await;
+        assert_eq!(trial_pod(&k, &pod_env(), limit).await, Ok(()));
+        // Never answering: refused once the limit has passed.
+        let k = launcher_answering(d.path(), |_, _| {
+            (StatusCode::SERVICE_UNAVAILABLE, json!({}))
+        })
+        .await;
+        assert_eq!(
+            trial_pod(&k, &pod_env(), Duration::ZERO).await,
+            Err("the trial user pod: the cluster API could not be reached in 0 seconds".into())
+        );
+        // Refused by admission: the start stops with the cluster's own message.
+        let k = launcher_answering(d.path(), |_, _| {
+            (
+                StatusCode::FORBIDDEN,
+                json!({"kind": "Status", "message": "violates PodSecurity \"restricted:latest\""}),
+            )
+        })
+        .await;
+        assert_eq!(
+            trial_pod(&k, &pod_env(), limit).await,
+            Err("the cluster refused a trial user pod in namespace users: violates PodSecurity \"restricted:latest\"".into())
+        );
+    }
 
     #[test]
     fn every_takes_a_whole_number_and_a_unit() {

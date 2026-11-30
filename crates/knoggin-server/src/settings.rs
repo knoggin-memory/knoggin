@@ -473,6 +473,9 @@ pub struct ContainerSettings {
     /// `containers.max_per_user` (6; 0 means no bound): the most containers one user may
     /// have at once, their own included. The rest serve their isolated and shared apps.
     pub max_per_user: u32,
+    /// `containers.start_seconds` (120, 30 to 1,800): how long a container may take from
+    /// launch to a checked `hello`. Longer where a new node may be added and the image pulled.
+    pub start_seconds: u64,
 }
 
 impl ContainerSettings {
@@ -493,6 +496,7 @@ impl Default for ContainerSettings {
             max_lifetime_hours: 24,
             claim_wait_ms: 20_000,
             max_per_user: 6,
+            start_seconds: 120,
         }
     }
 }
@@ -504,9 +508,10 @@ pub struct InternalSettings {
     /// `internal.bind` (`0.0.0.0:8443`).
     #[serde(default = "default_internal_bind")]
     pub bind: SocketAddr,
-    /// `internal.router_url`: how containers reach the router on AWS. On one host the
-    /// launcher gives each container the router's address on its own network, and this is
-    /// ignored.
+    /// `internal.router_url`: how containers reach the router on AWS. On Kubernetes its host
+    /// is resolved once at start, and containers get that IPv4 address (they have no DNS). On
+    /// one host the launcher gives each container the router's address on its own network,
+    /// and this is ignored.
     #[serde(default)]
     pub router_url: Option<String>,
     /// `internal.secret`.

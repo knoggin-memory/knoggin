@@ -72,14 +72,18 @@ Outside the crate: `knoggin_http::ctx::headers::{CONTAINER_ID, INTERNAL_STATUS}`
 let code: i32 = router::run_router(RouterStart {
     edge,                      // EdgeConfig from server.*, auth.*, limits.* (per_address/per_user filled from settings)
     settings,                  // RouterSettings
-    one_host: (launcher.kind == "docker").then(|| "https://router:8443".into()), // the launcher replaces it per network
+    one_host: launcher.kind == "docker",
+    relay,                     // blob links through the router: Some("https://router:8443") on one host (the launcher
+                               // replaces it per network), Some(router::pods_router_url(internal.router_url)) on
+                               // Kubernetes, None on ECS
     build: BuildInfo::new(env!("CARGO_PKG_VERSION")),
-    spec,                      // launcher.ecs.task_definition, or "" on one host
+    spec,                      // launcher.ecs.task_definition, KubernetesLauncher::own_spec(), or "" on one host
     db,                        // already connected (60 s of tries) and, on Postgres, migrated
     keys, storage, launcher, clock,
     listeners: Listeners { public, internal, metrics },  // router::reserve(addr) each: bound by main, listening only after every other start-up step
     metrics: Some(edge::metrics_router(handle)),
-    before_rollout: Some(Box::pin(async { self_test().await?; attach().await })), // after discovery, before the rollout record
+    before_rollout: Some(Box::pin(async { self_test().await?; attach().await })), // after discovery, before the rollout record;
+                               // on Kubernetes the trial pod (KubernetesLauncher::dry_run) in place of attach
     backends: Backends { state_db, key_provider, launcher },
     timing: Timing::default(),
 }, shutdown_signal).await;
@@ -99,7 +103,7 @@ ServeConfig, stop) -> ServeEnd` on `container::runtime()`; `main` exits with `en
 | `reconcile` | `run(fleet, events, stop)`, `Fleet::take_leadership`, `Fleet::pass(&mut Reconciler)` |
 | `provider_events` | `ProviderEvents::new(settings, issuer, test_mode, db, field_keys, clock)`, `pass()`: with `settings.provider_events` the router builds it and the reconcile leader runs it after each pass |
 | `rollout` | `at_start(meta, own, allow_downgrade)` |
-| `router` | `run_router`, `RouterStart`, `Backends`, `guards`, `broker(fleet, keys, settings, one_host)`, `internal_admit`, `public_router`, `guarded`, `client_address`, `run(RouterRole, Listeners, stop)`, `reserve(addr)` (a bound socket that listens only in `run`); `router::forward::{forwarder, STORE_ROUTES, Timing}` (`Timing` also holds `discovery` 60 s and `shutdown_wait` 110 s); `router::status::{mode_routes, StatusInfo}` |
+| `router` | `run_router`, `RouterStart`, `Backends`, `guards`, `broker(fleet, keys, settings, relay)`, `internal_admit`, `pods_router_url(url)` (the one IPv4 address of `internal.router_url` for pods), `public_router`, `guarded`, `client_address`, `run(RouterRole, Listeners, stop)`, `reserve(addr)` (a bound socket that listens only in `run`); `router::forward::{forwarder, STORE_ROUTES, Timing}` (`Timing` also holds `discovery` 60 s and `shutdown_wait` 110 s); `router::status::{mode_routes, StatusInfo}` |
 | `testing` | `FakeLauncher::new(Runner, clock)` with `forget`, `drain`, `kill`, `unreachable`, `refuse`, `fail_stop`, `fixed_address`, `stop_grace`, `set_runner`; `serve_runner(build, test_mode, ServeTimings)` (the real role); `stub_runner(build, test_mode, StubControl)` (`Behaviour::{BigStatus, DripStatus}`, `hang_park`); `FlakyDb::new(db)` (`fail` a partition prefix's writes, count `queries`) |
 
 - **One set of per-address bounds**: the broker's `PeerLimits`, held by the fleet
@@ -148,7 +152,7 @@ let router = broker::broker_router(BrokerConfig {
     memory_limit_bytes: s.containers.memory_limit_bytes(),
     upload_bytes_per_hour: s.upload_bytes_per_hour(),
     retention_days: s.retention.days, // a restore that waited longer is dropped at open
-    one_host,                 // bool: links are blob-route paths each container sends to its router
+    one_host,                 // bool, the relay: links are blob-route paths each container sends to its router
     peers: peers.clone(),
     on_parked,                // Arc<dyn Fn(ContainerCaller) -> BoxFuture<Result<(), BrokerError>>>
     ask_park,                 // Arc<dyn Fn(Slot, ParkReason) -> BoxFuture<()>>: Fleet::ask_park

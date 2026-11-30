@@ -37,7 +37,7 @@ pub struct StatusInfo {
     pub state_db: &'static str,
     /// `keychain`, `key_file` or `kms`.
     pub key_provider: &'static str,
-    /// `docker` or `ecs`.
+    /// `docker`, `ecs` or `kubernetes`.
     pub launcher: &'static str,
     /// `storage.bucket`.
     pub bucket: String,

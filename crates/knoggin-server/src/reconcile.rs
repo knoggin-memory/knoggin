@@ -34,7 +34,6 @@ pub const LEADER_MS: i64 = 30_000;
 /// How often the leader runs a pass.
 pub const PASS_EVERY: Duration = Duration::from_secs(30);
 
-const START_MS: i64 = 120_000;
 const CLAIM_MS: i64 = 60_000;
 const PARK_REQUEST_MS: i64 = 2 * 3_600_000;
 const GONE_KEEP_MS: i64 = 3_600_000;
@@ -251,8 +250,10 @@ impl Fleet {
             self.strays(&pass).await;
             // 4. Stuck starts. One the launcher has not listed twice in a row has ended (a
             // router that died before `launch` leaves such a record on ECS).
+            let start_ms = i64::try_from(self.config.containers.start_seconds.saturating_mul(1000))
+                .unwrap_or(i64::MAX);
             for c in &pass.records {
-                if c.value.state == ContainerState::Starting && now - c.value.started_ms > START_MS
+                if c.value.state == ContainerState::Starting && now - c.value.started_ms > start_ms
                 {
                     let unseen = state.unseen.get(&c.value.id).is_some_and(|n| *n >= 2);
                     self.gone_as(

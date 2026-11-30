@@ -132,6 +132,18 @@ pub fn image_repository(image: &str) -> Option<&str> {
     .then_some(repository)
 }
 
+/// `containers.runtime` as a RuntimeClass name: empty (the cluster's default runtime) or a
+/// DNS label.
+pub fn check_runtime_class(runtime: &str) -> Result<(), String> {
+    if runtime.is_empty() || dns_label(runtime) {
+        return Ok(());
+    }
+    Err(format!(
+        "containers.runtime: {runtime:?} is not a RuntimeClass name (a DNS label: up to 63 of \
+         a-z, 0-9 and '-', starting and ending with a letter or digit)"
+    ))
+}
+
 /// Why the router must not start, from the trial pod at start.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DryRunError {
@@ -186,12 +198,7 @@ impl KubernetesLauncher {
         clock: Clock,
     ) -> Result<Self, String> {
         settings.validate()?;
-        if !runtime.is_empty() && !dns_label(runtime) {
-            return Err(format!(
-                "containers.runtime: {runtime:?} is not a RuntimeClass name (a DNS label: up to \
-                 63 of a-z, 0-9 and '-', starting and ending with a letter or digit)"
-            ));
-        }
+        check_runtime_class(runtime)?;
         let repository = image_repository(&settings.image)
             .unwrap_or_default()
             .to_owned();

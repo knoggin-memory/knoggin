@@ -551,6 +551,35 @@ async fn a_starting_record_whose_launch_never_happened_ends_and_claims_go_on() {
 }
 
 #[tokio::test]
+async fn the_reconcile_loop_ends_a_stuck_start_after_the_start_limit_setting() {
+    let w = World::new().await;
+    let f = w.fleet(BUILD, false, |c| c.containers.start_seconds = 300);
+    let orphan = knoggin_state::record::Container::starting(
+        Uuid::now_v7(),
+        BUILD.into(),
+        String::new(),
+        w.clock.now(),
+        i64::MAX,
+    );
+    w.containers()
+        .put(&orphan, knoggin_state::Cond::Absent)
+        .await
+        .unwrap();
+    let mut r = Reconciler::default();
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut r).await.unwrap();
+    // Past the default 120 seconds, within the 300 set.
+    w.clock.advance(121_000);
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut r).await.unwrap();
+    assert_eq!(w.state(orphan.id).await, ContainerState::Starting);
+    w.clock.advance(180_000);
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut r).await.unwrap();
+    assert_eq!(w.state(orphan.id).await, ContainerState::Gone);
+}
+
+#[tokio::test]
 async fn a_step_the_state_database_fails_does_not_stop_the_pass() {
     let w = World::new().await;
     let f = w.fleet(BUILD, true, |c| c.containers.pool_target = 1);

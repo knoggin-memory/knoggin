@@ -29,7 +29,9 @@ use http_body_util::BodyExt;
 use knoggin_core::{StoreId, UserId};
 use knoggin_http::ctx::{CredentialKind, CredentialRef, Permissions, RequestContext};
 use knoggin_server::broker::api::paths;
-use knoggin_server::link::{Peers, forwarding_client, write_container_call, write_router_call};
+use knoggin_server::link::{
+    CertPin, Peers, forwarding_client, router_client, write_container_call, write_router_call,
+};
 use knoggin_state::record::{Container, LeaseState, ParkReason, Slot};
 use serde_json::json;
 use uuid::Uuid;
@@ -271,6 +273,106 @@ async fn a_container_cannot_use_another_containers_identity() {
     } else {
         println!("skipped: the address check needs a container on its own 127.0.0.x (Linux)");
     }
+}
+
+/// A broker call of container `c` for `user`, sent by `client` to the router's internal
+/// listener at its IP address, as a pod sends it.
+async fn internal_call(
+    client: &knoggin_server::link::RouterClient<Body>,
+    r: &RouterHandle,
+    d: &Deployment,
+    c: &Container,
+    user: UserId,
+    path: &str,
+    body: serde_json::Value,
+) -> Result<(StatusCode, serde_json::Value), String> {
+    let mut req = http::Request::post(format!("https://127.0.0.1:{}{path}", r.internal.port()))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    write_container_call(
+        req.headers_mut(),
+        &d.launch_secret(c.id),
+        Slot::User(user),
+        c.id,
+    );
+    let answer = client.request(req).await.map_err(|e| e.to_string())?;
+    let status = answer.status();
+    let bytes = answer.into_body().collect().await.unwrap().to_bytes();
+    Ok((status, serde_json::from_slice(&bytes).unwrap_or_default()))
+}
+
+#[tokio::test]
+async fn the_relay_without_one_host_links_through_the_router_and_filters_no_address_range() {
+    let d = Deployment::new(false).await;
+    // A range that holds none of this test's addresses: one host would admit no container.
+    let net: knoggin_server::settings::Cidr = "10.201.0.0/16".parse().unwrap();
+    let r = d
+        .router_with("0.1.0", |t| {
+            *t.one_host = false;
+            *t.relay = true;
+            t.settings.containers.user_net_cidr = net;
+            t.settings.containers.pool_target = 1;
+        })
+        .await
+        .unwrap();
+    let (user, store) = local_user(&d).await;
+    // The container reached the broker by the router's IP address, with the pin.
+    assert_eq!(save(&r, None, "relayed").await.0, 201);
+    let lease = d.lease(user).await;
+    let c = d
+        .containers()
+        .get(lease.container_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    let from = cfg!(target_os = "linux").then(|| IpAddr::V4(*peer(&c).address.ip()));
+    let upload = json!({ "sequence": 1, "sizeBytes": 10 });
+    let (status, link) = internal_call(
+        &d.broker_client(from),
+        &r,
+        &d,
+        &c,
+        user,
+        &paths::snapshots(store),
+        upload.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{link}");
+    // A path of the blob route: the container sends the bytes to the router, not the bucket.
+    let url = link["url"].as_str().unwrap();
+    assert!(url.starts_with(paths::BLOB_PREFIX), "{url}");
+    // Another certificate pin reaches nothing at that address.
+    let other = router_client::<Body>(CertPin::of(b"another certificate"), from).unwrap();
+    let e = internal_call(
+        &other,
+        &r,
+        &d,
+        &c,
+        user,
+        &paths::snapshots(store),
+        upload.clone(),
+    )
+    .await;
+    assert!(e.is_err(), "{e:?}");
+    // The same range on one host closes the connection of an address outside it.
+    let one_host = d
+        .router_with("0.1.0", |t| t.settings.containers.user_net_cidr = net)
+        .await
+        .unwrap();
+    let e = internal_call(
+        &d.broker_client(from),
+        &one_host,
+        &d,
+        &c,
+        user,
+        &paths::snapshots(store),
+        upload,
+    )
+    .await;
+    assert!(e.is_err(), "{e:?}");
 }
 
 #[tokio::test]
