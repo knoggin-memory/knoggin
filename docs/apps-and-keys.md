@@ -75,7 +75,7 @@ On a local install, give an agent one app and nothing else by running it under a
    sudo install -d -o "$USER" -m 755 "/var/lib/knoggin/$USER"
    ```
 
-3. Set `server.key_socket` to `key.sock` in that folder, such as `/var/lib/knoggin/<you>/key.sock`, and restart Knoggin (`knoggin stop`, then `knoggin start`).
+3. Set `server.key_socket` to `key.sock` in that folder, such as `/var/lib/knoggin/<you>/key.sock`, and restart Knoggin (`knoggin stop`, then `knoggin start`). Knoggin makes `~/.knoggin` and its data folder readable by you alone, but keeps the mode of one you made yourself: if you made either by hand, run `chmod 700` on it.
 
 4. Run the agent as `knoggin-agent`, with the key in `KNOGGIN_API_KEY`, and have it start `knoggin mcp --socket <that path>`, or use the Python SDK with `socket_path=` ([Python SDK](python-sdk.md)). Install the `knoggin` program where that account can run it, such as `/usr/local/bin`.
 

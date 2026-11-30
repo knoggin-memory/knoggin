@@ -126,7 +126,9 @@ fn another_account_reaches_one_app_through_the_key_socket_and_nothing_else() {
         return;
     }
     // The owner's home sits in a folder every account may enter, as a home folder can be,
-    // so only Knoggin's own folder and file modes keep the agent out.
+    // and the owner made the Knoggin folder by hand, readable by all (`mkdir` gives 0755),
+    // which Knoggin accepts. So only the modes of the run and data folders and of the key
+    // file, which Knoggin makes, keep the agent out.
     let dir = tempfile::Builder::new()
         .prefix("kg")
         .tempdir_in(std::fs::canonicalize("/tmp").unwrap())
@@ -140,6 +142,8 @@ fn another_account_reaches_one_app_through_the_key_socket_and_nothing_else() {
         extra: Vec::new(),
     }
     .with("KNOGGIN_SERVER__KEY_SOCKET", path);
+    std::fs::create_dir(home.root()).unwrap();
+    chmod(&home.root(), 0o755);
     let mut d = home.daemon_with(|c| {
         c.env_remove("KNOGGIN_SERVER__BIND");
     });
@@ -211,7 +215,12 @@ fn another_account_reaches_one_app_through_the_key_socket_and_nothing_else() {
     assert_eq!(out[0]["error"]["data"]["code"], "unauthenticated", "{err}");
     assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
 
-    // The owner's own socket, data folder and key file are closed to the agent.
+    // The owner's own socket, data folder and key file are closed to the agent, though it
+    // can list the Knoggin folder that holds them.
+    let o = as_agent(Path::new("/bin/ls"), &[home.root().to_str().unwrap()], &[])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(home.sock("GET", "/healthz", &[], None).status, 200);
     assert_eq!(
         agent_perl(CONNECT, &[home.socket().to_str().unwrap()]),
