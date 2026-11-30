@@ -28,8 +28,8 @@ use knoggin_crypto::testing::test_provider;
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_server::admin::{
     Admin, AdminError, BucketStep, CONTAINERS_RUN, ItemKey, MasterKey, NOT_PREPARED,
-    RestoreOutcome, RetireBefore, Rotated, bucket_selftest, cannot_write, prepare_rotation,
-    replace_key_set, rotate_master_key, selftest,
+    RestoreOutcome, RetireBefore, Rotated, bucket_selftest, cannot_write, finish_key_set,
+    prepare_rotation, replace_key_set, rotate_master_key, selftest,
 };
 use knoggin_server::storage::{
     Fault, MemoryStorage, ObjectInfo, ObjectStorage, SignedRequest, StorageError, Weakness, names,
@@ -362,11 +362,10 @@ impl ItemKey for FileItemKey {
         replace_key_set(&self.file, &set).map_err(|e| cannot_write(&self.file, &e))
     }
 
-    async fn finish(&self, _: &dyn KeyProvider) -> Result<bool, AdminError> {
-        let mut set = read_key_file(&self.file, FileRule::NotWritableByOthers).unwrap();
+    async fn finish(&self, _: &dyn KeyProvider) -> Result<Vec<String>, AdminError> {
+        let set = read_key_file(&self.file, FileRule::NotWritableByOthers).unwrap();
         *self.sealed_with.lock().unwrap() = set.current_kek_id();
-        set.keep_only_current();
-        Ok(replace_key_set(&self.file, &set).is_ok())
+        Ok(finish_key_set(&self.file, set))
     }
 
     fn in_file(&self) -> bool {
@@ -416,9 +415,9 @@ impl ItemKey for TableItemKey {
         Ok(())
     }
 
-    async fn finish(&self, _: &dyn KeyProvider) -> Result<bool, AdminError> {
+    async fn finish(&self, _: &dyn KeyProvider) -> Result<Vec<String>, AdminError> {
         *self.sealed_with.lock().unwrap() = *self.current.lock().unwrap();
-        Ok(true)
+        Ok(Vec::new())
     }
 
     fn in_file(&self) -> bool {
@@ -672,7 +671,7 @@ async fn a_rotation_replaces_every_key_and_signs_everyone_out() {
     let state = read_key_file(&d.state, FileRule::NotWritableByOthers).unwrap();
     assert_eq!(state.len(), 1);
     assert_ne!(state.current_kek_id(), old_state);
-    assert!(r.state_key_set_trimmed);
+    assert!(r.removable_state_keys.is_empty());
     // A new field key, wrapped under the new master key, and nothing left of the old one.
     let field = d.db.get("meta", "field-key").await.unwrap().unwrap().doc;
     assert_eq!(field["kek_id"], r.kek_id.as_str());
@@ -876,7 +875,7 @@ async fn read_only_key_files_rotate_in_two_steps() {
 
     let r = d.rotate(&key, true).await.unwrap();
     assert_eq!(Some(r.kek_id.clone()), prepared.master_kek_id);
-    assert!(!r.state_key_set_trimmed);
+    assert_eq!(r.removable_state_keys, std::slice::from_ref(&old_state));
     assert_eq!(d.master_set().len(), 2);
     let state = read_key_file(&d.state, FileRule::NotWritableByOthers).unwrap();
     assert_eq!(
@@ -914,6 +913,20 @@ async fn read_only_key_files_rotate_in_two_steps() {
     assert!(!r.finished_earlier);
     assert!(key.a_router_starts().await);
     d.reads_everything().await;
+    // Every key of the file but the new one is listed, and removed by hand nothing is
+    // lost.
+    let mut listed = r.removable_state_keys;
+    listed.sort();
+    let mut replaced = state_ids.map(String::clone).to_vec();
+    replaced.sort();
+    assert_eq!(listed, replaced);
+    let mut set = read_key_file(&d.state, FileRule::NotWritableByOthers).unwrap();
+    set.keep_only_current();
+    replace_key_set(&d.state, &set).unwrap();
+    assert_eq!(Some(current_id(&d.state)), next.state_key_id);
+    assert!(listed.iter().all(|id| !holds(&d.state, id)));
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
 }
 
 /// Running `--prepare` twice before `--prepared` only adds keys: the state key the database
@@ -926,7 +939,7 @@ async fn preparing_twice_before_prepared_still_rotates() {
     let d = Deployment::new(&keys).await;
     let key = d.item_key();
     let old_state = current_id(&d.state);
-    prepare_rotation(Some(&d.master), Some(&d.state))
+    let first = prepare_rotation(Some(&d.master), Some(&d.state))
         .await
         .unwrap();
     let prepared = prepare_rotation(Some(&d.master), Some(&d.state))
@@ -940,7 +953,9 @@ async fn preparing_twice_before_prepared_still_rotates() {
     let r = r.unwrap();
     assert_eq!(Some(r.kek_id), prepared.master_kek_id);
     assert!(!r.finished_earlier);
-    assert!(!r.state_key_set_trimmed);
+    let mut replaced = vec![old_state, first.state_key_id.unwrap()];
+    replaced.sort();
+    assert_eq!(r.removable_state_keys, replaced);
     assert_eq!(Some(current_id(&d.state)), prepared.state_key_id);
     assert_eq!(
         read_key_file(&d.state, FileRule::NotWritableByOthers)
@@ -986,7 +1001,7 @@ async fn prepared_refuses_unless_every_key_file_holds_its_new_key() {
     put(&d.state, &state_new);
     let r = d.rotate(&key, true).await.unwrap();
     assert_eq!(r.kek_id, d.master_set().current_kek_id());
-    assert!(r.state_key_set_trimmed);
+    assert!(r.removable_state_keys.is_empty());
     assert!(key.a_router_starts().await);
     d.reads_everything().await;
 }

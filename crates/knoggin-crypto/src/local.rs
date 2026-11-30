@@ -156,6 +156,15 @@ impl MasterKeySet {
         format!("{LOCAL_KEK_PREFIX}{}", self.current)
     }
 
+    /// `local:` and the ID of every key but the current one, in ID order.
+    pub fn other_kek_ids(&self) -> Vec<String> {
+        self.keys
+            .keys()
+            .filter(|id| **id != self.current)
+            .map(|id| format!("{LOCAL_KEK_PREFIX}{id}"))
+            .collect()
+    }
+
     /// A key derived from the current key with HKDF-SHA-256 (empty salt, `info`): on one
     /// host, the key that seals every Postgres document.
     pub fn derive_current(&self, info: &[u8]) -> Result<DataKey, KeyError> {

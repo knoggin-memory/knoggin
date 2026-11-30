@@ -16,7 +16,7 @@ use knoggin_core::Timestamp;
 use knoggin_crypto::source::{FileRule, read_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_http::edge;
-use knoggin_server::admin::{AdminError, ItemKey, cannot_write, replace_key_set};
+use knoggin_server::admin::{AdminError, ItemKey, cannot_write, finish_key_set, replace_key_set};
 use knoggin_server::kms::KmsKeyProvider;
 use knoggin_server::launcher::{BuildInfo, ContainerEnv, DockerLauncher, EcsLauncher, Launcher};
 use knoggin_server::link::InternalSecret;
@@ -236,7 +236,7 @@ pub(crate) fn item_key(s: &StateSetting, clock: Clock) -> Box<dyn ItemKey> {
 }
 
 /// One host: the state key set file. A rotation adds a new current key to it, and at the
-/// end keeps only that one.
+/// end keeps only that one where the file can be written.
 struct PostgresItemKey {
     url: knoggin_core::Sensitive<String>,
     file: PathBuf,
@@ -275,10 +275,8 @@ impl ItemKey for PostgresItemKey {
         replace_key_set(&self.file, &keys).map_err(|e| cannot_write(&self.file, &e))
     }
 
-    async fn finish(&self, _: &dyn KeyProvider) -> Result<bool, AdminError> {
-        let mut keys = self.read()?;
-        keys.keep_only_current();
-        Ok(replace_key_set(&self.file, &keys).is_ok())
+    async fn finish(&self, _: &dyn KeyProvider) -> Result<Vec<String>, AdminError> {
+        Ok(finish_key_set(&self.file, self.read()?))
     }
 
     fn in_file(&self) -> bool {
@@ -319,12 +317,12 @@ impl ItemKey for DynamoItemKey {
         Ok(self.resealing(keys).await?.replace_state_key(keys).await?)
     }
 
-    async fn finish(&self, keys: &dyn KeyProvider) -> Result<bool, AdminError> {
+    async fn finish(&self, keys: &dyn KeyProvider) -> Result<Vec<String>, AdminError> {
         self.resealing(keys)
             .await?
             .drop_previous_state_key()
             .await?;
-        Ok(true)
+        Ok(Vec::new())
     }
 
     fn in_file(&self) -> bool {

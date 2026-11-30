@@ -778,12 +778,6 @@ async fn rotate_master_key(
     let item_key = server::item_key(&state, clock.clone());
     let days = config.retention.days;
     let r = admin::rotate_master_key(&*item_key, master, prepared, clock, days).await?;
-    if !r.state_key_set_trimmed {
-        eprintln!(
-            "knoggin: the state key file could not be written, so it still holds the key this \
-             rotation replaced, which no reader accepts any more; it may be removed by hand"
-        );
-    }
     let made = if r.finished_earlier {
         "replaced by an earlier run"
     } else {
@@ -797,6 +791,7 @@ async fn rotate_master_key(
         "sessionsEnded": r.walk.sessions_ended,
         "containersRetired": true,
         "olderSnapshotsReadableUntil": r.older_snapshots_readable_until.to_rfc3339(),
+        "removableStateKeys": r.removable_state_keys,
     });
     ctx.print(&v, || {
         let keys = if r.finished_earlier {
@@ -824,6 +819,14 @@ async fn rotate_master_key(
                 "\nKMS rotates its own key material; every store gets a new data key at its next \
                  open.",
             );
+        }
+        if !r.removable_state_keys.is_empty() {
+            text.push_str(&format!(
+                "\nThe state key file still holds state keys that nothing uses any more: {}. \
+                 They can be removed from it now, and must be when this rotation was done \
+                 because a key leaked.",
+                r.removable_state_keys.join(", ")
+            ));
         }
         text
     });

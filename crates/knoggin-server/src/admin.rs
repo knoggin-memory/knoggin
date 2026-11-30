@@ -363,9 +363,10 @@ pub trait ItemKey: Send + Sync {
     /// A new item key becomes the current one; the one before still opens items in re-seal
     /// mode. Run again after a run that stopped, it adds at most a key that nothing uses.
     async fn replace(&self, keys: &dyn KeyProvider) -> Result<(), AdminError>;
-    /// Only the current item key is kept. `false` when the key set file cannot be written:
-    /// the old key stays in it and opens nothing.
-    async fn finish(&self, keys: &dyn KeyProvider) -> Result<bool, AdminError>;
+    /// Only the current item key is kept where it can be. Returns the IDs of the other keys
+    /// still there, which nothing uses any more: those of a key set file that cannot be
+    /// written (`finish_key_set`), none in the database.
+    async fn finish(&self, keys: &dyn KeyProvider) -> Result<Vec<String>, AdminError>;
     /// Whether the item key is a key set file (one host), which `--prepared` takes as it is.
     /// Otherwise it is in the database, and the rotation replaces it there (AWS).
     fn in_file(&self) -> bool;
@@ -387,9 +388,10 @@ pub struct Rotated {
     pub kek_id: String,
     /// What the walk did.
     pub walk: reseal::Report,
-    /// Whether the state key set file kept only its current key. When it could not be
-    /// written, the old key stays in it and opens nothing.
-    pub state_key_set_trimmed: bool,
+    /// The IDs of the keys left in the state key set file besides its current one, which
+    /// nothing uses any more: the file could not be written. They may be removed from it
+    /// now, and must be when the rotation was for a leaked key.
+    pub removable_state_keys: Vec<String>,
     /// This run finished a rotation that an earlier run started and made the keys of; it
     /// made no key itself.
     pub finished_earlier: bool,
@@ -425,6 +427,18 @@ pub fn replace_key_set(path: &Path, set: &MasterKeySet) -> Result<(), SourceErro
         .map_err(SourceError::Io)
 }
 
+/// The end of a rotation of a state key set file: only its current key is kept, where the
+/// file can be written. Returns the IDs of the keys left in it besides the current one,
+/// which nothing uses any more: none, or every key before when it cannot be written.
+pub fn finish_key_set(path: &Path, mut set: MasterKeySet) -> Vec<String> {
+    let others = set.other_kek_ids();
+    set.keep_only_current();
+    match replace_key_set(path, &set) {
+        Ok(()) => Vec::new(),
+        Err(_) => others,
+    }
+}
+
 /// Runs key file work on the blocking pool.
 async fn key_file<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, AdminError> + Send + 'static,
@@ -456,8 +470,9 @@ fn read_set(path: &Path) -> Result<MasterKeySet, AdminError> {
 ///    under the current master key, with the old one beside it.
 /// 6. The walk.
 /// 7. The schema record and the field key record are written again and the marker is
-///    emptied, the old item key is dropped, and last the field key record forgets the old
-///    field key. Until then the routers refuse to start.
+///    emptied, the old item key is dropped (a key set file that cannot be written keeps
+///    the old keys, and `Rotated` lists them), and last the field key record forgets the
+///    old field key. Until then the routers refuse to start.
 /// 8. Every container is retired.
 ///
 /// With `prepared` the key files are used as they are (after `prepare_rotation`): the
@@ -519,7 +534,7 @@ pub async fn rotate_master_key(
     // The schema record first: while the field key record still holds the old key, the
     // routers refuse to start whatever happens after it.
     meta.reseal_schema().await?;
-    let state_key_set_trimmed = item_key.finish(&*keys).await?;
+    let removable_state_keys = item_key.finish(&*keys).await?;
     meta.end_field_key_rotation().await?;
     let now = clock();
     set_retire_before(&meta, Some(now)).await?;
@@ -527,7 +542,7 @@ pub async fn rotate_master_key(
     Ok(Rotated {
         kek_id: field.kek_id,
         walk,
-        state_key_set_trimmed,
+        removable_state_keys,
         finished_earlier: unfinished,
         older_snapshots_readable_until: Timestamp::from_millis(now.saturating_add(days)),
     })

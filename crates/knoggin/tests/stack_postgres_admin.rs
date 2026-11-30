@@ -303,7 +303,8 @@ const STATE_KEY_WRONG: &str = "does not open with the current state key; if a ke
 /// and names both flags, and `--prepare` (where the files can be written) then `--prepared`
 /// rotate with the files as they are. Until `--prepared` has run, the new state key keeps
 /// the other commands out. The state key file keeps the replaced key, which no reader
-/// accepts.
+/// accepts, and the command lists it as one to remove; where it could trim the file, it
+/// lists none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs docker"]
 async fn admin_rotate_master_key_on_postgres_and_on_read_only_key_files() {
@@ -319,7 +320,9 @@ async fn admin_rotate_master_key_on_postgres_and_on_read_only_key_files() {
     assert_eq!(r["stateKey"], "replaced");
     assert_eq!(r["sessionsEnded"], 1);
     assert_eq!(r["containersRetired"], true);
+    assert_eq!(r["removableStateKeys"], serde_json::json!([]));
     let (master, state) = (s.master_set(), s.state_set());
+    let replaced = state.current_kek_id();
     assert_eq!(r["kekId"], master.current_kek_id().as_str());
     assert_ne!(master.current_kek_id(), master_before.current_kek_id());
     assert_eq!(master.len(), 2);
@@ -353,8 +356,8 @@ async fn admin_rotate_master_key_on_postgres_and_on_read_only_key_files() {
 
     let o = s.admin(&["rotate-master-key", "--prepared"]);
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
-    assert!(o.stderr.contains("could not be written"), "{}", o.stderr);
     let r = o.json();
+    assert_eq!(r["removableStateKeys"], serde_json::json!([replaced]));
     assert_eq!(r["fieldKey"], "replaced");
     assert_eq!(r["kekId"], p["masterKekId"]);
     assert_eq!(r["sessionsEnded"], 0);
