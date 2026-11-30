@@ -156,10 +156,41 @@ impl MasterKeySet {
         format!("{LOCAL_KEK_PREFIX}{}", self.current)
     }
 
+    /// `local:` and the ID of every key but the current one, in ID order.
+    pub fn other_kek_ids(&self) -> Vec<String> {
+        self.keys
+            .keys()
+            .filter(|id| **id != self.current)
+            .map(|id| format!("{LOCAL_KEK_PREFIX}{id}"))
+            .collect()
+    }
+
     /// A key derived from the current key with HKDF-SHA-256 (empty salt, `info`): on one
     /// host, the key that seals every Postgres document.
     pub fn derive_current(&self, info: &[u8]) -> Result<DataKey, KeyError> {
         Ok(DataKey::from_bytes(self.current_key()?.0).derive(info))
+    }
+
+    /// The same derivation from every key of the set, the current key's first. A key
+    /// rotation reads Postgres documents only with the current one and those of the others
+    /// that the database vouches for: the key its schema record opens under, and those a
+    /// stopped rotation's marker names. Any other key of the set opens nothing.
+    pub fn derive_each(&self, info: &[u8]) -> Result<Vec<DataKey>, KeyError> {
+        let mut out = vec![self.derive_current(info)?];
+        out.extend(
+            self.keys
+                .iter()
+                .filter(|(id, _)| **id != self.current)
+                .map(|(_, key)| DataKey::from_bytes(key.0).derive(info)),
+        );
+        Ok(out)
+    }
+
+    /// Removes every key but the current one: the end of a rotation of the state key set,
+    /// so that the key it replaced opens nothing afterwards.
+    pub fn keep_only_current(&mut self) {
+        let current = self.current.clone();
+        self.keys.retain(|id, _| *id == current);
     }
 
     /// Number of keys in the set, the current one included.
@@ -416,6 +447,27 @@ mod tests {
             p.unwrap(store(1), &kms).await,
             Err(KeyError::UnknownMasterKey { .. })
         ));
+    }
+
+    #[test]
+    fn each_key_derives_with_the_current_first_and_trimming_keeps_only_the_current() {
+        let first = MasterKeySet::from_key([1; KEY_LEN]);
+        let mut set = MasterKeySet::from_json(first.to_json().as_bytes()).unwrap();
+        set.rotate().unwrap();
+        set.rotate().unwrap();
+        let each = set.derive_each(b"info").unwrap();
+        assert_eq!(each.len(), 3);
+        assert_eq!(
+            each[0].expose(),
+            set.derive_current(b"info").unwrap().expose()
+        );
+        let old = first.derive_current(b"info").unwrap();
+        assert!(each[1..].iter().any(|k| k.expose() == old.expose()));
+        let current = set.current_kek_id();
+        set.keep_only_current();
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.current_kek_id(), current);
+        assert_eq!(set.derive_each(b"info").unwrap().len(), 1);
     }
 
     #[tokio::test]

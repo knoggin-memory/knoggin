@@ -61,7 +61,7 @@ Admin commands run where the router runs, with its config, and act on the state 
 | `admin snapshots --store <id>` | Lists a store's snapshots, with why each is kept |
 | `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot. `--cancel` takes a restore back |
 | `admin retire-before now` | Parks the containers started before now, a few at a time. Also an RFC 3339 time, or `clear` |
-| `admin rotate-master-key` | Makes a new master key, which wraps every key from then on (one host) |
+| `admin rotate-master-key` | Replaces the master key, the state key and the field key, and seals every record again; everyone signs in again (below). `--prepare` and `--prepared` split it in two where the key files are read-only |
 | `admin internal-cert --out-dir <dir>` | Makes the routers' shared internal certificate and key |
 | `admin users remove --subject <subject>` | Removes a person, as the Users page does: their sessions end and the keys of their own stores stop, for good. `--email <address>` removes every account whose verified email that is, ignoring letter case. Exits 0 when the person is removed or was already, 1 when nobody matches |
 | `admin snapshot inspect <file>`, `admin snapshot export <file> --out <file>` | Reads a downloaded snapshot (below) |
@@ -114,12 +114,38 @@ Only on AWS with `undelete_days` above 0 ([Deploy on AWS](deploy-aws.md#restore)
 
 ## Rotating keys
 
-- **Master key, one host:** with the router stopped; [Deploy on one host](deploy-one-host.md#rotating-the-master-key) has the three commands.
-- **Master key, AWS:** KMS rotates its own key material every year. `admin rotate-master-key` says so and changes nothing.
-- **Master key, local install:** `knoggin key rotate`, with the daemon stopped.
-- **API keys:** users rotate their own in the web UI ([Apps and API keys](apps-and-keys.md)).
+After a leak of the master key, the state key or a database dump with them, rotate every key: `admin rotate-master-key` on a server, `knoggin key rotate` on a local install. One command does all of this, and no step can be left out:
 
-Rotation does not make older snapshots unreadable to a master key that leaked: they stay wrapped under it until thinning removes them.
+- **The master key** gets a new current key in a key file (one host, local). The old keys stay in the set, because older snapshots name them. On AWS, KMS rotates its own key material every year, and every store gets a new data key at its next open.
+- **The key that seals the state database's records** is replaced: the state key file on one host, the `state-key` item on AWS, the state file's own key on a local install.
+- **The field key**, which seals names and emails and names the sign-in index, is replaced.
+- **Every record** is sealed again under the new keys, every session ends and every container is retired. Everyone signs in again.
+
+What it needs: on a server, no running containers and the routers and the lifecycle task stopped. First run `admin retire-before now` and wait until it reports 0 active leases, then stop them. The command refuses while a lease is active. On a local install, the daemon stopped. The outage lasts as long as the walk over the database: seconds for a small server.
+
+What stays true afterwards:
+
+- Snapshots written before the rotation stay readable to whoever holds the old master key until they expire: automatic snapshots within `retention.days` (7), and the newest snapshot of a store that has not been written since, on a server as on a local install, until it is next written. Old local state files keep their old key, and `knoggin state use-previous` still opens them.
+- API keys keep working: they are not sealed with the field key.
+- A rotation cannot take back what a leaked key already read.
+
+**The state keys it replaced.** At the end, the rotation removes the state keys it replaced from the state key file (one host). Where it cannot write the file, it lists the keys left in it as `removableStateKeys` (the ID `local:<id>` is the entry `<id>` of the file's `keys`). Once the rotation has finished, remove them from the file. This is required when you rotate because a key leaked: a replaced key left in the file can be accepted again during a later rotation by whoever can write the database and puts back old copies of the records that say which state key it is under. On AWS the `state-key` item keeps no replaced key. Keep the old keys of the master key file: snapshots written before the rotation name them.
+
+**If it stops part-way,** the router, the lifecycle task and the other admin commands refuse to start, with a message that names the command. Run it again: it finishes the rotation with the keys the stopped run made, and nothing is lost. It then reports the state key and the field key as `replaced by an earlier run`; if no rotation was started before, run it once more to replace them. A local install's state file changes only once, at the end, so a stopped `knoggin key rotate` leaves it as it was.
+
+**If the schema record is missing,** the rotation refuses: `the schema record is missing: restore it from a backup before rotating`. The record says which state key the database is under, so without it no key can be trusted to open the other records. Restore it from a backup of the database, then rotate.
+
+**Key files on a read-only mount** (a Kubernetes Secret), where the command cannot add a key:
+
+1. Where the key files can be written, run `knoggin admin rotate-master-key --prepare` with the same `keys.master_key_file` and `state.postgres_doc_key_file`. It touches no database and removes no key: it adds a new current key to each file. Running it again before `--prepared` only adds another key. Keep a copy of the files from before.
+2. Put the new files in place, stop the routers and the lifecycle task, and run `knoggin admin rotate-master-key --prepared`. It uses the files as they are, and refuses unless each holds its new key (a master key that wraps nothing yet, a state key the database does not open under yet) or a rotation is unfinished. On AWS, where the state key is in the table, it replaces that one itself.
+3. Once it has finished, remove the state keys it lists as `removableStateKeys` from the state key file, where it can be written, and put the file in place again. This is required when you rotate because a key leaked (above).
+
+An interrupted `--prepared` is finished by running `--prepared` again, also after another `--prepare` in between: the database records which state keys the stopped run sealed records under, and the next run reads with them. Do not remove a state key from the file while a rotation is unfinished: the command then refuses, names the state key file and asks for the keys the database is under or that run used.
+
+Until step 3, the state key file holds the old state keys beside the new one; the routers read only the new one. `--prepare` never removes a key.
+
+**API keys:** users rotate their own in the web UI ([Apps and API keys](apps-and-keys.md)).
 
 **After a container compromise,** run `admin retire-before now`. It ends every container's keys within minutes: every open of a store makes a new data key, so the containers that follow write under keys the old ones never had. Without it, a container's keys end at its next park, at the latest after `containers.max_lifetime_hours` (24).
 

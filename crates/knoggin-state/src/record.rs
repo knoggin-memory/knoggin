@@ -745,6 +745,16 @@ impl Record for Rollout {}
 /// `meta` / `field-key`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FieldKeyRecord {
+    #[serde(flatten)]
+    pub(crate) key: WrappedFieldKey,
+    /// The field key before, only while a key rotation runs.
+    #[serde(default)]
+    pub(crate) previous: Option<WrappedFieldKey>,
+}
+
+/// A wrapped field key: the blob in base64url and the master key that wraps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WrappedFieldKey {
     pub(crate) wrapped_key: String,
     pub(crate) kek_id: String,
 }
@@ -758,6 +768,17 @@ pub(crate) struct Schema {
 }
 
 impl Record for Schema {}
+
+/// `meta` / `rotation`: the state keys that a key rotation which has not finished seals
+/// records under, by `seal::item_key_id`. Sealed under the key the database was under when
+/// the rotation started, and emptied when the rotation seals the schema record again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RotationMarker {
+    #[serde(default)]
+    pub(crate) targets: Vec<String>,
+}
+
+impl Record for RotationMarker {}
 
 /// `{ "user_id" }`: the sign-in index and the store ID index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -94,18 +94,20 @@ docker compose up -d
 
 A restored database brings back what was true when the dump was made: API keys revoked since then work again, ended sessions come back, and users removed since then return. Revoke those keys and remove those users again. To restore one store from an older snapshot, see [Operations](operations.md).
 
-## Rotating the master key
+## Rotating the keys
 
-It is the one admin command that needs the router stopped:
+Rotation replaces the master key, the state key and the field key, and seals every record of the database again. It needs every container gone and the router and the lifecycle task stopped:
 
 ```sh
-docker compose stop router
+docker compose exec router knoggin admin retire-before now   # repeat until it says 0 leases are active
+docker compose stop router lifecycle
 docker compose run --rm --user "$(id -u):$(id -g)" -v ./secrets:/rotate \
-  -e KNOGGIN_KEYS__MASTER_KEY_FILE=/rotate/master_key router admin rotate-master-key
-docker compose start router
+  -e KNOGGIN_KEYS__MASTER_KEY_FILE=/rotate/master_key \
+  -e KNOGGIN_STATE__POSTGRES_DOC_KEY_FILE=/rotate/state_key router admin rotate-master-key
+docker compose start router lifecycle
 ```
 
-It writes the new key set to `secrets/master_key` and wraps the state database's field key again. Every store's next open makes its data key under the new key; the old keys stay in the set, so older snapshots still open. Copy the new file away from the host. Rotation does not help against a key that has already leaked; see [Security](security.md).
+It adds a new master key to `secrets/master_key` (the old ones stay, because older snapshots name them), replaces the key in `secrets/state_key`, and seals every record under the new keys. Everyone signs in again; API keys keep working. Copy both files away from the host again. If the command stops part-way, the router refuses to start and says so; run the command again and it finishes. If `secrets/state_key` cannot be written at the end, the command lists the state keys left in it as `removableStateKeys`: remove them from the file once it has finished, which is required when you rotated because a key leaked. [Operations](operations.md#rotating-keys) says what a rotation does not change.
 
 ## Sandbox user containers with gVisor (optional)
 

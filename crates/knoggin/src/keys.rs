@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow, bail};
+use knoggin_core::Timestamp;
+use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_crypto::source::{
     FileRule, Keychain, SourceError, account_name, anchor_name, create_key_file, parse_anchor,
     read_anchor_file, read_key_file, replace_key_file, write_anchor_file,
 };
 use knoggin_crypto::{LocalKeyProvider, MasterKeySet};
-use knoggin_state::{LocalFileDb, StateDb, rewrap_master_key, system_clock};
+use knoggin_state::{LocalFileDb, Meta, reseal, system_clock};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{Config, Home, MasterKeyChoice};
@@ -388,13 +390,21 @@ pub(crate) fn import(config: &Config, home: &Home, file: &Path) -> anyhow::Resul
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Rotated {
     pub(crate) kek_id: String,
+    pub(crate) field_key: &'static str,
+    pub(crate) state_key: &'static str,
+    pub(crate) items_resealed: usize,
+    pub(crate) sessions_ended: usize,
+    pub(crate) older_snapshots_readable_until: Option<String>,
 }
 
-/// `knoggin key rotate`, with the daemon stopped: a new key becomes `current` (the old ones
-/// stay in the set, so older snapshots still open), then the field key and the state file's
-/// own key are wrapped again, the record names the new key, and the anchor moves up to the
-/// new state file. Each store's next open makes its data key under the new key. An install
-/// that the daemon would lock as rolled back is refused: rotating must not accept it.
+/// `knoggin key rotate`, with the daemon stopped: a new master key becomes `current` (the
+/// old ones stay in the set, so older snapshots and state files still open), saved first.
+/// Then a new field key replaces the old one, every record is sealed again and every
+/// session ends, all on a copy in memory; the result is saved as one state file under a
+/// new file key. A run that stops before that save leaves the state file as it was. Then the
+/// record names the new key and the anchor moves up to the new state file. Each store's
+/// next open makes its data key under the new key. An install that the daemon would lock as
+/// rolled back is refused: rotating must not accept it.
 pub(crate) async fn rotate(config: &Config, home: &Home) -> anyhow::Result<Rotated> {
     let lock_home = home.clone();
     let _lock = tokio::task::spawn_blocking(move || hold_daemon_lock(&lock_home))
@@ -444,16 +454,30 @@ pub(crate) async fn rotate(config: &Config, home: &Home) -> anyhow::Result<Rotat
     let db = LocalFileDb::open(&state_dir, &provider, system_clock())
         .await?
         .ok_or_else(|| anyhow!("the state file went away"))?;
-    let db: Arc<LocalFileDb> = Arc::new(db);
-    rewrap_master_key(db.clone() as Arc<dyn StateDb>, &provider).await?;
-    db.rewrap(&provider).await?;
+    // ponytail: the walk runs on a copy of the whole state in memory; a local install holds
+    // a handful of records.
+    let copy = Arc::new(db.copy_in_memory().await);
+    let meta = Meta::new(copy.clone());
+    let field = meta.replace_field_key(&provider).await?;
+    let walk = reseal::run(&*copy, &field.old, &field.new).await?;
+    meta.end_field_key_rotation().await?;
+    db.rekey(&provider, &copy).await?;
     write_record(&config.local.data_dir, &new_record)?;
     let sequence = *db.sequence().borrow();
     tokio::task::spawn_blocking(move || anchor.write(sequence))
         .await
         .map_err(|_| anyhow!("internal error"))?
         .context("writing the state anchor")?;
-    Ok(Rotated { kek_id })
+    let days = i64::from(config.retention.days).saturating_mul(MILLIS_PER_DAY);
+    let until = Timestamp::from_millis(system_clock()().saturating_add(days));
+    Ok(Rotated {
+        kek_id,
+        field_key: "replaced",
+        state_key: "replaced",
+        items_resealed: walk.items_resealed,
+        sessions_ended: walk.sessions_ended,
+        older_snapshots_readable_until: until.to_rfc3339(),
+    })
 }
 
 #[cfg(test)]

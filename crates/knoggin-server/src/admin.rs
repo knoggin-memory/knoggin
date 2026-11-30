@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The `knoggin admin` commands that act on a server: restore, master-key rotation,
+//! The `knoggin admin` commands that act on a server: restore, key rotation,
 //! `retire-before`, the snapshot list and the self-test with its six bucket checks. They
 //! read and write the state
 //! database, the bucket and the key provider directly; where a running router must act,
@@ -9,12 +9,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use knoggin_core::snapshot::{SnapshotName, SnapshotObject, thin};
+use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, Timestamp};
-use knoggin_crypto::source::{FileRule, read_key_file, replace_key_file};
-use knoggin_crypto::{KeyProvider, LocalKeyProvider};
+use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
+use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_state::record::{LeaseState, ParkReason, Slot, StoreRecord};
-use knoggin_state::{Clock, FieldKeys, Leases, Meta, StateDb, StateError, Stores};
+use knoggin_state::{Clock, FieldKeys, Leases, Meta, StateDb, StateError, Stores, reseal};
 use serde_json::{Value, json};
 
 use crate::storage::{ObjectStorage, SignedRequest, StorageError, names};
@@ -235,32 +237,15 @@ impl Admin {
     /// (the leader then parks the older containers in batches) and returns how many
     /// leases are still active.
     pub async fn retire_before(&self, at: RetireBefore) -> Result<usize, AdminError> {
-        let meta = Meta::new(self.db.clone());
         let value = match at {
             RetireBefore::Now => Some(self.now()),
             RetireBefore::At(t) => Some(t.millis()),
             RetireBefore::Clear => None,
         };
-        let mut written = false;
-        for _ in 0..5 {
-            let Some(read) = meta.rollout().await? else {
-                return Err(AdminError::Refused(
-                    "no router has started against this database yet".into(),
-                ));
-            };
-            let mut next = read.value.clone();
-            next.retire_before_ms = value;
-            match meta.put_rollout(&next, read.cond()).await {
-                Ok(()) => {
-                    written = true;
-                    break;
-                }
-                Err(StateError::Conflict) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if !written {
-            return Err(StateError::Unavailable("the rollout record kept changing".into()).into());
+        if !set_retire_before(&Meta::new(self.db.clone()), value).await? {
+            return Err(AdminError::Refused(
+                "no router has started against this database yet".into(),
+            ));
         }
         let leases = Leases::new(self.db.clone());
         let mut count = 0;
@@ -290,6 +275,24 @@ impl Admin {
         )
         .await?)
     }
+}
+
+/// Sets the rollout record's `retire_before_ms`; `false` when no router has written the
+/// record yet.
+async fn set_retire_before(meta: &Meta, value: Option<i64>) -> Result<bool, AdminError> {
+    for _ in 0..5 {
+        let Some(read) = meta.rollout().await? else {
+            return Ok(false);
+        };
+        let mut next = read.value.clone();
+        next.retire_before_ms = value;
+        match meta.put_rollout(&next, read.cond()).await {
+            Ok(()) => return Ok(true),
+            Err(StateError::Conflict) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(StateError::Unavailable("the rollout record kept changing".into()).into())
 }
 
 /// A store's snapshots, newest first, each with the label `thin` gives it: the body of
@@ -343,34 +346,279 @@ pub async fn snapshot_list(
     Ok(json!({ "items": items }))
 }
 
-/// `admin rotate-master-key` on one host, with the router stopped: adds a new master key
-/// to the key set file as `current` (written to a temporary file, synced and renamed over
-/// the old one, mode 0444 like the other secret files), then wraps the field key again
-/// under it. Every open of a store from then on makes its data key under the new key; the
-/// old keys stay in the set, so older snapshots still open. The file comes first: if the
-/// second step stops, the set still holds the old key, and running the command again
-/// finishes the work. Returns the new key's `kek_id`.
+/// How a key rotation reaches the key that seals the state database's items: on one host
+/// the state key set file, on AWS the state key record. The binary has one for each.
+#[async_trait]
+pub trait ItemKey: Send + Sync {
+    /// The database. In re-seal mode reads try the current item key and those the database
+    /// vouches for (the one its schema record opens under, and those a stopped rotation's
+    /// marker names), and writes use the current one; otherwise only the current one opens
+    /// anything. Re-seal mode refuses a database that holds items but no schema record, and
+    /// keys that lack the one its schema record opens under.
+    async fn open(
+        &self,
+        keys: &dyn KeyProvider,
+        reseal: bool,
+    ) -> Result<Arc<dyn StateDb>, AdminError>;
+    /// A new item key becomes the current one; the one before still opens items in re-seal
+    /// mode. Run again after a run that stopped, it adds at most a key that nothing uses.
+    async fn replace(&self, keys: &dyn KeyProvider) -> Result<(), AdminError>;
+    /// Only the current item key is kept where it can be. Returns the IDs of the other keys
+    /// still there, which nothing uses any more: those of a key set file that cannot be
+    /// written (`finish_key_set`), none in the database.
+    async fn finish(&self, keys: &dyn KeyProvider) -> Result<Vec<String>, AdminError>;
+    /// Whether the item key is a key set file (one host), which `--prepared` takes as it is.
+    /// Otherwise it is in the database, and the rotation replaces it there (AWS).
+    fn in_file(&self) -> bool;
+}
+
+/// Where a rotation's master key lives.
+#[derive(Debug, Clone)]
+pub enum MasterKey<'a> {
+    /// A key set file: a new key becomes its current one.
+    File(&'a Path),
+    /// A key service that rotates its own key material (KMS).
+    Service(Arc<dyn KeyProvider>),
+}
+
+/// What `admin rotate-master-key` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rotated {
+    /// The master key that wraps the new field key.
+    pub kek_id: String,
+    /// What the walk did.
+    pub walk: reseal::Report,
+    /// The IDs of the keys left in the state key set file besides its current one, which
+    /// nothing uses any more: the file could not be written. They may be removed from it
+    /// now, and must be when the rotation was for a leaked key.
+    pub removable_state_keys: Vec<String>,
+    /// This run finished a rotation that an earlier run started and made the keys of; it
+    /// made no key itself.
+    pub finished_earlier: bool,
+    /// Snapshots written before the rotation stay readable with the old key until they
+    /// expire, about this time.
+    pub older_snapshots_readable_until: Timestamp,
+}
+
+/// Step 1 of a rotation refuses while any lease is active.
+pub const CONTAINERS_RUN: &str = "containers are still running: run \"knoggin admin \
+     retire-before now\", wait for 0 active leases, then stop the routers";
+
+/// `--prepared` without new keys in the files.
+pub const NOT_PREPARED: &str = "--prepared: a key file does not hold its new key, and no \
+     rotation is unfinished; run \"knoggin admin rotate-master-key --prepare\" where the key \
+     files can be written, and put every new file in place first";
+
+/// Why a key set file that cannot be written stops a rotation, and the way round it.
+pub fn cannot_write(path: &Path, e: &SourceError) -> AdminError {
+    AdminError::Refused(format!(
+        "{} cannot be written ({e}); where the key files are a read-only mount, run \
+         \"knoggin admin rotate-master-key --prepare\" where they can be written, put the new \
+         files in place, then run \"knoggin admin rotate-master-key --prepared\"",
+        path.display()
+    ))
+}
+
+/// Replaces a key set file: a temporary file, synced and renamed over the old one, mode
+/// 0444 like the other secret files.
+pub fn replace_key_set(path: &Path, set: &MasterKeySet) -> Result<(), SourceError> {
+    replace_key_file(path, set)?;
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o444))
+        .map_err(SourceError::Io)
+}
+
+/// The end of a rotation of a state key set file: only its current key is kept, where the
+/// file can be written. Returns the IDs of the keys left in it besides the current one,
+/// which nothing uses any more: none, or every key before when it cannot be written.
+pub fn finish_key_set(path: &Path, mut set: MasterKeySet) -> Vec<String> {
+    let others = set.other_kek_ids();
+    set.keep_only_current();
+    match replace_key_set(path, &set) {
+        Ok(()) => Vec::new(),
+        Err(_) => others,
+    }
+}
+
+/// Runs key file work on the blocking pool.
+async fn key_file<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, AdminError> + Send + 'static,
+) -> Result<T, AdminError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| AdminError::Keys("the key file task stopped".into()))?
+}
+
+fn read_set(path: &Path) -> Result<MasterKeySet, AdminError> {
+    read_key_file(path, FileRule::NotWritableByOthers)
+        .map_err(|e| AdminError::Keys(format!("{}: {e}", path.display())))
+}
+
+/// `admin rotate-master-key`, with the routers and the lifecycle task stopped: replaces
+/// the master key (file providers), the key that seals the state database's items and the
+/// field key, then seals every record again and ends every session.
+///
+/// 1. Refuses while a lease is active, and when the database holds items but no schema
+///    record: nothing then says which item key it is under.
+/// 2. A rotation that did not finish (the field key record holds the key before) goes on
+///    at step 6 with the keys it made.
+/// 3. A key set file gets a new current master key, saved before anything else; the old
+///    ones stay, because old snapshot headers name them.
+/// 4. A new item key becomes current.
+/// 5. The rotation marker gets the current item key, under the key the database is still
+///    under, so that a run again after a stop (also with another current item key, after
+///    another `--prepare`) still reads what this one wrote. Then a new field key, wrapped
+///    under the current master key, with the old one beside it.
+/// 6. The walk.
+/// 7. The schema record and the field key record are written again and the marker is
+///    emptied, the old item key is dropped (a key set file that cannot be written keeps
+///    the old keys, and `Rotated` lists them), and last the field key record forgets the
+///    old field key. Until then the routers refuse to start.
+/// 8. Every container is retired.
+///
+/// With `prepared` the key files are used as they are (after `prepare_rotation`): the
+/// command refuses unless each of them holds a new current key or a rotation is
+/// unfinished. An item key in the database (AWS) is still replaced here. Each step can be
+/// repeated: a run that stopped is run again.
 pub async fn rotate_master_key(
-    db: Arc<dyn StateDb>,
-    key_file: &Path,
-) -> Result<String, AdminError> {
-    let keys_err = |e: &dyn std::fmt::Display| AdminError::Keys(e.to_string());
-    let path = key_file.to_owned();
-    let set = tokio::task::spawn_blocking(move || {
-        let mut set = read_key_file(&path, FileRule::NotWritableByOthers)?;
-        set.rotate()?;
-        replace_key_file(&path, &set)?;
-        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o444))
-            .map_err(knoggin_crypto::source::SourceError::Io)?;
-        Ok::<_, knoggin_crypto::source::SourceError>(set)
+    item_key: &dyn ItemKey,
+    master: MasterKey<'_>,
+    prepared: bool,
+    clock: Clock,
+    retention_days: u32,
+) -> Result<Rotated, AdminError> {
+    // The current key of a master key set file.
+    let mut master_kek = None;
+    let mut keys: Arc<dyn KeyProvider> = match &master {
+        MasterKey::File(path) => {
+            let path = path.to_path_buf();
+            let set = key_file(move || read_set(&path)).await?;
+            master_kek = Some(set.current_kek_id());
+            Arc::new(LocalKeyProvider::new(set))
+        }
+        MasterKey::Service(keys) => keys.clone(),
+    };
+    let mut db = item_key.open(&*keys, true).await?;
+    if !Leases::new(db.clone())
+        .list_active(1, None)
+        .await?
+        .is_empty()
+    {
+        return Err(AdminError::Refused(CONTAINERS_RUN.into()));
+    }
+    reseal::check_schema(&*db).await?;
+    let unfinished = Meta::new(db.clone()).rotation_unfinished().await?;
+    if !unfinished {
+        if prepared {
+            prepared_keys_are_new(item_key, &*keys, &db, master_kek.as_deref()).await?;
+        } else if let MasterKey::File(path) = &master {
+            let path = path.to_path_buf();
+            let set = key_file(move || {
+                let mut set = read_set(&path)?;
+                set.rotate().map_err(|e| AdminError::Keys(e.to_string()))?;
+                replace_key_set(&path, &set).map_err(|e| cannot_write(&path, &e))?;
+                Ok(set)
+            })
+            .await?;
+            keys = Arc::new(LocalKeyProvider::new(set));
+        }
+        // A prepared key file holds the new state key already; a table's is made here.
+        if !prepared || !item_key.in_file() {
+            item_key.replace(&*keys).await?;
+            db = item_key.open(&*keys, true).await?;
+        }
+    }
+    let meta = Meta::new(db.clone());
+    db.mark_rotation().await?;
+    let field = meta.replace_field_key(&*keys).await?;
+    let walk = reseal::run(&*db, &field.old, &field.new).await?;
+    // The schema record first: while the field key record still holds the old key, the
+    // routers refuse to start whatever happens after it.
+    meta.reseal_schema().await?;
+    let removable_state_keys = item_key.finish(&*keys).await?;
+    meta.end_field_key_rotation().await?;
+    let now = clock();
+    set_retire_before(&meta, Some(now)).await?;
+    let days = i64::from(retention_days).saturating_mul(MILLIS_PER_DAY);
+    Ok(Rotated {
+        kek_id: field.kek_id,
+        walk,
+        removable_state_keys,
+        finished_earlier: unfinished,
+        older_snapshots_readable_until: Timestamp::from_millis(now.saturating_add(days)),
     })
-    .await
-    .map_err(|_| AdminError::Keys("the key file task stopped".into()))?
-    .map_err(|e| keys_err(&e))?;
-    let kek_id = set.current_kek_id();
-    let provider = LocalKeyProvider::new(set);
-    knoggin_state::rewrap_master_key(db, &provider).await?;
-    Ok(kek_id)
+}
+
+/// `--prepared` takes the key files as they are, so each must hold a new current key, one
+/// that seals nothing yet: the master key wraps no field key, and the state key does not
+/// open the schema record. Refuses when there is no key file at all.
+async fn prepared_keys_are_new(
+    item_key: &dyn ItemKey,
+    keys: &dyn KeyProvider,
+    db: &Arc<dyn StateDb>,
+    master_kek: Option<&str>,
+) -> Result<(), AdminError> {
+    let not_prepared = || Err(AdminError::Refused(NOT_PREPARED.into()));
+    if master_kek.is_none() && !item_key.in_file() {
+        return not_prepared();
+    }
+    if master_kek.is_some()
+        && Meta::new(db.clone()).field_key_kek_id().await?.as_deref() == master_kek
+    {
+        return not_prepared();
+    }
+    if item_key.in_file() {
+        match Meta::new(item_key.open(keys, false).await?)
+            .schema_opens()
+            .await
+        {
+            Err(StateError::Corrupt(_)) => {}
+            Ok(()) => return not_prepared(),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// What `admin rotate-master-key --prepare` wrote: the new current keys' IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    /// The new master key, when the master key is a key set file.
+    pub master_kek_id: Option<String>,
+    /// The new state key, on one host.
+    pub state_key_id: Option<String>,
+}
+
+/// `admin rotate-master-key --prepare`, where the key files can be written. It touches no
+/// database and removes no key: the master key set gets a new current key first, then the
+/// state key set. A key set keeps the keys before, which open nothing: a rotation reads
+/// only with the current state key, the one the database is still under and those a
+/// stopped run of it sealed records under, so running this twice before `--prepared`, or
+/// again after a `--prepared` that stopped, is safe. A master key file that cannot be
+/// written leaves the state key file as it was. `--prepared` then rotates with the files
+/// as they are.
+pub async fn prepare_rotation(
+    master_key_file: Option<&Path>,
+    state_key_file: Option<&Path>,
+) -> Result<Prepared, AdminError> {
+    let add = |path: Option<&Path>| {
+        let path = path.map(Path::to_path_buf);
+        key_file(move || {
+            let Some(path) = path else {
+                return Ok(None);
+            };
+            let mut set = read_set(&path)?;
+            set.rotate().map_err(|e| AdminError::Keys(e.to_string()))?;
+            replace_key_set(&path, &set)
+                .map_err(|e| AdminError::Keys(format!("{}: {e}", path.display())))?;
+            Ok(Some(set.current_kek_id()))
+        })
+    };
+    let master_kek_id = add(master_key_file).await?;
+    let state_key_id = add(state_key_file).await?;
+    Ok(Prepared {
+        master_kek_id,
+        state_key_id,
+    })
 }
 
 /// One of the six checks of the bucket self-test.

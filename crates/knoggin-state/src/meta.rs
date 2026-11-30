@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The `meta` partition (schema, field key, rollout, the identity provider's event
-//! cursor), the reconcile leader, and re-wrapping the field key under a new master key.
+//! cursor), the reconcile leader, and a key rotation's steps on the field key and the
+//! schema record.
 
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use knoggin_crypto::{KeyProvider, KeyScope, LocalKeyProvider, WrappedKey};
+use knoggin_crypto::{KeyProvider, KeyScope, WrappedKey};
 use serde::{Deserialize, Serialize};
 
 use crate::db::{Cond, StateDb, StateError};
 use crate::keys;
-use crate::record::{FieldKeyRecord, Leader, Record, Rollout, Schema, Versioned};
+use crate::record::{
+    FieldKeyRecord, Leader, Record, Rollout, RotationMarker, Schema, Versioned, WrappedFieldKey,
+};
 use crate::seal::FieldKeys;
 use crate::typed::{put, read};
 
@@ -46,9 +49,27 @@ impl Meta {
     }
 
     /// Reads the schema record and writes nothing: whether the database opens with this
-    /// state key. A record that does not open is `Corrupt`; a missing one is fine.
+    /// state key. A record that does not open is `Corrupt`; a missing one is fine. A key
+    /// rotation that did not finish is `RotationUnfinished`.
     pub async fn schema_opens(&self) -> Result<(), StateError> {
-        self.db.get(keys::META, keys::SCHEMA).await.map(drop)
+        self.db.get(keys::META, keys::SCHEMA).await?;
+        if self.rotation_unfinished().await? {
+            return Err(StateError::RotationUnfinished);
+        }
+        Ok(())
+    }
+
+    /// Whether a key rotation did not finish: the field key record holds the key before.
+    pub async fn rotation_unfinished(&self) -> Result<bool, StateError> {
+        Ok(self
+            .field_key_record()
+            .await?
+            .is_some_and(|r| r.value.previous.is_some()))
+    }
+
+    /// The `kek_id` of the master key that wraps the field key, if there is a field key.
+    pub async fn field_key_kek_id(&self) -> Result<Option<String>, StateError> {
+        Ok(self.field_key_record().await?.map(|r| r.value.key.kek_id))
     }
 
     /// Writes the schema record if it is missing, and refuses a newer schema. This read
@@ -87,11 +108,15 @@ impl Meta {
 
     /// Unwraps the field key. On an empty deployment (no user yet) it first makes one with
     /// `KeyProvider::generate` under `KeyScope::STATE` and writes it with `Absent`; if users
-    /// exist without it, `FieldKeyMissing`.
+    /// exist without it, `FieldKeyMissing`. During a key rotation, when records may be
+    /// sealed with either of two field keys, `RotationUnfinished`.
     pub async fn field_keys(&self, provider: &dyn KeyProvider) -> Result<FieldKeys, StateError> {
         for _ in 0..2 {
             if let Some(r) = self.field_key_record().await? {
-                let wrapped = field_wrapped(&r.value)?;
+                if r.value.previous.is_some() {
+                    return Err(StateError::RotationUnfinished);
+                }
+                let wrapped = field_wrapped(&r.value.key)?;
                 let key = provider.unwrap(KeyScope::STATE, &wrapped).await?;
                 return Ok(FieldKeys::new(&key));
             }
@@ -99,9 +124,13 @@ impl Meta {
                 return Err(StateError::FieldKeyMissing);
             }
             let (key, wrapped) = provider.generate(KeyScope::STATE).await?;
+            let record = FieldKeyRecord {
+                key: field_key_of(&wrapped),
+                previous: None,
+            };
             match self
                 .db
-                .write(vec![field_write(&wrapped, Cond::Absent)?])
+                .write(vec![field_write(&record, Cond::Absent)?])
                 .await
             {
                 Ok(()) => return Ok(FieldKeys::new(&key)),
@@ -117,6 +146,102 @@ impl Meta {
 
     async fn field_key_record(&self) -> Result<Option<Versioned<FieldKeyRecord>>, StateError> {
         read(&*self.db, None, keys::META, keys::FIELD_KEY).await
+    }
+
+    /// A key rotation's field keys. The first call makes a new field key with `provider`
+    /// (under its current master key) and writes it with the old one as `previous`; while
+    /// `previous` is there, a call unwraps both and writes nothing.
+    pub async fn replace_field_key(
+        &self,
+        provider: &dyn KeyProvider,
+    ) -> Result<FieldKeyRotation, StateError> {
+        let record = self
+            .field_key_record()
+            .await?
+            .ok_or(StateError::FieldKeyMissing)?;
+        let unwrap = |w: &WrappedFieldKey| {
+            let wrapped = field_wrapped(w);
+            async move { Ok::<_, StateError>(provider.unwrap(KeyScope::STATE, &wrapped?).await?) }
+        };
+        if let Some(previous) = &record.value.previous {
+            return Ok(FieldKeyRotation {
+                old: FieldKeys::new(&unwrap(previous).await?),
+                new: FieldKeys::new(&unwrap(&record.value.key).await?),
+                kek_id: record.value.key.kek_id.clone(),
+            });
+        }
+        let old = unwrap(&record.value.key).await?;
+        let (new, wrapped) = provider.generate(KeyScope::STATE).await?;
+        let next = FieldKeyRecord {
+            key: field_key_of(&wrapped),
+            previous: Some(record.value.key.clone()),
+        };
+        self.db
+            .write(vec![field_write(&next, record.cond())?])
+            .await?;
+        Ok(FieldKeyRotation {
+            old: FieldKeys::new(&old),
+            new: FieldKeys::new(&new),
+            kek_id: wrapped.kek_id,
+        })
+    }
+
+    /// Near the end of a key rotation: writes the schema record and the field key record
+    /// again and empties the rotation marker, in one write, so that the three open under
+    /// the current state key only. Until then a database whose state key was replaced does
+    /// not open for the routers. The field key record is written too because a run that
+    /// finished an earlier one may have found it under a key that only the marker named.
+    pub async fn reseal_schema(&self) -> Result<(), StateError> {
+        let schema = read::<Schema>(&*self.db, None, keys::META, keys::SCHEMA)
+            .await?
+            .ok_or(StateError::SchemaMissing)?;
+        let field = self
+            .field_key_record()
+            .await?
+            .ok_or(StateError::FieldKeyMissing)?;
+        let marker = read::<RotationMarker>(&*self.db, None, keys::META, keys::ROTATION).await?;
+        let mut writes = vec![
+            put(
+                None,
+                keys::META.into(),
+                keys::SCHEMA.into(),
+                &schema.value,
+                None,
+                schema.cond(),
+                None,
+            )?,
+            field_write(&field.value, field.cond())?,
+        ];
+        if let Some(marker) = marker {
+            writes.push(put(
+                None,
+                keys::META.into(),
+                keys::ROTATION.into(),
+                &RotationMarker::default(),
+                None,
+                marker.cond(),
+                None,
+            )?);
+        }
+        self.db.write(writes).await
+    }
+
+    /// The last step of a key rotation: the field key record forgets the key before.
+    pub async fn end_field_key_rotation(&self) -> Result<(), StateError> {
+        let record = self
+            .field_key_record()
+            .await?
+            .ok_or(StateError::FieldKeyMissing)?;
+        if record.value.previous.is_none() {
+            return Ok(());
+        }
+        let next = FieldKeyRecord {
+            key: record.value.key.clone(),
+            previous: None,
+        };
+        self.db
+            .write(vec![field_write(&next, record.cond())?])
+            .await
     }
 
     /// The rollout record.
@@ -183,7 +308,18 @@ impl Meta {
     }
 }
 
-fn field_wrapped(r: &FieldKeyRecord) -> Result<WrappedKey, StateError> {
+/// The two field keys of a key rotation, and the master key that wraps the new one.
+#[derive(Debug)]
+pub struct FieldKeyRotation {
+    /// The field key before.
+    pub old: FieldKeys,
+    /// The new field key.
+    pub new: FieldKeys,
+    /// The `kek_id` of the master key that wraps the new one.
+    pub kek_id: String,
+}
+
+fn field_wrapped(r: &WrappedFieldKey) -> Result<WrappedKey, StateError> {
     Ok(WrappedKey {
         kek_id: r.kek_id.clone(),
         blob: URL_SAFE_NO_PAD
@@ -192,38 +328,21 @@ fn field_wrapped(r: &FieldKeyRecord) -> Result<WrappedKey, StateError> {
     })
 }
 
-fn field_write(wrapped: &WrappedKey, cond: Cond) -> Result<crate::db::Write, StateError> {
+fn field_key_of(wrapped: &WrappedKey) -> WrappedFieldKey {
+    WrappedFieldKey {
+        wrapped_key: URL_SAFE_NO_PAD.encode(&wrapped.blob),
+        kek_id: wrapped.kek_id.clone(),
+    }
+}
+
+fn field_write(record: &FieldKeyRecord, cond: Cond) -> Result<crate::db::Write, StateError> {
     put(
         None,
         keys::META.into(),
         keys::FIELD_KEY.into(),
-        &FieldKeyRecord {
-            wrapped_key: URL_SAFE_NO_PAD.encode(&wrapped.blob),
-            kek_id: wrapped.kek_id.clone(),
-        },
+        record,
         None,
         cond,
         None,
     )
-}
-
-/// The record side of master-key rotation (`knoggin key rotate`, `knoggin admin
-/// rotate-master-key`), with the process stopped: wraps the field key again under the
-/// provider's current master key. `provider` holds the new key as `current` and the old
-/// ones beside it, so snapshots sealed before still open. Store records hold no key; each
-/// open of a store makes a new data key under the current master key.
-/// `LocalFileDb::rewrap` does the same for the state file's own key.
-pub async fn rewrap_master_key(
-    db: Arc<dyn StateDb>,
-    provider: &LocalKeyProvider,
-) -> Result<(), StateError> {
-    let record = Meta::new(db.clone())
-        .field_key_record()
-        .await?
-        .ok_or(StateError::FieldKeyMissing)?;
-    let field = provider
-        .unwrap(KeyScope::STATE, &field_wrapped(&record.value)?)
-        .await?;
-    let wrapped = provider.wrap(KeyScope::STATE, &field)?;
-    db.write(vec![field_write(&wrapped, record.cond())?]).await
 }

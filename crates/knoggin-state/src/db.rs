@@ -185,6 +185,30 @@ pub enum StateError {
     /// Users exist but the field key record does not: a new key could not open their records.
     #[error("the field key record is missing")]
     FieldKeyMissing,
+    /// A key rotation did not finish: the field key record still holds the key before.
+    #[error("a key rotation did not finish")]
+    RotationUnfinished,
+    /// A key rotation's database holds records but no schema record, so nothing says which
+    /// state key it is under.
+    #[error("the schema record is missing: restore it from a backup before rotating")]
+    SchemaMissing,
+    /// The rotation marker names a state key that a stopped rotation sealed records under,
+    /// and the rotation was not given that key. Names where the backend keeps its state
+    /// keys.
+    #[error(
+        "a key rotation that did not finish sealed records under a state key that is missing \
+         from {0}: put the state keys that run used back in it, then run \"knoggin admin \
+         rotate-master-key\" again"
+    )]
+    RotationKeyMissing(&'static str),
+    /// The schema record opens under none of the state keys a key rotation was given, so
+    /// they are not the ones the database is under. Names where the backend keeps its state
+    /// keys.
+    #[error(
+        "the schema record opens under no state key in {0}: put the state keys the database \
+         is under in it, then run \"knoggin admin rotate-master-key\" again"
+    )]
+    SchemaKeyMissing(&'static str),
     /// The table holds data but not the record of the key that seals it.
     #[error(
         "the state key record is missing; restore it from a backup of the table, or the data cannot be read"
@@ -220,6 +244,25 @@ pub trait StateDb: Send + Sync + fmt::Debug {
     ) -> Result<Vec<Item>, StateError>;
     /// Applies up to 25 writes all or nothing. A failed condition is `Conflict`.
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError>;
+    /// Up to `limit` live items of every partition after the item `after`, in key order
+    /// (DynamoDB keeps its own order, which `after` continues). Fewer than `limit` means
+    /// there are no more. Only a key rotation's walk reads this way; a database that cannot
+    /// is `Invalid`.
+    async fn scan(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Item>, StateError> {
+        let _ = (after, limit);
+        Err(StateError::Invalid("this database cannot be scanned"))
+    }
+    /// In a key rotation's re-seal mode, before anything is sealed under the current item
+    /// key: adds that key to the rotation marker, which is sealed under the key the
+    /// database is still under. A run that stops and is run again with another current key
+    /// then still reads what this one wrote. A database without item keys records nothing.
+    async fn mark_rotation(&self) -> Result<(), StateError> {
+        Ok(())
+    }
 }
 
 /// The rules every backend checks before it touches anything.
@@ -272,6 +315,24 @@ pub(crate) fn table_query(
         .range(start..)
         .take_while(|((p, s), _)| p == pk && s.starts_with(prefix))
         .filter(|((_, s), i)| after.is_none_or(|a| s.as_str() > a) && i.live(now))
+        .take(limit)
+        .map(|(_, i)| i.clone())
+        .collect()
+}
+
+pub(crate) fn table_scan(
+    table: &Table,
+    after: Option<(&str, &str)>,
+    limit: usize,
+    now: i64,
+) -> Vec<Item> {
+    use std::ops::Bound;
+    let start = after.map_or(Bound::Unbounded, |(pk, sk)| {
+        Bound::Excluded((pk.to_owned(), sk.to_owned()))
+    });
+    table
+        .range((start, Bound::Unbounded))
+        .filter(|(_, i)| i.live(now))
         .take(limit)
         .map(|(_, i)| i.clone())
         .collect()

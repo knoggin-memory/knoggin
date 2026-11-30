@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use knoggin_core::StoreId;
 use knoggin_crypto::testing::{open_snapshot, test_key_set, test_provider};
-use knoggin_crypto::{KeyError, LocalKeyProvider, MasterKeySet};
+use knoggin_crypto::{KeyError, KeyProvider, KeyScope, LocalKeyProvider, MasterKeySet};
 use knoggin_state::local::{set_aside_newest, state_file_summary};
 use knoggin_state::testing::{TestClock, test_field_keys};
 use knoggin_state::{
@@ -376,23 +376,36 @@ async fn use_previous_sets_the_newest_file_aside() {
 }
 
 #[tokio::test]
-async fn rotation_wraps_the_file_key_again() {
+async fn rotation_replaces_the_file_key() {
     let tmp = tempfile::tempdir().unwrap();
     let clock = TestClock::new();
     let db = create(tmp.path(), &clock).await;
     put(&db, "a", 1).await.unwrap();
+    let before = newest(tmp.path());
     let mut set = test_key_set();
     set.rotate().unwrap();
     let kek = set.current_kek_id();
     let rotated = LocalKeyProvider::new(set);
-    db.rewrap(&rotated).await.unwrap();
+    db.rekey(&rotated, &db).await.unwrap();
     let bytes = fs::read(newest(tmp.path())).unwrap();
     assert!(
         open_snapshot(&bytes).is_err(),
         "the old key set alone cannot open it"
     );
-    let (header, _) = knoggin_crypto::container::read_header(&bytes).unwrap();
+    let (header, body) = knoggin_crypto::container::read_header(&bytes).unwrap();
     assert_eq!(header.kek_id, kek);
+    // The file key before opens the file before, and not the new one.
+    let old_bytes = fs::read(&before).unwrap();
+    let (old_header, old_body) = knoggin_crypto::container::read_header(&old_bytes).unwrap();
+    let old_key = test_provider()
+        .unwrap(KeyScope::STATE, &old_header.wrapped_key())
+        .await
+        .unwrap();
+    assert!(
+        knoggin_crypto::container::open(&old_header, &old_key, &old_bytes[old_body..], 1 << 20)
+            .is_ok()
+    );
+    assert!(knoggin_crypto::container::open(&header, &old_key, &bytes[body..], 1 << 20).is_err());
     put(&db, "b", 2).await.unwrap();
     drop(db);
     let db = LocalFileDb::open(tmp.path(), &rotated, clock.clock())

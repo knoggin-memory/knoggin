@@ -18,6 +18,7 @@ use knoggin_crypto::DataKey;
 use zeroize::Zeroizing;
 
 use crate::db::StateError;
+use crate::record::RotationMarker;
 
 const PREFIX: &str = "v1.";
 
@@ -94,6 +95,7 @@ fn seal_item_with(
 
 /// Opens a sealed item; anything that does not open is `Corrupt("an item does not open")`,
 /// counted in `knoggin_state_items_refused_total`.
+#[cfg(test)]
 pub(crate) fn open_item(
     key: &DataKey,
     pk: &str,
@@ -101,10 +103,124 @@ pub(crate) fn open_item(
     expires_ms: Option<i64>,
     sealed: &[u8],
 ) -> Result<serde_json::Value, StateError> {
-    open_item_inner(key, pk, sk, expires_ms, sealed).ok_or_else(|| {
-        metrics::counter!("knoggin_state_items_refused_total").increment(1);
-        StateError::Corrupt("an item does not open")
+    open_item_any(std::slice::from_ref(key), pk, sk, expires_ms, sealed)
+}
+
+/// Opens a sealed item with the first of `keys` it opens under. Only a key rotation's
+/// re-seal mode passes more than one key.
+pub(crate) fn open_item_any(
+    keys: &[DataKey],
+    pk: &str,
+    sk: &str,
+    expires_ms: Option<i64>,
+    sealed: &[u8],
+) -> Result<serde_json::Value, StateError> {
+    keys.iter()
+        .find_map(|key| open_item_inner(key, pk, sk, expires_ms, sealed))
+        .ok_or_else(|| {
+            metrics::counter!("knoggin_state_items_refused_total").increment(1);
+            StateError::Corrupt("an item does not open")
+        })
+}
+
+/// Whether the schema record, as stored, opens under the item key `key`. A missing one
+/// does not.
+pub(crate) fn opens_schema(key: &DataKey, schema: Option<&[u8]>) -> bool {
+    schema.is_some_and(|s| {
+        open_item_inner(key, crate::keys::META, crate::keys::SCHEMA, None, s).is_some()
     })
+}
+
+/// HKDF info of an item key's name in the rotation marker.
+const ITEM_KEY_ID_INFO: &[u8] = b"knoggin-state-item-id-v1";
+
+/// The name of an item key in the rotation marker: lower-case hex of the first 16 bytes of
+/// a key derived from it, which tells nothing about the key itself.
+pub fn item_key_id(key: &DataKey) -> String {
+    hex(&key.derive(ITEM_KEY_ID_INFO).expose()[..16])
+}
+
+/// The key of `keys` that the schema record, as stored, opens under, and the state keys
+/// that the rotation marker names when it opens under that same key. A marker that opens
+/// under any other key, such as one sealed with a key that a rotation replaced, names
+/// nothing.
+fn schema_key<'k>(
+    keys: &'k [DataKey],
+    schema: &[u8],
+    marker: Option<&[u8]>,
+) -> Option<(&'k DataKey, Vec<String>)> {
+    use crate::keys::{META, ROTATION};
+    let under = keys.iter().find(|k| opens_schema(k, Some(schema)))?;
+    let targets = marker
+        .and_then(|m| open_item_inner(under, META, ROTATION, None, m))
+        .and_then(|doc| serde_json::from_value::<RotationMarker>(doc).ok())
+        .unwrap_or_default()
+        .targets;
+    Some((under, targets))
+}
+
+/// A key rotation's re-seal keys from `keys`, the current item key first: the current one,
+/// the one the schema record opens under, and those the rotation marker names when it opens
+/// under that one too. `schema` and `marker` are the records as the database holds them,
+/// live ones only. A rotation seals the schema record again only after every other record,
+/// and adds its current key to the marker before it seals anything under it, so no other
+/// key seals anything it must read, and a key that an earlier rotation replaced opens
+/// nothing.
+///
+/// Without a schema record nothing says which key the database is under: one that
+/// `holds_items` is refused, an empty one gets the current key alone. A schema record that
+/// opens under none of `keys`, and a marker that names a key `keys` lacks, are refused
+/// with `place`, where the backend keeps its state keys.
+pub(crate) fn reseal_keys(
+    keys: Vec<DataKey>,
+    schema: Option<&[u8]>,
+    marker: Option<&[u8]>,
+    holds_items: bool,
+    place: &'static str,
+) -> Result<Vec<DataKey>, StateError> {
+    let Some(current) = keys.first().cloned() else {
+        return Ok(Vec::new());
+    };
+    let Some(schema) = schema else {
+        return if holds_items {
+            Err(StateError::SchemaMissing)
+        } else {
+            Ok(vec![current])
+        };
+    };
+    let (under, targets) =
+        schema_key(&keys, schema, marker).ok_or(StateError::SchemaKeyMissing(place))?;
+    let mut out = vec![current, under.clone()];
+    for target in targets {
+        let key = keys
+            .iter()
+            .find(|k| item_key_id(k) == target)
+            .ok_or(StateError::RotationKeyMissing(place))?;
+        out.push(key.clone());
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|k| seen.insert(item_key_id(k)));
+    Ok(out)
+}
+
+/// What `StateDb::mark_rotation` writes, from the re-seal keys `keys` (the current one
+/// first) and the records as the database holds them: the rotation marker with the current
+/// key added, and the key to seal it under, the one the schema record opens under. `None`
+/// when there is nothing to add: the database is under the current key, or empty, or the
+/// marker names the current key already.
+pub(crate) fn next_marker(
+    keys: &[DataKey],
+    schema: Option<&[u8]>,
+    marker: Option<&[u8]>,
+) -> Option<(DataKey, serde_json::Value)> {
+    let current = keys.first()?;
+    let (under, mut targets) = schema_key(keys, schema?, marker)?;
+    let id = item_key_id(current);
+    if item_key_id(under) == id || targets.contains(&id) {
+        return None;
+    }
+    targets.push(id);
+    Some((under.clone(), serde_json::json!({ "targets": targets })))
 }
 
 fn open_item_inner(
@@ -258,6 +374,171 @@ mod tests {
 
     fn keys() -> FieldKeys {
         FieldKeys::new(&DataKey::from_bytes([9; 32]))
+    }
+
+    fn k(b: u8) -> DataKey {
+        DataKey::from_bytes([b; 32])
+    }
+
+    /// The record `meta`/`sk` sealed under key `b`.
+    fn meta_under(b: u8, sk: &str, doc: serde_json::Value) -> Vec<u8> {
+        seal_item(&k(b), "meta", sk, None, &doc).unwrap()
+    }
+
+    fn schema(b: u8) -> Vec<u8> {
+        meta_under(b, "schema", serde_json::json!({ "version": 1 }))
+    }
+
+    /// A rotation marker under key `b` naming the keys `names`.
+    fn marker(b: u8, names: &[u8]) -> Vec<u8> {
+        let targets: Vec<String> = names.iter().map(|&n| item_key_id(&k(n))).collect();
+        meta_under(b, "rotation", serde_json::json!({ "targets": targets }))
+    }
+
+    fn bytes(keys: &[DataKey]) -> Vec<u8> {
+        keys.iter().map(|k| k.expose()[0]).collect()
+    }
+
+    fn chosen(keys: &[u8], schema: Option<&[u8]>, marker: Option<&[u8]>) -> Vec<u8> {
+        let keys = keys.iter().map(|&b| k(b)).collect();
+        bytes(&reseal_keys(keys, schema, marker, true, PLACE).unwrap())
+    }
+
+    /// Where the tests' state keys are.
+    const PLACE: &str = "the key file";
+
+    /// Re-seal mode reads with the current key and the one the schema record still opens
+    /// under: never with a key an earlier rotation replaced.
+    #[test]
+    fn reseal_mode_takes_only_the_key_that_still_seals_the_schema_record() {
+        // A rotation under way: the schema record is under key 2, which the set replaced
+        // with 3; key 1 was replaced by the rotation before.
+        let s = schema(2);
+        assert_eq!(chosen(&[3, 1, 2], Some(&s), None), [3, 2]);
+        assert!(opens_schema(&k(2), Some(&s)) && !opens_schema(&k(3), Some(&s)));
+        // Sealed again under the current key: that one alone.
+        assert_eq!(chosen(&[3, 2, 1], Some(&schema(3)), None), [3]);
+        assert!(!opens_schema(&k(3), None));
+        // Moved from another item, it opens under nothing.
+        let moved = seal_item(&k(3), "meta", "rollout", None, &serde_json::json!({})).unwrap();
+        assert!(!opens_schema(&k(3), Some(&moved)));
+    }
+
+    /// A schema record that opens under no key of the set: the set is not the one the
+    /// database is under, and re-seal mode refuses with where the keys are and what to put
+    /// there, never reading with the current key alone.
+    #[test]
+    fn a_schema_record_under_no_key_of_the_set_is_refused() {
+        let moved = seal_item(&k(3), "meta", "rollout", None, &serde_json::json!({})).unwrap();
+        for schema in [schema(4), moved] {
+            for holds_items in [true, false] {
+                let r = reseal_keys(vec![k(3), k(2)], Some(&schema), None, holds_items, PLACE);
+                assert!(
+                    matches!(r, Err(StateError::SchemaKeyMissing(PLACE))),
+                    "{holds_items}"
+                );
+            }
+        }
+        assert_eq!(
+            StateError::SchemaKeyMissing(PLACE).to_string(),
+            "the schema record opens under no state key in the key file: put the state keys \
+             the database is under in it, then run \"knoggin admin rotate-master-key\" again"
+        );
+    }
+
+    /// Without the schema record nothing says which key the database is under: a database
+    /// that holds anything is refused, never read with every key there is, and an empty one
+    /// gets the current key alone.
+    #[test]
+    fn without_the_schema_record_reseal_mode_refuses_a_database_that_holds_items() {
+        let keys = || vec![k(3), k(2), k(1)];
+        assert!(matches!(
+            reseal_keys(keys(), None, Some(&marker(1, &[1])), true, PLACE),
+            Err(StateError::SchemaMissing)
+        ));
+        assert_eq!(
+            bytes(&reseal_keys(keys(), None, Some(&marker(1, &[1])), false, PLACE).unwrap()),
+            [3]
+        );
+        assert!(
+            StateError::SchemaMissing
+                .to_string()
+                .contains("the schema record is missing: restore it from a backup")
+        );
+    }
+
+    /// A run that stopped after it sealed records under key 2 (the marker, under the
+    /// schema record's key 1, names 2), then another key 3 was made current: re-seal mode
+    /// reads with all three. A marker sealed with any other key names nothing, and one that
+    /// names a key the set lacks is refused.
+    #[test]
+    fn reseal_mode_reads_with_the_keys_the_rotation_marker_names() {
+        let s = schema(1);
+        assert_eq!(
+            chosen(&[3, 0, 1, 2], Some(&s), Some(&marker(1, &[2]))),
+            [3, 1, 2]
+        );
+        assert_eq!(
+            chosen(&[4, 1, 2, 3], Some(&s), Some(&marker(1, &[2, 3]))),
+            [4, 1, 2, 3]
+        );
+        // Forged with key 0, which an earlier rotation replaced: ignored.
+        assert_eq!(
+            chosen(&[3, 0, 1, 2], Some(&s), Some(&marker(0, &[0, 2]))),
+            [3, 1]
+        );
+        // Moved from another item, or not a marker: ignored.
+        let moved = meta_under(1, "rollout", serde_json::json!({ "targets": [] }));
+        assert_eq!(chosen(&[3, 1, 2], Some(&s), Some(&moved)), [3, 1]);
+        // Naming the current key or the schema record's: nothing more.
+        assert_eq!(chosen(&[3, 1], Some(&s), Some(&marker(1, &[3, 1]))), [3, 1]);
+        // Naming a key the set does not hold.
+        let missing = reseal_keys(
+            vec![k(3), k(1)],
+            Some(&s),
+            Some(&marker(1, &[2])),
+            true,
+            PLACE,
+        );
+        assert!(matches!(
+            missing,
+            Err(StateError::RotationKeyMissing(PLACE))
+        ));
+        assert_eq!(
+            StateError::RotationKeyMissing(PLACE).to_string(),
+            "a key rotation that did not finish sealed records under a state key that is \
+             missing from the key file: put the state keys that run used back in it, then run \
+             \"knoggin admin rotate-master-key\" again"
+        );
+        assert_eq!(item_key_id(&k(1)).len(), 32);
+        assert_ne!(item_key_id(&k(1)), item_key_id(&k(2)));
+    }
+
+    /// The marker gets the current key, sealed under the schema record's key, before
+    /// anything is sealed under the current key; nothing is written when there is nothing
+    /// to add.
+    #[test]
+    fn the_rotation_marker_adds_the_current_key_under_the_schema_records_key() {
+        let s = schema(1);
+        let keys = [k(3), k(1), k(2)];
+        let (under, doc) = next_marker(&keys, Some(&s), Some(&marker(1, &[2]))).unwrap();
+        assert_eq!(under.expose(), k(1).expose());
+        let ids: Vec<String> = [2, 3].iter().map(|&n| item_key_id(&k(n))).collect();
+        assert_eq!(doc, serde_json::json!({ "targets": ids }));
+        let fresh = next_marker(&keys[..2], Some(&s), None).unwrap().1;
+        assert_eq!(
+            fresh,
+            serde_json::json!({ "targets": [item_key_id(&k(3))] })
+        );
+        // A forged marker is replaced, not added to.
+        let forged = next_marker(&keys, Some(&s), Some(&marker(0, &[0])))
+            .unwrap()
+            .1;
+        assert_eq!(forged, fresh);
+        assert!(next_marker(&keys, Some(&s), Some(&marker(1, &[3]))).is_none());
+        assert!(next_marker(&keys, Some(&schema(3)), None).is_none());
+        assert!(next_marker(&keys, None, None).is_none());
+        assert!(next_marker(&keys, Some(&schema(9)), None).is_none());
     }
 
     #[test]

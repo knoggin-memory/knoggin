@@ -11,10 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
+use async_trait::async_trait;
 use knoggin_core::Timestamp;
 use knoggin_crypto::source::{FileRule, read_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_http::edge;
+use knoggin_server::admin::{AdminError, ItemKey, cannot_write, finish_key_set, replace_key_set};
 use knoggin_server::kms::KmsKeyProvider;
 use knoggin_server::launcher::{BuildInfo, ContainerEnv, DockerLauncher, EcsLauncher, Launcher};
 use knoggin_server::link::InternalSecret;
@@ -95,10 +97,11 @@ async fn aws_config() -> knoggin_server::aws::SdkConfig {
 
 /// What `state.*` names, checked before anything connects.
 pub(crate) enum StateSetting {
-    /// One host: the URL and the state key set.
+    /// One host: the URL and the state key set, with the file it was read from.
     Postgres {
         url: knoggin_core::Sensitive<String>,
         doc_keys: MasterKeySet,
+        doc_key_file: PathBuf,
     },
     /// AWS: the table.
     Dynamodb { table: String },
@@ -146,7 +149,11 @@ pub(crate) fn state_setting(config: &Config, role: Role) -> anyhow::Result<State
         })?;
     let doc_keys = read_key_file(&path, FileRule::NotWritableByOthers)
         .with_context(|| format!("state.postgres_doc_key_file {}", path.display()))?;
-    Ok(StateSetting::Postgres { url, doc_keys })
+    Ok(StateSetting::Postgres {
+        url,
+        doc_keys,
+        doc_key_file: path,
+    })
 }
 
 /// The state database, and on Postgres the backend itself for the lifecycle task's
@@ -161,8 +168,12 @@ pub(crate) struct State {
 const STATE_KEY_WRONG: &str = "the state database does not open with the current state key; \
      if a key rotation was interrupted, run \"knoggin admin rotate-master-key\" again";
 
+/// What every role says when the field key record still holds the key before.
+const ROTATION_UNFINISHED: &str =
+    "a key rotation did not finish: run \"knoggin admin rotate-master-key\" again";
+
 /// Connects, trying Postgres for up to 60 seconds, then reads the schema record, which must
-/// open with the state key. A read that fails for another reason (no table yet, before the
+/// open with the state key, and refuses a key rotation that did not finish. A read that fails for another reason (no table yet, before the
 /// router's first migration) is no refusal: the role goes on and meets it again later. `router`: Postgres is migrated, and an empty DynamoDB table gets
 /// its state key. DynamoDB needs `keys`, which unwraps (and for the router makes) that key.
 pub(crate) async fn connect_state(
@@ -172,7 +183,7 @@ pub(crate) async fn connect_state(
     keys: Option<&dyn KeyProvider>,
 ) -> anyhow::Result<State> {
     let state = match s {
-        StateSetting::Postgres { url, doc_keys } => {
+        StateSetting::Postgres { url, doc_keys, .. } => {
             connect_postgres(url, doc_keys, clock, router).await?
         }
         StateSetting::Dynamodb { table } => {
@@ -194,6 +205,7 @@ pub(crate) async fn connect_state(
         .await
     {
         Err(knoggin_state::StateError::Corrupt(_)) => Err(anyhow!(STATE_KEY_WRONG)),
+        Err(knoggin_state::StateError::RotationUnfinished) => Err(anyhow!(ROTATION_UNFINISHED)),
         Ok(()) => Ok(state),
         Err(e) => {
             tracing::warn!(
@@ -203,6 +215,118 @@ pub(crate) async fn connect_state(
             );
             Ok(state)
         }
+    }
+}
+
+/// The key that seals the state database's items, as `admin rotate-master-key` replaces it.
+pub(crate) fn item_key(s: &StateSetting, clock: Clock) -> Box<dyn ItemKey> {
+    match s {
+        StateSetting::Postgres {
+            url, doc_key_file, ..
+        } => Box::new(PostgresItemKey {
+            url: url.clone(),
+            file: doc_key_file.clone(),
+            clock,
+        }),
+        StateSetting::Dynamodb { table } => Box::new(DynamoItemKey {
+            table: table.clone(),
+            clock,
+        }),
+    }
+}
+
+/// One host: the state key set file. A rotation adds a new current key to it, and at the
+/// end keeps only that one where the file can be written.
+struct PostgresItemKey {
+    url: knoggin_core::Sensitive<String>,
+    file: PathBuf,
+    clock: Clock,
+}
+
+impl PostgresItemKey {
+    fn read(&self) -> Result<MasterKeySet, AdminError> {
+        read_key_file(&self.file, FileRule::NotWritableByOthers).map_err(|e| {
+            AdminError::Keys(format!(
+                "state.postgres_doc_key_file {}: {e}",
+                self.file.display()
+            ))
+        })
+    }
+}
+
+#[async_trait]
+impl ItemKey for PostgresItemKey {
+    async fn open(
+        &self,
+        _: &dyn KeyProvider,
+        reseal: bool,
+    ) -> Result<Arc<dyn StateDb>, AdminError> {
+        let (url, keys, clock) = (self.url.expose(), self.read()?, self.clock.clone());
+        Ok(Arc::new(if reseal {
+            PostgresDb::connect_resealing(url, &keys, clock).await?
+        } else {
+            PostgresDb::connect(url, &keys, clock).await?
+        }))
+    }
+
+    async fn replace(&self, _: &dyn KeyProvider) -> Result<(), AdminError> {
+        let mut keys = self.read()?;
+        keys.rotate().map_err(|e| AdminError::Keys(e.to_string()))?;
+        replace_key_set(&self.file, &keys).map_err(|e| cannot_write(&self.file, &e))
+    }
+
+    async fn finish(&self, _: &dyn KeyProvider) -> Result<Vec<String>, AdminError> {
+        Ok(finish_key_set(&self.file, self.read()?))
+    }
+
+    fn in_file(&self) -> bool {
+        true
+    }
+}
+
+/// AWS: the state key record in the table, with the previous key beside it while a
+/// rotation runs.
+struct DynamoItemKey {
+    table: String,
+    clock: Clock,
+}
+
+impl DynamoItemKey {
+    async fn resealing(&self, keys: &dyn KeyProvider) -> Result<DynamoDb, AdminError> {
+        let conf = aws_sdk_dynamodb::config::Builder::from(&aws_config().await);
+        Ok(DynamoDb::open_resealing(conf, self.table.clone(), self.clock.clone(), keys).await?)
+    }
+}
+
+#[async_trait]
+impl ItemKey for DynamoItemKey {
+    async fn open(
+        &self,
+        keys: &dyn KeyProvider,
+        reseal: bool,
+    ) -> Result<Arc<dyn StateDb>, AdminError> {
+        if reseal {
+            return Ok(Arc::new(self.resealing(keys).await?));
+        }
+        let conf = aws_sdk_dynamodb::config::Builder::from(&aws_config().await);
+        let db = DynamoDb::open(conf, self.table.clone(), self.clock.clone(), keys, false).await?;
+        Ok(Arc::new(db))
+    }
+
+    async fn replace(&self, keys: &dyn KeyProvider) -> Result<(), AdminError> {
+        Ok(self.resealing(keys).await?.replace_state_key(keys).await?)
+    }
+
+    async fn finish(&self, keys: &dyn KeyProvider) -> Result<Vec<String>, AdminError> {
+        self.resealing(keys)
+            .await?
+            .drop_previous_state_key()
+            .await?;
+        Ok(Vec::new())
+    }
+
+    fn in_file(&self) -> bool {
+        false
     }
 }
 

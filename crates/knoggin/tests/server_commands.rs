@@ -293,17 +293,33 @@ fn the_other_roles_refuse_what_they_miss_and_wrong_usage_exits_2() {
         1,
         "state.dynamodb_table",
     );
-    // On KMS, rotation is the provider's own and nothing is done.
-    let file = home.dir.path().join("server.toml");
-    write(&file, "[keys]\nprovider = \"kms\"\nkms_key_id = \"arn\"\n");
-    let o = home.run(&[
-        "--config",
-        file.to_str().unwrap(),
-        "admin",
-        "rotate-master-key",
-    ]);
-    assert_eq!(o.code, 0, "{}", o.stderr);
-    assert!(o.stdout.contains("KMS rotates its own key material"));
+    // On KMS too, a rotation replaces the state database's keys: it needs the database.
+    let kms = "[keys]\nprovider = \"kms\"\nkms_key_id = \"arn\"\n";
+    refused(
+        &home,
+        kms,
+        &["admin", "rotate-master-key"],
+        1,
+        "state.backend is required",
+    );
+    // With KMS and the table holding the state key there is no key file to prepare, nor
+    // one prepared.
+    for flag in ["--prepare", "--prepared"] {
+        refused(
+            &home,
+            &format!("{kms}[state]\nbackend = \"dynamodb\"\ndynamodb_table = \"t\"\n"),
+            &["admin", "rotate-master-key", flag],
+            1,
+            "no key file to prepare",
+        );
+    }
+    refused(
+        &home,
+        kms,
+        &["admin", "rotate-master-key", "--prepare", "--prepared"],
+        2,
+        "cannot be used with",
+    );
 }
 
 #[test]
@@ -387,4 +403,55 @@ fn a_server_role_logs_json_lines_to_standard_output() {
         "stdout: {stdout}\nstderr: {stderr}"
     );
     assert!(!stderr.contains("the container role ended"), "{stderr}");
+}
+
+/// `--prepare` needs no database: it adds a new current key to the master key file and to
+/// the state key file, and keeps the old master key.
+#[test]
+fn prepare_adds_new_keys_to_the_key_files_without_a_database() {
+    use knoggin_crypto::source::{FileRule, read_key_file};
+    let home = Home::new();
+    let d = home.dir.path();
+    let (master, state) = (d.join("master_key"), d.join("state_key"));
+    for f in [&master, &state] {
+        let o = home.run(&["key", "generate", "--out", f.to_str().unwrap()]);
+        assert_eq!(o.code, 0, "{}", o.stderr);
+    }
+    let read = |f: &Path| read_key_file(f, FileRule::NotWritableByOthers).unwrap();
+    let (master_before, state_before) = (
+        read(&master).current_kek_id(),
+        read(&state).current_kek_id(),
+    );
+    let file = d.join("server.toml");
+    write(
+        &file,
+        &format!(
+            "[keys]\nprovider = \"key_file\"\nmaster_key_file = \"{}\"\n\
+             [state]\nbackend = \"postgres\"\npostgres_doc_key_file = \"{}\"\n",
+            master.display(),
+            state.display()
+        ),
+    );
+    let o = home.run(&[
+        "--config",
+        file.to_str().unwrap(),
+        "--json",
+        "admin",
+        "rotate-master-key",
+        "--prepare",
+    ]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let v = o.json();
+    let (m, s) = (read(&master), read(&state));
+    assert_eq!(v["masterKekId"], m.current_kek_id().as_str());
+    assert_eq!(v["stateKeyId"], s.current_kek_id().as_str());
+    assert_ne!(m.current_kek_id(), master_before);
+    assert_ne!(s.current_kek_id(), state_before);
+    assert_eq!((m.len(), s.len()), (2, 2));
+    for f in [&master, &state] {
+        assert_eq!(
+            std::fs::metadata(f).unwrap().permissions().mode() & 0o777,
+            0o444
+        );
+    }
 }

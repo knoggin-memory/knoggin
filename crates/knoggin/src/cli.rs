@@ -283,8 +283,21 @@ enum AdminCommand {
         #[arg(long)]
         cancel: bool,
     },
-    /// Wrap every key again under a new master key (one host, router stopped).
-    RotateMasterKey,
+    /// Replace the master key, the state key and the field key, and seal every record again
+    /// (routers and the lifecycle task stopped). Everyone signs in again. Refuses while the
+    /// database's schema record is missing: restore it from a backup first.
+    RotateMasterKey {
+        /// Where the key files are a read-only mount: add the new keys to the files, where
+        /// they can be written. Touches no database and removes no key: the state key file
+        /// keeps the keys before, which open nothing once the rotation has finished and may
+        /// then be removed by hand.
+        #[arg(long, conflicts_with = "prepared")]
+        prepare: bool,
+        /// Rotate with the key files as they are, after `--prepare`. A run that stopped is
+        /// finished by running `--prepared` again, also after another `--prepare`.
+        #[arg(long)]
+        prepared: bool,
+    },
     /// Park containers started before a time: `now`, an RFC 3339 time, or `clear`.
     RetireBefore { when: String },
     /// Make the routers' shared internal certificate and key.
@@ -577,13 +590,8 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         );
         return Ok(0);
     }
-    if matches!(c, AdminCommand::RotateMasterKey)
-        && config.keys.provider == Some(crate::config::KeyProviderKind::Kms)
-    {
-        ctx.print(&json!({ "rotated": false }), || {
-            "KMS rotates its own key material; nothing to do.".into()
-        });
-        return Ok(0);
+    if let AdminCommand::RotateMasterKey { prepare, prepared } = c {
+        return rotate_master_key(ctx, config, prepare, prepared).await;
     }
     let keys = server::keys_setting(config)?;
     let state = server::state_setting(config, Role::Admin)?;
@@ -593,16 +601,6 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         server::connect_state(&state, clock.clone(), false, Some(&*provider))
             .await?
             .db;
-    if let AdminCommand::RotateMasterKey = c {
-        let server::Keys::File(path) = &keys else {
-            bail!("keys.provider = \"kms\": KMS rotates its own key material");
-        };
-        let kek = admin::rotate_master_key(db, path).await?;
-        ctx.print(&json!({ "kekId": kek }), || {
-            format!("The new master key is {kek}. Every store's next open makes its key under it.")
-        });
-        return Ok(0);
-    }
     let storage = server::storage(&storage_settings).await;
     if let AdminCommand::Selftest = c {
         let http = reqwest::Client::builder()
@@ -713,10 +711,126 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         }
         AdminCommand::Snapshot(_)
         | AdminCommand::Selftest
-        | AdminCommand::RotateMasterKey
+        | AdminCommand::RotateMasterKey { .. }
         | AdminCommand::InternalCert { .. }
         | AdminCommand::Users(_) => Ok(0),
     }
+}
+
+/// `knoggin admin rotate-master-key [--prepare | --prepared]`. It connects in re-seal mode,
+/// so that it gets past the start-up check that keeps every other role out of an
+/// unfinished rotation, and finishes that rotation.
+async fn rotate_master_key(
+    ctx: &Ctx<'_>,
+    config: &Config,
+    prepare: bool,
+    prepared: bool,
+) -> anyhow::Result<u8> {
+    use knoggin_server::admin::{self, MasterKey};
+
+    use crate::config::Backend;
+    use crate::server::{self, Keys};
+    let keys = server::keys_setting(config)?;
+    if prepare || prepared {
+        let master = match &keys {
+            Keys::File(path) => Some(path.as_path()),
+            Keys::Kms(_) => None,
+        };
+        let state = match config.state.backend {
+            Some(Backend::Postgres) => Some(
+                config
+                    .state
+                    .postgres_doc_key_file
+                    .as_deref()
+                    .ok_or_else(|| {
+                        anyhow!("state.backend = \"postgres\" needs state.postgres_doc_key_file")
+                    })?,
+            ),
+            _ => None,
+        };
+        if master.is_none() && state.is_none() {
+            bail!(
+                "there is no key file to prepare; KMS keeps the master key and the table keeps \
+                 the state key, so run the command without --prepare or --prepared"
+            );
+        }
+        if prepare {
+            let p = admin::prepare_rotation(master, state).await?;
+            ctx.print(
+                &json!({ "masterKekId": p.master_kek_id, "stateKeyId": p.state_key_id }),
+                || {
+                    "The key files hold new keys. Put them where the routers read them, stop \
+                     the routers and the lifecycle task, then run `knoggin admin \
+                     rotate-master-key --prepared`."
+                        .into()
+                },
+            );
+            return Ok(0);
+        }
+    }
+    let state = server::state_setting(config, Role::Admin)?;
+    let clock = knoggin_state::system_clock();
+    let master = match &keys {
+        Keys::File(path) => MasterKey::File(path),
+        Keys::Kms(_) => MasterKey::Service(server::key_provider(&keys).await?),
+    };
+    let kms = matches!(master, MasterKey::Service(_));
+    let item_key = server::item_key(&state, clock.clone());
+    let days = config.retention.days;
+    let r = admin::rotate_master_key(&*item_key, master, prepared, clock, days).await?;
+    let made = if r.finished_earlier {
+        "replaced by an earlier run"
+    } else {
+        "replaced"
+    };
+    let v = json!({
+        "kekId": r.kek_id,
+        "fieldKey": made,
+        "stateKey": made,
+        "itemsResealed": r.walk.items_resealed,
+        "sessionsEnded": r.walk.sessions_ended,
+        "containersRetired": true,
+        "olderSnapshotsReadableUntil": r.older_snapshots_readable_until.to_rfc3339(),
+        "removableStateKeys": r.removable_state_keys,
+    });
+    ctx.print(&v, || {
+        let keys = if r.finished_earlier {
+            format!(
+                "This run finished a key rotation that an earlier run started, with the keys \
+                 that run made; if no rotation was started before, run the command again to \
+                 replace the keys. The master key is {}.",
+                r.kek_id
+            )
+        } else {
+            format!(
+                "The master key is {}. The state key and the field key are new.",
+                r.kek_id
+            )
+        };
+        let mut text = format!(
+            "{keys} {} records are sealed again, and {} sessions ended: everyone signs in \
+             again. Every container is retired.\nSnapshots written before now stay readable \
+             with the old key until they expire: automatic snapshots within {days} days, and \
+             the newest snapshot of an idle store until it is next written.",
+            r.walk.items_resealed, r.walk.sessions_ended
+        );
+        if kms {
+            text.push_str(
+                "\nKMS rotates its own key material; every store gets a new data key at its next \
+                 open.",
+            );
+        }
+        if !r.removable_state_keys.is_empty() {
+            text.push_str(&format!(
+                "\nThe state key file still holds state keys that nothing uses any more: {}. \
+                 They can be removed from it now, and must be when this rotation was done \
+                 because a key leaked.",
+                r.removable_state_keys.join(", ")
+            ));
+        }
+        text
+    });
+    Ok(0)
 }
 
 /// `knoggin admin users remove`: removes everyone the subject or email names, as an admin
@@ -1376,10 +1490,16 @@ async fn key(ctx: &Ctx<'_>, config: &Config, c: KeyCommand) -> anyhow::Result<u8
         }
         KeyCommand::Rotate => {
             let r = keys::rotate(config, &ctx.home).await?;
+            let days = config.retention.days;
             ctx.print(&serde_json::to_value(&r)?, || {
                 format!(
-                    "The new master key is {}. Every store's next open makes its key under it.",
-                    r.kek_id
+                    "The master key is {}. The state file's key and the field key are new, {} \
+                     records are sealed again, and {} sessions ended: sign in again. Every \
+                     store's next open makes its key under the new master key.\nSnapshots \
+                     written before now stay readable with the old key until they expire: \
+                     automatic snapshots within {days} days, and the newest files of an idle \
+                     local store until it is next written.",
+                    r.kek_id, r.items_resealed, r.sessions_ended
                 )
             });
         }

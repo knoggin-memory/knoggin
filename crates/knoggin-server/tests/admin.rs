@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The admin commands on a server (restore, the bucket self-test, `retire-before` and
-//! master-key rotation), in process: the state file in
+//! key rotation), in process: the state file in
 //! memory, `MemoryStorage`, and for the restore the real container role and broker.
 #![allow(
     clippy::unwrap_used,
@@ -13,25 +13,35 @@
 
 mod support;
 
-use std::sync::Arc;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
 use http::{Method, StatusCode};
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
-use knoggin_crypto::KeyProvider;
 use knoggin_crypto::source::{FileRule, create_key_file, read_key_file};
+use knoggin_crypto::testing::test_provider;
+use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_server::admin::{
-    Admin, BucketStep, RestoreOutcome, RetireBefore, bucket_selftest, rotate_master_key, selftest,
+    Admin, AdminError, BucketStep, CONTAINERS_RUN, ItemKey, MasterKey, NOT_PREPARED,
+    RestoreOutcome, RetireBefore, Rotated, bucket_selftest, cannot_write, finish_key_set,
+    prepare_rotation, replace_key_set, rotate_master_key, selftest,
 };
 use knoggin_server::storage::{
     Fault, MemoryStorage, ObjectInfo, ObjectStorage, SignedRequest, StorageError, Weakness, names,
 };
-use knoggin_state::record::{BuildSpec, LeaseState, ParkReason};
-use knoggin_state::testing::TestClock;
-use knoggin_state::{LocalFileDb, Meta, NewStore, NewUser, StateDb, Stores, Users};
+use knoggin_state::record::{
+    ApiKey, BuildSpec, LeaseState, ParkReason, Permission, StoreRecord, User,
+};
+use knoggin_state::testing::{StopsAfter, TestClock};
+use knoggin_state::{
+    ApiKeys, FieldKeys, Item, LocalFileDb, Meta, NewApiKey, NewStore, NewUser, Sessions, StateDb,
+    StateError, Stores, Users,
+};
 use support::{Options, Rig, eventually, quick, settings};
 
 const GIB: u64 = 1 << 30;
@@ -292,96 +302,754 @@ async fn retire_before_sets_and_clears_the_time_and_counts_active_leases() {
     );
 }
 
-/// Rotation adds a new current master key and wraps the field key again. Store records hold
-/// no key, so nothing else is re-wrapped: the old key stays in the set, so a snapshot header
-/// written before still opens, and the next open makes its key under the new one.
-#[tokio::test]
-async fn rotating_the_master_key_rewraps_the_field_key_and_keeps_the_old_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("master_key");
-    let set = knoggin_crypto::testing::test_key_set();
-    let old_kek = set.current_kek_id();
-    create_key_file(&file, &set).unwrap();
-    let clock = TestClock::new();
-    let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
-    let provider = knoggin_crypto::LocalKeyProvider::new(set);
-    // The field key is made on the empty deployment, as a router's start does.
-    let fields = Arc::new(Meta::new(db.clone()).field_keys(&provider).await.unwrap());
-    let users = Users::new(db.clone(), fields.clone());
-    let stores = Stores::new(db.clone(), fields);
-    let user = UserId::from_uuid(uuid::Uuid::now_v7());
-    let store = StoreId::from_uuid(uuid::Uuid::now_v7());
-    // The key of a snapshot written before the rotation, as its header carries it.
-    let scope = knoggin_crypto::KeyScope {
-        store,
-        generation: 7,
-    };
-    let (old_key, wrapped) = provider.generate(scope).await.unwrap();
-    users
-        .create(
-            NewUser {
-                id: user,
-                issuer: "https://issuer.test".into(),
-                subject: Sensitive::new("s".into()),
-                email: None,
-                email_verified: false,
-                name: None,
-            },
-            NewStore {
-                id: store,
-                name: Sensitive::new("Personal".into()),
-            },
-            clock.now(),
+/// A state key set file over a database in memory, as Postgres's would be: the database
+/// opens for a router only under the key that sealed its schema record, which the end of a
+/// rotation seals again under the current key. In re-seal mode it opens while that key is
+/// still in the file.
+struct FileItemKey {
+    db: Arc<dyn StateDb>,
+    file: PathBuf,
+    sealed_with: Mutex<String>,
+}
+
+impl FileItemKey {
+    fn new(db: Arc<dyn StateDb>, file: PathBuf) -> Self {
+        let sealed_with = Mutex::new(current_id(&file));
+        Self {
+            db,
+            file,
+            sealed_with,
+        }
+    }
+
+    /// What a router's start sees: the schema record opens, and no rotation is unfinished.
+    async fn a_router_starts(&self) -> bool {
+        let keys = test_provider();
+        let db = self.open(&keys, false).await.unwrap();
+        Meta::new(db).schema_opens().await.is_ok()
+    }
+}
+
+fn current_id(file: &Path) -> String {
+    read_key_file(file, FileRule::NotWritableByOthers)
+        .unwrap()
+        .current_kek_id()
+}
+
+/// Whether the key set file holds the key `id`.
+fn holds(file: &Path, id: &str) -> bool {
+    let id = id.strip_prefix("local:").unwrap();
+    std::fs::read_to_string(file).unwrap().contains(id)
+}
+
+#[async_trait::async_trait]
+impl ItemKey for FileItemKey {
+    async fn open(
+        &self,
+        _: &dyn KeyProvider,
+        reseal: bool,
+    ) -> Result<Arc<dyn StateDb>, AdminError> {
+        let sealed_with = self.sealed_with.lock().unwrap().clone();
+        if current_id(&self.file) == sealed_with || (reseal && holds(&self.file, &sealed_with)) {
+            return Ok(self.db.clone());
+        }
+        Ok(Arc::new(Closed))
+    }
+
+    async fn replace(&self, _: &dyn KeyProvider) -> Result<(), AdminError> {
+        let mut set = read_key_file(&self.file, FileRule::NotWritableByOthers).unwrap();
+        set.rotate().unwrap();
+        replace_key_set(&self.file, &set).map_err(|e| cannot_write(&self.file, &e))
+    }
+
+    async fn finish(&self, _: &dyn KeyProvider) -> Result<Vec<String>, AdminError> {
+        let set = read_key_file(&self.file, FileRule::NotWritableByOthers).unwrap();
+        *self.sealed_with.lock().unwrap() = set.current_kek_id();
+        Ok(finish_key_set(&self.file, set))
+    }
+
+    fn in_file(&self) -> bool {
+        true
+    }
+}
+
+/// A state key kept in the database, as DynamoDB's state key record is: a rotation
+/// replaces it there, whatever the key files allow. Keys are numbered; the database opens
+/// for a router only under the one that sealed its schema record.
+struct TableItemKey {
+    db: Arc<dyn StateDb>,
+    current: Mutex<u32>,
+    sealed_with: Mutex<u32>,
+}
+
+impl TableItemKey {
+    fn new(db: Arc<dyn StateDb>) -> Self {
+        Self {
+            db,
+            current: Mutex::new(1),
+            sealed_with: Mutex::new(1),
+        }
+    }
+
+    async fn a_router_starts(&self) -> bool {
+        let db = self.open(&test_provider(), false).await.unwrap();
+        Meta::new(db).schema_opens().await.is_ok()
+    }
+}
+
+#[async_trait::async_trait]
+impl ItemKey for TableItemKey {
+    async fn open(
+        &self,
+        _: &dyn KeyProvider,
+        reseal: bool,
+    ) -> Result<Arc<dyn StateDb>, AdminError> {
+        if reseal || *self.current.lock().unwrap() == *self.sealed_with.lock().unwrap() {
+            return Ok(self.db.clone());
+        }
+        Ok(Arc::new(Closed))
+    }
+
+    async fn replace(&self, _: &dyn KeyProvider) -> Result<(), AdminError> {
+        *self.current.lock().unwrap() += 1;
+        Ok(())
+    }
+
+    async fn finish(&self, _: &dyn KeyProvider) -> Result<Vec<String>, AdminError> {
+        *self.sealed_with.lock().unwrap() = *self.current.lock().unwrap();
+        Ok(Vec::new())
+    }
+
+    fn in_file(&self) -> bool {
+        false
+    }
+}
+
+/// A database whose every item is sealed under another key.
+#[derive(Debug)]
+struct Closed;
+
+#[async_trait::async_trait]
+impl StateDb for Closed {
+    async fn get(&self, _: &str, _: &str) -> Result<Option<Item>, StateError> {
+        Err(StateError::Corrupt("an item does not open"))
+    }
+    async fn query(
+        &self,
+        _: &str,
+        _: &str,
+        _: usize,
+        _: Option<&str>,
+    ) -> Result<Vec<Item>, StateError> {
+        Err(StateError::Corrupt("an item does not open"))
+    }
+    async fn write(&self, _: Vec<knoggin_state::Write>) -> Result<(), StateError> {
+        Err(StateError::Corrupt("an item does not open"))
+    }
+}
+
+/// A server's state in memory with a master key file and a state key file in `dir`, one
+/// person with a personal store, an app, an API key and a session, and the rollout record
+/// a router writes.
+struct Deployment {
+    clock: TestClock,
+    db: Arc<dyn StateDb>,
+    master: PathBuf,
+    state: PathBuf,
+    user: UserId,
+    app: StoreId,
+    key_hash: [u8; 32],
+    session: [u8; 32],
+    /// The person, their stores and the API key as they read before any rotation.
+    before: (User, Vec<StoreRecord>, ApiKey),
+}
+
+impl Deployment {
+    async fn new(dir: &Path) -> Self {
+        let clock = TestClock::new();
+        let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+        let master = dir.join("master_key");
+        let state = dir.join("state_key");
+        create_key_file(&master, &knoggin_crypto::testing::test_key_set()).unwrap();
+        create_key_file(&state, &MasterKeySet::generate().unwrap()).unwrap();
+        let meta = Meta::new(db.clone());
+        meta.check_schema().await.unwrap();
+        let spec = BuildSpec {
+            build: "0.1.0".into(),
+            spec: String::new(),
+        };
+        knoggin_server::rollout::at_start(&meta, &spec, false)
+            .await
+            .unwrap();
+        let fields = Arc::new(meta.field_keys(&test_provider()).await.unwrap());
+        let user = UserId::from_uuid(uuid::Uuid::now_v7());
+        Users::new(db.clone(), fields.clone())
+            .create(
+                NewUser {
+                    id: user,
+                    issuer: "https://issuer.test".into(),
+                    subject: Sensitive::new("subject".into()),
+                    email: Some(Sensitive::new("marker@example.com".into())),
+                    email_verified: true,
+                    name: None,
+                },
+                NewStore {
+                    id: StoreId::from_uuid(uuid::Uuid::now_v7()),
+                    name: Sensitive::new("Personal".into()),
+                },
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        let app = Stores::new(db.clone(), fields.clone())
+            .create_app(
+                user,
+                NewStore {
+                    id: StoreId::from_uuid(uuid::Uuid::now_v7()),
+                    name: Sensitive::new("Notes".into()),
+                },
+                clock.now(),
+            )
+            .await
+            .unwrap()
+            .value
+            .id;
+        let (_, key_hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
+        ApiKeys::new(db.clone(), fields.clone())
+            .create(
+                user,
+                user,
+                app,
+                NewApiKey {
+                    id: uuid::Uuid::now_v7(),
+                    hash: key_hash,
+                    prefix,
+                    key_expires_ms: clock.now() + 86_400_000,
+                },
+                Sensitive::new("laptop".into()),
+                vec![Permission::Read],
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        let session = [3; 32];
+        Sessions::new(db.clone(), fields.clone())
+            .create(&session, user, clock.now(), 86_400_000, None, None)
+            .await
+            .unwrap();
+        let before = records(&db, fields, user, &key_hash).await;
+        Self {
+            clock,
+            db,
+            master,
+            state,
+            user,
+            app,
+            key_hash,
+            session,
+            before,
+        }
+    }
+
+    fn item_key(&self) -> FileItemKey {
+        FileItemKey::new(self.db.clone(), self.state.clone())
+    }
+
+    async fn rotate(&self, key: &dyn ItemKey, prepared: bool) -> Result<Rotated, AdminError> {
+        rotate_master_key(
+            key,
+            MasterKey::File(&self.master),
+            prepared,
+            self.clock.clock(),
+            7,
         )
         .await
-        .unwrap();
-    let before = stores.get_of(user, store).await.unwrap().unwrap().value;
+    }
 
-    let kek = rotate_master_key(db.clone(), &file).await.unwrap();
-    assert_ne!(kek, old_kek);
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(
-        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
-        0o444
-    );
-    let rotated = read_key_file(&file, FileRule::NotWritableByOthers).unwrap();
-    assert_eq!(rotated.current_kek_id(), kek);
-    let new_provider = knoggin_crypto::LocalKeyProvider::new(rotated);
-    // The old key is still in the set: an old snapshot header still opens.
-    let same = new_provider.unwrap(scope, &wrapped).await.unwrap();
-    assert_eq!(same.expose(), old_key.expose());
-    // A key made now is wrapped under the new master key.
-    let (_, fresh) = new_provider
-        .generate(knoggin_crypto::KeyScope {
-            store,
-            generation: 8,
-        })
-        .await
-        .unwrap();
-    assert_eq!(fresh.kek_id, kek);
-    // The field key is wrapped under the new master key, opens under the new set, and the
-    // store record reads as it was.
-    let record = db.get("meta", "field-key").await.unwrap().unwrap().doc;
-    assert_eq!(record["kek_id"], kek.as_str());
-    let fields = Arc::new(
-        Meta::new(db.clone())
-            .field_keys(&new_provider)
+    fn master_set(&self) -> MasterKeySet {
+        read_key_file(&self.master, FileRule::NotWritableByOthers).unwrap()
+    }
+
+    /// Everything reads with the field key the current master key set opens, as it read
+    /// before: the person by their sign-in (whose index is named under the new field key),
+    /// their stores, the API key. The session is gone.
+    async fn reads_everything(&self) {
+        let provider = LocalKeyProvider::new(self.master_set());
+        let fields = Arc::new(
+            Meta::new(self.db.clone())
+                .field_keys(&provider)
+                .await
+                .unwrap(),
+        );
+        let found = Users::new(self.db.clone(), fields.clone())
+            .find("https://issuer.test", "subject")
             .await
-            .unwrap(),
-    );
-    let after = Stores::new(db, fields)
-        .get_of(user, store)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.value.id, self.user);
+        let (mut user, stores, key) =
+            records(&self.db, fields.clone(), self.user, &self.key_hash).await;
+        let (user_before, stores_before, key_before) = &self.before;
+        assert_ne!(user.sub_hash, user_before.sub_hash);
+        user.sub_hash.clone_from(&user_before.sub_hash);
+        assert_eq!(&user, user_before);
+        assert_eq!(&stores, stores_before);
+        assert_eq!(stores.len(), 2);
+        assert_eq!(&key, key_before);
+        assert!(
+            Sessions::new(self.db.clone(), fields)
+                .get(&self.session)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// The person `user`, their stores in key order and the API key, as `fields` reads them.
+async fn records(
+    db: &Arc<dyn StateDb>,
+    fields: Arc<FieldKeys>,
+    user: UserId,
+    key_hash: &[u8; 32],
+) -> (User, Vec<StoreRecord>, ApiKey) {
+    let person = Users::new(db.clone(), fields.clone())
+        .get(user)
         .await
         .unwrap()
         .unwrap()
         .value;
-    assert_eq!(after, before);
+    let mut stores: Vec<StoreRecord> = Stores::new(db.clone(), fields.clone())
+        .list(user)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.value)
+        .collect();
+    stores.sort_by_key(|s| s.id);
+    let key = ApiKeys::new(db.clone(), fields)
+        .get(key_hash)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    (person, stores, key)
 }
 
-/// Restore end to end: the admin command writes the request, the old container's final
-/// snapshot does not cancel it, the next container opens the chosen snapshot, saves it
-/// at once (with no change), refuses writes until that commit has gone through, and the
-/// commit clears `restore_from`. Nothing is deleted.
+/// Rotation replaces the master key, the state key and the field key, seals every record
+/// again and ends every session. Old master keys stay, so a snapshot header written before
+/// still opens; the state key set keeps only its new key.
+#[tokio::test]
+async fn a_rotation_replaces_every_key_and_signs_everyone_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Deployment::new(dir.path()).await;
+    let old_kek = d.master_set().current_kek_id();
+    let old_state = current_id(&d.state);
+    let field_before = d.db.get("meta", "field-key").await.unwrap().unwrap().doc;
+    let scope = knoggin_crypto::KeyScope {
+        store: d.app,
+        generation: 7,
+    };
+    let (old_snapshot_key, wrapped) = test_provider().generate(scope).await.unwrap();
+    let key = d.item_key();
+
+    let r = d.rotate(&key, false).await.unwrap();
+    let set = d.master_set();
+    assert_eq!(r.kek_id, set.current_kek_id());
+    assert_ne!(r.kek_id, old_kek);
+    assert_eq!(set.len(), 2);
+    assert_eq!(
+        std::fs::metadata(&d.master).unwrap().permissions().mode() & 0o777,
+        0o444
+    );
+    let same = LocalKeyProvider::new(set)
+        .unwrap(scope, &wrapped)
+        .await
+        .unwrap();
+    assert_eq!(same.expose(), old_snapshot_key.expose());
+    // The state key set holds one key, a new one.
+    let state = read_key_file(&d.state, FileRule::NotWritableByOthers).unwrap();
+    assert_eq!(state.len(), 1);
+    assert_ne!(state.current_kek_id(), old_state);
+    assert!(r.removable_state_keys.is_empty());
+    // A new field key, wrapped under the new master key, and nothing left of the old one.
+    let field = d.db.get("meta", "field-key").await.unwrap().unwrap().doc;
+    assert_eq!(field["kek_id"], r.kek_id.as_str());
+    assert_ne!(field["wrapped_key"], field_before["wrapped_key"]);
+    assert_eq!(field["previous"], serde_json::Value::Null);
+    assert_eq!(r.walk.sessions_ended, 1);
+    assert!(r.walk.items_resealed > 0);
+    assert!(!r.finished_earlier);
+    assert_eq!(
+        r.older_snapshots_readable_until.millis(),
+        d.clock.now() + 7 * 86_400_000
+    );
+    d.reads_everything().await;
+    assert!(key.a_router_starts().await);
+}
+
+#[tokio::test]
+async fn one_host_rotation_retires_every_container() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Deployment::new(dir.path()).await;
+    d.clock.advance(5_000);
+    d.rotate(&d.item_key(), false).await.unwrap();
+    let rollout = Meta::new(d.db.clone()).rollout().await.unwrap().unwrap();
+    assert_eq!(rollout.value.retire_before_ms, Some(d.clock.now()));
+}
+
+#[tokio::test]
+async fn rotation_refuses_while_containers_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Deployment::new(dir.path()).await;
+    let mut lease = knoggin_state::record::Lease::default();
+    lease.set_state(LeaseState::Warm, d.clock.now());
+    knoggin_state::Leases::new(d.db.clone())
+        .put(
+            knoggin_state::record::Slot::User(d.user),
+            &lease,
+            knoggin_state::Cond::Any,
+        )
+        .await
+        .unwrap();
+    let master = std::fs::read(&d.master).unwrap();
+    let field = d.db.get("meta", "field-key").await.unwrap().unwrap();
+    match d.rotate(&d.item_key(), false).await {
+        Err(AdminError::Refused(m)) => assert_eq!(m, CONTAINERS_RUN),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::read(&d.master).unwrap(), master);
+    let after = d.db.get("meta", "field-key").await.unwrap().unwrap();
+    assert_eq!(after.version, field.version);
+}
+
+/// A rotation that stops after any number of writes keeps the routers out, and running it
+/// again finishes it. Each round is a new rotation over the last one's keys. A clean
+/// rotation's last write retires the containers: only a rotation that stopped right before
+/// that write lets a router start, and only one that stopped after the new field key was
+/// written and before the old one was dropped is finished by the next run with the keys it
+/// made.
+#[tokio::test]
+async fn an_interrupted_rotation_keeps_the_routers_out_until_it_is_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Deployment::new(dir.path()).await;
+    let mut started = Vec::new();
+    let mut finished_earlier = Vec::new();
+    let mut writes = 0;
+    loop {
+        assert!(writes < 100, "the rotation never finished");
+        d.clock.advance(1);
+        let stopping = FileItemKey::new(StopsAfter::new(d.db.clone(), writes), d.state.clone());
+        if d.rotate(&stopping, false).await.is_ok() {
+            break;
+        }
+        let key = d.item_key();
+        // The database was sealed under the state key before this rotation started.
+        *key.sealed_with.lock().unwrap() = stopping.sealed_with.lock().unwrap().clone();
+        if key.a_router_starts().await {
+            started.push(writes);
+        }
+        let again = d.rotate(&key, false).await.unwrap();
+        if again.finished_earlier {
+            finished_earlier.push(writes);
+        }
+        assert!(key.a_router_starts().await, "after {writes} writes");
+        d.reads_everything().await;
+        writes += 1;
+    }
+    // A clean rotation took `writes` writes: the rotation marker, the new field key, the
+    // walk, the schema record, the end of the field key rotation, the retirement. A run that
+    // stopped at the marker made no field key, so the next run is a rotation of its own.
+    assert!(writes > 6, "{writes}");
+    assert_eq!(started, [writes - 1]);
+    assert_eq!(finished_earlier, (2..writes - 1).collect::<Vec<_>>());
+}
+
+/// A database that holds records but no schema record does not say which state key it is
+/// under: a rotation, plain or `--prepared`, refuses before it changes any key file or
+/// record, and runs once the record is put back.
+#[tokio::test]
+async fn a_rotation_refuses_while_the_schema_record_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Deployment::new(dir.path()).await;
+    let key = d.item_key();
+    let schema = d.db.get("meta", "schema").await.unwrap().unwrap();
+    d.db.write(vec![knoggin_state::Write::delete(
+        "meta",
+        "schema",
+        knoggin_state::Cond::Any,
+    )])
+    .await
+    .unwrap();
+    let files = || {
+        (
+            std::fs::read(&d.master).unwrap(),
+            std::fs::read(&d.state).unwrap(),
+        )
+    };
+    let items = || async {
+        d.db.scan(None, 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.pk, i.sk, i.version))
+            .collect::<Vec<_>>()
+    };
+    let refused = |r: Result<Rotated, AdminError>| match r {
+        Err(e @ AdminError::State(StateError::SchemaMissing)) => assert_eq!(
+            e.to_string(),
+            "the state database: the schema record is missing: restore it from a backup \
+             before rotating"
+        ),
+        other => panic!("{other:?}"),
+    };
+    let (before, records) = (files(), items().await);
+    refused(d.rotate(&key, false).await);
+    assert_eq!(files(), before);
+    prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    let prepared = files();
+    refused(d.rotate(&key, true).await);
+    assert_eq!(files(), prepared);
+    assert_eq!(items().await, records);
+
+    d.db.write(vec![knoggin_state::Write::put(
+        Item::new("meta", "schema", schema.doc),
+        knoggin_state::Cond::Absent,
+    )])
+    .await
+    .unwrap();
+    let r = d.rotate(&key, true).await.unwrap();
+    assert!(!r.finished_earlier);
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
+}
+
+/// Where the key files are a read-only mount: the rotation refuses and names both flags,
+/// `--prepare` (where the files can be written) adds the keys, and `--prepared` rotates with
+/// the files as they are. The state key set keeps its old keys; the next round adds one
+/// more and rotates from the key the database is under.
+#[tokio::test]
+async fn read_only_key_files_rotate_in_two_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let d = Deployment::new(&keys).await;
+    let key = d.item_key();
+    let read_only = |yes: bool| {
+        let mode = if yes { 0o500 } else { 0o700 };
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let field = d.db.get("meta", "field-key").await.unwrap().unwrap();
+    read_only(true);
+    match d.rotate(&key, false).await {
+        Err(AdminError::Refused(m)) => {
+            assert!(
+                m.contains("--prepare\"") && m.contains("--prepared\""),
+                "{m}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    match d.rotate(&key, true).await {
+        Err(AdminError::Refused(m)) => assert_eq!(m, NOT_PREPARED),
+        other => panic!("{other:?}"),
+    }
+    let after = d.db.get("meta", "field-key").await.unwrap().unwrap();
+    assert_eq!(after.version, field.version);
+    assert_eq!(d.master_set().len(), 1);
+
+    read_only(false);
+    let old_state = current_id(&d.state);
+    let prepared = prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    read_only(true);
+    assert_eq!(
+        prepared.master_kek_id,
+        Some(d.master_set().current_kek_id())
+    );
+    assert_eq!(prepared.state_key_id, Some(current_id(&d.state)));
+    assert!(!key.a_router_starts().await);
+
+    let r = d.rotate(&key, true).await.unwrap();
+    assert_eq!(Some(r.kek_id.clone()), prepared.master_kek_id);
+    assert_eq!(r.removable_state_keys, std::slice::from_ref(&old_state));
+    assert_eq!(d.master_set().len(), 2);
+    let state = read_key_file(&d.state, FileRule::NotWritableByOthers).unwrap();
+    assert_eq!(
+        state.len(),
+        2,
+        "the old state key stays until the next prepare"
+    );
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
+    // With nothing new in the files, `--prepared` refuses.
+    match d.rotate(&key, true).await {
+        Err(AdminError::Refused(m)) => assert_eq!(m, NOT_PREPARED),
+        other => panic!("{other:?}"),
+    }
+
+    // The next prepare keeps every state key and adds a new one.
+    read_only(false);
+    let next = prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    let state_ids = [&old_state, prepared.state_key_id.as_ref().unwrap()];
+    assert!(state_ids.iter().all(|id| holds(&d.state, id)));
+    assert_eq!(next.state_key_id, Some(current_id(&d.state)));
+    assert!(!state_ids.contains(&next.state_key_id.as_ref().unwrap()));
+    assert_eq!(
+        read_key_file(&d.state, FileRule::NotWritableByOthers)
+            .unwrap()
+            .len(),
+        3
+    );
+    read_only(true);
+    let r = d.rotate(&key, true).await.unwrap();
+    read_only(false);
+    assert_eq!(Some(r.kek_id), next.master_kek_id);
+    assert!(!r.finished_earlier);
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
+    // Every key of the file but the new one is listed, and removed by hand nothing is
+    // lost.
+    let mut listed = r.removable_state_keys;
+    listed.sort();
+    let mut replaced = state_ids.map(String::clone).to_vec();
+    replaced.sort();
+    assert_eq!(listed, replaced);
+    let mut set = read_key_file(&d.state, FileRule::NotWritableByOthers).unwrap();
+    set.keep_only_current();
+    replace_key_set(&d.state, &set).unwrap();
+    assert_eq!(Some(current_id(&d.state)), next.state_key_id);
+    assert!(listed.iter().all(|id| !holds(&d.state, id)));
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
+}
+
+/// Running `--prepare` twice before `--prepared` only adds keys: the state key the database
+/// is still under stays in the file, and `--prepared` rotates from it.
+#[tokio::test]
+async fn preparing_twice_before_prepared_still_rotates() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let d = Deployment::new(&keys).await;
+    let key = d.item_key();
+    let old_state = current_id(&d.state);
+    let first = prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    let prepared = prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    assert!(holds(&d.state, &old_state));
+    assert_eq!(d.master_set().len(), 3);
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let r = d.rotate(&key, true).await;
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let r = r.unwrap();
+    assert_eq!(Some(r.kek_id), prepared.master_kek_id);
+    assert!(!r.finished_earlier);
+    let mut replaced = vec![old_state, first.state_key_id.unwrap()];
+    replaced.sort();
+    assert_eq!(r.removable_state_keys, replaced);
+    assert_eq!(Some(current_id(&d.state)), prepared.state_key_id);
+    assert_eq!(
+        read_key_file(&d.state, FileRule::NotWritableByOthers)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
+}
+
+/// `--prepared` takes the key files as they are, so it refuses unless each holds its new
+/// key: a master key file put back from before `--prepare` (its current key still wraps the
+/// field key), or a state key file put back (its current key still opens the database),
+/// stops it before it writes anything.
+#[tokio::test]
+async fn prepared_refuses_unless_every_key_file_holds_its_new_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Deployment::new(dir.path()).await;
+    let key = d.item_key();
+    let read = |path: &Path| std::fs::read(path).unwrap();
+    let put = |path: &Path, bytes: &[u8]| {
+        std::fs::remove_file(path).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let (master_before, state_before) = (read(&d.master), read(&d.state));
+    prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    let (master_new, state_new) = (read(&d.master), read(&d.state));
+    let field = d.db.get("meta", "field-key").await.unwrap().unwrap();
+    for (master, state) in [(&master_before, &state_new), (&master_new, &state_before)] {
+        put(&d.master, master);
+        put(&d.state, state);
+        match d.rotate(&key, true).await {
+            Err(AdminError::Refused(m)) => assert_eq!(m, NOT_PREPARED),
+            other => panic!("{other:?}"),
+        }
+    }
+    let after = d.db.get("meta", "field-key").await.unwrap().unwrap();
+    assert_eq!(after.version, field.version);
+    put(&d.master, &master_new);
+    put(&d.state, &state_new);
+    let r = d.rotate(&key, true).await.unwrap();
+    assert_eq!(r.kek_id, d.master_set().current_kek_id());
+    assert!(r.removable_state_keys.is_empty());
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
+}
+
+/// A state key kept in the database (AWS) with a master key file on a read-only mount:
+/// `--prepare` adds only the master key, and `--prepared` replaces the database's state key
+/// itself.
+#[tokio::test]
+async fn prepared_replaces_a_state_key_kept_in_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let d = Deployment::new(&keys).await;
+    let key = TableItemKey::new(d.db.clone());
+    let read_only = |yes: bool| {
+        let mode = if yes { 0o500 } else { 0o700 };
+        std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    read_only(true);
+    match d.rotate(&key, false).await {
+        Err(AdminError::Refused(m)) => {
+            assert!(
+                m.contains("--prepare\"") && m.contains("--prepared\""),
+                "{m}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    match d.rotate(&key, true).await {
+        Err(AdminError::Refused(m)) => assert_eq!(m, NOT_PREPARED),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(*key.current.lock().unwrap(), 1);
+    read_only(false);
+    let prepared = prepare_rotation(Some(&d.master), None).await.unwrap();
+    assert_eq!(prepared.state_key_id, None);
+    read_only(true);
+    assert!(key.a_router_starts().await);
+    let r = d.rotate(&key, true).await.unwrap();
+    read_only(false);
+    assert_eq!(Some(r.kek_id.clone()), prepared.master_kek_id);
+    assert!(!r.finished_earlier);
+    assert_eq!(*key.current.lock().unwrap(), 2);
+    assert_eq!(*key.sealed_with.lock().unwrap(), 2);
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
+}
+
 #[tokio::test]
 async fn a_restore_opens_the_chosen_snapshot_and_saves_it_before_any_write() {
     let rig = Rig::start(Options::default()).await;

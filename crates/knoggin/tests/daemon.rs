@@ -976,6 +976,180 @@ fn key_rotate_moves_the_anchor_up() {
     assert_eq!(tree(&home.data()), before);
 }
 
+/// The master key set as it is now, from `key export`.
+fn exported_keys(home: &Home, name: &str) -> knoggin_crypto::LocalKeyProvider {
+    use knoggin_crypto::source::{FileRule, read_key_file};
+    let out = home.dir.path().join(name);
+    let o = home.run(&["key", "export", "--out", out.to_str().unwrap()]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    knoggin_crypto::LocalKeyProvider::new(
+        read_key_file(&out, FileRule::NotWritableByOthers).unwrap(),
+    )
+}
+
+/// A file's header and the data key in it, unwrapped with `keys`.
+fn file_key(
+    keys: &knoggin_crypto::LocalKeyProvider,
+    file: &Path,
+) -> (
+    knoggin_crypto::container::Header,
+    Result<knoggin_crypto::DataKey, knoggin_crypto::KeyError>,
+) {
+    use futures_util::FutureExt as _;
+    use knoggin_crypto::KeyProvider as _;
+    let bytes = std::fs::read(file).unwrap();
+    let header = knoggin_crypto::container::read_header(&bytes).unwrap().0;
+    let scope = knoggin_crypto::KeyScope {
+        store: header.store_id,
+        generation: header.generation,
+    };
+    let key = keys
+        .unwrap(scope, &header.wrapped_key())
+        .now_or_never()
+        .unwrap();
+    (header, key)
+}
+
+#[test]
+fn rotation_replaces_the_state_file_key() {
+    let home = used_home();
+    let before = state_files(&home).last().unwrap().clone();
+    let o = home.run(&["key", "rotate"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let newest = state_files(&home).last().unwrap().clone();
+    assert_ne!(newest, before);
+    let keys = exported_keys(&home, "keys.json");
+    let (_, old_key) = file_key(&keys, &before);
+    let (header, new_key) = file_key(&keys, &newest);
+    let (old_key, new_key) = (old_key.unwrap(), new_key.unwrap());
+    assert_ne!(old_key.expose(), new_key.expose());
+    let bytes = std::fs::read(&newest).unwrap();
+    let body = knoggin_crypto::container::read_header(&bytes).unwrap().1;
+    assert!(knoggin_crypto::container::open(&header, &old_key, &bytes[body..], 1 << 30).is_err());
+    assert!(knoggin_crypto::container::open(&header, &new_key, &bytes[body..], 1 << 30).is_ok());
+    // The file before keeps its key, and `state use-previous` opens it through the master
+    // key the set keeps.
+    let o = home.run(&["state", "use-previous", "--yes"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let kept: Vec<PathBuf> = state_files(&home)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "kgs"))
+        .collect();
+    assert_eq!(kept.last(), Some(&before));
+    let mut d = home.daemon();
+    let r = home.sock("GET", "/v1/memories", &[], None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json()["items"][0]["summary"], "kept across restarts");
+    assert_eq!(d.stop(), 0);
+}
+
+#[test]
+fn after_rotation_the_next_save_is_under_the_new_master_key() {
+    let home = used_home();
+    let snapshots = snapshot_files(&home);
+    let r = home.json(&["key", "rotate"]);
+    let kek = r["kekId"].as_str().unwrap().to_owned();
+    assert_eq!(r["fieldKey"], "replaced");
+    assert_eq!(r["stateKey"], "replaced");
+    let mut d = home.daemon();
+    let w = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({ "summary": "after the rotation" })),
+    );
+    assert_eq!(w.status, 201, "{}", w.text());
+    assert_eq!(d.stop(), 0);
+    let keys = exported_keys(&home, "keys.json");
+    let written: Vec<PathBuf> = snapshot_files(&home)
+        .into_iter()
+        .filter(|p| !snapshots.contains(p))
+        .collect();
+    assert!(!written.is_empty());
+    for file in written.iter().chain([state_files(&home).last().unwrap()]) {
+        let (header, key) = file_key(&keys, file);
+        assert_eq!(header.kek_id, kek, "{}", file.display());
+        assert!(key.is_ok(), "{}", file.display());
+    }
+}
+
+/// Whoever kept a copy of the master key set before the rotation opens no state file and
+/// no snapshot written after it.
+#[test]
+fn a_leaked_master_key_opens_nothing_written_after_rotation() {
+    let home = used_home();
+    let leaked = exported_keys(&home, "leaked.json");
+    let (state, snapshots) = (state_files(&home), snapshot_files(&home));
+    for file in state.iter().chain(&snapshots) {
+        assert!(file_key(&leaked, file).1.is_ok(), "{}", file.display());
+    }
+    let o = home.run(&["key", "rotate"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let mut d = home.daemon();
+    let w = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({ "summary": "after the rotation" })),
+    );
+    assert_eq!(w.status, 201, "{}", w.text());
+    make_key(&home);
+    assert_eq!(d.stop(), 0);
+    let after: Vec<PathBuf> = state_files(&home)
+        .into_iter()
+        .chain(snapshot_files(&home))
+        .filter(|p| !state.contains(p) && !snapshots.contains(p))
+        .collect();
+    assert!(after.len() >= 2, "{after:?}");
+    for file in &after {
+        assert!(
+            matches!(
+                file_key(&leaked, file).1,
+                Err(knoggin_crypto::KeyError::UnknownMasterKey { .. })
+            ),
+            "{}",
+            file.display()
+        );
+    }
+}
+
+/// A state file that holds records but not the schema record does not say which keys it
+/// is under: `key rotate` refuses, and the state files stay as they were.
+#[test]
+fn key_rotate_refuses_a_state_file_without_its_schema_record() {
+    let home = used_home();
+    let keys = exported_keys(&home, "keys.json");
+    let state = home.data().join("state");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use knoggin_state::StateDb as _;
+            let db = knoggin_state::LocalFileDb::open(&state, &keys, knoggin_state::system_clock())
+                .await
+                .unwrap()
+                .unwrap();
+            db.write(vec![knoggin_state::Write::delete(
+                "meta",
+                "schema",
+                knoggin_state::Cond::Any,
+            )])
+            .await
+            .unwrap();
+        });
+    let before = tree(&state);
+    let o = home.run(&["key", "rotate"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stderr
+            .contains("the schema record is missing: restore it from a backup before rotating"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(tree(&state), before);
+}
+
 #[test]
 fn a_failed_anchor_write_does_not_fail_the_revoke() {
     let home = Home::new();
