@@ -581,6 +581,14 @@ fn kubernetes_launcher(config: &Config, env: &Env) -> anyhow::Result<KubernetesL
     .map_err(|e| anyhow!(e))
 }
 
+/// Where user pods run, whose start-check warnings the router reports:
+/// `launcher.kubernetes.namespace` with `launcher.kind = "kubernetes"`, none for the other
+/// launchers, whose containers make no start checks.
+fn user_pod_namespace(config: &Config) -> Option<String> {
+    (config.launcher.kind == Some(LauncherKind::Kubernetes))
+        .then(|| config.launcher.kubernetes.namespace.clone())
+}
+
 /// The trial user pod at start ([`KubernetesLauncher::dry_run`]), tried again while the
 /// cluster's API cannot be reached, for up to `limit`. A refusal is printed on standard error
 /// as well as logged, and stops the start.
@@ -710,9 +718,7 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         None => (None, None, None),
     };
     let (stop, _watching) = stop_signal()?;
-    // Where user pods run, on Kubernetes only: neither launcher here runs containers that make
-    // start checks.
-    let namespace = None;
+    let namespace = user_pod_namespace(config);
     // On one host the launcher service's client and its `attach`; on AWS ECS, whose spec is
     // the router's own task definition; on Kubernetes the launcher, whose spec it builds
     // from its settings, and the router's address for pods.
@@ -1057,6 +1063,18 @@ mod tests {
             trial_pod(&k, &pod_env(), limit).await,
             Err("the cluster refused a trial user pod in namespace users: violates PodSecurity \"restricted:latest\"".into())
         );
+    }
+
+    #[test]
+    fn a_router_on_kubernetes_reports_start_checks_for_its_users_namespace() {
+        let mut config = Config::default();
+        config.launcher.kubernetes.namespace = "knoggin-users".into();
+        for kind in [None, Some(LauncherKind::Docker), Some(LauncherKind::Ecs)] {
+            config.launcher.kind = kind;
+            assert_eq!(user_pod_namespace(&config), None, "{kind:?}");
+        }
+        config.launcher.kind = Some(LauncherKind::Kubernetes);
+        assert_eq!(user_pod_namespace(&config), Some("knoggin-users".into()));
     }
 
     #[test]
