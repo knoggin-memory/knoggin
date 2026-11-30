@@ -107,7 +107,7 @@ docker compose run --rm --user "$(id -u):$(id -g)" -v ./secrets:/rotate \
 docker compose start router lifecycle
 ```
 
-It adds a new master key to `secrets/master_key` (the old ones stay, because older snapshots name them), replaces the key in `secrets/state_key`, and seals every record under the new keys. Everyone signs in again; API keys keep working. Copy both files away from the host again. If the command stops part-way, the router refuses to start and says so; run the command again and it finishes. [Operations](operations.md#rotating-keys) says what a rotation does not change.
+It adds a new master key to `secrets/master_key` (the old ones stay, because older snapshots name them), replaces the key in `secrets/state_key`, and seals every record under the new keys. Everyone signs in again; API keys keep working. Copy both files away from the host again. If the command stops part-way, the router refuses to start and says so; run the command again and it finishes. If `secrets/state_key` cannot be written at the end, the command says so: the file then keeps the replaced key, which no reader accepts, and the next rotation removes it. [Operations](operations.md#rotating-keys) says what a rotation does not change.
 
 ## Sandbox user containers with gVisor (optional)
 

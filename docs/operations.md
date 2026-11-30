@@ -125,18 +125,18 @@ What it needs: on a server, no running containers and the routers and the lifecy
 
 What stays true afterwards:
 
-- Snapshots written before the rotation stay readable to whoever holds the old master key until they expire: automatic snapshots within `retention.days` (7), and on a local install the newest files of a store that has not been written since. Old local state files keep their old key, and `knoggin state use-previous` still opens them.
+- Snapshots written before the rotation stay readable to whoever holds the old master key until they expire: automatic snapshots within `retention.days` (7), and the newest snapshot of a store that has not been written since, on a server as on a local install, until it is next written. Old local state files keep their old key, and `knoggin state use-previous` still opens them.
 - API keys keep working: they are not sealed with the field key.
 - A rotation cannot take back what a leaked key already read.
 
-**If it stops part-way,** the router, the lifecycle task and the other admin commands refuse to start, with a message that names the command. Run it again: it finishes the rotation, and nothing is lost. A local install's state file changes only once, at the end, so a stopped `knoggin key rotate` leaves it as it was.
+**If it stops part-way,** the router, the lifecycle task and the other admin commands refuse to start, with a message that names the command. Run it again: it finishes the rotation with the keys the stopped run made, and nothing is lost. It then reports the state key and the field key as `replaced by an earlier run`; if no rotation was started before, run it once more to replace them. A local install's state file changes only once, at the end, so a stopped `knoggin key rotate` leaves it as it was.
 
 **Key files on a read-only mount** (a Kubernetes Secret), where the command cannot add a key:
 
-1. Where the key files can be written, run `knoggin admin rotate-master-key --prepare` with the same `keys.master_key_file` and `state.postgres_doc_key_file`. It touches no database: it adds a new current key to each file, and drops from the state key file the key that the rotation before replaced. Run it only once that rotation has finished: until then, the database still needs that key.
-2. Put the new files in place, stop the routers and the lifecycle task, and run `knoggin admin rotate-master-key --prepared`. It uses the files as they are, and refuses unless they hold a new state key or a rotation is unfinished.
+1. Where the key files can be written, run `knoggin admin rotate-master-key --prepare` with the same `keys.master_key_file` and `state.postgres_doc_key_file`. It touches no database: it adds a new current key to each file, and drops from the state key file the key that the rotation before replaced. Run it once per rotation, and only after the rotation before has finished: a second `--prepare` before `--prepared` has run drops the state key the database is still sealed with. Keep a copy of the files from before.
+2. Put the new files in place, stop the routers and the lifecycle task, and run `knoggin admin rotate-master-key --prepared`. It uses the files as they are, and refuses unless each holds its new key (a master key that wraps nothing yet, a state key the database does not open under yet) or a rotation is unfinished. On AWS, where the state key is in the table, it replaces that one itself.
 
-The state key file then still holds the old state key beside the new one. The routers read only the new one; the next `--prepare` removes it.
+The state key file then still holds the old state key beside the new one. No reader accepts it: the routers read only the new one, and a later rotation reads only with the new one and with the one the database is still under. The next `--prepare` removes it.
 
 **API keys:** users rotate their own in the web UI ([Apps and API keys](apps-and-keys.md)).
 
