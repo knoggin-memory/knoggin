@@ -100,7 +100,7 @@ impl StoreHost {
         op: Op<T>,
     ) -> Result<Reply<T>, ApiError> {
         let write = ctx.write_context();
-        let (open, _permit) = self.open_for(ctx).await?;
+        let (open, permit) = self.open_for(ctx).await?;
         let (reply, events, wait) = self
             .write_on(&open, kind, move |s| {
                 let before = s.changes().forgets;
@@ -123,6 +123,8 @@ impl StoreHost {
             })
             .await?;
         open.events().publish(events);
+        // The write is done: the wait takes none of the store's request room.
+        drop(permit);
         if let Some(target) = wait {
             self.wait_durable(&open, target).await?;
         }

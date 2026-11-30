@@ -1011,3 +1011,26 @@ async fn a_forget_whose_save_hangs_answers_not_saved_after_twenty_seconds() {
         "{waited:?}"
     );
 }
+
+#[tokio::test]
+async fn a_forget_waiting_for_its_save_leaves_room_for_other_requests() {
+    let mut config = fake_config();
+    config.limits.store_concurrency = 1;
+    let env = Env::with_config(config, false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let (release, stalled) = tokio::sync::oneshot::channel();
+    *env.counting.stall_save.lock().unwrap() = Some(stalled);
+    let host = env.t.host.clone();
+    let c = ctx.clone();
+    let forget = tokio::spawn(async move { host.forget_memory(&c, forget_req(gone), None).await });
+    while env.counting.stall_save.lock().unwrap().is_some() {
+        sleep(Duration::from_millis(5)).await;
+    }
+    // The forget waits for its snapshot; the store's one request place is free again.
+    assert_eq!(listed(&env, &ctx).await, 0);
+    release.send(()).unwrap();
+    let done = forget.await.unwrap().unwrap();
+    assert!(matches!(done, knoggin_http::host::Reply::Fresh(f) if f.deleted));
+}
