@@ -5,7 +5,7 @@
 //! `expires_ms`, and a row changed without the key does not open. The item key is
 //! HKDF-SHA-256 (empty salt, info `knoggin-state-item-v1`) of the `current` key of the key
 //! set file that `state.postgres_doc_key_file` names. In a key rotation's re-seal mode,
-//! reads also try every other key of the set.
+//! reads also try the other key of the set that the schema record still opens under.
 
 use std::fmt;
 use std::future::Future;
@@ -18,7 +18,8 @@ use sqlx::PgConnection;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 
 use crate::db::{Clock, Cond, Item, StateDb, StateError, Write, validate};
-use crate::seal::{ITEM_KEY_INFO, open_item_any, seal_item};
+use crate::keys;
+use crate::seal::{ITEM_KEY_INFO, open_item_any, reseal_keys, seal_item};
 /// At most this many connections per router.
 const MAX_CONNECTIONS: u32 = 10;
 /// How long a call waits for a free or new connection.
@@ -79,14 +80,31 @@ impl PostgresDb {
     }
 
     /// As `connect`, in a key rotation's re-seal mode: reads try the item key of the
-    /// current key of `state_keys`, then that of each other key in the set; writes use the
-    /// current one.
+    /// current key of `state_keys`, then that of the other key of the set that the schema
+    /// record still opens under, if any; writes use the current one. Any other key in the
+    /// set opens nothing.
     pub async fn connect_resealing(
         url: &str,
         state_keys: &MasterKeySet,
         clock: Clock,
     ) -> Result<Self, StateError> {
-        Self::open(url, state_keys.derive_each(ITEM_KEY_INFO)?, clock).await
+        let mut db = Self::open(url, state_keys.derive_each(ITEM_KEY_INFO)?, clock).await?;
+        let now = (db.clock)();
+        let schema: Option<(i64, Option<i64>, Vec<u8>)> = timed(async {
+            sqlx::query_as(GET)
+                .bind(keys::META)
+                .bind(keys::SCHEMA)
+                .bind(now)
+                .fetch_optional(&db.pool)
+                .await
+                .map_err(db_err)
+        })
+        .await?;
+        db.item_keys = reseal_keys(
+            std::mem::take(&mut db.item_keys),
+            schema.as_ref().map(|(_, _, doc)| doc.as_slice()),
+        );
+        Ok(db)
     }
 
     async fn open(url: &str, item_keys: Vec<DataKey>, clock: Clock) -> Result<Self, StateError> {

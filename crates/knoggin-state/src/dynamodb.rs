@@ -33,7 +33,7 @@ use knoggin_crypto::{DataKey, KeyProvider, KeyScope, WrappedKey};
 
 use crate::db::{Clock, Cond, Item, StateDb, StateError, Write, validate};
 use crate::keys;
-use crate::seal::{ITEM_KEY_INFO, open_item_any, seal_item};
+use crate::seal::{ITEM_KEY_INFO, open_item_any, opens_schema, reseal_keys, seal_item};
 
 /// Connecting to DynamoDB.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -64,8 +64,8 @@ const IF_NO_STATE_KEY: &str = "attribute_not_exists(pk)";
 /// A key rotation's new state key: the one there becomes the previous one.
 const SET_NEXT_STATE_KEY: &str = "SET wrapped_prev = :prev, kek_id_prev = :prev_kek, \
      #wrapped = :wrapped, kek_id = :kek";
-/// Only over the key read, and only once per rotation.
-const IF_STATE_KEY_IS: &str = "#wrapped = :prev AND attribute_not_exists(wrapped_prev)";
+/// Only over the key read.
+const IF_STATE_KEY_IS: &str = "#wrapped = :prev";
 const DROP_PREVIOUS_STATE_KEY: &str = "REMOVE wrapped_prev, kek_id_prev";
 
 /// The state database on DynamoDB.
@@ -110,7 +110,8 @@ impl DynamoDb {
     }
 
     /// Opens the table in a key rotation's re-seal mode: reads try the state key, then the
-    /// previous one if the record holds one; writes use the state key. Never makes a key.
+    /// previous one if the record holds one and the schema record still opens under it;
+    /// writes use the state key. Never makes a key.
     pub async fn open_resealing(
         conf: aws_sdk_dynamodb::config::Builder,
         table: impl Into<String>,
@@ -127,24 +128,30 @@ impl DynamoDb {
             let key = keys.unwrap(KeyScope::ITEMS, wrapped).await?;
             item_keys.push(key.derive(ITEM_KEY_INFO));
         }
+        let schema = sealed_schema(&client, &table).await?;
         Ok(Self {
             client,
             table,
             clock,
-            item_keys,
+            item_keys: reseal_keys(item_keys, schema.as_deref()),
         })
     }
 
     /// A key rotation's new state key, made for `KeyScope::ITEMS`: the record keeps the key
-    /// it held as the previous one. Where it holds a previous one already (an earlier run
-    /// stopped after this step), it stays as it is. Open the table again in re-seal mode
-    /// afterwards.
+    /// it held as the previous one. Where it holds a previous one already and the schema
+    /// record does not open under the state key, an earlier run stopped after this step and
+    /// both stay as they are. A previous key anywhere else is not one a rotation made: it
+    /// is dropped, and a new key is made. Open the table again in re-seal mode afterwards.
     pub async fn replace_state_key(&self, keys: &dyn KeyProvider) -> Result<(), StateError> {
         let record = read_state_key(&self.client, &self.table)
             .await?
             .ok_or(StateError::StateKeyMissing)?;
         if record.previous.is_some() {
-            return Ok(());
+            let current = keys.unwrap(KeyScope::ITEMS, &record.current).await?;
+            let schema = sealed_schema(&self.client, &self.table).await?;
+            if !opens_schema(&current.derive(ITEM_KEY_INFO), schema.as_deref()) {
+                return Ok(());
+            }
         }
         let (_, wrapped) = keys.generate(KeyScope::ITEMS).await?;
         let blob = |b: Vec<u8>| AttributeValue::B(Blob::new(b));
@@ -156,8 +163,11 @@ impl DynamoDb {
             .update_expression(SET_NEXT_STATE_KEY)
             .condition_expression(IF_STATE_KEY_IS)
             .expression_attribute_names("#wrapped", "wrapped")
-            .expression_attribute_values(":prev", blob(record.current.blob))
-            .expression_attribute_values(":prev_kek", AttributeValue::S(record.current.kek_id))
+            .expression_attribute_values(":prev", blob(record.current.blob.clone()))
+            .expression_attribute_values(
+                ":prev_kek",
+                AttributeValue::S(record.current.kek_id.clone()),
+            )
             .expression_attribute_values(":wrapped", blob(wrapped.blob))
             .expression_attribute_values(":kek", AttributeValue::S(wrapped.kek_id))
             .send()
@@ -168,7 +178,7 @@ impl DynamoDb {
             // Nothing else writes the record during a rotation: the condition fails only
             // when another run of the rotation got there first.
             Err(StateError::Conflict) => match read_state_key(&self.client, &self.table).await? {
-                Some(r) if r.previous.is_some() => Ok(()),
+                Some(r) if r.previous.as_ref() == Some(&record.current) => Ok(()),
                 _ => Err(StateError::Unavailable(
                     "the state key record changed during the rotation".into(),
                 )),
@@ -623,6 +633,23 @@ async fn state_key(
     Err(StateError::Unavailable(
         "the state key record kept changing".into(),
     ))
+}
+
+/// The schema record's sealed document as the table holds it, without opening it.
+async fn sealed_schema(client: &Client, table: &str) -> Result<Option<Vec<u8>>, StateError> {
+    let answer = client
+        .get_item()
+        .table_name(table)
+        .set_key(Some(DynamoDb::key(keys::META, keys::SCHEMA)))
+        .consistent_read(true)
+        .send()
+        .await
+        .map_err(|e| sdk_err(&e))?;
+    // A record without a binary document opens under no key.
+    Ok(answer.item().map(|i| match i.get("doc") {
+        Some(AttributeValue::B(doc)) => doc.as_ref().to_vec(),
+        _ => Vec::new(),
+    }))
 }
 
 /// The state key record: the key, and during a key rotation the one before.
@@ -1544,6 +1571,89 @@ mod tests {
             .collect();
         assert_eq!(reads.len(), 2);
         assert!(reads.iter().all(|(_, b)| b["ConsistentRead"] == true));
+    }
+
+    /// A previous key in the state key record counts as a rotation's only where the schema
+    /// record is still sealed under it, as a run that stopped after replacing the key leaves
+    /// it. Anywhere else, such as a previous key someone set beside a state key the schema
+    /// record opens under, the rotation drops it and makes a new key, and re-seal mode never
+    /// reads with it.
+    #[tokio::test]
+    async fn a_previous_state_key_counts_only_where_the_schema_record_is_under_it() {
+        let provider = test_provider();
+        let (old, old_wrapped) = provider.generate(KeyScope::ITEMS).await.unwrap();
+        let (key, wrapped) = provider.generate(KeyScope::ITEMS).await.unwrap();
+        let record = |prev: &WrappedKey| {
+            json!({
+                "pk": { "S": STATE_KEY }, "sk": { "S": "-" },
+                "wrapped": { "B": STANDARD.encode(&wrapped.blob) },
+                "kek_id": { "S": &wrapped.kek_id },
+                "wrapped_prev": { "B": STANDARD.encode(&prev.blob) },
+                "kek_id_prev": { "S": &prev.kek_id },
+            })
+        };
+        let schema_under = |k: &DataKey| {
+            let doc = seal_item(
+                &k.derive(ITEM_KEY_INFO),
+                "meta",
+                "schema",
+                None,
+                &json!({ "version": 1 }),
+            )
+            .unwrap();
+            json!({
+                "pk": { "S": "meta" }, "sk": { "S": "schema" }, "version": { "N": "1" },
+                "doc": { "B": STANDARD.encode(doc) },
+            })
+        };
+        let resealing = |server: &MockServer| {
+            DynamoDb::open_resealing(
+                stub_conf(server),
+                "knoggin-state",
+                Arc::new(|| NOW),
+                &provider,
+            )
+        };
+        // The previous key set to the state key itself, or to an older key: the schema
+        // record opens under the state key.
+        for prev in [&wrapped, &old_wrapped] {
+            let server = MockServer::start().await;
+            get_answers(&server, STATE_KEY, Some(record(prev)), None).await;
+            get_answers(&server, "meta", Some(schema_under(&key)), None).await;
+            Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
+                .respond_with(answer(200, json!({})))
+                .mount(&server)
+                .await;
+            let db = resealing(&server).await.unwrap();
+            assert_eq!(db.item_keys.len(), 1);
+            assert_eq!(db.item_keys[0].expose(), key.derive(ITEM_KEY_INFO).expose());
+            db.replace_state_key(&provider).await.unwrap();
+            let calls = sent(&server).await;
+            let made: Vec<_> = calls
+                .iter()
+                .filter(|(t, _)| t == "DynamoDB_20120810.UpdateItem")
+                .collect();
+            assert_eq!(made.len(), 1);
+            let b = &made[0].1;
+            assert_eq!(b["ConditionExpression"], "#wrapped = :prev");
+            assert_eq!(b["UpdateExpression"], SET_NEXT_STATE_KEY);
+            let v = &b["ExpressionAttributeValues"];
+            assert_eq!(v[":prev"]["B"], STANDARD.encode(&wrapped.blob));
+            assert_eq!(v[":prev_kek"]["S"], wrapped.kek_id.as_str());
+            for kept in [&wrapped, &old_wrapped] {
+                assert_ne!(v[":wrapped"]["B"], STANDARD.encode(&kept.blob));
+            }
+        }
+        // A run stopped after replacing the key: the schema record is still under the
+        // previous key. Both stay, and re-seal mode reads with both.
+        let server = MockServer::start().await;
+        get_answers(&server, STATE_KEY, Some(record(&old_wrapped)), None).await;
+        get_answers(&server, "meta", Some(schema_under(&old)), None).await;
+        let db = resealing(&server).await.unwrap();
+        assert_eq!(db.item_keys.len(), 2);
+        assert_eq!(db.item_keys[1].expose(), old.derive(ITEM_KEY_INFO).expose());
+        db.replace_state_key(&provider).await.unwrap();
+        assert!(!targets(&sent(&server).await).contains(&"DynamoDB_20120810.UpdateItem"));
     }
 
     #[tokio::test]

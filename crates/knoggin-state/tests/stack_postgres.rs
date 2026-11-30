@@ -366,20 +366,20 @@ async fn an_item_sealed_with_a_replaced_key_is_refused_by_the_next_rotation() {
     )])
     .await
     .unwrap();
+    // Where the end of that rotation could not trim the set, re-seal mode still reads with
+    // the new key and the one the schema record is under, never with the older one.
+    let untrimmed = PostgresDb::connect_resealing(&url, &plus_one(&first), clock.clock())
+        .await
+        .unwrap();
+    assert!(matches!(
+        untrimmed.get("users", "planted").await,
+        Err(StateError::Corrupt(_))
+    ));
+    assert!(untrimmed.get("meta", "schema").await.unwrap().is_some());
     // The next rotation reads with the kept key and its own new one: the planted record
     // opens under neither, and the dry pass stops the walk.
     let r = rotate(&url, &plus_one(&kept), &clock).await;
     assert!(matches!(r, Err(StateError::Corrupt(_))), "{r:?}");
-    // Had the old key stayed in the set, the rotation would have taken the record in.
-    assert!(
-        PostgresDb::connect_resealing(&url, &plus_one(&first), clock.clock())
-            .await
-            .unwrap()
-            .get("users", "planted")
-            .await
-            .unwrap()
-            .is_some()
-    );
     container.rm().await.unwrap();
 }
 

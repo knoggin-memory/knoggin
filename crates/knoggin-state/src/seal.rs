@@ -122,6 +122,35 @@ pub(crate) fn open_item_any(
         })
 }
 
+/// Whether the schema record, as stored, opens under the item key `key`. A missing one
+/// does not.
+pub(crate) fn opens_schema(key: &DataKey, schema: Option<&[u8]>) -> bool {
+    schema.is_some_and(|s| {
+        open_item_inner(key, crate::keys::META, crate::keys::SCHEMA, None, s).is_some()
+    })
+}
+
+/// A key rotation's re-seal keys from `keys`, the current item key first: the current one,
+/// and of the others only the one the schema record still opens under. A rotation seals the
+/// schema record again only after every other record, so no other key seals anything it
+/// must read, and a key that an earlier rotation replaced opens nothing. Without a schema
+/// record, every key.
+pub(crate) fn reseal_keys(keys: Vec<DataKey>, schema: Option<&[u8]>) -> Vec<DataKey> {
+    if schema.is_none() {
+        return keys;
+    }
+    let mut keys = keys.into_iter();
+    let Some(current) = keys.next() else {
+        return Vec::new();
+    };
+    if opens_schema(&current, schema) {
+        return vec![current];
+    }
+    std::iter::once(current)
+        .chain(keys.find(|k| opens_schema(k, schema)))
+        .collect()
+}
+
 fn open_item_inner(
     key: &DataKey,
     pk: &str,
@@ -273,6 +302,42 @@ mod tests {
 
     fn keys() -> FieldKeys {
         FieldKeys::new(&DataKey::from_bytes([9; 32]))
+    }
+
+    /// Re-seal mode reads with the current key and the one the schema record still opens
+    /// under: never with a key an earlier rotation replaced.
+    #[test]
+    fn reseal_mode_takes_only_the_key_that_still_seals_the_schema_record() {
+        let k = |b: u8| DataKey::from_bytes([b; 32]);
+        let schema = |b: u8| {
+            seal_item(
+                &k(b),
+                "meta",
+                "schema",
+                None,
+                &serde_json::json!({ "version": 1 }),
+            )
+            .unwrap()
+        };
+        let bytes = |keys: Vec<DataKey>| keys.iter().map(|k| k.expose()[0]).collect::<Vec<_>>();
+        // A rotation under way: the schema record is under key 2, which the set replaced
+        // with 3; key 1 was replaced by the rotation before.
+        let s = schema(2);
+        assert_eq!(bytes(reseal_keys(vec![k(3), k(1), k(2)], Some(&s))), [3, 2]);
+        assert!(opens_schema(&k(2), Some(&s)) && !opens_schema(&k(3), Some(&s)));
+        // Sealed again under the current key: that one alone.
+        assert_eq!(
+            bytes(reseal_keys(vec![k(3), k(2), k(1)], Some(&schema(3)))),
+            [3]
+        );
+        // Opens under none: the current key alone, and the walk stops at the record.
+        assert_eq!(bytes(reseal_keys(vec![k(3), k(2)], Some(&schema(4)))), [3]);
+        // No schema record: every key.
+        assert_eq!(bytes(reseal_keys(vec![k(3), k(2)], None)), [3, 2]);
+        assert!(!opens_schema(&k(3), None));
+        // Moved from another item, it opens under nothing.
+        let moved = seal_item(&k(3), "meta", "rollout", None, &serde_json::json!({})).unwrap();
+        assert!(!opens_schema(&k(3), Some(&moved)));
     }
 
     #[test]
