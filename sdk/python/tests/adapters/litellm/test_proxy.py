@@ -16,7 +16,7 @@ import secrets
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import litellm
 import pytest
@@ -262,6 +262,58 @@ def test_ingest_on_the_proxy_trusts_only_the_key_the_proxy_set(memory: FakeMemor
 
 
 # --- LiteLLM's MCP gateway, against Knoggin's MCP route ------------------------------------------------
+
+PER_USER = Path(__file__).resolve().parents[5] / "integrations" / "connectors" / "litellm-proxy" / "per-user.yaml"
+
+
+def test_the_mcp_gateway_sends_each_user_their_own_knoggin_key_and_no_one_elses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The per-user snippet, read by the proxy's own loader, through the code that fills in a tool call's headers:
+    each user's own entry from the proxy's database, by the virtual key's `user_id`."""
+    from litellm.proxy.mcp_server import db, mcp_server_manager
+    from litellm.proxy.mcp_server.utils import MCPMissingUserEnvVarsError  # pyright: ignore[reportMissingTypeStubs]
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer  # pyright: ignore[reportMissingTypeStubs]
+
+    config = cast(dict[str, Any], proxy_server.proxy_config._load_yaml_file(str(PER_USER)))  # pyright: ignore[reportUnknownMemberType]
+    entry = config["mcp_servers"]["knoggin"]
+    server = MCPServer(
+        server_id="knoggin",
+        name="knoggin",
+        url=entry["url"],
+        transport=entry["transport"],
+        static_headers=entry["static_headers"],
+        env_vars=entry["env_vars"],
+    )
+    rows = {("maya", "knoggin"): {"KNOGGIN_API_KEY": "maya-key"}, ("bob", "knoggin"): {"KNOGGIN_API_KEY": "bob-key"}}
+
+    async def entered(prisma: object, user_id: str, server_id: str) -> dict[str, str]:
+        return rows.get((user_id, server_id), {})
+
+    monkeypatch.setattr(db, "get_user_env_vars", entered)
+    monkeypatch.setattr(mcp_server_manager, "_user_env_vars_cache", {})
+    monkeypatch.setenv("KNOGGIN_API_KEY", "the-proxys-own-key")  # never anyone's fallback
+    gateway = mcp_server_manager.MCPServerManager()
+
+    def bearer(key: UserAPIKeyAuth | None, *, calling: bool = True) -> str:
+        headers = asyncio.run(gateway._resolve_static_headers_with_env_vars(server, key, raise_on_missing=calling))
+        assert headers is not None
+        return headers["Authorization"]
+
+    # Without the proxy's database there is no one's key to send.
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    with pytest.raises(RuntimeError, match="database"):
+        bearer(UserAPIKeyAuth(user_id="maya"))
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    # Each user's calls carry their own key, whatever end user the request names.
+    assert bearer(UserAPIKeyAuth(user_id="maya")) == "Bearer maya-key"
+    assert bearer(UserAPIKeyAuth(user_id="bob")) == "Bearer bob-key"
+    assert bearer(UserAPIKeyAuth(user_id="maya", end_user_id="bob")) == "Bearer maya-key"
+    # A key that names only a team, a user who entered no key, no key at all: refused, and never another's key.
+    for key in (UserAPIKeyAuth(team_id="team-1"), UserAPIKeyAuth(user_id="eve"), None):
+        with pytest.raises(MCPMissingUserEnvVarsError):
+            bearer(key)
+        assert bearer(key, calling=False) == "Bearer ${KNOGGIN_API_KEY}"  # a tool listing sends no one's key
 
 
 def test_litellms_mcp_client_lists_knoggins_tools(live: Live, no_network: list[str]) -> None:
