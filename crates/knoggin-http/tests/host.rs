@@ -1066,3 +1066,31 @@ async fn a_forget_waiting_for_its_save_leaves_room_for_other_requests() {
     let done = forget.await.unwrap().unwrap();
     assert!(matches!(done, knoggin_http::host::Reply::Fresh(f) if f.deleted));
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_forget_sent_again_without_a_key_answers_once_the_first_is_saved() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let saves = env.counting.count();
+    env.counting.fail_next.store(1, Ordering::SeqCst);
+    let e = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap_err();
+    assert_eq!((e.code, e.reason), (Code::Unavailable, Some("not_saved")));
+    // Nothing is left to remove, but the answer waits for the store task's next save,
+    // which holds the first removal.
+    let again = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap();
+    assert!(matches!(again, knoggin_http::host::Reply::Fresh(f) if !f.deleted));
+    assert_eq!(env.counting.count(), saves + 1);
+    assert!(after_a_crash(&env).await.is_empty());
+}

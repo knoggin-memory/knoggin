@@ -88,8 +88,8 @@ fn client(w: &WriteContext) -> Option<&str> {
 
 impl StoreHost {
     /// One client write, idempotent when it has a key (and is not a dry run). A `durable`
-    /// write that removed memories answers only once a saved snapshot holds it, and so does
-    /// its replayed answer.
+    /// write answers, replayed or not, only once a saved snapshot holds every forget of the
+    /// store so far: at once when none is unsaved.
     async fn idempotent<T: Serialize + Send + 'static>(
         &self,
         ctx: &RequestContext,
@@ -103,7 +103,6 @@ impl StoreHost {
         let (open, permit) = self.open_for(ctx).await?;
         let (reply, events, wait) = self
             .write_on(&open, kind, move |s| {
-                let before = s.changes().forgets;
                 let mut events = Vec::new();
                 let reply = match keyed {
                     Some((key, hash)) => s
@@ -115,10 +114,9 @@ impl StoreHost {
                     None => op(s, &write, at, &mut events).map(|(t, _)| Reply::Fresh(t)),
                 };
                 let reply = reply.map_err(ApiError::from)?;
-                // A replayed answer waits for the counter as it is now, which covers the
-                // run that recorded it.
-                let after = s.changes().forgets;
-                let wait = (durable && (after > before || reply.is_replayed())).then_some(after);
+                // The counter as it is now: it covers this run, the run a replayed answer
+                // recorded, and an earlier forget of the same memory not saved yet.
+                let wait = durable.then(|| s.changes().forgets);
                 Ok((reply, events, wait))
             })
             .await?;
@@ -363,12 +361,13 @@ impl StoreHost {
         } else {
             WriteKind::MakesRoom
         };
+        let durable = !req.dry_run;
         let key = key.filter(|_| !req.dry_run);
         let (req, keyed) = Self::keyed(key, "forget_memories", req).await?;
         self.idempotent(
             ctx,
             kind,
-            true,
+            durable,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
@@ -468,12 +467,13 @@ impl StoreHost {
             (false, true) => WriteKind::MakesRoom,
             (false, false) => WriteKind::Client,
         };
+        let durable = !req.dry_run;
         let key = key.filter(|_| !req.dry_run);
         let (req, keyed) = Self::keyed(key, "delete_namespace", req).await?;
         self.idempotent(
             ctx,
             kind,
-            true,
+            durable,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
