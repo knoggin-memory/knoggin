@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Where a local master key set is kept: a key file, or the system keychain through
-//! `/usr/bin/security` (macOS) or `secret-tool` (Linux). There is no keychain crate.
+//! `/usr/bin/security` (macOS) or `secret-tool` (Linux). There is no keychain crate. The
+//! state anchor, the highest state-file sequence a machine has written, is kept beside it.
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -62,18 +63,31 @@ pub enum SourceError {
     /// The keychain tool did not finish in time and was killed.
     #[error("{0} did not finish in time")]
     ToolTimedOut(&'static str),
-    /// A write reported success but reading the item back did not give the same key set.
-    #[error("the keychain did not keep the key set")]
+    /// A write reported success but reading the item back did not give the same text.
+    #[error("the keychain did not keep the item")]
     NotKept,
+    /// The state anchor holds something other than a sequence number.
+    #[error("the state anchor is not a sequence number")]
+    BadAnchor,
 }
 
 /// The keychain item's account for a Knoggin home folder: `master-key-` and the first 8 hex
 /// characters of the SHA-256 of the home's absolute path. The caller passes an absolute path.
 pub fn account_name(home: &Path) -> String {
+    named("master-key-", home)
+}
+
+/// The state anchor's keychain account, and its file name beside a key file:
+/// `state-anchor-` and the same 8 hex characters as [`account_name`].
+pub fn anchor_name(home: &Path) -> String {
+    named("state-anchor-", home)
+}
+
+fn named(prefix: &str, home: &Path) -> String {
     let hash = digest(&SHA256, home.as_os_str().as_encoded_bytes());
     hash.as_ref()[..4]
         .iter()
-        .fold(String::from("master-key-"), |mut s, b| {
+        .fold(String::from(prefix), |mut s, b| {
             let _ = write!(s, "{b:02x}");
             s
         })
@@ -88,8 +102,8 @@ pub enum FileRule {
     NotWritableByOthers,
 }
 
-/// Reads a key set file, checking its owner and mode first.
-pub fn read_key_file(path: &Path, rule: FileRule) -> Result<MasterKeySet, SourceError> {
+/// Opens a file, checking its owner and mode under `rule`.
+fn open_checked(path: &Path, rule: FileRule) -> Result<(File, u64), SourceError> {
     // A link is followed: the checks below apply to the file it names (`fstat` of the open file).
     let file = File::open(path).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => SourceError::NotFound,
@@ -104,8 +118,14 @@ pub fn read_key_file(path: &Path, rule: FileRule) -> Result<MasterKeySet, Source
     if !meta.is_file() || !allowed {
         return Err(SourceError::Permissions { path: path.into() });
     }
+    Ok((file, meta.len()))
+}
+
+/// Reads a key set file, checking its owner and mode first.
+pub fn read_key_file(path: &Path, rule: FileRule) -> Result<MasterKeySet, SourceError> {
+    let (file, len) = open_checked(path, rule)?;
     let mut text = Zeroizing::new(Vec::with_capacity(
-        usize::try_from(meta.len().min(MAX_KEY_FILE)).unwrap_or(0) + 1,
+        usize::try_from(len.min(MAX_KEY_FILE)).unwrap_or(0) + 1,
     ));
     file.take(MAX_KEY_FILE + 1)
         .read_to_end(&mut text)
@@ -118,18 +138,58 @@ pub fn read_key_file(path: &Path, rule: FileRule) -> Result<MasterKeySet, Source
 
 /// Creates a new key file with mode 0600. Refuses a path that exists or is a link.
 pub fn create_key_file(path: &Path, keys: &MasterKeySet) -> Result<(), SourceError> {
-    write_new(path, keys)?;
+    write_new(path, keys.to_json().as_bytes())?;
     sync_dir(path)
 }
 
 /// Replaces a key file: writes a temporary file beside it, syncs it and renames it over the old one.
 pub fn replace_key_file(path: &Path, keys: &MasterKeySet) -> Result<(), SourceError> {
+    replace_file(path, keys.to_json().as_bytes())
+}
+
+/// An anchor file longer than this is not an anchor (20 digits and a newline).
+const MAX_ANCHOR_FILE: u64 = 21;
+
+/// Reads a state anchor file under the local key file's rule. `None` when it is missing.
+pub fn read_anchor_file(path: &Path) -> Result<Option<u64>, SourceError> {
+    let file = match open_checked(path, FileRule::Private) {
+        Ok((file, _)) => file,
+        Err(SourceError::NotFound) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut text = Vec::new();
+    file.take(MAX_ANCHOR_FILE + 1)
+        .read_to_end(&mut text)
+        .map_err(SourceError::Io)?;
+    parse_anchor(&text).map(Some)
+}
+
+/// Writes a state anchor file, `<digits>\n` with mode 0600, as [`replace_key_file`] does.
+pub fn write_anchor_file(path: &Path, sequence: u64) -> Result<(), SourceError> {
+    replace_file(path, sequence.to_string().as_bytes())
+}
+
+/// A state anchor as stored: ASCII digits, and at most one newline after them.
+pub fn parse_anchor(text: &[u8]) -> Result<u64, SourceError> {
+    let digits = text.strip_suffix(b"\n").unwrap_or(text);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(SourceError::BadAnchor);
+    }
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|d| d.parse().ok())
+        .ok_or(SourceError::BadAnchor)
+}
+
+/// Writes `line` and a newline to a temporary file beside `path`, syncs it, renames it over
+/// `path` and syncs the folder.
+fn replace_file(path: &Path, line: &[u8]) -> Result<(), SourceError> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".tmp-{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
     // A temporary file left by a crashed run of the same PID would block `create_new`.
     let _ = fs::remove_file(&tmp);
-    write_new(&tmp, keys)?;
+    write_new(&tmp, line)?;
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(SourceError::Io(e));
@@ -137,7 +197,8 @@ pub fn replace_key_file(path: &Path, keys: &MasterKeySet) -> Result<(), SourceEr
     sync_dir(path)
 }
 
-fn write_new(path: &Path, keys: &MasterKeySet) -> Result<(), SourceError> {
+/// Creates `path` with mode 0600 and writes `line` and a newline to it.
+fn write_new(path: &Path, line: &[u8]) -> Result<(), SourceError> {
     // `create_new` is O_CREAT|O_EXCL, which also refuses a symbolic link, dangling or not.
     let mut file = OpenOptions::new()
         .write(true)
@@ -148,8 +209,7 @@ fn write_new(path: &Path, keys: &MasterKeySet) -> Result<(), SourceError> {
             io::ErrorKind::AlreadyExists => SourceError::Exists { path: path.into() },
             _ => SourceError::Io(e),
         })?;
-    let json = keys.to_json();
-    file.write_all(json.as_bytes())
+    file.write_all(line)
         .and_then(|()| file.write_all(b"\n"))
         .and_then(|()| file.sync_all())
         .map_err(SourceError::Io)
@@ -181,11 +241,13 @@ enum Tool {
     SecretTool,
 }
 
-/// The system keychain item that holds this home's master key set.
+/// The system keychain item that holds this home's master key set, or its state anchor.
 #[derive(Debug, Clone)]
 pub struct Keychain {
     tool: Tool,
     account: String,
+    /// The Secret Service item's label.
+    label: &'static str,
     program: PathBuf,
     timeout: Duration,
 }
@@ -196,6 +258,7 @@ impl Keychain {
         Self {
             tool: Tool::MacSecurity,
             account,
+            label: "Knoggin master key",
             program,
             timeout: TOOL_TIMEOUT,
         }
@@ -206,9 +269,24 @@ impl Keychain {
         Self {
             tool: Tool::SecretTool,
             account,
+            label: "Knoggin master key",
             program,
             timeout: TOOL_TIMEOUT,
         }
+    }
+
+    /// Another item of the same keychain and service, under `account`.
+    pub fn with_account(&self, account: String, label: &'static str) -> Self {
+        Self {
+            account,
+            label,
+            ..self.clone()
+        }
+    }
+
+    /// The item's account.
+    pub fn account(&self) -> &str {
+        &self.account
     }
 
     fn tool_name(&self) -> &'static str {
@@ -274,6 +352,16 @@ impl Keychain {
 
     /// Reads the key set. `NotFound` when the item does not exist.
     pub fn read(&self) -> Result<MasterKeySet, SourceError> {
+        Ok(MasterKeySet::from_keychain_text(&self.read_text()?)?)
+    }
+
+    /// Saves the key set, replacing the item, then reads it back to prove that it was kept.
+    pub fn write(&self, keys: &MasterKeySet) -> Result<(), SourceError> {
+        self.write_text(&keys.to_keychain_text())
+    }
+
+    /// The item's text as the tool prints it. `NotFound` when the item does not exist.
+    pub fn read_text(&self) -> Result<Zeroizing<Vec<u8>>, SourceError> {
         let account = self.account.as_str();
         let out = match self.tool {
             // A plain command: the secret is in no argument.
@@ -307,29 +395,29 @@ impl Keychain {
                 code: out.code,
             });
         }
-        Ok(MasterKeySet::from_keychain_text(&out.stdout)?)
+        Ok(out.stdout)
     }
 
-    /// Saves the key set, replacing the item, then reads it back to prove that it was kept.
+    /// Saves `text` (no spaces or newlines), replacing the item, then reads it back to prove
+    /// that it was kept.
     ///
     /// The read-back matters on macOS: `security -i` exits 0 even when its command failed.
-    pub fn write(&self, keys: &MasterKeySet) -> Result<(), SourceError> {
-        let text = keys.to_keychain_text();
+    pub fn write_text(&self, text: &str) -> Result<(), SourceError> {
         let out = match self.tool {
             Tool::MacSecurity => {
                 // Written to `security -i` on standard input, so the secret is in no argument list.
                 let mut cmd = Zeroizing::new(String::with_capacity(text.len() + 128));
                 let _ = writeln!(
                     cmd,
-                    "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {} -w {}",
-                    self.account, *text
+                    "add-generic-password -U -s {KEYCHAIN_SERVICE} -a {} -w {text}",
+                    self.account
                 );
                 self.run(&["-i"], cmd.as_bytes())?
             }
             Tool::SecretTool => self.run(
                 &[
                     "store",
-                    "--label=Knoggin master key",
+                    &format!("--label={}", self.label),
                     "service",
                     KEYCHAIN_SERVICE,
                     "account",
@@ -344,8 +432,8 @@ impl Keychain {
                 code: out.code,
             });
         }
-        match self.read() {
-            Ok(back) if back.to_json() == keys.to_json() => Ok(()),
+        match self.read_text() {
+            Ok(back) if back.trim_ascii() == text.as_bytes() => Ok(()),
             Ok(_) | Err(SourceError::NotFound) => Err(SourceError::NotKept),
             Err(e) => Err(e),
         }
@@ -450,6 +538,69 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(read_key_file(&folder, FileRule::Private).is_err());
+    }
+
+    #[test]
+    fn anchor_names_share_the_master_key_account_hash() {
+        let home = Path::new("/Users/someone/.knoggin");
+        let master = account_name(home);
+        let anchor = anchor_name(home);
+        assert_eq!(
+            anchor.strip_prefix("state-anchor-"),
+            master.strip_prefix("master-key-")
+        );
+        assert_eq!(anchor.len(), "state-anchor-".len() + 8);
+    }
+
+    #[test]
+    fn anchor_file_missing_refused_written_by_rename() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state-anchor-0123abcd");
+        assert!(matches!(read_anchor_file(&path), Ok(None)));
+
+        write_anchor_file(&path, 7).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"7\n");
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(read_anchor_file(&path).unwrap(), Some(7));
+        // A new file renamed over the old one: a new inode, and no temporary file left.
+        let first = fs::metadata(&path).unwrap().ino();
+        write_anchor_file(&path, u64::MAX).unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), first);
+        assert_eq!(read_anchor_file(&path).unwrap(), Some(u64::MAX));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // The local key file's rule: any group or other bit is refused.
+        for mode in [0o640, 0o604, 0o620, 0o602] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    read_anchor_file(&path),
+                    Err(SourceError::Permissions { .. })
+                ),
+                "{mode:o}"
+            );
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"12\n\n",
+            b" 12",
+            b"-1",
+            b"1x",
+            b"99999999999999999999",
+        ] {
+            fs::remove_file(&path).unwrap();
+            fs::write(&path, bad).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                matches!(read_anchor_file(&path), Err(SourceError::BadAnchor)),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(parse_anchor(b"42").unwrap(), 42);
     }
 
     #[test]
@@ -585,6 +736,50 @@ exit 99
                     ]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn anchor_item_round_trips_on_both_tools() {
+        for i in 0..2 {
+            let (dir, kcs) = fake(FAKE);
+            let kc = kcs[i].with_account("state-anchor-0123abcd".into(), "Knoggin state anchor");
+            assert_eq!(kc.account(), "state-anchor-0123abcd");
+            assert!(matches!(kc.read_text(), Err(SourceError::NotFound)));
+            kc.write_text("42").unwrap();
+            assert_eq!(parse_anchor(&kc.read_text().unwrap()).unwrap(), 42);
+
+            let calls = calls(dir.path());
+            let write = calls
+                .iter()
+                .find(|(a, _)| a[0] == "-i" || a[0] == "store")
+                .unwrap();
+            if i == 0 {
+                assert_eq!(
+                    String::from_utf8(write.1.clone()).unwrap(),
+                    "add-generic-password -U -s knoggin -a state-anchor-0123abcd -w 42\n"
+                );
+            } else {
+                assert_eq!(
+                    write.0,
+                    [
+                        "store",
+                        "--label=Knoggin state anchor",
+                        "service",
+                        "knoggin",
+                        "account",
+                        "state-anchor-0123abcd"
+                    ]
+                );
+                assert_eq!(write.1, b"42");
+            }
+            // Every read names the anchor's account, never the master key's.
+            for (args, _) in &calls {
+                assert!(!args.iter().any(|a| a == ACCOUNT), "{args:?}");
+            }
+
+            fs::write(dir.path().join("drop_writes"), b"").unwrap();
+            assert!(matches!(kc.write_text("43"), Err(SourceError::NotKept)));
         }
     }
 
