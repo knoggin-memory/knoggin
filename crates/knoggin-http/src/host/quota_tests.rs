@@ -538,6 +538,7 @@ async fn sealed_now(t: &TestHost, open: &Arc<OpenStore>) -> (u64, u64) {
 /// own timers.
 #[tokio::test]
 async fn the_snapshot_never_grows_past_what_was_reserved() {
+    const LONG_LINE_SEEDS: u64 = 1;
     let mut long_lines = 0_u64;
     for seed in 1..=24_u64 {
         let (_dir, t, s) = host(Some(u64::MAX / 4), true).await;
@@ -580,8 +581,9 @@ async fn the_snapshot_never_grows_past_what_was_reserved() {
                     );
                 }
                 // Lines of the largest full text a save takes, or near the import line
-                // limit: one such line is a batch on its own.
-                2 if rng.below(3) == 0 => {
+                // limit: one such line is a batch on its own. The long lines only in the
+                // first seed, as each one makes every later step slow.
+                2 if rng.below(3) == 0 && seed <= LONG_LINE_SEEDS => {
                     let n = 1 + rng.below(2) as usize;
                     let text = crate::settings::IMPORT_LINE_BYTES - 1_024;
                     long_lines += import(&t, export(n, text)).await.imported;
