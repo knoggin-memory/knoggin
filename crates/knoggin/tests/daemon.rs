@@ -1183,6 +1183,7 @@ fn with_no_bind_the_daemon_opens_no_fixed_port() {
     let home = Home::new();
     let mut d = home.daemon_with(|c| {
         c.env_remove("KNOGGIN_SERVER__BIND");
+        c.env("KNOGGIN_TEST_KEEP_DUMPABLE", "1");
     });
     let lock: serde_json::Value =
         serde_json::from_slice(&std::fs::read(home.root().join("run/daemon.lock")).unwrap())
@@ -1219,7 +1220,9 @@ fn with_no_bind_the_daemon_opens_no_fixed_port() {
 #[test]
 fn with_bind_set_the_address_is_served_and_logged() {
     let home = Home::new();
-    let mut d = home.daemon();
+    let mut d = home.daemon_with(|c| {
+        c.env("KNOGGIN_TEST_KEEP_DUMPABLE", "1");
+    });
     let address = home.address();
     let port: u16 = address.rsplit(':').next().unwrap().parse().unwrap();
     assert!(support::listening_ports(d.child.as_ref().unwrap().id()).contains(&port));

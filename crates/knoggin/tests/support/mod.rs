@@ -414,7 +414,47 @@ pub fn key_socket_dir() -> TempDir {
     panic!("no folder here whose every parent only root or this user can write");
 }
 
+/// The TCP ports process `pid` listens on. On Linux this reads `/proc` and needs a daemon
+/// started with `KNOGGIN_TEST_KEEP_DUMPABLE=1`, since a non-dumpable process hides its fds; if
+/// `/proc` cannot be read it panics, never returning an empty list. Elsewhere it runs `lsof`.
+#[cfg(target_os = "linux")]
+pub fn listening_ports(pid: u32) -> Vec<u16> {
+    let inodes: std::collections::HashSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("reading /proc/<pid>/fd")
+        .map(|e| {
+            let path = e.expect("reading a /proc fd entry").path();
+            std::fs::read_link(&path).unwrap_or_else(|e| panic!("reading {path:?}: {e}"))
+        })
+        .filter_map(|l| {
+            let l = l.to_string_lossy().into_owned();
+            Some(l.strip_prefix("socket:[")?.strip_suffix(']')?.to_owned())
+        })
+        .collect();
+    let mut ports = Vec::new();
+    let mut read_any = false;
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        read_any = true;
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            // local_address is f[1] ("ADDR:PORT" in hex), state f[3] ("0A" is LISTEN), inode f[9].
+            if f.len() > 9 && f[3] == "0A" && inodes.contains(f[9]) {
+                let port = f[1].rsplit(':').next().unwrap();
+                ports.push(u16::from_str_radix(port, 16).expect("hex port"));
+            }
+        }
+    }
+    assert!(
+        read_any,
+        "neither /proc/net/tcp nor /proc/net/tcp6 is readable"
+    );
+    ports
+}
+
 /// The TCP ports process `pid` listens on, from `lsof`.
+#[cfg(not(target_os = "linux"))]
 pub fn listening_ports(pid: u32) -> Vec<u16> {
     let out = Command::new("lsof")
         .args([
