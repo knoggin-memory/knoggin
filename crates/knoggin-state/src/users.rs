@@ -10,7 +10,7 @@ use crate::keys::{self, ONE};
 use crate::record::{StoreKind, StoreRecord, User, UserRef, Versioned, utc_day};
 use crate::seal::FieldKeys;
 use crate::stores::store_writes;
-use crate::typed::{self, after_put, bookkeeping, put, read};
+use crate::typed::{self, after_put, bookkeeping, put, read, read_all};
 
 /// The issuer and subject of the one user of a local install or a server without sign-in.
 pub const LOCAL_IDENTITY: &str = "local";
@@ -82,13 +82,14 @@ impl Users {
         now: i64,
     ) -> Result<(Versioned<User>, bool), StateError> {
         let sub_hash = keys::sub_hash(&self.keys, &new.issuer, new.subject.expose());
-        let user = User {
+        let mut user = User {
             id: new.id,
             issuer: new.issuer.clone(),
             subject: new.subject.clone(),
             sub_hash: sub_hash.clone(),
             email: new.email,
             email_verified: new.email_verified,
+            email_hash: None,
             name: new.name,
             personal_store_id: personal.id,
             created_ms: now,
@@ -96,6 +97,7 @@ impl Users {
             deleted_at_ms: None,
             deleted_by: None,
         };
+        let email_writes = index_email(&self.keys, &mut user, None)?;
         let user_write = put(
             Some(&self.keys),
             keys::user(new.id),
@@ -123,6 +125,7 @@ impl Users {
                 None,
             )?,
         ];
+        writes.extend(email_writes);
         writes.extend(store_writes(&self.keys, &store)?);
         match self.db.write(writes).await {
             Ok(()) => Ok((after, true)),
@@ -159,19 +162,47 @@ impl Users {
         Ok(out)
     }
 
+    /// Every user whose verified email is `email`, ignoring case, through the email index;
+    /// users marked deleted too.
+    pub async fn find_by_email(&self, email: &str) -> Result<Vec<Versioned<User>>, StateError> {
+        let hash = keys::email_hash(&self.keys, email);
+        let mut out = Vec::new();
+        for item in read_all(&*self.db, &keys::user_emails(&hash), "").await? {
+            let id = item
+                .sk
+                .parse()
+                .map(UserId::from_uuid)
+                .map_err(|_| StateError::Corrupt("an email index item"))?;
+            // The email may have changed between the two reads.
+            if let Some(u) = self.get(id).await?
+                && u.value.email_hash.as_deref() == Some(hash.as_str())
+            {
+                out.push(u);
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads the user, lets `decide` change it and writes it back with `Version(n)`,
     /// retrying at most 5 times. The identity and the personal store cannot change here.
+    /// The email index follows the verified email in the same write; the first such write
+    /// for a user who has none (one who has not signed in since the index came) fills it.
     pub async fn update<R, E: From<StateError>>(
         &self,
         id: UserId,
-        decide: impl FnMut(&mut User) -> Result<R, E>,
+        mut decide: impl FnMut(&mut User) -> Result<R, E>,
     ) -> Result<(R, Versioned<User>), E> {
-        typed::update(
+        let fields = &self.keys;
+        typed::update_with(
             &*self.db,
-            Some(&self.keys),
+            Some(fields),
             &keys::user(id),
             ONE,
-            decide,
+            |u: &mut User| {
+                let r = decide(u)?;
+                u.email_hash = verified_hash(fields, u);
+                Ok(r)
+            },
             |old, new| {
                 if old.id != new.id
                     || old.issuer != new.issuer
@@ -183,7 +214,7 @@ impl Users {
                         "a user's identity or personal store changed",
                     ));
                 }
-                Ok(())
+                email_writes(new.id, old.email_hash.as_deref(), new.email_hash.as_deref())
             },
         )
         .await
@@ -209,12 +240,13 @@ impl Users {
         bookkeeping(&*self.db, vec![w]).await
     }
 
-    /// Stores a newly verified `email` with a bookkeeping write: conditional on the user
-    /// as read, a conflict ignored.
+    /// Stores a newly verified `email`, and its email index item, with a bookkeeping write:
+    /// conditional on the user as read, a conflict ignored.
     pub async fn note_email(&self, user: &Versioned<User>, email: &str) -> Result<(), StateError> {
         let mut value = user.value.clone();
         value.email = Some(Sensitive::new(email.to_owned()));
         value.email_verified = true;
+        let index = index_email(&self.keys, &mut value, user.value.email_hash.as_deref())?;
         let w = put(
             Some(&self.keys),
             keys::user(value.id),
@@ -224,7 +256,9 @@ impl Users {
             user.cond(),
             user.expires_ms,
         )?;
-        bookkeeping(&*self.db, vec![w]).await
+        let mut writes = vec![w];
+        writes.extend(index);
+        bookkeeping(&*self.db, writes).await
     }
 
     /// Gives a user that has lost its personal store a new, empty one (named "Personal")
@@ -255,6 +289,56 @@ impl Users {
         self.db.write(writes).await?;
         Ok(after)
     }
+}
+
+/// The email index hash of `user`'s email while it is verified.
+fn verified_hash(keys: &FieldKeys, user: &User) -> Option<String> {
+    user.email
+        .as_ref()
+        .filter(|_| user.email_verified)
+        .map(|e| keys::email_hash(keys, e.expose()))
+}
+
+/// Sets `user.email_hash` from its email, and returns the writes that move the email index
+/// item from `was`.
+fn index_email(
+    keys: &FieldKeys,
+    user: &mut User,
+    was: Option<&str>,
+) -> Result<Vec<Write>, StateError> {
+    user.email_hash = verified_hash(keys, user);
+    email_writes(user.id, was, user.email_hash.as_deref())
+}
+
+/// The writes that move `user`'s email index item from the hash `was` to `now`.
+fn email_writes(
+    user: UserId,
+    was: Option<&str>,
+    now: Option<&str>,
+) -> Result<Vec<Write>, StateError> {
+    if was == now {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if let Some(was) = was {
+        out.push(Write::delete(
+            keys::user_emails(was),
+            user.to_string(),
+            Cond::Any,
+        ));
+    }
+    if let Some(now) = now {
+        out.push(put(
+            None,
+            keys::user_emails(now),
+            user.to_string(),
+            &UserRef { user_id: user },
+            None,
+            Cond::Any,
+            None,
+        )?);
+    }
+    Ok(out)
 }
 
 fn personal_record(user: UserId, store: NewStore, now: i64) -> StoreRecord {

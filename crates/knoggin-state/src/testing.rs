@@ -83,6 +83,8 @@ pub async fn conformance(db: Arc<dyn StateDb>, clock: &TestClock) {
     expiry(&*db, clock).await;
     concurrent_writers(&db).await;
     users(&db, &keys, clock).await;
+    the_email_index_follows_a_changed_email(&db, &keys, clock).await;
+    find_by_email_returns_every_match(&db, &keys, clock).await;
     field_key_missing(&db).await;
     stores(&db, &keys, clock).await;
     api_keys(&db, &keys, clock).await;
@@ -757,6 +759,185 @@ async fn users(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock) 
     let first = users.list(1, None).await.unwrap();
     let rest = users.list(1000, Some(first[0].value.id)).await.unwrap();
     assert_eq!(first.len() + rest.len(), listed.len());
+}
+
+async fn user_with_email(
+    users: &Users,
+    subject: &str,
+    email: &str,
+    verified: bool,
+    now: i64,
+) -> UserId {
+    let new = NewUser {
+        id: uid(),
+        issuer: "https://issuer.example".into(),
+        subject: s(subject),
+        email: Some(s(email)),
+        email_verified: verified,
+        name: None,
+    };
+    let (u, created) = users.create(new, new_store("Personal"), now).await.unwrap();
+    assert!(created);
+    u.value.id
+}
+
+async fn ids_by_email(users: &Users, email: &str) -> Vec<UserId> {
+    let mut ids: Vec<UserId> = users
+        .find_by_email(email)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|u| u.value.id)
+        .collect();
+    ids.sort_by_key(|id| id.uuid());
+    ids
+}
+
+async fn the_email_index_follows_a_changed_email(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    let users = Users::new(db.clone(), keys.clone());
+    let now = clock.now();
+    let id = user_with_email(&users, "email-ann", "Marker-Ann@Example.com", true, now).await;
+    assert_eq!(ids_by_email(&users, "marker-ann@example.com").await, [id]);
+    let hash = users
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .email_hash
+        .unwrap();
+    assert_eq!(hash.len(), 64);
+    assert_eq!(
+        raw(&**db, &keys::user_emails(&hash), &id.to_string()).await,
+        json!({ "user_id": id }),
+        "the index item holds the user only"
+    );
+
+    // A changed email moves the item in the same write.
+    users
+        .update(id, |u| {
+            u.email = Some(s("marker-ann-new@example.com"));
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        ids_by_email(&users, "marker-ann@example.com")
+            .await
+            .is_empty()
+    );
+    assert!(
+        db.get(&keys::user_emails(&hash), &id.to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        ids_by_email(&users, "MARKER-ANN-NEW@example.com").await,
+        [id]
+    );
+
+    // An email that is no longer verified leaves the index; a newly verified one, noted
+    // with a bookkeeping write, comes in.
+    users
+        .update(id, |u| {
+            u.email_verified = false;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert!(
+        ids_by_email(&users, "marker-ann-new@example.com")
+            .await
+            .is_empty()
+    );
+    let current = users.get(id).await.unwrap().unwrap();
+    assert_eq!(current.value.email_hash, None);
+    users
+        .note_email(&current, "marker-ann-again@example.com")
+        .await
+        .unwrap();
+    assert_eq!(
+        ids_by_email(&users, "marker-ann-again@example.com").await,
+        [id]
+    );
+
+    // A user written before the index existed gets the item at the next write of the
+    // record, as at a sign-in.
+    let item = db.get(&keys::user(id), ONE).await.unwrap().unwrap();
+    let hash = item.doc["email_hash"].as_str().unwrap().to_owned();
+    let mut doc = item.doc.clone();
+    doc.as_object_mut().unwrap().remove("email_hash");
+    db.write(vec![
+        Write::put(
+            Item::new(keys::user(id), ONE, doc),
+            Cond::Version(item.version),
+        ),
+        Write::delete(keys::user_emails(&hash), id.to_string(), Cond::Any),
+    ])
+    .await
+    .unwrap();
+    assert!(
+        ids_by_email(&users, "marker-ann-again@example.com")
+            .await
+            .is_empty()
+    );
+    users.update(id, |_| Ok::<_, StateError>(())).await.unwrap();
+    assert_eq!(
+        ids_by_email(&users, "marker-ann-again@example.com").await,
+        [id]
+    );
+}
+
+async fn find_by_email_returns_every_match(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    let users = Users::new(db.clone(), keys.clone());
+    let now = clock.now();
+    let mut both = vec![
+        user_with_email(&users, "email-pat-1", "Marker-Pat@Example.com", true, now).await,
+        user_with_email(&users, "email-pat-2", "marker-pat@example.com", true, now).await,
+    ];
+    both.sort_by_key(|id| id.uuid());
+    let unverified =
+        user_with_email(&users, "email-pat-3", "marker-pat@example.com", false, now).await;
+    user_with_email(&users, "email-other", "marker-other@example.com", true, now).await;
+    assert_eq!(ids_by_email(&users, "MARKER-PAT@example.com").await, both);
+    assert!(
+        ids_by_email(&users, "marker-nobody@example.com")
+            .await
+            .is_empty()
+    );
+    // A user marked deleted is still a match: the caller decides.
+    users
+        .update(both[0], |u| {
+            u.deleted_at_ms = Some(now);
+            u.deleted_by = Some(crate::record::DeletedBy::Owner);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(ids_by_email(&users, "marker-pat@example.com").await, both);
+    assert!(
+        !ids_by_email(&users, "marker-pat@example.com")
+            .await
+            .contains(&unverified)
+    );
+    // Undone, so that the erase cases later find no one due.
+    users
+        .update(both[0], |u| {
+            u.deleted_at_ms = None;
+            u.deleted_by = None;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
 }
 
 async fn stores(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock) {
@@ -1830,7 +2011,9 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
         })
         .await
         .unwrap();
-    let sub_hash = users.get(gina.id).await.unwrap().unwrap().value.sub_hash;
+    let gina_now = users.get(gina.id).await.unwrap().unwrap().value;
+    let sub_hash = gina_now.sub_hash;
+    let email_hash = gina_now.email_hash.unwrap();
     let report = erase(db.clone(), t1 + grace, days, |_| async { Ok::<(), ()>(()) })
         .await
         .unwrap();
@@ -1853,6 +2036,7 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
         (keys::user(gina.id), ONE.to_owned()),
         (keys::USERS.to_owned(), gina.id.to_string()),
         (keys::sub(&sub_hash), ONE.to_owned()),
+        (keys::user_emails(&email_hash), gina.id.to_string()),
         (keys::lease(Slot::User(gina.id)), ONE.to_owned()),
         (
             keys::ACTIVE_LEASES.to_owned(),
@@ -2042,9 +2226,9 @@ pub async fn walk_conformance(
     assert_eq!(
         report,
         Report {
-            items_resealed: 16,
+            items_resealed: 17,
             sessions_ended: 1,
-            unclaimed_removed: 2,
+            unclaimed_removed: 3,
         }
     );
     after_the_walk_everything_opens_under_the_new_keys_only(&walk, &fixture, 2, 1).await;
@@ -2150,6 +2334,14 @@ async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixtur
                 keys::user_store_names(user.id),
                 "f".repeat(64),
                 json!({ "store_id": app }),
+            ),
+            Cond::Absent,
+        ),
+        Write::put(
+            Item::new(
+                keys::user_emails(&"e".repeat(64)),
+                user.id.to_string(),
+                json!({ "user_id": user.id }),
             ),
             Cond::Absent,
         ),
@@ -2317,6 +2509,7 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
             "store-keys",
             "sub",
             "user",
+            "user-emails",
             "user-store-names",
             "user-stores",
             "users"
@@ -2335,6 +2528,10 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
         user.email.unwrap().expose(),
         &format!("marker-email-{WALK_SUBJECT}@example.com")
     );
+    let email = format!("marker-email-{WALK_SUBJECT}@example.com");
+    let by_email = users.find_by_email(&email).await.unwrap();
+    assert_eq!(by_email.len(), 1);
+    assert_eq!(by_email[0].value.id, fixture.user);
     let before = Users::new(db.clone(), old);
     assert!(
         before
@@ -2343,6 +2540,7 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
             .unwrap()
             .is_none()
     );
+    assert!(before.find_by_email(&email).await.unwrap().is_empty());
     let stores = Stores::new(db.clone(), new);
     let mut names: Vec<String> = stores
         .list(fixture.user)

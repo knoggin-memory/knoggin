@@ -83,6 +83,7 @@ const TABLE: &[Row] = &[
     row("user", "User", Action::Reseal(User::SEALED)),
     row("users", "{}", Action::Rewrite),
     row("sub", "UserRef", Action::Rename),
+    row("user-emails", "UserRef", Action::Rename),
     row(
         "user-stores",
         "StoreRecord",
@@ -229,6 +230,22 @@ fn plan(
                 }
                 claimed.insert((keys::sub(&was), ONE.to_owned()));
                 claimed.insert((keys::sub(&now), ONE.to_owned()));
+                if let Some(was) = item.doc.get("email_hash").and_then(Value::as_str) {
+                    let email = open_either(item, "email", old, new)?;
+                    let now = keys::email_hash(new, &email);
+                    let user = text(&item.doc, "id")?;
+                    doc["email_hash"] = Value::String(now.clone());
+                    group.push(index_put(
+                        keys::user_emails(&now),
+                        user,
+                        json!({ "user_id": item.doc["id"] }),
+                    ));
+                    if was != now {
+                        group.push(Write::delete(keys::user_emails(was), user, Cond::Any));
+                    }
+                    claimed.insert((keys::user_emails(was), user.to_owned()));
+                    claimed.insert((keys::user_emails(&now), user.to_owned()));
+                }
             }
             "user-stores" => {
                 let user = item
@@ -351,6 +368,7 @@ mod tests {
         assert_eq!(at("users", "1"), Some("{}"));
         assert_eq!(at("user-stores#1", "2"), Some("StoreRecord"));
         assert_eq!(at("user-store-names#1", "ab"), Some("StoreRef"));
+        assert_eq!(at("user-emails#ab", "1"), Some("UserRef"));
         assert_eq!(at("lease#user:1", "-"), Some("Lease"));
         assert_eq!(at("leader", "reconcile"), Some("Leader"));
         assert_eq!(at("meta", "schema"), Some("Schema"));

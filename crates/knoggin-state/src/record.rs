@@ -153,6 +153,11 @@ pub struct User {
     pub email: Option<Sensitive<String>>,
     /// Whether the provider said the email was verified.
     pub email_verified: bool,
+    /// The hash in the key of the email index item, kept so that the lifecycle task can
+    /// delete it. Set exactly while the email is verified; `Users` keeps it and the item in
+    /// step.
+    #[serde(default)]
+    pub email_hash: Option<String>,
     /// Sealed.
     pub name: Option<Sensitive<String>>,
     /// The user's personal store.
