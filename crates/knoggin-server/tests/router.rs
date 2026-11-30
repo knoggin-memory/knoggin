@@ -579,6 +579,52 @@ async fn the_reconcile_loop_ends_a_stuck_start_after_the_start_limit_setting() {
     assert_eq!(w.state(orphan.id).await, ContainerState::Gone);
 }
 
+/// A launcher whose containers start but never report an address.
+#[derive(Debug)]
+struct NoAddress;
+
+#[async_trait::async_trait]
+impl Launcher for NoAddress {
+    async fn launch(&self, _: &ContainerSpec) -> Result<LaunchHandle, LaunchError> {
+        Ok(LaunchHandle("no-address".into()))
+    }
+    async fn describe(&self, _: &[LaunchHandle]) -> Result<Vec<ContainerInfo>, LaunchError> {
+        Ok(vec![])
+    }
+    async fn list(&self) -> Result<Vec<ContainerInfo>, LaunchError> {
+        Ok(vec![])
+    }
+    async fn stop(&self, _: &LaunchHandle, _: &str) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pool_waits_for_a_launch_as_long_as_the_start_limit_setting() {
+    let w = World::new().await;
+    // On one host a container the launcher does not know is gone at once, so the record
+    // shows when the launch was given up.
+    let f = w.fleet_on(Arc::new(NoAddress), BUILD, true, |c| {
+        c.containers.start_seconds = 300;
+    });
+    assert!(
+        f.launch(BuildSpec {
+            build: BUILD.into(),
+            spec: String::new()
+        })
+        .await
+        .unwrap()
+    );
+    let id = w.containers().list().await.unwrap()[0].value.id;
+    // Past the default 120 seconds, within the 300 set.
+    tokio::time::sleep(Duration::from_secs(121)).await;
+    assert_eq!(w.state(id).await, ContainerState::Starting);
+    tokio::time::sleep(Duration::from_secs(178)).await;
+    assert_eq!(w.state(id).await, ContainerState::Starting);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(w.state(id).await, ContainerState::Gone);
+}
+
 #[tokio::test]
 async fn a_step_the_state_database_fails_does_not_stop_the_pass() {
     let w = World::new().await;
