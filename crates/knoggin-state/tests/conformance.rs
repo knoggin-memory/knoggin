@@ -12,8 +12,8 @@
 use std::sync::Arc;
 
 use knoggin_crypto::testing::test_provider;
-use knoggin_state::LocalFileDb;
-use knoggin_state::testing::{TestClock, conformance};
+use knoggin_state::testing::{TestClock, conformance, walk_conformance};
+use knoggin_state::{LocalFileDb, StateDb};
 
 #[tokio::test]
 async fn in_memory() {
@@ -36,4 +36,23 @@ async fn on_a_state_file() {
         .unwrap();
     let meta = knoggin_state::Meta::new(Arc::new(reopened));
     meta.check_schema().await.unwrap();
+}
+
+#[tokio::test]
+async fn the_walk_in_memory() {
+    let clock = TestClock::new();
+    let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+    walk_conformance(db.clone(), db, &clock).await;
+}
+
+#[tokio::test]
+async fn the_walk_on_a_state_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new();
+    let db: Arc<dyn StateDb> = Arc::new(
+        LocalFileDb::create(dir.path(), &test_provider(), clock.clock())
+            .await
+            .unwrap(),
+    );
+    walk_conformance(db.clone(), db, &clock).await;
 }

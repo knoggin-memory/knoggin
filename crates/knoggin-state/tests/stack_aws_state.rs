@@ -3,7 +3,8 @@
 //! DynamoDB shows: the stored attributes (the sealed document as binary, `expires_ms` and the
 //! time-to-live `expires` in seconds rounded up), the read-side expiry check on an item that
 //! DynamoDB still holds, that an item written or copied without the key does not open, and
-//! that two routers opening an empty table share one state key. No AWS account: dummy
+//! that two routers opening an empty table share one state key; and a key rotation's walk
+//! with the state key record, after which only the new key opens anything. No AWS account: dummy
 //! credentials and moto's address are set here, on the client, and nowhere else.
 #![allow(
     clippy::unwrap_used,
@@ -24,8 +25,8 @@ use aws_sdk_dynamodb::types::{
     ScalarAttributeType, TimeToLiveSpecification,
 };
 use knoggin_crypto::testing::test_provider;
-use knoggin_state::testing::{TestClock, conformance};
-use knoggin_state::{Cond, DynamoDb, Item, StateDb, StateError, Write};
+use knoggin_state::testing::{TestClock, conformance, walk_conformance};
+use knoggin_state::{Cond, DynamoDb, Item, Meta, StateDb, StateError, Write, reseal};
 use serde_json::{Value, json};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -147,6 +148,18 @@ impl Moto {
             .send()
             .await
             .unwrap();
+    }
+
+    /// The table in a key rotation's re-seal mode.
+    async fn resealing(&self, clock: &TestClock) -> DynamoDb {
+        DynamoDb::open_resealing(
+            moto_config(&self.endpoint),
+            TABLE,
+            clock.clock(),
+            &test_provider(),
+        )
+        .await
+        .unwrap()
     }
 
     async fn stop(self) {
@@ -382,4 +395,129 @@ async fn raw_item(
         .await
         .unwrap()
         .item
+}
+
+/// Every item's key, read in re-seal mode.
+async fn all_keys(db: &dyn StateDb) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    loop {
+        let after = out.last().cloned();
+        let page = db
+            .scan(after.as_ref().map(|(p, s)| (p.as_str(), s.as_str())), 100)
+            .await
+            .unwrap();
+        let done = page.len() < 100;
+        out.extend(page.into_iter().map(|i| (i.pk, i.sk)));
+        if done {
+            return out;
+        }
+    }
+}
+
+/// The two records a rotation writes last.
+fn last(pk: &str, sk: &str) -> bool {
+    pk == "meta" && (sk == "schema" || sk == "field-key")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn the_walk_on_dynamodb() {
+    let moto = Moto::start().await;
+    let clock = TestClock::new();
+    let fill: Arc<dyn StateDb> = Arc::new(moto.open(&clock, true).await.unwrap());
+    // The rotation's new state key: the record keeps the one before. A second call, as a
+    // run that stopped after this step makes, changes nothing.
+    moto.resealing(&clock)
+        .await
+        .replace_state_key(&test_provider())
+        .await
+        .unwrap();
+    let record = raw_item(&moto.raw, "state-key", "-").await.unwrap();
+    assert!(record.contains_key("wrapped_prev") && record.contains_key("kek_id_prev"));
+    assert_ne!(record["wrapped"], record["wrapped_prev"]);
+    moto.resealing(&clock)
+        .await
+        .replace_state_key(&test_provider())
+        .await
+        .unwrap();
+    assert_eq!(raw_item(&moto.raw, "state-key", "-").await.unwrap(), record);
+    let walk = Arc::new(moto.resealing(&clock).await);
+    walk_conformance(fill.clone(), walk.clone(), &clock).await;
+    // after_the_walk_everything_opens_under_the_new_keys_only: with the new key alone every
+    // item opens but the two the rotation writes last; with the old key alone, only those.
+    let new = moto.open(&clock, false).await.unwrap();
+    let items = all_keys(&*walk).await;
+    assert!(items.len() > 10, "{items:?}");
+    for (pk, sk) in &items {
+        assert_eq!(new.get(pk, sk).await.is_ok(), !last(pk, sk), "{pk} {sk}");
+        assert_eq!(fill.get(pk, sk).await.is_ok(), last(pk, sk), "{pk} {sk}");
+    }
+    // The end of the rotation drops the previous key: re-seal mode reads with one key.
+    walk.drop_previous_state_key().await.unwrap();
+    let record = raw_item(&moto.raw, "state-key", "-").await.unwrap();
+    assert!(!record.contains_key("wrapped_prev") && !record.contains_key("kek_id_prev"));
+    assert!(matches!(
+        moto.resealing(&clock).await.get("meta", "schema").await,
+        Err(StateError::Corrupt(_))
+    ));
+    moto.stop().await;
+}
+
+/// The router's start check (`Meta::schema_opens`) refuses from the moment the state key
+/// is replaced until the rotation's last step; a record sealed with a replaced key stops
+/// the next rotation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn a_router_refuses_to_start_on_an_unfinished_rotation() {
+    let moto = Moto::start().await;
+    let clock = TestClock::new();
+    let old: Arc<dyn StateDb> = Arc::new(moto.open(&clock, true).await.unwrap());
+    let meta = Meta::new(old.clone());
+    meta.check_schema().await.unwrap();
+    meta.field_keys(&test_provider()).await.unwrap();
+    let router = || async {
+        let db: Arc<dyn StateDb> = Arc::new(moto.open(&clock, true).await.unwrap());
+        Meta::new(db).schema_opens().await
+    };
+    let rotation = moto.resealing(&clock).await;
+    rotation.replace_state_key(&test_provider()).await.unwrap();
+    assert!(matches!(router().await, Err(StateError::Corrupt(_))));
+    let walk: Arc<dyn StateDb> = Arc::new(moto.resealing(&clock).await);
+    let meta = Meta::new(walk.clone());
+    let field = meta.replace_field_key(&test_provider()).await.unwrap();
+    reseal::run(&*walk, &field.old, &field.new).await.unwrap();
+    meta.reseal_schema().await.unwrap();
+    assert!(matches!(
+        router().await,
+        Err(StateError::RotationUnfinished)
+    ));
+    rotation.drop_previous_state_key().await.unwrap();
+    assert!(matches!(
+        router().await,
+        Err(StateError::RotationUnfinished)
+    ));
+    meta.end_field_key_rotation().await.unwrap();
+    router().await.unwrap();
+
+    // an_item_sealed_with_a_replaced_key_is_refused_by_the_next_rotation: whoever kept the
+    // old key writes a record with it; the next rotation's dry pass stops at it.
+    old.write(vec![Write::put(
+        Item::new("users", "planted", json!({})),
+        Cond::Any,
+    )])
+    .await
+    .unwrap();
+    moto.resealing(&clock)
+        .await
+        .replace_state_key(&test_provider())
+        .await
+        .unwrap();
+    let walk: Arc<dyn StateDb> = Arc::new(moto.resealing(&clock).await);
+    let field = Meta::new(walk.clone())
+        .replace_field_key(&test_provider())
+        .await
+        .unwrap();
+    let r = reseal::run(&*walk, &field.old, &field.new).await;
+    assert!(matches!(r, Err(StateError::Corrupt(_))), "{r:?}");
+    moto.stop().await;
 }

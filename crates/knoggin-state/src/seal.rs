@@ -94,6 +94,7 @@ fn seal_item_with(
 
 /// Opens a sealed item; anything that does not open is `Corrupt("an item does not open")`,
 /// counted in `knoggin_state_items_refused_total`.
+#[cfg(test)]
 pub(crate) fn open_item(
     key: &DataKey,
     pk: &str,
@@ -101,10 +102,24 @@ pub(crate) fn open_item(
     expires_ms: Option<i64>,
     sealed: &[u8],
 ) -> Result<serde_json::Value, StateError> {
-    open_item_inner(key, pk, sk, expires_ms, sealed).ok_or_else(|| {
-        metrics::counter!("knoggin_state_items_refused_total").increment(1);
-        StateError::Corrupt("an item does not open")
-    })
+    open_item_any(std::slice::from_ref(key), pk, sk, expires_ms, sealed)
+}
+
+/// Opens a sealed item with the first of `keys` it opens under. Only a key rotation's
+/// re-seal mode passes more than one key.
+pub(crate) fn open_item_any(
+    keys: &[DataKey],
+    pk: &str,
+    sk: &str,
+    expires_ms: Option<i64>,
+    sealed: &[u8],
+) -> Result<serde_json::Value, StateError> {
+    keys.iter()
+        .find_map(|key| open_item_inner(key, pk, sk, expires_ms, sealed))
+        .ok_or_else(|| {
+            metrics::counter!("knoggin_state_items_refused_total").increment(1);
+            StateError::Corrupt("an item does not open")
+        })
 }
 
 fn open_item_inner(

@@ -745,6 +745,16 @@ impl Record for Rollout {}
 /// `meta` / `field-key`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct FieldKeyRecord {
+    #[serde(flatten)]
+    pub(crate) key: WrappedFieldKey,
+    /// The field key before, only while a key rotation runs.
+    #[serde(default)]
+    pub(crate) previous: Option<WrappedFieldKey>,
+}
+
+/// A wrapped field key: the blob in base64url and the master key that wraps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WrappedFieldKey {
     pub(crate) wrapped_key: String,
     pub(crate) kek_id: String,
 }

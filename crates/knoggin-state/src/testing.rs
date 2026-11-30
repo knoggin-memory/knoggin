@@ -14,25 +14,28 @@
 )]
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+
+use async_trait::async_trait;
 
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_crypto::{LocalKeyProvider, testing::test_key_set, testing::test_provider};
+use knoggin_crypto::{DataKey, LocalKeyProvider, testing::test_key_set, testing::test_provider};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::db::{Clock, Cond, Item, MAX_WRITES, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
+use crate::meta::ProviderCursor;
 use crate::record::{
     Container, ContainerState, EndKind, Holder, Leader, Lease, LeaseState, ParkReason, Permission,
     Rollout, Slot, StopReason, StoreKey, StoreKind, StoreRecord, Versioned, utc_day,
 };
+use crate::reseal::{self, Report};
 use crate::seal::FieldKeys;
 use crate::stores::{MAX_APPS, store_writes};
 use crate::{
-    ApiKeys, Containers, Leases, Meta, NewApiKey, NewStore, NewUser, Sessions, Stores, Users,
-    erase, rewrap_master_key,
+    ApiKeys, Containers, Leases, Meta, NewApiKey, NewStore, NewUser, Sessions, Stores, Users, erase,
 };
 
 /// Where the suite starts its clock: 2027-01-15.
@@ -89,7 +92,7 @@ pub async fn conformance(db: Arc<dyn StateDb>, clock: &TestClock) {
     a_store_record_names_its_slot(&db, &keys, clock).await;
     leader_and_rollout(&db, clock).await;
     erase_cases(&db, &keys, clock).await;
-    rewrap(&db, &keys).await;
+    field_key_rotation(&db, &keys).await;
 }
 
 // ---- small helpers ----
@@ -1914,31 +1917,518 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
     assert!(stores.get(fresh_id).await.unwrap().is_some());
 }
 
-async fn rewrap(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>) {
+async fn field_key_rotation(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>) {
+    let meta = Meta::new(db.clone());
     let mut set = test_key_set();
     set.rotate().unwrap();
     let new_kek = set.current_kek_id();
     let rotated = LocalKeyProvider::new(set);
-    let users = Users::new(db.clone(), keys.clone());
-    let stores = Stores::new(db.clone(), keys.clone());
-    let all_stores = || async {
-        let mut out = Vec::new();
-        for u in users.list(1000, None).await.unwrap() {
-            out.extend(stores.list(u.value.id).await.unwrap());
-        }
-        out.into_iter().map(|s| s.value).collect::<Vec<_>>()
-    };
-    let before = all_stores().await;
-    assert!(!before.is_empty());
-    rewrap_master_key(db.clone(), &rotated).await.unwrap();
-    // Store records hold no key: rotation leaves them as they were.
-    assert_eq!(all_stores().await, before);
+    assert!(!meta.rotation_unfinished().await.unwrap());
+    meta.schema_opens().await.unwrap();
+    let before = raw(&**db, "meta", "field-key").await;
+    let sealed = keys.seal_field("p", "s", "f", "old key").unwrap();
+
+    let r = meta.replace_field_key(&rotated).await.unwrap();
+    assert_eq!(r.kek_id, new_kek);
+    assert_eq!(r.old.open_field("p", "s", "f", &sealed).unwrap(), "old key");
+    assert!(r.new.open_field("p", "s", "f", &sealed).is_err());
     let rec = raw(&**db, "meta", "field-key").await;
     assert_eq!(rec["kek_id"], json!(new_kek));
-    let reopened = Meta::new(db.clone()).field_keys(&rotated).await.unwrap();
-    let sealed = keys.seal_field("p", "s", "f", "same key").unwrap();
+    assert_ne!(rec["wrapped_key"], before["wrapped_key"]);
+    assert_eq!(rec["previous"]["wrapped_key"], before["wrapped_key"]);
+    assert_eq!(rec["previous"]["kek_id"], before["kek_id"]);
+    // While it runs, nothing opens the database for use; a second call unwraps the same
+    // two keys and writes nothing.
+    assert!(meta.rotation_unfinished().await.unwrap());
+    assert!(matches!(
+        meta.field_keys(&rotated).await,
+        Err(StateError::RotationUnfinished)
+    ));
+    assert!(matches!(
+        meta.schema_opens().await,
+        Err(StateError::RotationUnfinished)
+    ));
+    let written = version(&**db, "meta", "field-key").await;
+    let again = meta.replace_field_key(&rotated).await.unwrap();
+    assert_eq!(version(&**db, "meta", "field-key").await, written);
+    let fresh = r.new.seal_field("p", "s", "f", "new key").unwrap();
     assert_eq!(
-        reopened.open_field("p", "s", "f", &sealed).unwrap(),
-        "same key"
+        again.new.open_field("p", "s", "f", &fresh).unwrap(),
+        "new key"
     );
+    assert_eq!(
+        again.old.open_field("p", "s", "f", &sealed).unwrap(),
+        "old key"
+    );
+
+    // The end: the schema record is written again, then the old field key is forgotten.
+    let schema = version(&**db, "meta", "schema").await.unwrap();
+    meta.reseal_schema().await.unwrap();
+    assert_eq!(version(&**db, "meta", "schema").await, Some(schema + 1));
+    assert_eq!(raw(&**db, "meta", "schema").await, json!({ "version": 1 }));
+    meta.end_field_key_rotation().await.unwrap();
+    let ended = version(&**db, "meta", "field-key").await;
+    meta.end_field_key_rotation().await.unwrap();
+    assert_eq!(version(&**db, "meta", "field-key").await, ended);
+    assert_eq!(
+        raw(&**db, "meta", "field-key").await["previous"],
+        Value::Null
+    );
+    assert!(!meta.rotation_unfinished().await.unwrap());
+    meta.schema_opens().await.unwrap();
+    let reopened = meta.field_keys(&rotated).await.unwrap();
+    assert_eq!(
+        reopened.open_field("p", "s", "f", &fresh).unwrap(),
+        "new key"
+    );
+}
+
+// ---- the key rotation's walk ----
+
+/// Field keys over the bytes `[n; 32]`.
+pub fn numbered_field_keys(n: u8) -> Arc<FieldKeys> {
+    Arc::new(FieldKeys::new(&DataKey::from_bytes([n; 32])))
+}
+
+/// What the walk's fixture holds.
+#[derive(Debug, Clone)]
+pub struct WalkFixture {
+    user: UserId,
+    app: StoreId,
+    key_hash: [u8; 32],
+}
+
+const WALK_ISSUER: &str = "https://issuer.example";
+const WALK_SUBJECT: &str = "walk-subject";
+const WALK_SESSION: [u8; 32] = [7; 32];
+
+/// The walk of a key rotation, on every backend. `fill` writes the fixture; `walk` is the
+/// same database in re-seal mode (a backend without an item key passes the same one
+/// twice). Both start empty. The fixture is walked from `numbered_field_keys(1)` to `(2)`,
+/// then once more for each point where a walk can stop. Returns the number of the field
+/// keys it ends with: what a backend's own check of its item keys opens the fields with.
+pub async fn walk_conformance(
+    fill: Arc<dyn StateDb>,
+    walk: Arc<dyn StateDb>,
+    clock: &TestClock,
+) -> u8 {
+    let meta = Meta::new(fill.clone());
+    meta.check_schema().await.unwrap();
+    meta.field_keys(&test_provider()).await.unwrap();
+    let fixture = fill_every_kind(&fill, clock).await;
+    an_unknown_partition_stops_the_walk_before_any_write(&walk).await;
+    an_item_that_opens_under_no_key_stops_the_walk_before_any_write(&walk).await;
+    let report = reseal::run(&*walk, &numbered_field_keys(1), &numbered_field_keys(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        report,
+        Report {
+            items_resealed: 16,
+            sessions_ended: 1,
+            unclaimed_removed: 2,
+        }
+    );
+    after_the_walk_everything_opens_under_the_new_keys_only(&walk, &fixture, 2, 1).await;
+    the_walk_signs_everyone_out(&walk, 2).await;
+    api_keys_still_work_after_the_walk(&walk, &fixture, 2).await;
+    an_interrupted_walk_can_be_run_again(&walk, &fixture, clock, 2).await
+}
+
+/// One of every kind of item, sealed with field keys 1, and two index items that no record
+/// claims.
+async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixture {
+    let keys = numbered_field_keys(1);
+    let now = clock.now();
+    let users = Users::new(db.clone(), keys.clone());
+    let user = make_user(&users, WALK_ISSUER, WALK_SUBJECT, now)
+        .await
+        .value;
+    let app = Stores::new(db.clone(), keys.clone())
+        .create_app(user.id, new_store("Marker App"), now)
+        .await
+        .unwrap()
+        .value
+        .id;
+    let (_, key_hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
+    ApiKeys::new(db.clone(), keys.clone())
+        .create(
+            user.id,
+            user.id,
+            app,
+            NewApiKey {
+                id: Uuid::now_v7(),
+                hash: key_hash,
+                prefix,
+                key_expires_ms: now + 90 * MILLIS_PER_DAY,
+            },
+            s("marker-key-name"),
+            vec![Permission::Read, Permission::Write],
+            now,
+        )
+        .await
+        .unwrap();
+    let mut lease = Lease::default();
+    lease.set_state(LeaseState::Warm, now);
+    Leases::new(db.clone())
+        .put(Slot::User(user.id), &lease, Cond::Absent)
+        .await
+        .unwrap();
+    Containers::new(db.clone())
+        .put(
+            &Container::starting(
+                Uuid::now_v7(),
+                "1.0.0".into(),
+                String::new(),
+                now,
+                now + 1000,
+            ),
+            Cond::Absent,
+        )
+        .await
+        .unwrap();
+    let meta = Meta::new(db.clone());
+    let spec = crate::record::BuildSpec {
+        build: "1.0.0".into(),
+        spec: String::new(),
+    };
+    meta.put_rollout(
+        &Rollout {
+            claim: spec.clone(),
+            desired: spec,
+            retire_before_ms: None,
+        },
+        Cond::Absent,
+    )
+    .await
+    .unwrap();
+    meta.put_provider_cursor(
+        &ProviderCursor {
+            after: "event_1".into(),
+            updated_ms: now,
+            event_ms: Some(now),
+        },
+        Cond::Absent,
+    )
+    .await
+    .unwrap();
+    let fixture = WalkFixture {
+        user: user.id,
+        app,
+        key_hash,
+    };
+    signed_in_and_leading(db, 1, &fixture, clock).await;
+    db.write(vec![
+        Write::put(
+            Item::new(
+                keys::sub(&"0".repeat(64)),
+                ONE,
+                json!({ "user_id": user.id }),
+            ),
+            Cond::Absent,
+        ),
+        Write::put(
+            Item::new(
+                keys::user_store_names(user.id),
+                "f".repeat(64),
+                json!({ "store_id": app }),
+            ),
+            Cond::Absent,
+        ),
+    ])
+    .await
+    .unwrap();
+    fixture
+}
+
+/// A session with its index item, and a reconcile leader: what the walk drops.
+async fn signed_in_and_leading(
+    db: &Arc<dyn StateDb>,
+    keys: u8,
+    fixture: &WalkFixture,
+    clock: &TestClock,
+) {
+    let now = clock.now();
+    Sessions::new(db.clone(), numbered_field_keys(keys))
+        .create(
+            &WALK_SESSION,
+            fixture.user,
+            now,
+            7 * MILLIS_PER_DAY,
+            Some(s("marker-session-email")),
+            Some(s("marker-session-name")),
+        )
+        .await
+        .unwrap();
+    Meta::new(db.clone())
+        .put_leader(
+            &Leader {
+                router_id: "r1".into(),
+                build: "1.0.0".into(),
+                until_ms: now + 30_000,
+            },
+            Cond::Absent,
+        )
+        .await
+        .unwrap();
+}
+
+/// Every item's key and version, sorted.
+async fn everything(db: &Arc<dyn StateDb>) -> Vec<(String, String, u64)> {
+    let mut out: Vec<(String, String, u64)> = Vec::new();
+    loop {
+        let after = out.last().map(|(p, s, _)| (p.clone(), s.clone()));
+        let page = db
+            .scan(after.as_ref().map(|(p, s)| (p.as_str(), s.as_str())), 100)
+            .await
+            .unwrap();
+        let done = page.len() < 100;
+        out.extend(page.into_iter().map(|i| (i.pk, i.sk, i.version)));
+        if done {
+            out.sort();
+            return out;
+        }
+    }
+}
+
+async fn an_unknown_partition_stops_the_walk_before_any_write(db: &Arc<dyn StateDb>) {
+    put(&**db, "unknown#1", ONE, Cond::Absent).await.unwrap();
+    let before = everything(db).await;
+    let r = reseal::run(&**db, &numbered_field_keys(1), &numbered_field_keys(9)).await;
+    assert!(matches!(r, Err(StateError::Corrupt(_))), "{r:?}");
+    assert_eq!(everything(db).await, before);
+    db.write(vec![Write::delete("unknown#1", ONE, Cond::Any)])
+        .await
+        .unwrap();
+}
+
+async fn an_item_that_opens_under_no_key_stops_the_walk_before_any_write(db: &Arc<dyn StateDb>) {
+    let pk = keys::key(&"0".repeat(64));
+    let name = numbered_field_keys(99)
+        .seal_field(&pk, ONE, "name", "sealed with neither key")
+        .unwrap();
+    db.write(vec![Write::put(
+        Item::new(&pk, ONE, json!({ "name": name })),
+        Cond::Absent,
+    )])
+    .await
+    .unwrap();
+    let before = everything(db).await;
+    let r = reseal::run(&**db, &numbered_field_keys(1), &numbered_field_keys(9)).await;
+    assert!(matches!(r, Err(StateError::Corrupt(_))), "{r:?}");
+    assert_eq!(everything(db).await, before);
+    db.write(vec![Write::delete(&pk, ONE, Cond::Any)])
+        .await
+        .unwrap();
+}
+
+async fn after_the_walk_everything_opens_under_the_new_keys_only(
+    db: &Arc<dyn StateDb>,
+    fixture: &WalkFixture,
+    new: u8,
+    old: u8,
+) {
+    let (new, old) = (numbered_field_keys(new), numbered_field_keys(old));
+    let mut kinds = Vec::new();
+    let mut after: Option<(String, String)> = None;
+    loop {
+        let page = db
+            .scan(after.as_ref().map(|(p, s)| (p.as_str(), s.as_str())), 100)
+            .await
+            .unwrap();
+        let done = page.len() < 100;
+        for item in &page {
+            kinds.push(item.pk.split('#').next().unwrap_or_default().to_owned());
+            for &field in reseal::sealed_fields(item).unwrap_or_default() {
+                let Some(Value::String(sealed)) = item.doc.get(field) else {
+                    continue;
+                };
+                assert!(
+                    new.open_field(&item.pk, &item.sk, field, sealed).is_ok(),
+                    "{item:?} {field}"
+                );
+                assert!(
+                    old.open_field(&item.pk, &item.sk, field, sealed).is_err(),
+                    "{item:?} {field}"
+                );
+            }
+        }
+        after = page.last().map(|i| (i.pk.clone(), i.sk.clone()));
+        if done {
+            break;
+        }
+    }
+    kinds.sort();
+    kinds.dedup();
+    assert_eq!(
+        kinds,
+        [
+            "active-leases",
+            "containers",
+            "key",
+            "lease",
+            "meta",
+            "store",
+            "store-keys",
+            "sub",
+            "user",
+            "user-store-names",
+            "user-stores",
+            "users"
+        ]
+    );
+    // The index items moved to their new names, and the old names lead nowhere.
+    let users = Users::new(db.clone(), new.clone());
+    let user = users
+        .find(WALK_ISSUER, WALK_SUBJECT)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(user.id, fixture.user);
+    assert_eq!(
+        user.email.unwrap().expose(),
+        &format!("marker-email-{WALK_SUBJECT}@example.com")
+    );
+    let before = Users::new(db.clone(), old);
+    assert!(
+        before
+            .find(WALK_ISSUER, WALK_SUBJECT)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let stores = Stores::new(db.clone(), new);
+    let mut names: Vec<String> = stores
+        .list(fixture.user)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.value.name.expose().clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Marker App", "Personal"]);
+    assert_eq!(
+        stores.get(fixture.app).await.unwrap().unwrap().value.id,
+        fixture.app
+    );
+    assert!(matches!(
+        stores
+            .create_app(fixture.user, new_store("marker app"), START_MS)
+            .await,
+        Err(StateError::AlreadyExists)
+    ));
+    let names = db
+        .query(&keys::user_store_names(fixture.user), "", 10, None)
+        .await
+        .unwrap();
+    assert_eq!(names.len(), 2);
+}
+
+async fn the_walk_signs_everyone_out(db: &Arc<dyn StateDb>, new: u8) {
+    let sessions = Sessions::new(db.clone(), numbered_field_keys(new));
+    assert!(sessions.get(&WALK_SESSION).await.unwrap().is_none());
+    assert!(
+        db.get(&keys::session(&keys::secret_hash(&WALK_SESSION)), ONE)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(Meta::new(db.clone()).leader().await.unwrap().is_none());
+}
+
+async fn api_keys_still_work_after_the_walk(db: &Arc<dyn StateDb>, fixture: &WalkFixture, new: u8) {
+    let api = ApiKeys::new(db.clone(), numbered_field_keys(new));
+    let key = api.get(&fixture.key_hash).await.unwrap().unwrap().value;
+    assert_eq!(key.store_id, fixture.app);
+    assert_eq!(key.name.expose(), "marker-key-name");
+    let twin = api.twin(&key).await.unwrap().unwrap();
+    assert!(ApiKeys::copies_agree(
+        &key,
+        &fixture.key_hash,
+        Some(&twin.value)
+    ));
+}
+
+/// A walk stopped after each number of writes in turn, then run again, ends as a walk that
+/// never stopped. Each round walks from the field keys the last one ended with.
+async fn an_interrupted_walk_can_be_run_again(
+    db: &Arc<dyn StateDb>,
+    fixture: &WalkFixture,
+    clock: &TestClock,
+    first: u8,
+) -> u8 {
+    let mut n = first;
+    for writes in 0.. {
+        assert!(writes < 100, "the walk never finished");
+        let (old, new) = (numbered_field_keys(n), numbered_field_keys(n + 1));
+        signed_in_and_leading(db, n, fixture, clock).await;
+        let stopping = StopsAfter::new(db.clone(), writes);
+        let finished = reseal::run(&*stopping, &old, &new).await.is_ok();
+        if !finished {
+            reseal::run(&**db, &old, &new).await.unwrap();
+        }
+        after_the_walk_everything_opens_under_the_new_keys_only(db, fixture, n + 1, n).await;
+        the_walk_signs_everyone_out(db, n + 1).await;
+        api_keys_still_work_after_the_walk(db, fixture, n + 1).await;
+        n += 1;
+        if finished {
+            return n;
+        }
+    }
+    unreachable!()
+}
+
+/// A database whose writes fail once a number of them went through: a process that
+/// stopped part-way.
+#[derive(Debug)]
+pub struct StopsAfter {
+    inner: Arc<dyn StateDb>,
+    left: AtomicUsize,
+}
+
+impl StopsAfter {
+    /// Over `inner`, letting `writes` writes through.
+    pub fn new(inner: Arc<dyn StateDb>, writes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            left: AtomicUsize::new(writes),
+        })
+    }
+}
+
+#[async_trait]
+impl StateDb for StopsAfter {
+    async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
+        self.inner.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        sk_prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<Item>, StateError> {
+        self.inner.query(pk, sk_prefix, limit, after).await
+    }
+
+    async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
+        if self
+            .left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_err()
+        {
+            return Err(StateError::Unavailable("the walk stops here".into()));
+        }
+        self.inner.write(writes).await
+    }
+
+    async fn scan(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Item>, StateError> {
+        self.inner.scan(after, limit).await
+    }
 }

@@ -2,9 +2,10 @@
 //! The binary's AWS wiring against a moto container: `knoggin admin selftest` with
 //! `state.backend = "dynamodb"` and `keys.provider = "kms"` opens the table with the state key
 //! a router made, reads and writes it (the schema record, sealed) and makes and unwraps a data
-//! key. The child process finds moto through `AWS_ENDPOINT_URL` alone, with dummy keys, no
-//! shared config or credentials file and no instance metadata. An admin command never makes
-//! a state key: on a table without one it stops.
+//! key; `knoggin admin rotate-master-key` replaces the state key and the field key there. The
+//! child process finds moto through `AWS_ENDPOINT_URL` alone, with dummy keys, no shared
+//! config or credentials file and no instance metadata. An admin command never makes a state
+//! key: on a table without one it stops.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -359,6 +360,127 @@ async fn admin_users_remove_by_subject_or_email_on_dynamodb() {
             o.stderr
         );
     }
+    drop(home);
+    m.container.rm().await.unwrap();
+}
+
+/// `admin rotate-master-key` with KMS: a new state key in the table and a new field key,
+/// every record sealed again, every session ended; the routers' start check passes after
+/// it, and the person is found by their sign-in under the new field key only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn admin_rotate_master_key_on_dynamodb_and_kms() {
+    use knoggin_core::{Sensitive, StoreId, UserId};
+    use knoggin_state::{NewStore, NewUser, Sessions, StateDb, Users};
+    use std::sync::Arc;
+
+    let m = moto().await;
+    let home = m.home();
+    let db: Arc<dyn StateDb> = Arc::new(m.open(&home, true).await);
+    let fields = Arc::new(m.fields(&home, db.clone()).await);
+    let id = UserId::from_uuid(uuid::Uuid::now_v7());
+    let issuer = "https://issuer.example";
+    Users::new(db.clone(), fields.clone())
+        .create(
+            NewUser {
+                id,
+                issuer: issuer.into(),
+                subject: Sensitive::new("user_ann".into()),
+                email: Some(Sensitive::new("ann@example.com".into())),
+                email_verified: true,
+                name: None,
+            },
+            NewStore {
+                id: StoreId::from_uuid(uuid::Uuid::now_v7()),
+                name: Sensitive::new("Personal".into()),
+            },
+            knoggin_state::system_clock()(),
+        )
+        .await
+        .unwrap();
+    Sessions::new(db.clone(), fields.clone())
+        .create(
+            &[1; 32],
+            id,
+            knoggin_state::system_clock()(),
+            86_400_000,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let state_key = call(
+        &m.http,
+        &m.endpoint,
+        "dynamodb",
+        "DynamoDB_20120810.GetItem",
+        json!({
+            "TableName": "knoggin-state",
+            "Key": { "pk": { "S": "state-key" }, "sk": { "S": "-" } },
+            "ConsistentRead": true,
+        }),
+    )
+    .await;
+    let (config_path, home) = write_config(home, &m.arn, &m.endpoint);
+    let (o, home) = tokio::task::spawn_blocking(move || {
+        let o = home.run(&[
+            "--json",
+            "--config",
+            config_path.to_str().unwrap(),
+            "admin",
+            "rotate-master-key",
+        ]);
+        (o, home)
+    })
+    .await
+    .unwrap();
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let r = o.json();
+    assert_eq!(r["fieldKey"], "replaced");
+    assert_eq!(r["stateKey"], "replaced");
+    assert_eq!(r["sessionsEnded"], 1);
+    assert_eq!(r["containersRetired"], true);
+    let after = call(
+        &m.http,
+        &m.endpoint,
+        "dynamodb",
+        "DynamoDB_20120810.GetItem",
+        json!({
+            "TableName": "knoggin-state",
+            "Key": { "pk": { "S": "state-key" }, "sk": { "S": "-" } },
+            "ConsistentRead": true,
+        }),
+    )
+    .await;
+    assert_ne!(after["Item"]["wrapped"], state_key["Item"]["wrapped"]);
+    assert!(after["Item"].get("wrapped_prev").is_none(), "{after}");
+    // A router's start check passes, and the person is found under the new field key only.
+    let db: Arc<dyn StateDb> = Arc::new(m.open(&home, false).await);
+    knoggin_state::Meta::new(db.clone())
+        .schema_opens()
+        .await
+        .unwrap();
+    let new = Arc::new(m.fields(&home, db.clone()).await);
+    let found = Users::new(db.clone(), new.clone())
+        .find(issuer, "user_ann")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.value.id, id);
+    assert!(
+        Users::new(db.clone(), fields)
+            .find(issuer, "user_ann")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        Sessions::new(db, new)
+            .get(&[1; 32])
+            .await
+            .unwrap()
+            .is_none()
+    );
     drop(home);
     m.container.rm().await.unwrap();
 }

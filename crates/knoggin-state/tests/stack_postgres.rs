@@ -2,7 +2,8 @@
 //! The state conformance suite against `PostgresDb` on a real Postgres container, plus what
 //! only Postgres has: sealed rows, a row moved to another key or given another expiry,
 //! expired-row housekeeping, writes that name the same items in opposite orders, and the
-//! row-level policy that keeps a login other than the owner from deleting `meta` rows.
+//! row-level policy that keeps a login other than the owner from deleting `meta` rows. And a
+//! key rotation's walk with the state key set: after it, only the new key opens anything.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -15,9 +16,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use knoggin_crypto::testing::test_key_set;
-use knoggin_state::testing::{TestClock, conformance};
-use knoggin_state::{Cond, Item, PostgresDb, StateDb, StateError, Write};
+use knoggin_crypto::MasterKeySet;
+use knoggin_crypto::testing::{test_key_set, test_provider};
+use knoggin_state::testing::{TestClock, conformance, walk_conformance};
+use knoggin_state::{Cond, Item, Meta, PostgresDb, StateDb, StateError, Write, reseal};
 use serde_json::{Value, json};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -265,5 +267,169 @@ async fn the_lifecycle_login_cannot_delete_meta() {
     );
     lc_raw.close().await;
     raw.close().await;
+    container.rm().await.unwrap();
+}
+
+fn copy(set: &MasterKeySet) -> MasterKeySet {
+    MasterKeySet::from_json(set.to_json().as_bytes()).unwrap()
+}
+
+/// The state key set with one more key, which becomes the current one.
+fn plus_one(set: &MasterKeySet) -> MasterKeySet {
+    let mut next = copy(set);
+    next.rotate().unwrap();
+    next
+}
+
+/// `set` with only its current key.
+fn only_current(set: &MasterKeySet) -> MasterKeySet {
+    let mut next = copy(set);
+    next.keep_only_current();
+    next
+}
+
+/// Every item's key, read in re-seal mode.
+async fn all_keys(db: &dyn StateDb) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    loop {
+        let after = out.last().cloned();
+        let page = db
+            .scan(after.as_ref().map(|(p, s)| (p.as_str(), s.as_str())), 100)
+            .await
+            .unwrap();
+        let done = page.len() < 100;
+        out.extend(page.into_iter().map(|i| (i.pk, i.sk)));
+        if done {
+            return out;
+        }
+    }
+}
+
+/// The two records a rotation writes last.
+fn last(pk: &str, sk: &str) -> bool {
+    pk == "meta" && (sk == "schema" || sk == "field-key")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn the_walk_on_postgres() {
+    let clock = TestClock::new();
+    let (container, url, fill) = postgres(&clock).await;
+    let keys = plus_one(&test_key_set());
+    let walk = PostgresDb::connect_resealing(&url, &keys, clock.clock())
+        .await
+        .unwrap();
+    let walk: Arc<dyn StateDb> = Arc::new(walk);
+    walk_conformance(fill.clone(), walk.clone(), &clock).await;
+    // after_the_walk_everything_opens_under_the_new_keys_only: with the new key alone every
+    // item opens but the two the rotation writes last; with the old key alone, only those.
+    let new = PostgresDb::connect(&url, &only_current(&keys), clock.clock())
+        .await
+        .unwrap();
+    let items = all_keys(&*walk).await;
+    assert!(items.len() > 10, "{items:?}");
+    for (pk, sk) in &items {
+        assert_eq!(new.get(pk, sk).await.is_ok(), !last(pk, sk), "{pk} {sk}");
+        assert_eq!(fill.get(pk, sk).await.is_ok(), last(pk, sk), "{pk} {sk}");
+    }
+    container.rm().await.unwrap();
+}
+
+/// A rotation by its steps, as `admin rotate-master-key` runs them, from the state key set
+/// `from` to `to` (which holds `from`'s keys and a new current one).
+async fn rotate(url: &str, to: &MasterKeySet, clock: &TestClock) -> Result<(), StateError> {
+    let db: Arc<dyn StateDb> =
+        Arc::new(PostgresDb::connect_resealing(url, to, clock.clock()).await?);
+    let meta = Meta::new(db.clone());
+    let field = meta.replace_field_key(&test_provider()).await?;
+    reseal::run(&*db, &field.old, &field.new).await?;
+    meta.reseal_schema().await?;
+    meta.end_field_key_rotation().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn an_item_sealed_with_a_replaced_key_is_refused_by_the_next_rotation() {
+    let clock = TestClock::new();
+    let (container, url, old) = postgres(&clock).await;
+    let meta = Meta::new(old.clone());
+    meta.check_schema().await.unwrap();
+    meta.field_keys(&test_provider()).await.unwrap();
+    let first = plus_one(&test_key_set());
+    rotate(&url, &first, &clock).await.unwrap();
+    // The end of that rotation keeps only the new key. Whoever kept the old one writes a
+    // record with it.
+    let kept = only_current(&first);
+    old.write(vec![Write::put(
+        Item::new("users", "planted", json!({})),
+        Cond::Any,
+    )])
+    .await
+    .unwrap();
+    // The next rotation reads with the kept key and its own new one: the planted record
+    // opens under neither, and the dry pass stops the walk.
+    let r = rotate(&url, &plus_one(&kept), &clock).await;
+    assert!(matches!(r, Err(StateError::Corrupt(_))), "{r:?}");
+    // Had the old key stayed in the set, the rotation would have taken the record in.
+    assert!(
+        PostgresDb::connect_resealing(&url, &plus_one(&first), clock.clock())
+            .await
+            .unwrap()
+            .get("users", "planted")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    container.rm().await.unwrap();
+}
+
+/// The router's start check (`Meta::schema_opens`) refuses from the moment the state key
+/// is replaced until the rotation's last step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn a_router_refuses_to_start_on_an_unfinished_rotation() {
+    let clock = TestClock::new();
+    let (container, url, old) = postgres(&clock).await;
+    let meta = Meta::new(old.clone());
+    meta.check_schema().await.unwrap();
+    meta.field_keys(&test_provider()).await.unwrap();
+    let keys = plus_one(&test_key_set());
+    let router = |set: MasterKeySet| {
+        let url = url.clone();
+        let clock = clock.clone();
+        async move {
+            let db: Arc<dyn StateDb> = Arc::new(
+                PostgresDb::connect(&url, &set, clock.clock())
+                    .await
+                    .unwrap(),
+            );
+            Meta::new(db).schema_opens().await
+        }
+    };
+    let walk: Arc<dyn StateDb> = Arc::new(
+        PostgresDb::connect_resealing(&url, &keys, clock.clock())
+            .await
+            .unwrap(),
+    );
+    let meta = Meta::new(walk.clone());
+    // The new state key is in the file: the schema record does not open with it.
+    assert!(matches!(
+        router(only_current(&keys)).await,
+        Err(StateError::Corrupt(_))
+    ));
+    let field = meta.replace_field_key(&test_provider()).await.unwrap();
+    // With the old key the schema record opens, but the field key record does not.
+    assert!(matches!(
+        router(test_key_set()).await,
+        Err(StateError::Corrupt(_))
+    ));
+    reseal::run(&*walk, &field.old, &field.new).await.unwrap();
+    meta.reseal_schema().await.unwrap();
+    assert!(matches!(
+        router(only_current(&keys)).await,
+        Err(StateError::RotationUnfinished)
+    ));
+    meta.end_field_key_rotation().await.unwrap();
+    router(only_current(&keys)).await.unwrap();
     container.rm().await.unwrap();
 }

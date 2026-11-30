@@ -162,6 +162,26 @@ impl MasterKeySet {
         Ok(DataKey::from_bytes(self.current_key()?.0).derive(info))
     }
 
+    /// The same derivation from every key of the set, the current key's first: a key
+    /// rotation reads Postgres documents with each of them.
+    pub fn derive_each(&self, info: &[u8]) -> Result<Vec<DataKey>, KeyError> {
+        let mut out = vec![self.derive_current(info)?];
+        out.extend(
+            self.keys
+                .iter()
+                .filter(|(id, _)| **id != self.current)
+                .map(|(_, key)| DataKey::from_bytes(key.0).derive(info)),
+        );
+        Ok(out)
+    }
+
+    /// Removes every key but the current one: the end of a rotation of the state key set,
+    /// so that the key it replaced opens nothing afterwards.
+    pub fn keep_only_current(&mut self) {
+        let current = self.current.clone();
+        self.keys.retain(|id, _| *id == current);
+    }
+
     /// Number of keys in the set, the current one included.
     pub fn len(&self) -> usize {
         self.keys.len()
@@ -416,6 +436,27 @@ mod tests {
             p.unwrap(store(1), &kms).await,
             Err(KeyError::UnknownMasterKey { .. })
         ));
+    }
+
+    #[test]
+    fn each_key_derives_with_the_current_first_and_trimming_keeps_only_the_current() {
+        let first = MasterKeySet::from_key([1; KEY_LEN]);
+        let mut set = MasterKeySet::from_json(first.to_json().as_bytes()).unwrap();
+        set.rotate().unwrap();
+        set.rotate().unwrap();
+        let each = set.derive_each(b"info").unwrap();
+        assert_eq!(each.len(), 3);
+        assert_eq!(
+            each[0].expose(),
+            set.derive_current(b"info").unwrap().expose()
+        );
+        let old = first.derive_current(b"info").unwrap();
+        assert!(each[1..].iter().any(|k| k.expose() == old.expose()));
+        let current = set.current_kek_id();
+        set.keep_only_current();
+        assert_eq!(set.len(), 1);
+        assert_eq!(set.current_kek_id(), current);
+        assert_eq!(set.derive_each(b"info").unwrap().len(), 1);
     }
 
     #[tokio::test]

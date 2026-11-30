@@ -18,12 +18,12 @@ use async_trait::async_trait;
 use knoggin_core::StoreId;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_crypto::container::{self, ContainerError, Header};
-use knoggin_crypto::{DataKey, KeyProvider, KeyScope, LocalKeyProvider, WrappedKey};
+use knoggin_crypto::{DataKey, KeyProvider, KeyScope, WrappedKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 
 use crate::db::{
-    Clock, Item, StateDb, StateError, Table, Write, table_apply, table_get, table_query,
+    Clock, Item, StateDb, StateError, Table, Write, table_apply, table_get, table_query, table_scan,
 };
 
 /// The content format of the state file, counted apart from the store format.
@@ -183,40 +183,55 @@ impl LocalFileDb {
         self.sequence.subscribe()
     }
 
-    /// Master-key rotation: wraps the file's own data key under the provider's current
-    /// master key and writes the file again.
-    pub async fn rewrap(&self, provider: &LocalKeyProvider) -> Result<(), StateError> {
-        let mut inner = self.inner.lock().await;
-        let wrapped = match &inner.file {
-            Some(file) => provider.wrap(KeyScope::STATE, &file.key)?,
-            None => return Ok(()),
-        };
-        let table = inner.table.clone();
-        self.save(&mut inner, table, Some(wrapped)).await
+    /// A copy of the items that lives in memory only: a key rotation walks it, then `rekey`
+    /// saves the result in one state file.
+    pub async fn copy_in_memory(&self) -> Self {
+        let table = self.inner.lock().await.table.clone();
+        Self {
+            inner: Mutex::new(Inner { table, file: None }),
+            clock: self.clock.clone(),
+            sequence: watch::Sender::new(0),
+        }
     }
 
-    /// Writes `table` as the next state file, then makes it the visible state.
+    /// Key rotation: saves the items of `from` as the next state file, under a new file key
+    /// made with `KeyScope::STATE` under the provider's current master key. Older state
+    /// files keep the key they were written with.
+    pub async fn rekey(&self, provider: &dyn KeyProvider, from: &Self) -> Result<(), StateError> {
+        let table = from.inner.lock().await.table.clone();
+        let mut inner = self.inner.lock().await;
+        if inner.file.is_none() {
+            inner.table = table;
+            return Ok(());
+        }
+        let key = provider.generate(KeyScope::STATE).await?;
+        self.save(&mut inner, table, Some(key)).await
+    }
+
+    /// Writes `table` as the next state file, under `rekey` when given, then makes it the
+    /// visible state.
     async fn save(
         &self,
         inner: &mut Inner,
         table: Table,
-        wrapped: Option<WrappedKey>,
+        rekey: Option<(DataKey, WrappedKey)>,
     ) -> Result<(), StateError> {
         let Some(file) = inner.file.as_mut() else {
             inner.table = table;
             return Ok(());
         };
-        let wrapped = wrapped.unwrap_or_else(|| file.wrapped.clone());
-        let (dir, key, first) = (file.dir.clone(), file.key.clone(), file.sequence + 1);
+        let (key, wrapped) = rekey.unwrap_or_else(|| (file.key.clone(), file.wrapped.clone()));
+        let (dir, first) = (file.dir.clone(), file.sequence + 1);
         let now = u64::try_from((self.clock)()).unwrap_or(0);
-        let w = wrapped.clone();
+        let (k, w) = (key.clone(), wrapped.clone());
         let (table, sequence) = blocking(move || {
             let content = encode(&table)?;
-            let sequence = write_file(&dir, first, now, key, w, content)?;
+            let sequence = write_file(&dir, first, now, k, w, content)?;
             Ok((table, sequence))
         })
         .await?;
         file.sequence = sequence;
+        file.key = key;
         file.wrapped = wrapped;
         inner.table = table;
         self.sequence.send_replace(sequence);
@@ -256,6 +271,15 @@ impl StateDb for LocalFileDb {
         let mut inner = self.inner.lock().await;
         let next = table_apply(&inner.table, writes, (self.clock)())?;
         self.save(&mut inner, next, None).await
+    }
+
+    async fn scan(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Item>, StateError> {
+        let inner = self.inner.lock().await;
+        Ok(table_scan(&inner.table, after, limit, (self.clock)()))
     }
 }
 
@@ -621,6 +645,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rekey_saves_the_copy_under_a_new_file_key_and_the_copy_writes_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let keys = test_provider();
+        let put = |sk: &str| {
+            vec![Write::put(
+                Item::new("p", sk, serde_json::json!({})),
+                Cond::Any,
+            )]
+        };
+        let db = LocalFileDb::create(tmp.path(), &keys, crate::system_clock())
+            .await
+            .unwrap();
+        let copy = db.copy_in_memory().await;
+        copy.write(put("a")).await.unwrap();
+        assert_eq!(newest_sequence(tmp.path()).unwrap(), Some(1));
+        assert!(db.get("p", "a").await.unwrap().is_none());
+        db.rekey(&keys, &copy).await.unwrap();
+        assert!(db.get("p", "a").await.unwrap().is_some());
+        db.write(put("b")).await.unwrap();
+        let file_key = |n: u64| {
+            let bytes = fs::read(tmp.path().join(file_name(n))).unwrap();
+            let header = container::read_header(&bytes).unwrap().0;
+            let keys = &keys;
+            async move {
+                keys.unwrap(KeyScope::STATE, &header.wrapped_key())
+                    .await
+                    .unwrap()
+            }
+        };
+        let (one, two, three) = (file_key(1).await, file_key(2).await, file_key(3).await);
+        assert_ne!(one.expose(), two.expose());
+        assert_eq!(two.expose(), three.expose());
+        // The file before the new key still opens.
+        let reopened = LocalFileDb::open(tmp.path(), &keys, crate::system_clock())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reopened.get("p", "b").await.unwrap().is_some());
+        assert!(
+            state_file_summary(tmp.path(), &keys, 2)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn the_sequence_watch_follows_open_create_and_every_write() {
         let tmp = tempfile::tempdir().unwrap();
         let keys = test_provider();
@@ -642,7 +713,7 @@ mod tests {
         // A write that changes nothing writes no file and moves nothing.
         db.write(Vec::new()).await.unwrap();
         assert!(!seen.has_changed().unwrap());
-        db.rewrap(&keys).await.unwrap();
+        db.rekey(&keys, &db).await.unwrap();
         assert_eq!(*seen.borrow_and_update(), 3);
         assert_eq!(newest_sequence(tmp.path()).unwrap(), Some(3));
         drop(db);
