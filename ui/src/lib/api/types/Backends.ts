@@ -18,6 +18,6 @@ objectStorage: string,
  */
 keyProvider: string, 
 /**
- * `none`, `docker` or `ecs`.
+ * `none`, `docker`, `ecs` or `kubernetes`.
  */
 launcher: string, };
