@@ -133,10 +133,10 @@ What stays true afterwards:
 
 **Key files on a read-only mount** (a Kubernetes Secret), where the command cannot add a key:
 
-1. Where the key files can be written, run `knoggin admin rotate-master-key --prepare` with the same `keys.master_key_file` and `state.postgres_doc_key_file`. It touches no database: it adds a new current key to each file, and drops from the state key file the key that the rotation before replaced. Run it once per rotation, and only after the rotation before has finished: a second `--prepare` before `--prepared` has run drops the state key the database is still sealed with. Keep a copy of the files from before.
+1. Where the key files can be written, run `knoggin admin rotate-master-key --prepare` with the same `keys.master_key_file` and `state.postgres_doc_key_file`. It touches no database and removes no key: it adds a new current key to each file. Running it again before `--prepared` only adds another key. Keep a copy of the files from before.
 2. Put the new files in place, stop the routers and the lifecycle task, and run `knoggin admin rotate-master-key --prepared`. It uses the files as they are, and refuses unless each holds its new key (a master key that wraps nothing yet, a state key the database does not open under yet) or a rotation is unfinished. On AWS, where the state key is in the table, it replaces that one itself.
 
-The state key file then still holds the old state key beside the new one. No reader accepts it: the routers read only the new one, and a later rotation reads only with the new one and with the one the database is still under. The next `--prepare` removes it.
+The state key file then still holds the old state keys beside the new one. They open nothing: the routers read only the new one, and a later rotation reads only with the new one and with the one the database is still under. Once the rotation has finished, they may be removed from the file by hand. Keep the old keys of the master key file: snapshots written before the rotation name them.
 
 **API keys:** users rotate their own in the web UI ([Apps and API keys](apps-and-keys.md)).
 
