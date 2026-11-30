@@ -151,8 +151,8 @@ impl S {
         .unwrap();
         edge.discover().await.unwrap();
         let modes = mode_routes(LocalState {
+            edge: edge.clone(),
             host: e.host.clone(),
-            stores: e.stores.clone(),
             sessions: e.local.clone(),
             data_dir: e.dir.path().join("data"),
             key_provider: "key_file",
@@ -2112,4 +2112,122 @@ async fn erase_skips_a_store_that_moved_a_moment_ago() {
             .is_some(),
         "the moved app's records are left alone"
     );
+}
+
+/// The role table, walked with every kind of caller: the owner's session gets through the
+/// store check on every route; another person's session, and a server admin's who does not
+/// own the store, get `not_found`, as for a store that does not exist; the owner's API keys
+/// of each permission and access token are refused.
+#[tokio::test]
+async fn only_the_owner_reaches_a_store_by_its_id() {
+    use knoggin_http::edge::access::ROLES;
+
+    let (s, root, bob, _, _) = with_bob().await;
+    let alice = s.sign_in("alice").await.unwrap();
+    let app = s.new_app(&bob, "Work").await;
+    let write_key = s.new_key(&bob, &app).await;
+    let r = s
+        .cookie(
+            &bob,
+            Method::POST,
+            &format!("/v1/stores/{app}/keys"),
+            Some(json!({ "name": "reader", "permissions": ["memory:read"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let read_key = r.json["secret"].as_str().unwrap().to_owned();
+    let token = s.access("bob");
+    let no_such_store = |r: &Resp| {
+        r.status == StatusCode::NOT_FOUND && r.json["error"]["message"] == "No such store"
+    };
+    // Each with a body its handler accepts, so that the request reaches the store check.
+    let routes: Vec<(Method, String, Option<Value>)> = ROLES
+        .iter()
+        .map(|(method, pattern, _)| {
+            let path = pattern
+                .replace("{id}", &app)
+                .replace("{keyId}", &uuid::Uuid::now_v7().to_string());
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let body = match (&method, pattern.ends_with("/keys")) {
+                (&Method::POST, true) => Some(json!({ "name": "agent" })),
+                (&Method::POST | &Method::PATCH, false) => Some(json!({})),
+                _ => None,
+            };
+            (method, path, body)
+        })
+        .collect();
+    for (method, path, body) in &routes {
+        for (who, cookie) in [("another person", &alice), ("a server admin", &root)] {
+            let r = s.cookie(cookie, method.clone(), path, body.clone()).await;
+            assert!(no_such_store(&r), "{who}: {method} {path}: {}", r.json);
+        }
+        for credential in [&read_key, &write_key, &token] {
+            let r = s
+                .token(credential, method.clone(), path, body.clone())
+                .await;
+            assert_eq!(r.error(), Code::PermissionDenied, "{method} {path}");
+        }
+    }
+    // The owner last: some of these change the app.
+    for (method, path, body) in &routes {
+        let r = s.cookie(&bob, method.clone(), path, body.clone()).await;
+        assert!(
+            !no_such_store(&r) && r.status != StatusCode::FORBIDDEN,
+            "{method} {path}: {}",
+            r.json
+        );
+    }
+}
+
+/// API keys of each permission and an access token, against every route the server
+/// serves, sent as `TRACE` so that no handler runs: the routes with no store ID pass the
+/// check (the method router then answers), every other route refuses them.
+#[tokio::test]
+async fn keys_and_tokens_reach_only_the_routes_with_no_store_id() {
+    use knoggin_http::edge::access::SELECTED;
+    use knoggin_http::testing::{path_of, route_patterns};
+
+    // Wide enough for a request per route and credential.
+    let s = S::with(
+        Role::Server,
+        PUBLIC,
+        |_| {},
+        |c| {
+            c.per_credential = Rate {
+                per_second: 1000.0,
+                burst: 1000.0,
+            };
+        },
+    )
+    .await;
+    let bob = s.sign_in("bob").await.unwrap();
+    let me = s.cookie(&bob, Method::GET, "/v1/session", None).await;
+    let personal = me.json["personalStoreId"].as_str().unwrap().to_owned();
+    let write_key = s.new_key(&bob, &personal).await;
+    let r = s
+        .cookie(
+            &bob,
+            Method::POST,
+            &format!("/v1/stores/{personal}/keys"),
+            Some(json!({ "name": "reader", "permissions": ["memory:read"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let read_key = r.json["secret"].as_str().unwrap().to_owned();
+    let token = s.access("bob");
+    let patterns = route_patterns(&s.app);
+    for pattern in &patterns {
+        let path = path_of(pattern);
+        for credential in [&read_key, &write_key, &token] {
+            let r = s.token(credential, Method::TRACE, &path, None).await;
+            if SELECTED.contains(&pattern.as_str()) {
+                assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{pattern}");
+            } else {
+                assert_eq!(r.error(), Code::PermissionDenied, "{pattern}: {}", r.json);
+            }
+        }
+    }
+    for pattern in SELECTED {
+        assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
+    }
 }

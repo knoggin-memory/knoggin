@@ -190,3 +190,57 @@ impl TestHost {
 pub fn fake_config() -> HostConfig {
     HostConfig::local(FakeProvider::new().identity().clone())
 }
+
+/// Every path pattern `app` routes, sorted, read from the router's debug form: axum keeps
+/// no other list. The fallback's patterns are left out. Panics when it finds none, so that
+/// a change of that form cannot leave a walk of the routes checking nothing.
+pub fn route_patterns(app: &axum::Router) -> Vec<String> {
+    let debug = format!("{app:?}");
+    let routed = debug.split("fallback_router:").next().unwrap_or_default();
+    let mut out: Vec<String> = routed
+        .split("RouteId(")
+        .filter_map(|chunk| {
+            chunk
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .strip_prefix("): \"")
+        })
+        .filter_map(|rest| rest.split('"').next())
+        .map(str::to_owned)
+        .collect();
+    out.sort();
+    out.dedup();
+    assert!(
+        !out.is_empty(),
+        "no route patterns in the router's debug form"
+    );
+    out
+}
+
+/// A path that `pattern` matches: each parameter a new UUID.
+pub fn path_of(pattern: &str) -> String {
+    pattern
+        .split('/')
+        .map(|segment| {
+            if segment.starts_with('{') {
+                Uuid::now_v7().to_string()
+            } else {
+                segment.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The methods a `405` answer's `Allow` header names, without `HEAD` (which goes with
+/// `GET`).
+pub fn allowed_methods(headers: &http::HeaderMap) -> Vec<String> {
+    headers
+        .get(http::header::ALLOW)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "HEAD")
+        .map(str::to_owned)
+        .collect()
+}

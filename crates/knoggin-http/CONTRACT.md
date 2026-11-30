@@ -143,7 +143,13 @@ the MCP client names an open store has seen (at most 32, with when), for `/v1/ui
   `serve_unix(..)`, and `serve_unix_open(listener, router, Arrival::KeySocket, ..)` for the
   key-only socket, which refuses no peer) tag it; a test inserts it by hand.
 - Control and mode handlers read `Extension<edge::Caller>`; store routes get the
-  `RequestContext`. `Credential` has `Oauth` (an access token) and `Cookie` (a browser
+  `RequestContext`. A route that names a store by `{id}` gets it with
+  `EdgeState::store_access(caller, id, least)`, which answers the record and the caller's
+  `edge::access::StoreRole`, `not_found` without one, `permission_denied` below `least`; it
+  has a row in `edge::access::ROLES`. A route with no store ID acts on the store the
+  credential selects and is listed in `edge::access::SELECTED` (the router forwards exactly
+  these). Tests walk the real routes with `testing::{route_patterns, path_of,
+  allowed_methods}`. `Credential` has `Oauth` (an access token) and `Cookie` (a browser
   session from web sign-in) beside the local ones.
 - Sign-in: set `EdgeConfig::auth_mode = Oauth`, `public_url`, `test_mode` and
   `oauth: Some(OauthConfig { .. })`, then call `edge.discover().await` (and again while it

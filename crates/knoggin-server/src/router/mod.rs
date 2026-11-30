@@ -516,6 +516,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
     let broker = broker(&fleet, keys, &settings, one_host.is_some())
         .map_err(|e| format!("the broker: {e}"))?;
     let modes = status::mode_routes(
+        state.clone(),
         fleet.clone(),
         Stores::new(db.clone(), fields),
         users,

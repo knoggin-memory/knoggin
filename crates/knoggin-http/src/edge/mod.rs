@@ -29,6 +29,7 @@
 //! 12. The bucket per credential and, on the router, the bucket per user.
 //! 13. Control routes need the socket, a session, or sign-in off.
 
+pub mod access;
 mod browser;
 mod check;
 mod control;
@@ -60,7 +61,6 @@ use tower_http::request_id::RequestId;
 use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 
-pub(crate) use self::check::state_error;
 pub use self::check::{Caller, Credential};
 pub use self::limits::Rate;
 use self::limits::{Buckets, Caps, CredentialKey};

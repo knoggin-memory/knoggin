@@ -575,7 +575,7 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
     let backend = Arc::new(LocalBackend::new(
         &config.local.data_dir,
         keys.clone(),
-        stores.clone(),
+        stores,
         config.retention.days,
     ));
     let embedder = Embedder::new(
@@ -596,8 +596,8 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
     )
     .await?;
     let mode = local::mode_routes(LocalState {
+        edge: edge.clone(),
         host: host.clone(),
-        stores,
         sessions: w.sessions.clone(),
         data_dir: config.local.data_dir.clone(),
         key_provider: u.source.as_str(),

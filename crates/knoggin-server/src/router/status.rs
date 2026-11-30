@@ -15,7 +15,8 @@ use axum::{Extension, Router};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_http::ApiError;
-use knoggin_http::edge::Caller;
+use knoggin_http::edge::access::StoreRole;
+use knoggin_http::edge::{Caller, EdgeState};
 use knoggin_state::record::{ContainerState, LeaseState};
 use knoggin_state::{Stores, Users};
 use serde::Serialize;
@@ -48,19 +49,27 @@ pub struct StatusInfo {
 
 #[derive(Clone)]
 struct ModeState {
+    edge: EdgeState,
     fleet: Arc<Fleet>,
     stores: Stores,
     users: Users,
     info: Arc<StatusInfo>,
 }
 
-/// The router's mode routes for `edge_layer`.
-pub fn mode_routes(fleet: Arc<Fleet>, stores: Stores, users: Users, info: StatusInfo) -> Router {
+/// The router's mode routes for `edge_layer`, with the store check of `edge`.
+pub fn mode_routes(
+    edge: EdgeState,
+    fleet: Arc<Fleet>,
+    stores: Stores,
+    users: Users,
+    info: StatusInfo,
+) -> Router {
     Router::new()
         .route("/v1/stores/{id}/status", get(store_status))
         .route("/v1/admin/status", get(admin_status))
         .route("/v1/admin/stores/{id}/snapshots", get(snapshots))
         .with_state(ModeState {
+            edge,
             fleet,
             stores,
             users,
@@ -92,12 +101,7 @@ async fn store_status(
     Path(id): Path<String>,
 ) -> Answer {
     let id = store_id(&id)?;
-    let record = s
-        .stores
-        .get_of(c.user.value.id, id)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| ApiError::not_found("No such store"))?;
+    let (record, _) = s.edge.store_access(&c, id, StoreRole::Viewer).await?;
     let lease = s
         .fleet
         .leases
