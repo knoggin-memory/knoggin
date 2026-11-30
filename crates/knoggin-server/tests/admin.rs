@@ -1518,9 +1518,16 @@ async fn a_restore_from_before_a_forget_needs_the_flag_and_none_after_the_window
     };
     admin.restore(a.store, before, back, short).await.unwrap();
     let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
-    assert_eq!(record.value.purge_below, Some(newest(7, 1)));
-    // The old floor comes back a day later.
-    assert!(record.value.pending_purges.is_empty());
+    assert_eq!(record.value.floor_at(rig.clock.now()), Some(newest(7, 1)));
+    // Nothing is folded by the operator's clock: the due purge drops to the target at its
+    // own time, and the old floor comes back a day later.
+    assert_eq!(record.value.purge_below, None);
+    let purges = &record.value.pending_purges;
+    assert_eq!(purges.len(), 1);
+    assert_eq!(
+        (purges[0].first, purges[0].below, purges[0].due_ms),
+        (newest(7, 1), newest(7, 1), due)
+    );
     let floor_again = record.value.floor_again.unwrap();
     assert_eq!(
         (floor_again.first, floor_again.below),

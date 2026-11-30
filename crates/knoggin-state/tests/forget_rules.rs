@@ -225,15 +225,25 @@ fn a_ninth_range_merges_the_two_oldest() {
 }
 
 #[test]
-fn lowering_the_floor_folds_due_purges_and_never_raises_it() {
+fn lowering_the_floor_drops_due_purges_to_the_target_and_never_raises_it() {
     let mut r = record();
     r.note_forget(n(1, 6), 1, T0);
     let due = r.pending_purges[0].due_ms;
     r.lower_floor(n(1, 2), due);
-    assert_eq!(r.purge_below, Some(n(1, 2)));
+    assert_eq!(r.purge_below, None, "nothing folded");
     assert_eq!(r.floor_at(due), Some(n(1, 2)));
-    // The old floor comes back a day from now, apart from the purges of forgets.
-    assert!(r.pending_purges.is_empty());
+    assert_eq!(r.floor_at(due - 1), None);
+    // The due purge drops to the target at its own time; the old floor comes back a day
+    // from now, apart from the purges of forgets.
+    assert_eq!(
+        r.pending_purges,
+        [PendingPurge {
+            first: n(1, 2),
+            below: n(1, 2),
+            due_ms: due,
+            last_epoch: 1,
+        }]
+    );
     let p = r.floor_again.unwrap();
     assert_eq!((p.first, p.below), (n(1, 6), n(1, 6)));
     assert!(p.due_ms > due + DAY && p.due_ms <= due + DAY + HOUR);
@@ -431,6 +441,88 @@ fn lowering_the_floor_keeps_the_undo_point_of_a_forget_in_the_same_hour() {
     // The old floor comes back in the same hour.
     assert_eq!(r.floor_again.map(|a| a.due_ms), Some(p.due_ms));
     assert_eq!(r.floor_at(p.due_ms), Some(n(1, 6)));
+}
+
+#[test]
+fn an_operators_restore_never_folds_purges_by_the_operators_clock() {
+    let mut r = record();
+    r.note_forget(n(1, 5), 1, T0);
+    let due = r.pending_purges[0].due_ms;
+    let before = r.clone();
+    // The operator's machine is an hour past the due time; the routers' clocks are not.
+    r.ask_restore(n(1, 5), false, false, due + HOUR).unwrap();
+    assert_eq!(r.pending_purges, before.pending_purges);
+    assert_eq!(r.purge_below, before.purge_below);
+    // Cancelled; an undo asked two hours before the due time is still allowed.
+    r.abandon_restore(None);
+    assert_eq!(r.ask_restore(n(1, 3), true, false, due - 2 * HOUR), Ok(()));
+}
+
+/// The bucket-versions runbook asked by an operator whose clock is past a purge's due time
+/// while the routers' clocks are three hours before it: by the routers' clocks nothing is
+/// below the floor yet, and nothing goes sooner than it would have.
+#[test]
+fn a_floor_lowered_by_a_fast_operator_clock_moves_no_purge_sooner() {
+    let mut r = record();
+    r.note_forget(n(1, 5), 1, T0);
+    let due = r.pending_purges[0].due_ms;
+    let router = due - 3 * HOUR;
+    let before = r.clone();
+    // The operator's clock sees the target below the floor and follows the runbook.
+    assert_eq!(
+        r.clone().ask_restore(n(1, 3), true, false, due + HOUR),
+        Err(RestoreRefused::BelowFloor)
+    );
+    r.ask_restore(n(1, 3), true, true, due + HOUR).unwrap();
+    assert_eq!(r.purge_below, None, "nothing folded");
+    assert_eq!(r.pending_purges.len(), 1, "the purge keeps its place");
+    assert_eq!(r.pending_purges[0].due_ms, due);
+    assert_eq!(r.floor_at(router), None);
+    assert_eq!(r.floor_at(due), Some(n(1, 3)));
+    for name in [n(1, 1), n(1, 2)] {
+        assert_eq!(
+            r.remove_at(name, router),
+            before.remove_at(name, router),
+            "{name:?}"
+        );
+    }
+    assert!(!r.restore_expired(router));
+    // Cancelled: the older snapshots still go at the due time, and an undo asked two hours
+    // before it is still allowed.
+    r.abandon_restore(None);
+    assert_eq!(r.floor_at(due), Some(n(1, 3)));
+    assert_eq!(r.ask_restore(n(1, 2), true, false, due - 2 * HOUR), Ok(()));
+}
+
+/// Two bucket-versions runbooks, both cancelled, the second after the first one's old floor
+/// came back and while the store sat idle (nothing folded it). The second lowers the floor
+/// to its target at once: the old floor's return does not wait a day longer, and a plain
+/// undo of a snapshot whose forget's day is over is still refused.
+#[test]
+fn a_second_lowered_floor_takes_an_earlier_runbooks_due_floor_with_it() {
+    let mut r = record();
+    r.note_forget(n(1, 8), 1, T0);
+    let due = r.pending_purges[0].due_ms;
+    r.ask_restore(n(1, 2), true, true, due + HOUR).unwrap();
+    r.abandon_restore(None);
+    let t2 = r.floor_again.unwrap().due_ms + HOUR;
+    assert_eq!(r.floor_at(t2), Some(n(1, 8)));
+    let before = r.clone();
+    r.ask_restore(n(1, 5), true, true, t2).unwrap();
+    r.abandon_restore(None);
+    for t in (0..60).map(|k| t2 - 2 * HOUR + k * HOUR) {
+        assert!(r.floor_at(t) <= before.floor_at(t), "raised at {}", t - t2);
+    }
+    assert_eq!(r.floor_at(t2), Some(n(1, 5)), "the floor is at the target");
+    assert_eq!(
+        r.remove_at(n(1, 3), t2),
+        Some(t2),
+        "n(1, 3) is below the floor"
+    );
+    assert_eq!(
+        r.ask_restore(n(1, 3), true, false, t2),
+        Err(RestoreRefused::BelowFloor)
+    );
 }
 
 #[test]
@@ -1066,11 +1158,13 @@ mod walk {
         Thin,
         /// The due purges folded.
         Fold,
-        /// The operator asks for a restore of the `pick`-th listed snapshot.
+        /// The operator asks for a restore of the `pick`-th listed snapshot, with a clock
+        /// `skew` off the routers' clocks.
         Ask {
             pick: usize,
             undo: bool,
             below_floor: bool,
+            skew: i64,
         },
         /// `--cancel`.
         Cancel,
@@ -1188,7 +1282,8 @@ mod walk {
                     pick,
                     undo,
                     below_floor,
-                } => self.ask(pick, undo, below_floor)?,
+                    skew,
+                } => self.ask(pick, undo, below_floor, skew)?,
                 Step::Cancel => self.r.abandon_restore(None),
                 Step::Open { new } => self.open_store(new)?,
                 Step::CommitRestore => self.commit_restore()?,
@@ -1291,28 +1386,55 @@ mod walk {
             Ok(due)
         }
 
-        /// The operator's restore: refused, or written. A restore is never written for a
-        /// snapshot that holds a memory whose forget's day is over, unless the floor was
-        /// lowered for it.
-        fn ask(&mut self, pick: usize, undo: bool, below_floor: bool) -> Result<(), String> {
+        /// The operator's restore, asked at the operator's clock `self.now + skew`: refused,
+        /// or written. A restore is never written for a snapshot that holds a memory whose
+        /// forget's day is over, unless the floor was lowered for it. Whatever the operator's
+        /// clock, it never raises the floor at any routers' time nor drops a forget, and a
+        /// floor it lowers is the target at the operator's time.
+        fn ask(
+            &mut self,
+            pick: usize,
+            undo: bool,
+            below_floor: bool,
+            skew: i64,
+        ) -> Result<(), String> {
             if self.bucket.is_empty() {
                 return Ok(());
             }
+            let op = self.now + skew;
             let target = *self.bucket.keys().nth(pick % self.bucket.len()).unwrap();
             let before = self.r.clone();
-            match self.r.ask_restore(target, undo, below_floor, self.now) {
+            match self.r.ask_restore(target, undo, below_floor, op) {
                 // Refused: the update is not written.
                 Err(_) => self.r = before,
                 Ok(()) => {
-                    if self.r.purge_below < before.floor_at(self.now) {
+                    for t in (-4..76).map(|k| self.now + k * HOUR) {
+                        if self.r.floor_at(t) > before.floor_at(t) {
+                            return Err(format!(
+                                "the floor at now{:+}h raised by a restore asked at now{skew:+}ms",
+                                (t - self.now) / HOUR
+                            ));
+                        }
+                    }
+                    if self.r.newest_forget() < before.newest_forget() {
+                        return Err("a restore request lowered the newest forget".into());
+                    }
+                    if self.r.floor_at(op) < before.floor_at(op) {
+                        let held = self.r.counts_as(target);
+                        if self.r.floor_at(op) != Some(held) {
+                            return Err(format!(
+                                "a floor lowered to {:?}, not the target {held:?}",
+                                self.r.floor_at(op)
+                            ));
+                        }
                         // The bucket-versions runbook: a lowered floor starts the day again.
                         for f in self.forgotten.values_mut() {
-                            f.gone_by = f.gone_by.max(self.now + DAY + HOUR);
+                            f.gone_by = f.gone_by.max(op + DAY + HOUR);
                         }
                     } else if let Some(m) = self.bucket[&target]
                         .memories
                         .iter()
-                        .find(|m| self.forgotten.get(m).is_some_and(|f| f.gone_by <= self.now))
+                        .find(|m| self.forgotten.get(m).is_some_and(|f| f.gone_by <= op))
                     {
                         return Err(format!(
                             "a restore of {target:?}, which holds {m}, forgotten more than a day ago"
@@ -1603,6 +1725,7 @@ fn a_walk_through_a_cancelled_copy_inside_a_remembered_range_goes_back() {
         pick,
         undo,
         below_floor: false,
+        skew: 0,
     };
     let steps = [
         Write,
@@ -1639,6 +1762,7 @@ fn a_walk_restoring_the_upload_of_a_restore_whose_day_ended_is_refused() {
         pick,
         undo,
         below_floor: false,
+        skew: 0,
     };
     let steps = [
         Write,
@@ -1670,8 +1794,18 @@ fn step() -> impl proptest::strategy::Strategy<Value = walk::Step> {
         1 => (-2 * HOUR..0).prop_map(Step::Clock),
         3 => Just(Step::Thin),
         1 => Just(Step::Fold),
-        3 => (any::<usize>(), any::<bool>(), proptest::bool::weighted(0.2))
-            .prop_map(|(pick, undo, below_floor)| Step::Ask { pick, undo, below_floor }),
+        3 => (
+            any::<usize>(),
+            any::<bool>(),
+            proptest::bool::weighted(0.2),
+            prop_oneof![Just(0), -3 * HOUR..3 * HOUR],
+        )
+            .prop_map(|(pick, undo, below_floor, skew)| Step::Ask {
+                pick,
+                undo,
+                below_floor,
+                skew
+            }),
         1 => Just(Step::Cancel),
         3 => any::<bool>().prop_map(|new| Step::Open { new }),
         2 => Just(Step::CommitRestore),
@@ -1679,7 +1813,10 @@ fn step() -> impl proptest::strategy::Strategy<Value = walk::Step> {
 }
 
 proptest::proptest! {
-    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(512))]
+    // 512 cases at least: PROPTEST_CASES can raise it, never lower it.
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(
+        std::env::var("PROPTEST_CASES").ok().and_then(|c| c.parse().ok()).unwrap_or(0).max(512)
+    ))]
     /// Random sequences of every record method, with equal and lower counters, equal
     /// times, a clock going back, and restores before, inside and after a forget's day: a
     /// forgotten memory is gone from every snapshot once its time has come unless an undo

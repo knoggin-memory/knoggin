@@ -714,7 +714,13 @@ impl StoreHost {
                 };
                 // Before `saved`: raising the counter alone is not a change to save.
                 store.raise_forgets(raise_to);
-                let saved = store.changes();
+                let mut saved = store.changes();
+                // A snapshot whose counter is above the record's was uploaded but never
+                // committed (a crash in between): its forget has no purge yet. It counts
+                // as unsaved, so the store saves at once and that commit schedules it.
+                if !restore {
+                    saved.forgets = saved.forgets.min(forget_epoch);
+                }
                 store.on_open(now);
                 if *store.model() != model {
                     store.adopt_model(model);
@@ -828,13 +834,16 @@ impl StoreHost {
             snapshot_failed: AtomicBool::new(false),
             snapshot_bytes: Mutex::new(snapshot_bytes),
             durable: watch::Sender::new(Durable {
-                forgets: current.forgets,
+                forgets: saved.forgets,
                 failures: 0,
             }),
             backoff: AtomicU64::new(0),
         });
         if current.bookkeeping != saved.bookkeeping {
             lock(&open.timers).bookkeeping_first = Some(Instant::now());
+        }
+        if current.forgets != saved.forgets {
+            lock(&open.timers).urgent = Some(Instant::now());
         }
         // Over what is left of the budget, read only.
         if let Some(budget) = self.config.memory_budget

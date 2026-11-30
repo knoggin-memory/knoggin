@@ -269,7 +269,19 @@ async fn a_container_killed_between_upload_and_commit_leaves_the_purge_to_its_su
     assert_eq!(summaries(&r, None).await, (200, vec!["kept".to_owned()]));
     let second = d.lease(user).await;
     assert_ne!(second.container_id, Some(first));
-    // Its first commit carries the higher counter: the purge is scheduled then.
+    // The forget sent again answers only once a commit holds it, and that commit carries
+    // the higher counter: the purge is scheduled by then.
+    let again = r
+        .req(reqwest::Method::DELETE, &format!("/v1/memories/{id}"))
+        .header("idempotency-key", "forget-once")
+        .send()
+        .await
+        .unwrap();
+    let (status, body) = json(again).await;
+    assert_eq!((status, &body["deleted"]), (200, &Value::Bool(true)));
+    let record = record_of(&d, user, store).await;
+    assert_eq!(record.forget_epoch, 1, "{record:?}");
+    assert_eq!(record.pending_purges.len(), 1, "{record:?}");
     assert_eq!(save(&r, None, "after").await.0, 201);
     assert!(
         eventually(LIMIT, || async {

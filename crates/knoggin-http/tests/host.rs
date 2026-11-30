@@ -1272,3 +1272,53 @@ async fn the_local_open_answers_the_records_forget_counter() {
         .unwrap();
     assert_eq!((opened.forget_epoch, opened.restore), (1, false));
 }
+
+#[tokio::test]
+async fn a_forget_sent_again_after_its_record_write_was_lost_schedules_its_purge() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    save(&env, &ctx, "kept").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let before = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    let key = Some("forget-once".to_owned());
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(gone), key.clone())
+        .await
+        .unwrap();
+    env.t.host.shutdown();
+    // The daemon died after the forget's file was written and before its record was.
+    env.t
+        .stores
+        .update(env.t.user, env.t.store, |r| {
+            *r = before.clone();
+            Ok::<(), knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    // The next daemon: a new backend and host over the same folder and records.
+    let data = env.t.backend.store_dir(env.t.store);
+    let data = data.parent().unwrap().parent().unwrap();
+    let backend = std::sync::Arc::new(knoggin_http::host::LocalBackend::new(
+        data,
+        env.t.keys.clone(),
+        env.t.stores.clone(),
+        7,
+        env.t.clock.clock(),
+    ));
+    let (_tx, rx) = tokio::sync::watch::channel(knoggin_http::testing::fake_model_state(
+        knoggin_core::ops::ModelStatus::Loading,
+    ));
+    let embedder = knoggin_http::host::Embedder::new(rx, Default::default(), WAITS);
+    let host = knoggin_http::StoreHost::new(fake_config(), backend, embedder);
+    // It loads the forget's file; the forget sent again answers once the record holds it.
+    let again = host
+        .forget_memory(&ctx, forget_req(gone), key)
+        .await
+        .unwrap();
+    assert!(again.is_replayed());
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(record.forget_epoch, 1, "{record:?}");
+    assert_eq!(record.pending_purges.len(), 1, "{record:?}");
+}
