@@ -7,4 +7,8 @@ import type { StoreLifecycle } from "./StoreLifecycle";
 /**
  * An account-level store record, not its memories.
  */
-export type Store = { id: StoreId, kind: StoreKind, name: string, createdAt: string, memoryCount: number, lastWriteAt: string | null, lastWriteClient: string | null, namespaceCount: number, status: StoreLifecycle, deletedAt: string | null, deleteAfter: string | null, };
+export type Store = { id: StoreId, kind: StoreKind, name: string, createdAt: string, memoryCount: number, lastWriteAt: string | null, lastWriteClient: string | null, namespaceCount: number, status: StoreLifecycle, deletedAt: string | null, deleteAfter: string | null, 
+/**
+ * Served by a container of its own on a server.
+ */
+isolated: boolean, };

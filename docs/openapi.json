@@ -1897,7 +1897,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/StoreName"
+                "$ref": "#/components/schemas/CreateStore"
               }
             }
           },
@@ -2002,7 +2002,7 @@
         "tags": [
           "stores"
         ],
-        "operationId": "rename_store",
+        "operationId": "update_store",
         "parameters": [
           {
             "name": "id",
@@ -2017,7 +2017,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/StoreName"
+                "$ref": "#/components/schemas/UpdateStore"
               }
             }
           },
@@ -4101,6 +4101,26 @@
           "name": {
             "type": "string",
             "description": "1 to 64 bytes of ASCII letters, digits, `-` and `_`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateStore": {
+        "type": "object",
+        "description": "The body of `POST /v1/stores`.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "isolated": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Serve the app from a container of its own (a server only); `false` by default."
+          },
+          "name": {
+            "type": "string"
           }
         },
         "additionalProperties": false
@@ -7002,7 +7022,8 @@
           "createdAt",
           "memoryCount",
           "namespaceCount",
-          "status"
+          "status",
+          "isolated"
         ],
         "properties": {
           "createdAt": {
@@ -7030,6 +7051,10 @@
           },
           "id": {
             "$ref": "#/components/schemas/StoreId"
+          },
+          "isolated": {
+            "type": "boolean",
+            "description": "Served by a container of its own on a server."
           },
           "kind": {
             "$ref": "#/components/schemas/Kind"
@@ -7136,7 +7161,8 @@
                 "createdAt",
                 "memoryCount",
                 "namespaceCount",
-                "status"
+                "status",
+                "isolated"
               ],
               "properties": {
                 "createdAt": {
@@ -7164,6 +7190,10 @@
                 },
                 "id": {
                   "$ref": "#/components/schemas/StoreId"
+                },
+                "isolated": {
+                  "type": "boolean",
+                  "description": "Served by a container of its own on a server."
                 },
                 "kind": {
                   "$ref": "#/components/schemas/Kind"
@@ -7379,19 +7409,6 @@
               "type": "string"
             },
             "description": "At most 32."
-          }
-        },
-        "additionalProperties": false
-      },
-      "StoreName": {
-        "type": "object",
-        "description": "The body of `POST /v1/stores` and `PATCH /v1/stores/{id}`.",
-        "required": [
-          "name"
-        ],
-        "properties": {
-          "name": {
-            "type": "string"
           }
         },
         "additionalProperties": false
@@ -8152,6 +8169,26 @@
             ]
           }
         }
+      },
+      "UpdateStore": {
+        "type": "object",
+        "description": "The body of `PATCH /v1/stores/{id}`: what to change.",
+        "properties": {
+          "isolated": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Serve the app from a container of its own (a server only)."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "User": {
         "type": "object",
