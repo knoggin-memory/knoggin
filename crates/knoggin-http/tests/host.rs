@@ -1012,6 +1012,38 @@ async fn a_forget_whose_save_hangs_answers_not_saved_after_twenty_seconds() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_forget_answers_not_saved_with_the_stores_back_off() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    env.counting.fail_next.store(3, Ordering::SeqCst);
+    let key = Some("forget-backoff".to_owned());
+    // Each try sent again waits for the store task's next save, which fails and doubles
+    // the back-off.
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        let e = env
+            .t
+            .host
+            .forget_memory(&ctx, forget_req(gone), key.clone())
+            .await
+            .unwrap_err();
+        assert_eq!((e.code, e.reason), (Code::Unavailable, Some("not_saved")));
+        waits.push(e.retry_after);
+    }
+    assert_eq!(waits, [Some(1), Some(2), Some(4)]);
+    let again = env
+        .t
+        .host
+        .forget_memory(&ctx, forget_req(gone), key)
+        .await
+        .unwrap();
+    assert!(again.is_replayed());
+    assert_eq!(env.counting.failures.load(Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn a_forget_waiting_for_its_save_leaves_room_for_other_requests() {
     let mut config = fake_config();
