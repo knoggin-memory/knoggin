@@ -454,14 +454,27 @@ async fn the_walk_on_dynamodb() {
         assert_eq!(new.get(pk, sk).await.is_ok(), !last(pk, sk), "{pk} {sk}");
         assert_eq!(fill.get(pk, sk).await.is_ok(), last(pk, sk), "{pk} {sk}");
     }
-    // The end of the rotation drops the previous key: re-seal mode reads with one key.
+    // The end of the rotation drops the previous key: re-seal mode reads with one key, so
+    // the schema record, still under the old one here, opens under no key the record holds
+    // and re-seal mode refuses, naming the record.
     walk.drop_previous_state_key().await.unwrap();
     let record = raw_item(&moto.raw, "state-key", "-").await.unwrap();
     assert!(!record.contains_key("wrapped_prev") && !record.contains_key("kek_id_prev"));
-    assert!(matches!(
-        moto.resealing(&clock).await.get("meta", "schema").await,
-        Err(StateError::Corrupt(_))
-    ));
+    let r = DynamoDb::open_resealing(
+        moto_config(&moto.endpoint),
+        TABLE,
+        clock.clock(),
+        &test_provider(),
+    )
+    .await
+    .err();
+    assert!(
+        matches!(
+            r,
+            Some(StateError::SchemaKeyMissing("the table's state-key item"))
+        ),
+        "{r:?}"
+    );
     moto.stop().await;
 }
 
