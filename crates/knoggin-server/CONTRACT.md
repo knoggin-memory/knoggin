@@ -96,7 +96,8 @@ ServeConfig, stop) -> ServeEnd` on `container::runtime()`; `main` exits with `en
 | --- | --- |
 | `lease` | `Fleet::new(FleetConfig, db, field_keys, launcher, storage, clock)`; `acquire(slot, owner, wait)`, `mark_gone(id, Option<StopReason>, Caller)`, `finish_parked(id)`, `request_park(slot, reason)`, `ask_park(slot, reason)`, `status`, `park`, `limits()` (the internal listener's `PeerLimits`), `shutdown().await` (ends and joins its tasks) |
 | `pool` | `Fleet::launch(BuildSpec)` (record `starting` first, the rest as an owned task) |
-| `reconcile` | `run(fleet, stop)`, `Fleet::take_leadership`, `Fleet::pass(&mut Reconciler)` |
+| `reconcile` | `run(fleet, events, stop)`, `Fleet::take_leadership`, `Fleet::pass(&mut Reconciler)` |
+| `provider_events` | `ProviderEvents::new(settings, issuer, test_mode, db, field_keys, clock)`, `pass()`: with `settings.provider_events` the router builds it and the reconcile leader runs it after each pass |
 | `rollout` | `at_start(meta, own, allow_downgrade)` |
 | `router` | `run_router`, `RouterStart`, `Backends`, `guards`, `broker(fleet, keys, settings, one_host)`, `internal_admit`, `public_router`, `guarded`, `client_address`, `run(RouterRole, Listeners, stop)`, `reserve(addr)` (a bound socket that listens only in `run`); `router::forward::{forwarder, STORE_ROUTES, Timing}` (`Timing` also holds `discovery` 60 s and `shutdown_wait` 110 s); `router::status::{mode_routes, StatusInfo}` |
 | `testing` | `FakeLauncher::new(Runner, clock)` with `forget`, `drain`, `kill`, `unreachable`, `refuse`, `fail_stop`, `fixed_address`, `stop_grace`, `set_runner`; `serve_runner(build, test_mode, ServeTimings)` (the real role); `stub_runner(build, test_mode, StubControl)` (`Behaviour::{BigStatus, DripStatus}`, `hang_park`); `FlakyDb::new(db)` (`fail` a partition prefix's writes, count `queries`) |

@@ -57,6 +57,28 @@ pub struct RouterSettings {
     /// `log.level`, passed on to containers as `KNOGGIN_LOG__LEVEL`.
     #[serde(default)]
     pub log_level: LogLevel,
+    /// `auth.workos_api_key` and `auth.workos_api_url`: with a key, the reconcile leader
+    /// reads WorkOS's events and removes the people deleted there.
+    #[serde(default)]
+    pub provider_events: Option<ProviderEventsSettings>,
+}
+
+/// The identity provider's event sync.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderEventsSettings {
+    /// The WorkOS API key, read once at start.
+    pub api_key: SecretText,
+    /// `auth.workos_api_url`; another address than the default only in test mode.
+    #[serde(default = "workos_api_url")]
+    pub api_url: String,
+}
+
+/// The default `auth.workos_api_url`.
+pub const WORKOS_API_URL: &str = "https://api.workos.com";
+
+fn workos_api_url() -> String {
+    WORKOS_API_URL.into()
 }
 
 impl RouterSettings {
@@ -503,6 +525,7 @@ mod tests {
             .unwrap(),
             rollout: RolloutSettings::default(),
             log_level: LogLevel::Info,
+            provider_events: None,
         };
         // About 171 GiB.
         assert_eq!(settings.upload_bytes_per_hour(), 720 * budget);

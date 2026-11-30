@@ -16,8 +16,14 @@ mod fleet_support;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use fleet_support::{Deployment, Logs, json, save};
+use fleet_support::{Deployment, Logs, eventually, json, save};
+use knoggin_core::{Sensitive, StoreId};
 use knoggin_http::edge::AuthMode;
+use knoggin_server::provider_events::ProviderEvents;
+use knoggin_server::reconcile::Reconciler;
+use knoggin_server::settings::{ProviderEventsSettings, SecretText};
+use knoggin_state::record::{DeletedBy, LeaseState, ParkReason, Permission, Slot};
+use knoggin_state::{ApiKeys, Meta, NewApiKey, NewStore};
 use reqwest::Method;
 
 #[tokio::test]
@@ -223,6 +229,150 @@ async fn the_routers_start_up_guards() {
         both,
         "auth.open_sign_up = true and an allow-list cannot both be set",
     );
+    // The provider's event sync names people by their sign-in subject: sign-in must be on.
+    let off = Deployment::new(false).await;
+    let sync = off
+        .router_with("0.1.0", |t| {
+            t.settings.provider_events = Some(ProviderEventsSettings {
+                api_key: SecretText::new("sk_test"),
+                api_url: "http://127.0.0.1:1".into(),
+            });
+        })
+        .await;
+    refused(sync, "auth.workos_api_key needs auth.mode = \"oauth\"");
+}
+
+/// A stub of WorkOS's `GET /events` that names `subject` as deleted once, then nothing.
+async fn workos_stub(subject: &'static str) -> String {
+    let app = axum::Router::new().route(
+        "/events",
+        axum::routing::get(
+            move |q: axum::extract::Query<std::collections::HashMap<String, String>>| async move {
+                let data = if q.contains_key("after") {
+                    serde_json::json!([])
+                } else {
+                    serde_json::json!([{
+                        "event": "user.deleted",
+                        "id": "event_01H2GNQD5B6FYN8XKB0VTJ1W2Q",
+                        "data": { "object": "user", "id": subject, "email": "dora@test.example" },
+                        "created_at": "2023-11-18T04:18:13.126Z",
+                        "context": {}
+                    }])
+                };
+                axum::Json(serde_json::json!({
+                    "object": "list",
+                    "data": data,
+                    "list_metadata": { "after": null }
+                }))
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+#[tokio::test]
+async fn a_removal_through_the_providers_events_parks_the_persons_containers() {
+    const LIMIT: Duration = Duration::from_secs(20);
+    let d = Deployment::new(true).await;
+    let r = d.router("0.1.0").await;
+    // Dora's own container, and the container of her isolated app.
+    let token = d.token(&r.url, "dora");
+    assert_eq!(save(&r, Some(&token), "personal").await.0, 201);
+    let user = d.user_of("dora").await;
+    let fields = Arc::new(Meta::new(d.db.clone()).field_keys(&*d.keys).await.unwrap());
+    let stores = d.stores().await;
+    let app = StoreId::from_uuid(uuid::Uuid::now_v7());
+    stores
+        .create_app(
+            user,
+            NewStore {
+                id: app,
+                name: Sensitive::new("Isolated".into()),
+            },
+            (d.clock)(),
+        )
+        .await
+        .unwrap();
+    stores
+        .update(user, app, |s| {
+            s.isolated = true;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let (secret, hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
+    ApiKeys::new(d.db.clone(), fields.clone())
+        .create(
+            user,
+            app,
+            NewApiKey {
+                id: uuid::Uuid::now_v7(),
+                hash,
+                prefix,
+                key_expires_ms: (d.clock)() + 86_400_000,
+            },
+            Sensitive::new("agent".into()),
+            vec![Permission::Read, Permission::Write],
+            (d.clock)(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(save(&r, Some(&secret), "in the app").await.0, 201);
+    for slot in [Slot::User(user), Slot::Store(app)] {
+        assert_eq!(d.lease_of(slot).await.state, LeaseState::Warm, "{slot}");
+    }
+    // WorkOS says she was deleted; the sync removes her and asks both containers to park.
+    let issuer = d.issuer.as_ref().unwrap().url().to_owned();
+    ProviderEvents::new(
+        &ProviderEventsSettings {
+            api_key: SecretText::new("sk_test"),
+            api_url: workos_stub("dora").await,
+        },
+        issuer,
+        true,
+        d.db.clone(),
+        fields,
+        d.clock.clone(),
+    )
+    .unwrap()
+    .pass()
+    .await;
+    let removed = d.users().await.get(user).await.unwrap().unwrap().value;
+    assert_eq!(removed.deleted_by, Some(DeletedBy::Admin));
+    for slot in [Slot::User(user), Slot::Store(app)] {
+        assert_eq!(
+            d.lease_of(slot).await.park_requested(),
+            Some(ParkReason::Deleted),
+            "{slot}"
+        );
+    }
+    // The leader's next pass delivers the park requests.
+    let fleet = d
+        .fleet("0.1.0", true, &format!("https://{}", r.internal))
+        .await;
+    let mut pass = Reconciler::default();
+    d.lead(&fleet).await;
+    fleet.pass(&mut pass).await.unwrap();
+    for slot in [Slot::User(user), Slot::Store(app)] {
+        assert!(
+            eventually(LIMIT, || async {
+                d.lease_of(slot).await.state == LeaseState::Parked
+            })
+            .await,
+            "{slot} parked"
+        );
+    }
+    for credential in [&token, &secret] {
+        let (status, v) = save(&r, Some(credential), "after").await;
+        assert_eq!(
+            (status, v["error"]["reason"].as_str()),
+            (403, Some("account_removed")),
+            "{v}"
+        );
+    }
 }
 
 #[tokio::test]
