@@ -79,3 +79,32 @@ export function daysUntil(t: string | null, now = Date.now()): number {
 }
 
 export const days = (n: number) => `${n} ${n === 1 ? 'day' : 'days'}`;
+
+/** The lifetimes, in days, a new or rotated key can be given from the list. */
+const KEY_LIFETIMES = [7, 30, 90, 180, 365];
+
+/** The list's lifetimes that the server's `keyMaxDays` allows. */
+export function lifetimeChoices(maxDays: number): number[] {
+  return KEY_LIFETIMES.filter((d) => d <= maxDays);
+}
+
+/** "In 7 days" … "In 1 year". */
+export const lifetimeLabel = (d: number) => (d === 365 ? 'In 1 year' : `In ${days(d)}`);
+
+/** `YYYY-MM-DD` in local time, `n` days after `today`. */
+export function dateIn(n: number, today = new Date()): string {
+  const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() + n);
+  const pad = (x: number) => String(x).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** Whole days from `today` to a chosen `YYYY-MM-DD`, by the calendar, so a summer-time change counts no hour. */
+export function daysUntilDate(date: string, today = new Date()): number {
+  const [y, m, d] = date.split('-').map(Number);
+  return Math.round((Date.UTC(y, m - 1, d) - Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())) / DAY);
+}
+
+/** A key's own lifetime in whole days, rounded up: what a rotation keeps. */
+export function keyLifetime(k: { createdAt: string; expiresAt: string }): number {
+  return Math.ceil((Date.parse(k.expiresAt) - Date.parse(k.createdAt)) / DAY);
+}

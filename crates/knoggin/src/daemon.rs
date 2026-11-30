@@ -97,6 +97,11 @@ pub(crate) fn check_settings(config: &Config, test_mode: bool) -> anyhow::Result
             "the daemon refuses auth.open_sign_up: anyone with an account at the provider could read your memories"
         );
     }
+    if config.secret("auth.workos_api_key", Role::Local)?.is_some() {
+        bail!(
+            "the daemon refuses auth.workos_api_key_file: the identity provider's event sync runs on a server's router"
+        );
+    }
     if config.auth_mode() == AuthMode::Oauth {
         if config.auth.allowed_emails.is_empty() {
             bail!("with auth.mode = \"oauth\" the daemon needs auth.allowed_emails");
@@ -433,6 +438,7 @@ pub(crate) fn edge_config(
         burst: l.per_credential_burst,
     };
     e.limits = store_limits(config);
+    e.key_max_days = l.key_max_days;
     e.test_mode = test_mode;
     e.oauth = oauth_config(config, role)?;
     Ok(e)

@@ -22,8 +22,9 @@ use knoggin_server::router::{
     Backends, Listeners, RouterStart, forward::Timing, reserve, run_router,
 };
 use knoggin_server::settings::{
-    Cidr, ContainerSettings, EcsSettings, InternalSettings, LauncherServiceSettings, RateSetting,
-    RetentionSettings, RolloutSettings, RouterLimits, RouterSettings, SecretText, StorageSettings,
+    Cidr, ContainerSettings, EcsSettings, InternalSettings, LauncherServiceSettings,
+    ProviderEventsSettings, RateSetting, RetentionSettings, RolloutSettings, RouterLimits,
+    RouterSettings, SecretText, StorageSettings,
 };
 use knoggin_server::storage::{ObjectStorage, S3Storage};
 use knoggin_state::{Clock, DynamoDb, PostgresDb, StateDb, system_clock};
@@ -338,7 +339,22 @@ pub(crate) fn router_settings(config: &Config) -> anyhow::Result<RouterSettings>
             allow_downgrade: config.rollout.allow_downgrade,
         },
         log_level: log_level(config.log.level),
+        provider_events: provider_events(config)?,
     })
+}
+
+/// `auth.workos_api_key` (read once, here) and `auth.workos_api_url`.
+fn provider_events(config: &Config) -> anyhow::Result<Option<ProviderEventsSettings>> {
+    let Some(key) = config.secret("auth.workos_api_key", Role::Router)? else {
+        return Ok(None);
+    };
+    if key.expose().trim().is_empty() {
+        bail!("auth.workos_api_key_file is empty");
+    }
+    Ok(Some(ProviderEventsSettings {
+        api_key: SecretText::new(key.expose()),
+        api_url: config.auth.workos_api_url.clone(),
+    }))
 }
 
 fn parse_addr(name: &str, text: &str) -> anyhow::Result<SocketAddr> {

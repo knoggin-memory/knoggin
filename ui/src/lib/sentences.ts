@@ -87,4 +87,7 @@ export const NOT_FOR_YOU = {
 
 export const KEYS_ELSEWHERE = 'Keys are managed on the machine that runs Knoggin. Run knoggin open there.';
 
+/** Deleting your own account on a server: the apps you share go on without you. */
+export const LEAVE_SHARED_APPS = 'You will leave the apps you share. They keep working for everyone else.';
+
 export const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);

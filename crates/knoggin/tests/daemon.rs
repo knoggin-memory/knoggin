@@ -433,6 +433,15 @@ fn start_up_refuses_unsafe_settings_folders_and_key_files() {
     // Test mode and a public address that is not loopback.
     let e = refused(&Home::new().with("KNOGGIN_SERVER__PUBLIC_URL", "https://memory.example.com"));
     assert!(e.contains("test mode refuses"), "{e}");
+    // The identity provider's event sync is a router's.
+    let home = Home::new();
+    let key = home.dir.path().join("workos_api_key");
+    std::fs::write(&key, "sk_test\n").unwrap();
+    let e = refused(&home.with("KNOGGIN_AUTH__WORKOS_API_KEY_FILE", key.to_str().unwrap()));
+    assert!(
+        e.contains("the daemon refuses auth.workos_api_key_file"),
+        "{e}"
+    );
 }
 
 /// CPU seconds a process has used, from `ps -o time=` (`[[dd-]hh:]mm:ss[.cc]`).

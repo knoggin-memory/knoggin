@@ -7,6 +7,8 @@
   import { ApiError, del, post } from '$lib/api/client';
   import type { ApiKey } from '$lib/api/shapes';
   import { queryClient } from '$lib/query';
+  import { session } from '$lib/session.svelte';
+  import { dateIn, daysUntilDate, keyLifetime, lifetimeChoices, lifetimeLabel } from '$lib/format';
 
   let {
     storeId,
@@ -18,7 +20,26 @@
 
   let name = $state('');
   let write = $state(true);
+  /** A number of days from the list, or `date` for "Until a date". */
   let expires = $state('90');
+  let until = $state('');
+  const maxDays = $derived(session.s?.keyMaxDays ?? 365);
+  const choices = $derived(lifetimeChoices(maxDays));
+  /** The lifetime chosen, in days; 0 while no valid date is chosen. */
+  const chosen = $derived.by(() => {
+    const d = expires === 'date' ? (until ? daysUntilDate(until) : 0) : Number(expires);
+    return d >= 1 && d <= maxDays ? d : 0;
+  });
+  /** Preselects `d` days: from the list when it is there, else as a date. */
+  function preset(d: number) {
+    const n = Math.min(d, maxDays);
+    if (choices.includes(n)) {
+      expires = String(n);
+    } else {
+      expires = 'date';
+      until = dateIn(n);
+    }
+  }
   let busy = $state(false);
   let error = $state<string | null>(null);
   /** The secret lives only in this component, and only until the dialog closes. */
@@ -31,7 +52,7 @@
     if (creating) {
       name = '';
       write = true;
-      expires = '90';
+      preset(90);
       error = null;
     }
   });
@@ -39,6 +60,7 @@
   let revokeOpen = $state(false);
   $effect(() => {
     rotateOpen = rotating !== null;
+    if (rotating) preset(keyLifetime(rotating));
     error = null;
   });
   $effect(() => {
@@ -68,12 +90,12 @@
 
   const create = (e: SubmitEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || !chosen) return;
     return run(async () => {
       const r = await post<{ key: ApiKey; secret: string }>(`/v1/stores/${storeId}/keys`, {
         name: name.trim(),
         permissions: write ? ['memory:read', 'memory:write'] : ['memory:read'],
-        expiresInDays: Number(expires),
+        expiresInDays: chosen,
       });
       creating = false;
       revealed = { title: `Key created: ${r.key.name}`, secret: r.secret };
@@ -84,7 +106,7 @@
   const rotate = () =>
     run(async () => {
       const k = rotating!;
-      const r = await post<{ key: ApiKey; secret: string }>(`/v1/stores/${storeId}/keys/${k.id}/rotate`, { expiresInDays: 90 });
+      const r = await post<{ key: ApiKey; secret: string }>(`/v1/stores/${storeId}/keys/${k.id}/rotate`, { expiresInDays: chosen });
       rotateOpen = false;
       revealed = { title: `New key for ${r.key.name}`, secret: r.secret };
       revealOpen = true;
@@ -98,6 +120,20 @@
     });
 </script>
 
+{#snippet lifetime(id: string)}
+  <div class="field">
+    <label for={id}>Expires</label>
+    <select class="select tall" {id} bind:value={expires}>
+      {#each choices as d (d)}<option value={String(d)}>{lifetimeLabel(d)}</option>{/each}
+      <option value="date">Until a date</option>
+    </select>
+    {#if expires === 'date'}
+      <input class="input" type="date" aria-label="Expiry date" min={dateIn(1)} max={dateIn(maxDays)} bind:value={until} />
+    {/if}
+    <span class="hint">At most {maxDays === 365 ? '1 year' : `${maxDays} days`} on this {session.server ? 'server' : 'install'}.</span>
+  </div>
+{/snippet}
+
 <Dialog bind:open={creating} title="New key for {storeName}">
   <form id="new-key" class="stack" onsubmit={create}>
     <div class="field">
@@ -110,17 +146,12 @@
       <label class="check" for="key-read"><input id="key-read" type="checkbox" checked disabled /><span class="t"><span>Read</span><span class="hint">Recall and search memories. Every key can read.</span></span></label>
       <label class="check" for="key-write"><input id="key-write" type="checkbox" bind:checked={write} /><span class="t"><span>Write</span><span class="hint">Store, reinforce and forget, without asking you. Leave off for agents that should only recall.</span></span></label>
     </div>
-    <div class="field">
-      <label for="key-exp">Expires</label>
-      <select class="select tall" id="key-exp" bind:value={expires}>
-        <option value="30">In 30 days</option><option value="90">In 90 days</option><option value="180">In 180 days</option><option value="365">In 1 year</option>
-      </select>
-    </div>
+    {@render lifetime('key-exp')}
     {#if error}<span class="field-error" role="alert">{error}</span>{/if}
   </form>
   {#snippet actions()}
     <button type="button" class="btn-secondary" onclick={() => (creating = false)}>Cancel</button>
-    <button type="submit" form="new-key" class="btn-primary" disabled={!name.trim() || busy}>Create key</button>
+    <button type="submit" form="new-key" class="btn-primary" disabled={!name.trim() || !chosen || busy}>Create key</button>
   {/snippet}
 </Dialog>
 
@@ -132,11 +163,12 @@
 </Dialog>
 
 <Dialog bind:open={rotateOpen} title="Rotate {rotating?.name ?? ''}?" alert>
-  <p class="dialog-text">A new key replaces it and gets 90 days. The old key stops working as soon as you confirm, so update the agent straight after. Name, permissions and store stay the same.</p>
+  <p class="dialog-text">A new key replaces it. The old key stops working as soon as you confirm, so update the agent straight after. Name, permissions and store stay the same.</p>
+  {@render lifetime('rotate-exp')}
   {#if error}<span class="field-error" role="alert">{error}</span>{/if}
   {#snippet actions()}
     <button type="button" class="btn-secondary" onclick={() => (rotateOpen = false)}>Cancel</button>
-    <button type="button" class="btn-primary" disabled={busy} onclick={rotate}>Rotate key</button>
+    <button type="button" class="btn-primary" disabled={!chosen || busy} onclick={rotate}>Rotate key</button>
   {/snippet}
 </Dialog>
 

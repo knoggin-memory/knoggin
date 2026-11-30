@@ -251,6 +251,8 @@ pub(crate) struct Auth {
     pub(crate) email_claim: Option<String>,
     pub(crate) session_max_days: u32,
     pub(crate) session_idle_hours: u32,
+    pub(crate) workos_api_key_file: Option<PathBuf>,
+    pub(crate) workos_api_url: String,
 }
 
 /// Counts only: the lists hold people's emails and subjects.
@@ -283,6 +285,8 @@ impl Default for Auth {
             email_claim: None,
             session_max_days: 7,
             session_idle_hours: 24,
+            workos_api_key_file: None,
+            workos_api_url: knoggin_server::settings::WORKOS_API_URL.into(),
         }
     }
 }
@@ -300,6 +304,7 @@ pub(crate) struct Limits {
     pub(crate) per_user_burst: f64,
     pub(crate) store_concurrency: u32,
     pub(crate) upload_bytes_per_hour: Option<u64>,
+    pub(crate) key_max_days: u32,
 }
 
 impl Default for Limits {
@@ -315,6 +320,7 @@ impl Default for Limits {
             per_user_burst: 200.0,
             store_concurrency: 64,
             upload_bytes_per_hour: None,
+            key_max_days: 365,
         }
     }
 }
@@ -605,6 +611,8 @@ const KEYS: &[(&str, Kind)] = {
         ("auth.email_claim", Str),
         ("auth.session_max_days", Int),
         ("auth.session_idle_hours", Int),
+        ("auth.workos_api_key_file", Str),
+        ("auth.workos_api_url", Str),
         ("limits.body_bytes", Int),
         ("limits.request_timeout_ms", Int),
         ("limits.per_address_rps", Float),
@@ -615,6 +623,7 @@ const KEYS: &[(&str, Kind)] = {
         ("limits.per_user_burst", Float),
         ("limits.store_concurrency", Int),
         ("limits.upload_bytes_per_hour", Int),
+        ("limits.key_max_days", Int),
         ("model.dir", Str),
         ("model.download", Bool),
         ("local.data_dir", Str),
@@ -669,6 +678,7 @@ const KEYS: &[(&str, Kind)] = {
 /// The secret settings: in the file only as `<key>_file`, or the value in their variable.
 pub(crate) const SECRETS: &[&str] = &[
     "auth.web_client_secret",
+    "auth.workos_api_key",
     "state.postgres_url",
     "launcher.docker.token",
     "internal.secret",
@@ -901,6 +911,7 @@ impl Config {
                 "retention.soft_delete_days",
                 self.retention.soft_delete_days,
             ),
+            ("limits.key_max_days", self.limits.key_max_days),
         ] {
             if !(1..=3650).contains(&v) {
                 bail!("{name} must be between 1 and 3650");
@@ -1145,6 +1156,67 @@ mod tests {
         );
         let c = load(d.path(), "[storage]\nrouter_may_delete = true\n", &[], &f).unwrap();
         assert!(c.storage.router_may_delete);
+    }
+
+    #[test]
+    fn the_longest_key_lifetime_is_365_days_unless_set_within_1_to_3650() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Flags::default();
+        assert_eq!(
+            load(d.path(), "", &[], &f).unwrap().limits.key_max_days,
+            365
+        );
+        for ok in [1, 30, 3650] {
+            let c = load(
+                d.path(),
+                &format!("[limits]\nkey_max_days = {ok}\n"),
+                &[],
+                &f,
+            )
+            .unwrap();
+            assert_eq!(c.limits.key_max_days, ok);
+        }
+        let vars = [("KNOGGIN_LIMITS__KEY_MAX_DAYS", "30")];
+        assert_eq!(
+            load(d.path(), "", &vars, &f).unwrap().limits.key_max_days,
+            30
+        );
+        for bad in ["0", "3651"] {
+            let e = load(d.path(), "", &[("KNOGGIN_LIMITS__KEY_MAX_DAYS", bad)], &f).unwrap_err();
+            assert!(
+                format!("{e:#}").contains("limits.key_max_days must be between 1 and 3650"),
+                "{bad}: {e:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_workos_api_key_is_a_secret_read_from_its_file() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Flags::default();
+        let c = load(d.path(), "", &[], &f).unwrap();
+        assert!(
+            c.secret("auth.workos_api_key", Role::Router)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(c.auth.workos_api_url, "https://api.workos.com");
+        assert!(load(d.path(), "[auth]\nworkos_api_key = \"sk\"\n", &[], &f).is_err());
+        let key = d.path().join("workos");
+        std::fs::write(&key, "sk_test_marker\n").unwrap();
+        let text = format!("[auth]\nworkos_api_key_file = \"{}\"\n", key.display());
+        let c = load(d.path(), &text, &[], &f).unwrap();
+        let secret = c
+            .secret("auth.workos_api_key", Role::Router)
+            .unwrap()
+            .unwrap();
+        assert_eq!(secret.expose(), "sk_test_marker");
+        assert!(!format!("{c:?}").contains("sk_test_marker"));
+        let vars = [("KNOGGIN_AUTH__WORKOS_API_URL", "http://127.0.0.1:1")];
+        assert_eq!(
+            load(d.path(), "", &vars, &f).unwrap().auth.workos_api_url,
+            "http://127.0.0.1:1"
+        );
     }
 
     #[test]
