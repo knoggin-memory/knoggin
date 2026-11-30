@@ -4,4 +4,8 @@
 /**
  * The optional body of a rotation.
  */
-export type RotateApiKey = { expiresInDays: number | null, };
+export type RotateApiKey = { 
+/**
+ * 1 up to `keyMaxDays` of the session; by default the old key's own lifetime.
+ */
+expiresInDays: number | null, };
