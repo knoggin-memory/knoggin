@@ -227,8 +227,19 @@ impl std::io::Write for Sink {
     }
 }
 
+/// Sets a global subscriber that takes every line and writes none. With only this thread's
+/// subscriber, another test's thread that reaches a log line first records that nobody
+/// listens to it, for every thread, and this thread's subscriber never sees it.
+fn listen_on_every_thread() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
+    });
+}
+
 #[tokio::test]
 async fn a_person_deleted_at_the_provider_is_removed() {
+    listen_on_every_thread();
     let sink = Sink::default();
     let writer = sink.clone();
     let _guard = tracing::subscriber::set_default(
