@@ -150,7 +150,8 @@ fn apps_keys_export_import_and_reembed() {
     };
     let ready = format!("{base}/readyz");
     assert_eq!(home.run(&["healthcheck", "--url", &ready]).code, 0);
-    let missing = format!("{base}/readyz/readyz");
+    // A path under `/v1` is the API's, so the UI's fallback page never answers it.
+    let missing = format!("{base}/v1/readyz");
     assert_eq!(home.run(&["healthcheck", "--url", &missing]).code, 1);
     assert_eq!(
         home.json(&["status"])["stores"].as_array().unwrap().len(),
