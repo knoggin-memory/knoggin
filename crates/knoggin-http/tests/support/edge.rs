@@ -126,7 +126,8 @@ impl EdgeEnv {
         let config = HostConfig::local(FakeProvider::new().identity().clone());
         let host = StoreHost::new(config, backend.clone(), Embedder::new(rx, providers, WAITS));
         let local = Arc::new(LocalSessions::new(format!("http://{WEB}")));
-        let mut config = EdgeConfig::local(format!("http://127.0.0.1:{PORT}"), "0.1.0".into());
+        let mut config =
+            EdgeConfig::local(Some(format!("http://127.0.0.1:{PORT}")), "0.1.0".into());
         f(&mut config);
         let parts = EdgeParts {
             db: db.clone(),
@@ -177,6 +178,7 @@ impl EdgeEnv {
         let mut builder = Request::builder().method(method).uri(uri);
         let host = match &arrival {
             Arrival::Web { authority } => authority.clone(),
+            Arrival::KeySocket => "localhost".into(),
             _ => format!("127.0.0.1:{PORT}"),
         };
         if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")) {

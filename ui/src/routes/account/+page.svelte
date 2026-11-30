@@ -39,7 +39,7 @@
   const about = $derived(
     session.server
       ? [
-          { k: 'Address', v: s ? new URL(s.publicUrl).host : '' },
+          { k: 'Address', v: s?.publicUrl ? new URL(s.publicUrl).host : '' },
           { k: 'Sign-in', v: signInLabel },
           { k: 'Your stores', v: 'encrypted at rest' },
         ]

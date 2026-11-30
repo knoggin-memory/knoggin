@@ -456,9 +456,99 @@ pub fn bind_socket(run: &Path) -> io::Result<UnixListener> {
     Ok(listener)
 }
 
+/// Refuses a key-only socket path unless every folder from `/` down to the socket's own is
+/// a real folder, not a link, owned by root or by `owner`, that group and others cannot
+/// write (a sticky folder that everyone can write is refused too), and the socket's own
+/// folder is `owner`'s. Then nobody else can put another socket in its place. The daemon
+/// checks its own path with its own user ID; a client checks with the socket's owner.
+pub fn check_key_socket_folders(path: &Path, owner: u32) -> io::Result<()> {
+    let refused = |message: String| io::Error::new(io::ErrorKind::PermissionDenied, message);
+    let folder = path
+        .parent()
+        .filter(|_| path.is_absolute())
+        .ok_or_else(|| refused(format!("{} is not an absolute path", path.display())))?;
+    let mut folders: Vec<&Path> = folder.ancestors().collect();
+    folders.reverse();
+    for dir in folders {
+        let meta = std::fs::symlink_metadata(dir)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", dir.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(refused(format!(
+                "{} is a link: give the key socket's real path",
+                dir.display()
+            )));
+        }
+        if !meta.is_dir() || (meta.uid() != 0 && meta.uid() != owner) || meta.mode() & 0o022 != 0 {
+            return Err(refused(format!(
+                "{} must be a folder owned by root or by the socket's owner that group and \
+                 others cannot write",
+                dir.display()
+            )));
+        }
+    }
+    if std::fs::symlink_metadata(folder)?.uid() != owner {
+        return Err(refused(format!(
+            "{} must belong to the socket's owner",
+            folder.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Binds the key-only socket at `path` (`server.key_socket`) with mode 0666: connecting
+/// is not access, every request needs an API key or an access token. The path must be
+/// absolute, at most 100 bytes, outside `<home>/run`, and pass
+/// [`check_key_socket_folders`] for this user. A socket of this user that nothing answers
+/// on is a stale one and is replaced; anything else at the path is refused.
+pub fn bind_key_socket(path: &Path, home: &Path) -> io::Result<UnixListener> {
+    let refused = |message: String| io::Error::new(io::ErrorKind::PermissionDenied, message);
+    if path.as_os_str().len() > MAX_SOCKET_PATH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "server.key_socket {} is longer than {MAX_SOCKET_PATH} bytes",
+                path.display()
+            ),
+        ));
+    }
+    if path.starts_with(home.join("run")) {
+        return Err(refused(format!(
+            "server.key_socket {} lies inside {}: that folder is for this account only",
+            path.display(),
+            home.join("run").display()
+        )));
+    }
+    let own = rustix::process::getuid().as_raw();
+    check_key_socket_folders(path, own)?;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(meta) => {
+            use std::os::unix::fs::FileTypeExt;
+            if !meta.file_type().is_socket() || meta.uid() != own {
+                return Err(refused(format!(
+                    "{} is in the way and is not a socket of this user; remove it",
+                    path.display()
+                )));
+            }
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                return Err(refused(format!(
+                    "another program answers on {}",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path)?;
+        }
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666))?;
+    Ok(listener)
+}
+
 /// Binds `port` on `127.0.0.1` and on `[::1]`, so that no other account can take the port
 /// on the other address. Port 0 lets the system pick one that is free on both. Only a
 /// machine without an IPv6 loopback gets the IPv4 listener alone.
+// Never set SO_REUSEPORT: on macOS it would let another account bind the same port.
 pub fn bind_loopback(port: u16) -> io::Result<Vec<TcpListener>> {
     let tokio = |l: std::net::TcpListener| {
         l.set_nonblocking(true)?;

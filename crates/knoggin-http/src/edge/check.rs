@@ -171,7 +171,7 @@ struct Presented {
     /// See [`sends_credential`].
     sent: bool,
     /// The session cookie (step 8): mode `oauth`, no `Authorization` header, on the
-    /// fixed or the public listener.
+    /// fixed listener, the key-only socket or the public listener.
     cookie: Option<Sensitive<String>>,
     /// A request that is not `GET` or `HEAD` and lacks `X-Knoggin-UI: 1`.
     bare_write: bool,
@@ -199,7 +199,10 @@ impl Presented {
         let mut p = Self::headers(arrival, map, session_cookie);
         if p.bearer.is_none()
             && !p.malformed
-            && matches!(p.arrival, Arrival::Fixed { .. } | Arrival::Public)
+            && matches!(
+                p.arrival,
+                Arrival::Fixed { .. } | Arrival::KeySocket | Arrival::Public
+            )
             && let Some(name) = session_cookie
         {
             p.cookie = cookie_value(map, name)
@@ -1323,7 +1326,7 @@ mod tests {
             host: None,
             local: Some(local.clone()),
         };
-        let config = EdgeConfig::local("http://127.0.0.1:7690".into(), "0.1.0".into());
+        let config = EdgeConfig::local(Some("http://127.0.0.1:7690".into()), "0.1.0".into());
         let edge = EdgeState::new(config, parts).await.unwrap();
         let code = local.new_code(clock.now()).unwrap();
         let token = local.redeem(&code, clock.now()).unwrap().unwrap();
@@ -1378,7 +1381,7 @@ mod tests {
             host: None,
             local: None,
         };
-        let config = EdgeConfig::local("http://127.0.0.1:7690".into(), "0.1.0".into());
+        let config = EdgeConfig::local(Some("http://127.0.0.1:7690".into()), "0.1.0".into());
         let edge = EdgeState::new(config, parts).await.unwrap();
         let new_key = || async {
             let (secret, hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
@@ -1464,7 +1467,7 @@ mod tests {
             host: None,
             local: Some(local.clone()),
         };
-        let config = EdgeConfig::local("http://127.0.0.1:7690".into(), "0.1.0".into());
+        let config = EdgeConfig::local(Some("http://127.0.0.1:7690".into()), "0.1.0".into());
         let edge = EdgeState::new(config, parts).await.unwrap();
         // The stub stream sends one frame, then stays open.
         let stub = axum::Router::new().route(

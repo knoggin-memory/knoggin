@@ -16,7 +16,16 @@ mode: string,
 /**
  * `none` or `oauth`.
  */
-auth: string, version: string, sourceUrl: string, docsUrl: string, publicUrl: string, mcpUrl: string, signedIn: boolean, 
+auth: string, version: string, sourceUrl: string, docsUrl: string, 
+/**
+ * `server.public_url`, else the daemon's fixed address; `null` on a daemon whose fixed
+ * listener is off, where agents on the machine need no address.
+ */
+publicUrl: string | null, 
+/**
+ * `<publicUrl>/mcp`, `null` with it.
+ */
+mcpUrl: string | null, signedIn: boolean, 
 /**
  * `expired`, `account_removed`, `not_allowed`, or `wrong_address` for an access token
  * made for another of this server's addresses, when a credential was refused.

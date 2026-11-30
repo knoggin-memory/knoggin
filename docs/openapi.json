@@ -6555,8 +6555,6 @@
           "version",
           "sourceUrl",
           "docsUrl",
-          "publicUrl",
-          "mcpUrl",
           "signedIn",
           "softDeleteDays",
           "retentionDays",
@@ -6596,7 +6594,11 @@
             "minimum": 0
           },
           "mcpUrl": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`<publicUrl>/mcp`, `null` with it."
           },
           "mode": {
             "type": "string",
@@ -6623,7 +6625,11 @@
             ]
           },
           "publicUrl": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`server.public_url`, else the daemon's fixed address; `null` on a daemon whose fixed\nlistener is off, where agents on the machine need no address."
           },
           "retentionDays": {
             "type": "integer",

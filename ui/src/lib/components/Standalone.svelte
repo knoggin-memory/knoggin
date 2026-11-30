@@ -29,7 +29,7 @@
   let { page }: { page: Page } = $props();
   const s = $derived(session.value);
   const source = $derived(s?.sourceUrl);
-  const host = $derived(s ? new URL(s.publicUrl).host : '');
+  const host = $derived(s?.publicUrl ? new URL(s.publicUrl).host : '');
   let signingIn = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);

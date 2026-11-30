@@ -43,7 +43,8 @@ Without `--app`, these commands act on your personal store. On a server, make ke
 Put the key in the environment variable `KNOGGIN_API_KEY`. Never write it into a config file.
 
 - **With `knoggin mcp`** on a local install: the bridge sends the key, and the agent reaches that key's store instead of your personal one.
-- **By address:** send `Authorization: Bearer <key>` to `https://<your server>/mcp`, or to `http://127.0.0.1:7690/mcp` on a local install. Agents that can only run a command use `knoggin mcp --url <address>/mcp`, which reads `KNOGGIN_API_KEY` and refuses to send it over plain `http` to anything but a loopback address.
+- **From another account on the same machine:** `knoggin mcp --socket <path>` reaches the local install's key-only socket with the key ([Local install](local-install.md)).
+- **By address:** send `Authorization: Bearer <key>` to `https://<your server>/mcp`. A local install has an address only with `server.bind` set, such as `127.0.0.1:7690`; then it is `http://127.0.0.1:7690/mcp`. Agents that can only run a command use `knoggin mcp --url <address>/mcp`, which reads `KNOGGIN_API_KEY` and refuses to send it over plain `http` to anything but a loopback address.
 - **The Python SDK** reads `KNOGGIN_API_KEY` too ([Python SDK](python-sdk.md)).
 
 A key cannot reach the account, other apps, other keys or admin pages. Only a signed-in browser, or on a local install your own account, can manage those.

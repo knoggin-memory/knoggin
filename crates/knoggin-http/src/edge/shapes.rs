@@ -280,8 +280,11 @@ pub(crate) struct SessionView {
     pub(crate) version: String,
     pub(crate) source_url: String,
     pub(crate) docs_url: String,
-    pub(crate) public_url: String,
-    pub(crate) mcp_url: String,
+    /// `server.public_url`, else the daemon's fixed address; `null` on a daemon whose fixed
+    /// listener is off, where agents on the machine need no address.
+    pub(crate) public_url: Option<String>,
+    /// `<publicUrl>/mcp`, `null` with it.
+    pub(crate) mcp_url: Option<String>,
     pub(crate) signed_in: bool,
     /// `expired`, `account_removed`, `not_allowed`, or `wrong_address` for an access token
     /// made for another of this server's addresses, when a credential was refused.

@@ -466,8 +466,12 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         .public_url
         .clone()
         .ok_or_else(|| anyhow!("server.public_url is required for the router"))?;
-    let mut edge =
-        crate::daemon::edge_config(config, public_url.clone(), env.test_mode, Role::Router)?;
+    let mut edge = crate::daemon::edge_config(
+        config,
+        Some(public_url.clone()),
+        env.test_mode,
+        Role::Router,
+    )?;
     edge.role = edge::Role::Server;
     // `run_router` sets the rates per address and per user, and the idle time, from
     // `settings`.
@@ -487,8 +491,10 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         .db;
     let bucket = storage(&settings.storage).await;
     // The sockets are bound now and listen only at the last start-up step.
-    let public =
-        reserve(config.bind()).with_context(|| format!("binding server.bind {}", config.bind()))?;
+    let bind = config
+        .bind()
+        .ok_or_else(|| anyhow!("server.bind is required for the router"))?;
+    let public = reserve(bind).with_context(|| format!("binding server.bind {bind}"))?;
     let internal = reserve(settings.internal.bind)
         .with_context(|| format!("binding internal.bind {}", settings.internal.bind))?;
     let (metrics_listener, metrics, _upkeep) = match config.metrics_bind() {

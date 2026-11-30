@@ -122,6 +122,22 @@ pub async fn serve_unix(
     run(accept, router, Arrival::Socket, config, shutdown).await;
 }
 
+/// Serves `router` on the daemon's key-only socket, which every account may connect to:
+/// no peer is refused here, and each request carries `arrival` for the credential check.
+pub async fn serve_unix_open(
+    listener: UnixListener,
+    router: Router,
+    arrival: Arrival,
+    config: ListenConfig,
+    shutdown: impl Future<Output = ()>,
+) {
+    let accept = || async {
+        let (stream, _) = listener.accept().await?;
+        Ok((Stream::Unix(stream), Some(Peer(UNIX_PEER))))
+    };
+    run(accept, router, arrival, config, shutdown).await;
+}
+
 /// The [`Peer`] of a Unix socket connection, which has no address.
 const UNIX_PEER: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);

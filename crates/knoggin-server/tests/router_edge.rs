@@ -72,7 +72,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
         .unwrap()
         .value
         .personal_store_id;
-    let mut config = EdgeConfig::local("http://127.0.0.1:1".into(), "0.1.0".into());
+    let mut config = EdgeConfig::local(Some("http://127.0.0.1:1".into()), "0.1.0".into());
     config.role = Role::Server;
     config.auth_mode = AuthMode::None;
     config.public_url = Some(format!("http://{HOST}"));
@@ -521,7 +521,7 @@ fn settings(trusted: &[&str], one_host_net: &str) -> RouterSettings {
 
 #[test]
 fn the_router_refuses_to_start_on_one_host_without_proxies_or_with_an_overlap() {
-    let mut edge = EdgeConfig::local("http://127.0.0.1:1".into(), "0.1.0".into());
+    let mut edge = EdgeConfig::local(Some("http://127.0.0.1:1".into()), "0.1.0".into());
     edge.role = Role::Server;
     edge.public_url = Some("https://memory.example".into());
     assert!(guards(&edge, &settings(&[], "10.201.0.0/16"), true).is_err());
@@ -538,7 +538,7 @@ async fn in_mode_none_the_router_refuses_a_state_database_with_another_user() {
     let a = app(wide(), wide()).await;
     let fields = Arc::new(test_field_keys());
     let users = Users::new(a.db.clone(), fields);
-    let mut edge = EdgeConfig::local("http://127.0.0.1:1".into(), "0.1.0".into());
+    let mut edge = EdgeConfig::local(Some("http://127.0.0.1:1".into()), "0.1.0".into());
     edge.role = Role::Server;
     edge.auth_mode = AuthMode::None;
     assert!(guard::router_users(&edge, &users).await.is_ok());

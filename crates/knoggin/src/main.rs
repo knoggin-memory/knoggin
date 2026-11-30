@@ -85,10 +85,39 @@ fn no_core_dumps() -> Vec<&'static str> {
         warnings.push("could not set the core-dump limit to 0");
     }
     #[cfg(target_os = "linux")]
-    if rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
-        .is_err()
+    if !keep_dumpable()
+        && rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+            .is_err()
     {
         warnings.push("could not mark the process not dumpable");
     }
     warnings
+}
+
+/// Debug builds only: `KNOGGIN_TEST_KEEP_DUMPABLE=1` skips marking the process not dumpable, so
+/// a test can read the daemon's `/proc/<pid>/fd` to list its sockets. Release builds never read it.
+#[cfg(target_os = "linux")]
+fn keep_dumpable() -> bool {
+    keep_dumpable_for(std::env::var_os("KNOGGIN_TEST_KEEP_DUMPABLE").as_deref())
+}
+
+#[cfg(all(target_os = "linux", debug_assertions))]
+fn keep_dumpable_for(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == "1")
+}
+
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
+fn keep_dumpable_for(_: Option<&std::ffi::OsStr>) -> bool {
+    false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod keep_dumpable_tests {
+    /// A release build ignores the variable; a debug build honours it.
+    #[test]
+    fn the_variable_only_counts_in_debug_builds() {
+        let one = std::ffi::OsStr::new("1");
+        assert_eq!(super::keep_dumpable_for(Some(one)), cfg!(debug_assertions));
+        assert!(!super::keep_dumpable_for(None));
+    }
 }

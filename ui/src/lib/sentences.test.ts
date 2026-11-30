@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { containersPerUser, lockSentence, modelCause, signInError } from './sentences';
-import { setupSteps, type Tab } from './setup';
+import { appConnect, setupSteps, TABS, type Tab } from './setup';
 import { dayLabel, safeReturnTo, who } from './session.svelte';
 import { resolveTheme } from './prefs.svelte';
 
@@ -76,6 +76,30 @@ describe('set-up steps', () => {
     expect(codes('claude-code', false)).toEqual(['claude mcp add --scope user knoggin -- knoggin mcp']);
     expect(codes('cursor', false)).toEqual([connector('cursor/local.json').trimEnd()]);
     expect(codes('cursor', true)).toEqual([connector('cursor/server.json').trimEnd()]);
+  });
+  it('without an address (no TCP listener) every tab gives the local command and no address', () => {
+    const none = { ...base, publicUrl: null, mcpUrl: null };
+    for (const { id } of TABS)
+      for (const addressForm of [false, true])
+        for (const app of [null, 'Support bot']) {
+          const steps = setupSteps({ ...none, tab: id, addressForm, app });
+          expect(steps.length).toBeGreaterThan(0);
+          for (const s of steps) {
+            expect(s.text).not.toMatch(/null|http/);
+            expect(s.code ?? '').not.toMatch(/null|http|KNOGGIN_BASE_URL/);
+          }
+        }
+    expect(setupSteps({ ...none, tab: 'claude-code', addressForm: true }).map((s) => s.code)).toEqual(['claude mcp add --scope user knoggin -- knoggin mcp']);
+    const app = setupSteps({ ...none, tab: 'claude-code', app: 'Support bot' });
+    expect(app.map((s) => s.text)).toContain('For the Python SDK, give the agent the key. On this machine no address is needed.');
+    expect(app.map((s) => s.code)).toContain('KNOGGIN_API_KEY=<key>');
+  });
+  it('the app page gives an address only where there is one', () => {
+    const lead = 'Agents reach this app with one of its keys. A key reaches this store and nothing else.';
+    expect(appConnect({ server: false, remoteLocal: false, publicUrl: null, mcpUrl: null })).toEqual({ env: 'KNOGGIN_API_KEY=<key>', text: `${lead} On this machine no address is needed.` });
+    expect(appConnect({ server: false, remoteLocal: false, publicUrl: 'http://127.0.0.1:7690', mcpUrl: 'http://127.0.0.1:7690/mcp' })).toEqual({ env: 'KNOGGIN_API_KEY=<key>', text: `${lead} On this machine no address is needed.` });
+    expect(appConnect({ server: false, remoteLocal: true, publicUrl: 'https://t.example', mcpUrl: 'https://t.example/mcp' })).toEqual({ env: 'KNOGGIN_BASE_URL=https://t.example\nKNOGGIN_API_KEY=<key>', text: `${lead} MCP address: https://t.example/mcp` });
+    expect(appConnect({ server: true, remoteLocal: false, publicUrl: 'https://m.example', mcpUrl: 'https://m.example/mcp' })).toEqual({ env: 'KNOGGIN_BASE_URL=https://m.example\nKNOGGIN_API_KEY=<key>', text: lead });
   });
   it('an app never shows a key, and says where keys are made at a public address', () => {
     const steps = setupSteps({ ...base, tab: 'claude-code', app: 'Support bot', addressForm: true, keysElsewhere: true });

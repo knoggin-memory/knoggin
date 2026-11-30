@@ -17,7 +17,7 @@ use axum::extract::Request;
 use knoggin_core::Sensitive;
 use knoggin_crypto::source::SourceError;
 use knoggin_crypto::{KeyProvider, LocalKeyProvider};
-use knoggin_http::edge::listen::{ListenConfig, serve_tcp, serve_unix};
+use knoggin_http::edge::listen::{ListenConfig, serve_tcp, serve_unix, serve_unix_open};
 use knoggin_http::edge::{
     self, Arrival, AuthMode as EdgeAuth, DiscoveryError, EdgeConfig, EdgeParts, EdgeState,
     OauthConfig, Rate,
@@ -50,11 +50,12 @@ const MINUTE: Duration = Duration::from_secs(60);
 /// After writing the state anchor, the next write waits this long, so a burst costs one.
 const ANCHOR_EVERY: Duration = Duration::from_secs(10);
 
-/// What `run/daemon.lock` holds once the listeners are bound.
+/// What `run/daemon.lock` holds once the listeners are bound. `address` is the fixed TCP
+/// listener's, `null` while it is off.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct LockInfo {
     pub(crate) pid: i32,
-    pub(crate) address: String,
+    pub(crate) address: Option<String>,
 }
 
 /// Reads the lock file's content; `None` when it is missing or empty.
@@ -73,8 +74,9 @@ pub(crate) fn is_running(home: &Home) -> bool {
 
 /// The start-up checks of the settings alone.
 pub(crate) fn check_settings(config: &Config, test_mode: bool) -> anyhow::Result<()> {
-    let bind = config.bind();
-    if !bind.ip().is_loopback() {
+    if let Some(bind) = config.bind()
+        && !bind.ip().is_loopback()
+    {
         bail!(
             "server.bind {bind} is not a loopback address: the daemon's listener speaks plain \
              HTTP, and a tunnel needs only loopback"
@@ -117,6 +119,11 @@ pub(crate) fn check_settings(config: &Config, test_mode: bool) -> anyhow::Result
         let Some(public) = public else {
             bail!("with auth.mode = \"oauth\" the daemon needs an https server.public_url");
         };
+        if config.bind().is_none() && config.server.key_socket.is_none() {
+            bail!(
+                "with auth.mode = \"oauth\" the daemon needs server.bind or server.key_socket: the tunnel forwards to it"
+            );
+        }
         let p = public.trim_end_matches('/');
         let own = [p.to_owned(), format!("{p}/mcp"), format!("{p}/mcp/plugin")];
         if let Some(a) = config
@@ -484,7 +491,7 @@ struct Wiring {
     home: Home,
     test_mode: bool,
     ort_dylib: Option<PathBuf>,
-    own_url: String,
+    own_url: Option<String>,
     sessions: Arc<LocalSessions>,
 }
 
@@ -515,7 +522,7 @@ fn oauth_config(config: &Config, role: Role) -> anyhow::Result<Option<OauthConfi
 
 pub(crate) fn edge_config(
     config: &Config,
-    own_url: String,
+    own_url: Option<String>,
     test_mode: bool,
     role: Role,
 ) -> anyhow::Result<EdgeConfig> {
@@ -756,12 +763,26 @@ pub(crate) async fn run(config: Config, env: &Env) -> anyhow::Result<u8> {
     // The key source and the state file.
     let opened = open_install(&config, &home).await?;
 
-    // The listeners.
-    let fixed = bind_fixed(config.bind())?;
-    let fixed_addr = fixed
-        .first()
-        .ok_or_else(|| anyhow!("no fixed listener"))?
-        .local_addr()?;
+    // The listeners. The fixed TCP listener only when `server.bind` asks for it.
+    let fixed = match config.bind() {
+        Some(addr) => bind_fixed(addr)?,
+        None => Vec::new(),
+    };
+    let fixed_addr = fixed.first().map(TcpListener::local_addr).transpose()?;
+    if fixed_addr.is_some() {
+        tracing::warn!(
+            kind = "tcp_listener_on",
+            "the TCP listener is on: while Knoggin is stopped, another account on this machine \
+             can take the port and receive the keys sent to it. Use `knoggin mcp` where you can."
+        );
+    }
+    let key_socket = match &config.server.key_socket {
+        Some(path) => Some(
+            local::bind_key_socket(path, home.root())
+                .with_context(|| format!("binding server.key_socket {}", path.display()))?,
+        ),
+        None => None,
+    };
     let web = local::bind_loopback(0).context("binding the local web listener")?;
     let web_port = web
         .first()
@@ -794,7 +815,7 @@ pub(crate) async fn run(config: Config, env: &Env) -> anyhow::Result<u8> {
         .await
         .map_err(|_| anyhow!("internal error"))?;
     let wiring = Wiring {
-        own_url: format!("http://{fixed_addr}"),
+        own_url: fixed_addr.map(|a| format!("http://{a}")),
         sessions: Arc::new(LocalSessions::new(format!("http://{authority}"))),
         config: config.clone(),
         home: home.clone(),
@@ -854,7 +875,7 @@ pub(crate) async fn run(config: Config, env: &Env) -> anyhow::Result<u8> {
         let socket = local::bind_socket(&run_dir)?;
         let info = LockInfo {
             pid: i32::try_from(std::process::id()).unwrap_or(0),
-            address: fixed_addr.to_string(),
+            address: fixed_addr.map(|a| a.to_string()),
         };
         (&lock).write_all(&serde_json::to_vec(&info)?)?;
         lock.sync_all()?;
@@ -864,6 +885,7 @@ pub(crate) async fn run(config: Config, env: &Env) -> anyhow::Result<u8> {
         Ok(socket) => socket,
         Err(e) => {
             let _ = std::fs::remove_file(home.socket());
+            remove_key_socket(&config);
             if let Some(t) = retry {
                 t.abort();
             }
@@ -893,13 +915,20 @@ pub(crate) async fn run(config: Config, env: &Env) -> anyhow::Result<u8> {
         stopped(),
     )));
     for l in fixed {
-        let arrival = Arrival::Fixed {
-            port: fixed_addr.port(),
-        };
+        let port = l.local_addr()?.port();
         listeners.push(tokio::spawn(serve_tcp(
             l,
             router.clone(),
-            arrival,
+            Arrival::Fixed { port },
+            ListenConfig::DEFAULT,
+            stopped(),
+        )));
+    }
+    if let Some(l) = key_socket {
+        listeners.push(tokio::spawn(serve_unix_open(
+            l,
+            router.clone(),
+            Arrival::KeySocket,
             ListenConfig::DEFAULT,
             stopped(),
         )));
@@ -935,11 +964,10 @@ pub(crate) async fn run(config: Config, env: &Env) -> anyhow::Result<u8> {
             stopped(),
         )));
     }
-    tracing::info!(
-        kind = "listening",
-        port = fixed_addr.port(),
-        "the daemon is ready"
-    );
+    match fixed_addr {
+        Some(a) => tracing::info!(kind = "listening", port = a.port(), "the daemon is ready"),
+        None => tracing::info!(kind = "listening", "the daemon is ready"),
+    }
 
     wait_for_stop(signals).await;
     tracing::info!(
@@ -977,8 +1005,16 @@ pub(crate) async fn run(config: Config, env: &Env) -> anyhow::Result<u8> {
         code = shut_down(l).await;
     }
     let _ = std::fs::remove_file(home.socket());
+    remove_key_socket(&config);
     drop(lock);
     Ok(code)
+}
+
+/// Removes the key-only socket's file at the end of a run, so that a client finds none.
+fn remove_key_socket(config: &Config) {
+    if let Some(path) = &config.server.key_socket {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Final snapshots (3 tries in 10 seconds), the host's tasks, the store records, then the
@@ -1288,6 +1324,7 @@ mod tests {
         let oauth = [
             ("KNOGGIN_AUTH__MODE", "oauth"),
             ("KNOGGIN_SERVER__PUBLIC_URL", "https://t.example"),
+            ("KNOGGIN_SERVER__BIND", "127.0.0.1:7690"),
         ];
         assert!(
             check_settings(&config(&oauth), false)
@@ -1355,5 +1392,38 @@ mod tests {
                 .to_string()
                 .contains("inside")
         );
+    }
+
+    #[test]
+    fn oauth_without_a_listener_is_refused() {
+        let full = [
+            ("KNOGGIN_AUTH__MODE", "oauth"),
+            ("KNOGGIN_SERVER__PUBLIC_URL", "https://t.example"),
+            ("KNOGGIN_AUTH__ALLOWED_EMAILS", "me@example.com"),
+            ("KNOGGIN_AUTH__ISSUER", "https://idp.example"),
+            ("KNOGGIN_AUTH__WEB_CLIENT_ID", "web"),
+            ("KNOGGIN_AUTH__WEB_CLIENT_SECRET", "s"),
+        ];
+        let e = check_settings(&config(&full), false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            e,
+            "with auth.mode = \"oauth\" the daemon needs server.bind or server.key_socket: the tunnel forwards to it"
+        );
+        for listener in [
+            ("KNOGGIN_SERVER__BIND", "127.0.0.1:7690"),
+            ("KNOGGIN_SERVER__KEY_SOCKET", "/var/lib/knoggin/me/key.sock"),
+        ] {
+            let mut with = full.to_vec();
+            with.push(listener);
+            assert!(
+                check_settings(&config(&with), false).is_ok(),
+                "{listener:?}"
+            );
+        }
+        // Sign-in off needs neither.
+        assert!(check_settings(&config(&[]), false).is_ok());
+        assert_eq!(config(&[]).bind(), None);
     }
 }

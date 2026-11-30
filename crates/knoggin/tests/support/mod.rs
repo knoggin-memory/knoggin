@@ -164,6 +164,25 @@ impl Home {
         )
     }
 
+    /// A request on another Unix socket, such as the key-only one.
+    pub fn at(
+        &self,
+        socket: &Path,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Resp {
+        let s = UnixStream::connect(socket).unwrap();
+        request(
+            s,
+            method,
+            path,
+            headers,
+            body.map(|b| b.to_string().into_bytes()),
+        )
+    }
+
     /// A request on the fixed TCP listener.
     pub fn tcp(
         &self,
@@ -367,6 +386,94 @@ fn dechunk(mut b: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&b[end + 2..end + 2 + len]);
         b = &b[end + 2 + len + 2..];
     }
+}
+
+/// A folder for a key-only socket whose every folder up to `/` passes the daemon's check:
+/// under the target folder, else the home folder. Never under `/tmp`, which everyone can
+/// write.
+pub fn key_socket_dir() -> TempDir {
+    let own = rustix::process::getuid().as_raw();
+    let bases = [
+        Some(PathBuf::from(env!("CARGO_TARGET_TMPDIR"))),
+        std::env::var_os("HOME").map(PathBuf::from),
+    ];
+    for base in bases.into_iter().flatten() {
+        let Ok(base) = base.canonicalize() else {
+            continue;
+        };
+        let Ok(dir) = tempfile::Builder::new().prefix("ks").tempdir_in(&base) else {
+            continue;
+        };
+        let path = dir.path().join("key.sock");
+        if path.as_os_str().len() <= 100
+            && knoggin_http::local::check_key_socket_folders(&path, own).is_ok()
+        {
+            return dir;
+        }
+    }
+    panic!("no folder here whose every parent only root or this user can write");
+}
+
+/// The TCP ports process `pid` listens on. On Linux this reads `/proc` and needs a daemon
+/// started with `KNOGGIN_TEST_KEEP_DUMPABLE=1`, since a non-dumpable process hides its fds; if
+/// `/proc` cannot be read it panics, never returning an empty list. Elsewhere it runs `lsof`.
+#[cfg(target_os = "linux")]
+pub fn listening_ports(pid: u32) -> Vec<u16> {
+    let inodes: std::collections::HashSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("reading /proc/<pid>/fd")
+        .map(|e| {
+            let path = e.expect("reading a /proc fd entry").path();
+            std::fs::read_link(&path).unwrap_or_else(|e| panic!("reading {path:?}: {e}"))
+        })
+        .filter_map(|l| {
+            let l = l.to_string_lossy().into_owned();
+            Some(l.strip_prefix("socket:[")?.strip_suffix(']')?.to_owned())
+        })
+        .collect();
+    let mut ports = Vec::new();
+    let mut read_any = false;
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        read_any = true;
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            // local_address is f[1] ("ADDR:PORT" in hex), state f[3] ("0A" is LISTEN), inode f[9].
+            if f.len() > 9 && f[3] == "0A" && inodes.contains(f[9]) {
+                let port = f[1].rsplit(':').next().unwrap();
+                ports.push(u16::from_str_radix(port, 16).expect("hex port"));
+            }
+        }
+    }
+    assert!(
+        read_any,
+        "neither /proc/net/tcp nor /proc/net/tcp6 is readable"
+    );
+    ports
+}
+
+/// The TCP ports process `pid` listens on, from `lsof`.
+#[cfg(not(target_os = "linux"))]
+pub fn listening_ports(pid: u32) -> Vec<u16> {
+    let out = Command::new("lsof")
+        .args([
+            "-a",
+            "-p",
+            &pid.to_string(),
+            "-iTCP",
+            "-sTCP:LISTEN",
+            "-P",
+            "-n",
+            "-Fn",
+        ])
+        .output()
+        .expect("running lsof");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix('n'))
+        .filter_map(|a| a.rsplit(':').next()?.parse().ok())
+        .collect()
 }
 
 /// Runs `knoggin mcp` in `home` with `lines` on stdin and returns its output lines.

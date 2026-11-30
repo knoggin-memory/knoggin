@@ -19,18 +19,35 @@ Everything lives under `~/.knoggin/`, or under `KNOGGIN_HOME` when that is set.
 
 The daemon refuses to start if another account can write to the home folder, the `run` or `data` folders, or the key file's folder.
 
-**How agents reach it.** Your own programs talk to the daemon over the Unix socket `run/daemon.sock`, which only your account can open. That is the credential: `knoggin mcp`, the command line and the Python SDK need no key. The daemon also listens on `127.0.0.1:7690` for agents that connect by address; there every request needs an API key (see [Apps and API keys](apps-and-keys.md)). The web UI runs on a second loopback port that changes on every start.
+**How agents reach it.** Your own programs talk to the daemon over the Unix socket `run/daemon.sock`, which only your account can open. That is the credential: `knoggin mcp`, the command line and the Python SDK need no key, and on this machine no address is needed. By default the daemon opens no TCP port for agents. For agents that can only connect by address, set `server.bind`; there every request needs an API key (see [Apps and API keys](apps-and-keys.md)). While Knoggin is stopped, another account on this machine can take that port and receive the keys sent to it, so use `knoggin mcp` where you can; the daemon logs a warning at start while the port is on. An agent that runs as another account on this machine, and a tunnel, use the key-only socket below. The web UI runs on a loopback port of its own that changes on every start.
 
 **Settings** go in `~/.knoggin/config.toml` or in environment variables (`KNOGGIN_` plus the key path, with `__` between levels, such as `KNOGGIN_SERVER__BIND`). `knoggin config check` prints the effective settings. The ones most people touch:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `server.bind` | `127.0.0.1:7690` | The fixed TCP port. It must be a loopback address |
+| `server.bind` | not set: off | A loopback address and port, such as `127.0.0.1:7690`, for agents that can only connect by address. With `127.0.0.1` the same port on `[::1]` is taken too; a port in use stops the start |
+| `server.key_socket` | not set: off | The absolute path of the key-only socket (below) |
 | `local.master_key` | `auto` | `auto`, `keychain` or `key_file`. Read on the first run only |
 | `local.master_key_file` | `~/.config/knoggin/master.key` (with `KNOGGIN_HOME`: `<home>/master.key`) | The key file, when that source is used |
 | `retention.days` | 7 | Days of daily snapshots kept |
 | `retention.soft_delete_days` | 7 | Days in which a deleted app or account can be undone |
 | `log.level` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
+
+**The key-only socket.** An agent that runs as another account on this machine, so that it cannot read your files, reaches Knoggin with an API key through a Unix socket that any account may connect to. Connecting is not access: every request there needs an API key or a sign-in token, and a key reaches its own store only. A tunnel can forward to it as well ([Sign-in](sign-in.md#a-local-install-with-sign-in)). An admin makes its folder once, outside your home folder, owned by you and writable by you alone:
+
+```sh
+# macOS
+sudo mkdir -p "/Library/Application Support/Knoggin/$USER"
+sudo chown "$USER" "/Library/Application Support/Knoggin/$USER"
+sudo chmod 755 "/Library/Application Support/Knoggin/$USER"
+# Linux
+sudo install -d -m 755 /var/lib/knoggin
+sudo install -d -o "$USER" -m 755 "/var/lib/knoggin/$USER"
+```
+
+Then set `server.key_socket = "/Library/Application Support/Knoggin/<you>/key.sock"` (on Linux `/var/lib/knoggin/<you>/key.sock`) and restart Knoggin. At start the daemon refuses the path unless every folder from `/` down to the socket's own belongs to root or to you and no other account can write to it (a sticky folder that everyone can write, such as `/tmp`, is refused too), the socket's folder is yours, and the path lies outside `run/`. It replaces an old socket of yours that nothing answers on, refuses anything else in the way, and gives the socket mode 0666.
+
+The other account runs `knoggin mcp --socket <path>` with the key in `KNOGGIN_API_KEY`, or the Python SDK with `socket_path=` ([Python SDK](python-sdk.md)). Neither needs a config file or a data folder in that account. Before sending anything each checks every folder on the path the same way, that the file is a socket owned by the owner of its folder, and that the process behind it runs as that owner.
 
 A `.knoggin.toml` file with one line, `namespace = "<name>"`, in a project folder or above it, makes `knoggin mcp` use that namespace by default for agents started there.
 
