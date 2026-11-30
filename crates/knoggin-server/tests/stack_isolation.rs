@@ -1312,7 +1312,7 @@ async fn the_bucket_gate_passes_reads_and_new_objects_only() {
         BehaviorVersion, Credentials, RequestChecksumCalculation, ResponseChecksumValidation,
     };
     use knoggin_server::admin::{BucketStep, bucket_selftest};
-    use knoggin_server::storage::S3Storage;
+    use knoggin_server::storage::{ObjectStorage, S3Storage};
 
     if deployed::target_from_env() != Target::Local {
         println!("skipped: the bucket gate test checks a file of this repository through Docker");
@@ -1501,6 +1501,37 @@ async fn the_bucket_gate_passes_reads_and_new_objects_only() {
             "{what}: {body}"
         );
     }
+    // A signed download that the client leaves partway, as the router's blob route does
+    // when its container goes away during a load. The client runs beside the gate, as the
+    // router does, so that no port forwarding holds the rest of the object.
+    admin
+        .put_object()
+        .bucket("knoggin")
+        .key("big")
+        .body(vec![0u8; 64 << 20].into())
+        .send()
+        .await
+        .unwrap();
+    let beside = S3Storage::from_conf(
+        conf(gate_port, "router")
+            .to_builder()
+            .endpoint_url(format!("http://{}:8333", gone.0[0]))
+            .build(),
+        "knoggin".to_owned(),
+    );
+    let link = beside
+        .presign_get("big", Duration::from_secs(300), now())
+        .await
+        .unwrap();
+    let got = docker_ok(&[
+        "exec",
+        &gone.0[1],
+        "sh",
+        "-c",
+        &format!("wget -q -O- '{}' | head -c 100 | wc -c", link.url),
+    ]);
+    assert_eq!(got.trim(), "100", "the download through the gate began");
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let logs = text(&docker(&["logs", &gone.0[0]]));
     assert!(
         !logs.contains("X-Amz-Signature"),

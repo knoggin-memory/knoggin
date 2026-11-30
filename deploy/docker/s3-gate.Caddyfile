@@ -4,13 +4,16 @@
 # passes reads and create-only uploads and refuses everything else, deletes and
 # overwrites included, with the bucket's own AccessDenied, which the router's bucket
 # self-test expects. Host passes through unchanged, so signatures still verify. Nothing
-# here logs a request address: a signed link is a secret.
+# here logs a request address: a signed link is a secret. So there is no access log, and
+# the global options take out of the default log the two loggers that write a request
+# with its address: http.log.error (a failed request) and http.handlers.reverse_proxy (a
+# download the client left partway).
 {
 	admin off
 	auto_https off
 	persist_config off
 	log {
-		exclude http.log.error
+		exclude http.log.error http.handlers.reverse_proxy
 	}
 }
 
