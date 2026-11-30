@@ -25,6 +25,9 @@ const LOCK: Record<string, { server?: string; local?: string }> = {
   state_missing: {
     local: 'Knoggin’s own records are missing, but your stores are still here. See the recovery guide.',
   },
+  state_rolled_back: {
+    local: 'Knoggin’s own records are older than the newest copy this computer has seen, or it has lost track of the newest. If you restored a backup on purpose, stop Knoggin, then run knoggin state accept-restore.',
+  },
 };
 
 /** The one sentence for a locked store or install. When it ends with the recovery

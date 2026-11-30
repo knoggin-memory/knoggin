@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The local daemon: its start-up in
 //! order, locked mode, the listeners, the background tasks and the shut-down; and the
-//! process side of `knoggin start`, `stop` and `state use-previous`.
+//! process side of `knoggin start`, `stop`, `state use-previous` and `state accept-restore`.
 
 use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
@@ -15,6 +15,7 @@ use anyhow::{Context, anyhow, bail};
 use axum::Router;
 use axum::extract::Request;
 use knoggin_core::Sensitive;
+use knoggin_crypto::source::SourceError;
 use knoggin_crypto::{KeyProvider, LocalKeyProvider};
 use knoggin_http::edge::listen::{ListenConfig, serve_tcp, serve_unix};
 use knoggin_http::edge::{
@@ -35,7 +36,7 @@ use tokio::task::JoinHandle;
 use tower::ServiceExt;
 
 use crate::config::{AuthMode, Config, Env, Home, Role};
-use crate::keys::{self, SourceKind};
+use crate::keys::{self, Anchor, SourceKind};
 use crate::model;
 
 /// How long requests in flight may run on after a stop signal.
@@ -46,6 +47,8 @@ const LOCKED_RETRY: Duration = Duration::from_secs(60);
 const ERASE_EVERY: Duration = Duration::from_secs(3600);
 /// Store records are flushed, and old `open-*.html` files removed, this often.
 const MINUTE: Duration = Duration::from_secs(60);
+/// After writing the state anchor, the next write waits this long, so a burst costs one.
+const ANCHOR_EVERY: Duration = Duration::from_secs(10);
 
 /// What `run/daemon.lock` holds once the listeners are bound.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +232,8 @@ pub(crate) struct Unlocked {
     pub(crate) keys: Arc<LocalKeyProvider>,
     pub(crate) fields: Arc<FieldKeys>,
     pub(crate) source: SourceKind,
+    /// The state anchor, and the value it held (or was given) at start.
+    pub(crate) anchor: Arc<Keeper>,
 }
 
 impl std::fmt::Debug for Unlocked {
@@ -293,14 +298,50 @@ pub(crate) async fn open_install(
     }
     let provider = Arc::new(LocalKeyProvider::new(master));
     let state_dir = data.join("state");
-    let db = match LocalFileDb::open(&state_dir, provider.as_ref(), system_clock()).await {
-        Ok(Some(db)) => db,
+    let (db, created) = match LocalFileDb::open(&state_dir, provider.as_ref(), system_clock()).await
+    {
+        Ok(Some(db)) => (db, false),
         // The first run, or an interrupted one.
-        Ok(None) => LocalFileDb::create(&state_dir, provider.as_ref(), system_clock()).await?,
+        Ok(None) => (
+            LocalFileDb::create(&state_dir, provider.as_ref(), system_clock()).await?,
+            true,
+        ),
         Err(StateError::Key(_)) => return Ok(Err(LockReason::MasterKeyMissing)),
         Err(e) => {
             tracing::warn!(kind = "state_unreadable", error = %e, "the newest state file cannot be read");
             return Ok(Err(LockReason::StateUnreadable));
+        }
+    };
+    // The anchor, before anything is written: a state file older than the newest this
+    // machine has written would bring back revoked keys and deleted apps.
+    let anchor = Anchor::of(source, config, home)
+        .ok_or_else(|| anyhow!("this system has no keychain that Knoggin can use"))?;
+    let sequence = *db.sequence().borrow();
+    let a = anchor.clone();
+    let seen = tokio::task::spawn_blocking(move || {
+        if created {
+            a.write(sequence).map(|()| Some(sequence))
+        } else {
+            a.read()
+        }
+    })
+    .await
+    .map_err(|_| anyhow!("internal error"))?;
+    let seen = match seen {
+        Err(e) if created => return Err(e).context("writing the state anchor"),
+        Err(e) => {
+            tracing::warn!(kind = "anchor_unreadable", error = %e, "the state anchor cannot be read");
+            return Ok(Err(LockReason::MasterKeyMissing));
+        }
+        Ok(Some(seen)) if sequence >= seen => seen,
+        Ok(seen) => {
+            tracing::warn!(
+                kind = "state_rolled_back",
+                state_sequence = sequence,
+                anchor = seen.map_or_else(|| "missing".to_owned(), |a| a.to_string()),
+                "the state file is older than the newest one this machine has written, or the record of it is missing"
+            );
+            return Ok(Err(LockReason::StateRolledBack));
         }
     };
     let db = Arc::new(db);
@@ -314,7 +355,57 @@ pub(crate) async fn open_install(
         keys: provider,
         fields,
         source,
+        anchor: Arc::new(Keeper {
+            anchor,
+            last: std::sync::Mutex::new(seen),
+        }),
     }))
+}
+
+/// The state anchor and the value last written to it. Writes run one at a time on the
+/// blocking pool, even when the task that started one is gone, and only ever raise it.
+pub(crate) struct Keeper {
+    anchor: Anchor,
+    last: std::sync::Mutex<u64>,
+}
+
+impl Keeper {
+    /// Writes `sequence` unless the anchor holds it or more already.
+    async fn raise(self: &Arc<Self>, sequence: u64) -> Result<(), SourceError> {
+        let k = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut last = k.last.lock().unwrap_or_else(PoisonError::into_inner);
+            if sequence > *last {
+                k.anchor.write(sequence)?;
+                *last = sequence;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(SourceError::Io(std::io::Error::other(
+                "the write was cut off",
+            )))
+        })
+    }
+}
+
+/// Follows the state sequence: writes the newest value, then waits 10 seconds. A failed
+/// write is logged and tried again a minute later; it never fails the request that wrote
+/// the state.
+async fn keep_anchor(keeper: Arc<Keeper>, mut sequence: watch::Receiver<u64>) {
+    loop {
+        let newest = *sequence.borrow_and_update();
+        if let Err(e) = keeper.raise(newest).await {
+            tracing::warn!(kind = "anchor_write_failed", error = %e, "the state anchor could not be written; trying again in a minute");
+            tokio::time::sleep(MINUTE).await;
+            continue;
+        }
+        tokio::time::sleep(ANCHOR_EVERY).await;
+        if sequence.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 fn now_ms() -> i64 {
@@ -377,6 +468,8 @@ impl Swap {
 struct Live {
     host: Arc<StoreHost>,
     backend: Arc<LocalBackend>,
+    anchor: Arc<Keeper>,
+    sequence: watch::Receiver<u64>,
     tasks: Vec<JoinHandle<()>>,
     /// Keeps the model state channel open for the daemon's life (see `model::Model`).
     _model_state: watch::Sender<knoggin_core::ops::ModelState>,
@@ -504,6 +597,11 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
     let router = edge::edge_layer(edge.clone(), store_layer(host.clone()), mode);
 
     let mut tasks = Vec::new();
+    let sequence = u.db.sequence();
+    tasks.push(tokio::spawn(keep_anchor(
+        u.anchor.clone(),
+        sequence.clone(),
+    )));
     // Sign-in: discovery in the background, so that the socket and API keys serve at once.
     // Until it works the sign-in routes and access tokens answer `unavailable`. A provider
     // that cannot be reached is tried again once a minute; a document that names another
@@ -567,6 +665,8 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
         Live {
             host,
             backend,
+            anchor: u.anchor,
+            sequence,
             tasks,
             _model_state: model.sender,
         },
@@ -878,7 +978,8 @@ pub(crate) async fn run(config: Config, env: &Env) -> anyhow::Result<u8> {
     Ok(code)
 }
 
-/// Final snapshots (3 tries in 10 seconds), the host's tasks, the store records.
+/// Final snapshots (3 tries in 10 seconds), the host's tasks, the store records, then the
+/// state anchor once more.
 async fn shut_down(live: Live) -> u8 {
     for t in &live.tasks {
         t.abort();
@@ -901,6 +1002,10 @@ async fn shut_down(live: Live) -> u8 {
     live.host.shutdown();
     if let Err(e) = live.backend.flush_records().await {
         tracing::warn!(kind = "flush_failed", error = %e, "the store records could not be written");
+    }
+    let newest = *live.sequence.borrow();
+    if let Err(e) = live.anchor.raise(newest).await {
+        tracing::warn!(kind = "anchor_write_failed", error = %e, "the state anchor could not be written");
     }
     code
 }
@@ -970,6 +1075,7 @@ pub(crate) async fn stop(home: &Home) -> anyhow::Result<bool> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Previous {
     pub(crate) file: String,
+    pub(crate) sequence: u64,
     pub(crate) written_at: String,
     pub(crate) stores: usize,
     pub(crate) keys: usize,
@@ -987,7 +1093,7 @@ pub(crate) async fn previous(config: &Config, home: &Home) -> anyhow::Result<Opt
         .map_err(|_| anyhow!("internal error"))??;
     let provider = LocalKeyProvider::new(master);
     let state_dir = config.local.data_dir.join("state");
-    let Some(s) = knoggin_state::local::previous_state_file(&state_dir, &provider).await? else {
+    let Some(s) = knoggin_state::local::state_file_summary(&state_dir, &provider, 1).await? else {
         return Ok(None);
     };
     let known: Vec<String> = s.store_ids.iter().map(ToString::to_string).collect();
@@ -1003,6 +1109,7 @@ pub(crate) async fn previous(config: &Config, home: &Home) -> anyhow::Result<Opt
     unrecorded.sort();
     Ok(Some(Previous {
         file: s.path.display().to_string(),
+        sequence: s.sequence,
         written_at: knoggin_core::Timestamp::from_millis(i64::try_from(s.created_ms).unwrap_or(0))
             .to_string(),
         stores: s.store_ids.len(),
@@ -1011,13 +1118,99 @@ pub(crate) async fn previous(config: &Config, home: &Home) -> anyhow::Result<Opt
     }))
 }
 
-/// Renames the newest state file to `<name>.bad`, with the daemon stopped.
-pub(crate) async fn use_previous(config: &Config, home: &Home) -> anyhow::Result<Option<PathBuf>> {
+/// Renames the newest state file to `<name>.bad`, with the daemon stopped, and moves the
+/// anchor down to the previous file's sequence.
+pub(crate) async fn use_previous(
+    config: &Config,
+    home: &Home,
+    previous: &Previous,
+) -> anyhow::Result<Option<PathBuf>> {
     let h = home.clone();
     let _lock = tokio::task::spawn_blocking(move || keys::hold_daemon_lock(&h))
         .await
         .map_err(|_| anyhow!("internal error"))??;
-    Ok(knoggin_state::local::set_aside_newest(&config.local.data_dir.join("state")).await?)
+    let anchor = recorded_anchor(config, home)?;
+    let bad = knoggin_state::local::set_aside_newest(&config.local.data_dir.join("state")).await?;
+    if bad.is_some() {
+        let sequence = previous.sequence;
+        tokio::task::spawn_blocking(move || anchor.write(sequence))
+            .await
+            .map_err(|_| anyhow!("internal error"))?
+            .context("writing the state anchor")?;
+    }
+    Ok(bad)
+}
+
+/// The anchor of the recorded key source.
+fn recorded_anchor(config: &Config, home: &Home) -> anyhow::Result<Anchor> {
+    let record = keys::read_record(&config.local.data_dir)?.ok_or_else(|| {
+        anyhow!(
+            "no master key is recorded in {}",
+            config.local.data_dir.display()
+        )
+    })?;
+    Anchor::of(record.source, config, home)
+        .ok_or_else(|| anyhow!("this system has no keychain that Knoggin can use"))
+}
+
+/// What `knoggin state accept-restore` shows, and the anchor it writes.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Restore {
+    pub(crate) written_at: String,
+    pub(crate) sequence: u64,
+    /// The newest sequence this machine has seen; `None` when its record is missing.
+    pub(crate) anchor: Option<u64>,
+    #[serde(skip)]
+    at: Anchor,
+}
+
+impl Restore {
+    /// Whether the daemon would lock: the state file is older than the anchor, or the
+    /// anchor is missing.
+    pub(crate) fn rolled_back(&self) -> bool {
+        self.anchor.is_none_or(|a| self.sequence < a)
+    }
+
+    /// Accepts the state file: the anchor becomes its sequence.
+    pub(crate) async fn accept(self) -> anyhow::Result<()> {
+        let (at, sequence) = (self.at, self.sequence);
+        tokio::task::spawn_blocking(move || at.write(sequence))
+            .await
+            .map_err(|_| anyhow!("internal error"))?
+            .context("writing the state anchor")
+    }
+}
+
+/// The newest state file and the anchor, for `knoggin state accept-restore`. The caller
+/// holds the daemon lock.
+pub(crate) async fn restore(config: &Config, home: &Home) -> anyhow::Result<Restore> {
+    let record = keys::read_record(&config.local.data_dir)?
+        .ok_or_else(|| anyhow!("no master key is recorded; there is no state to accept"))?;
+    let (c, h, r) = (config.clone(), home.clone(), record.clone());
+    let master = tokio::task::spawn_blocking(move || keys::load(&c, &h, &r))
+        .await
+        .map_err(|_| anyhow!("internal error"))??;
+    let provider = LocalKeyProvider::new(master);
+    let state_dir = config.local.data_dir.join("state");
+    let s = knoggin_state::local::state_file_summary(&state_dir, &provider, 0)
+        .await
+        .context("reading the newest state file")?
+        .ok_or_else(|| anyhow!("there is no state file in {}", state_dir.display()))?;
+    let at = Anchor::of(record.source, config, home)
+        .ok_or_else(|| anyhow!("this system has no keychain that Knoggin can use"))?;
+    let a = at.clone();
+    let anchor = tokio::task::spawn_blocking(move || a.read())
+        .await
+        .map_err(|_| anyhow!("internal error"))?
+        .context("reading the state anchor")?;
+    Ok(Restore {
+        written_at: knoggin_core::Timestamp::from_millis(i64::try_from(s.created_ms).unwrap_or(0))
+            .to_string(),
+        sequence: s.sequence,
+        anchor,
+        at,
+    })
 }
 
 #[cfg(test)]

@@ -86,6 +86,36 @@ jobs:
       - run: cargo nextest run --workspace --locked --profile ci
       - run: cargo test --doc --workspace --locked
 
+  # The local daemon with its master key and state anchor in a real Secret Service:
+  # gnome-keyring, unlocked in a D-Bus session of its own.
+  keychain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install cargo-nextest
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nextest.tar.gz" https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/cargo-nextest-0.9.152-x86_64-unknown-linux-gnu.tar.gz
+          echo "d039b43c3e0958441b6ad0a39c8884d018b3d2e8fb9928f209074b1100b5e17a  $RUNNER_TEMP/nextest.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/nextest.tar.gz" -C "$HOME/.cargo/bin" cargo-nextest
+      - name: Install gnome-keyring and secret-tool
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnome-keyring=46.1-2build1 libsecret-tools=0.21.4-1build3
+      - name: The tests that use the real keychain
+        env:
+          KNOGGIN_REAL_KEYCHAIN: "1"
+        run: |
+          dbus-run-session -- sh -c 'printf test | gnome-keyring-daemon --unlock --components=secrets >/dev/null && cargo nextest run -p knoggin --locked --profile ci --run-ignored only -E "test(real_keychain)"'
+
   # The stack tier: tests named stack_*.rs, against stand-in containers that
   # tests/images.toml pins by digest, and the one-host stack, whose image the first
   # stack test builds from deploy/Dockerfile. The runner image has Docker.
@@ -762,7 +792,7 @@ jobs:
   # The one required check. Skipped jobs (deps and dco on a push) count as passed.
   ci-ok:
     if: always()
-    needs: [fmt, clippy, test, stack, stack-gvisor, budgets, doc, deny, machete, openapi, workflows, web, web-e2e, sdk, sdk-litellm, sdk-pydantic-ai, sdk-openai-agents, sdk-langchain, sdk-google-adk, deploy, deps, dco, wording]
+    needs: [fmt, clippy, test, keychain, stack, stack-gvisor, budgets, doc, deny, machete, openapi, workflows, web, web-e2e, sdk, sdk-litellm, sdk-pydantic-ai, sdk-openai-agents, sdk-langchain, sdk-google-adk, deploy, deps, dco, wording]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}

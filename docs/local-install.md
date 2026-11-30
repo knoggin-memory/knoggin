@@ -54,7 +54,9 @@ knoggin start
 
 The file has mode 0600. Anyone with this file and your data folder can read your memories, so keep it apart from the data: in a password manager, or on a drive you keep offline.
 
-**Restore it** on a new machine, or after the keychain item was lost: copy the data folder back, then run `knoggin key import <file>` with the daemon stopped.
+**Restore it** on a new machine, or after the keychain item was lost: copy the data folder back, then run `knoggin key import <file>` with the daemon stopped. The import also takes that data folder as the newest this machine has seen (below).
+
+**An older copy of the data folder.** Beside the master key, Knoggin keeps the sequence of the newest state file this machine has written: in a second keychain item, or in a file `state-anchor-<8 hex characters>` next to the key file. If the data folder is replaced by an older copy, or its newest state file is deleted, the daemon locks with `state_rolled_back` instead of bringing back API keys you revoked and apps you deleted. This holds while the key file's folder is outside what you copy or restore, and like the key itself it does not stand against software that runs as you.
 
 **Rotate it** with `knoggin key rotate`, with the daemon stopped. It makes a new key, which wraps every data key from then on. The old key stays in the set, so older snapshots still open. Every time a store opens it gets a new data key, so a data key that leaked reads only the snapshots of that one open. Rotation does not make older snapshots unreadable to a master key that leaked: they stay wrapped under it until retention removes them.
 
@@ -95,6 +97,7 @@ The daemon never starts empty beside data it cannot read. Instead it starts **lo
 | `master_key_missing` | The master key cannot be read: the keychain is locked, the key file is gone, or the data came from another machine | Unlock the keychain, or put the key file back. Or run `knoggin stop`, then `knoggin key import <backup>` |
 | `state_unreadable` | The newest state file is damaged | Run `knoggin stop`, then `knoggin state use-previous`. It shows what the previous file holds and asks first. Keys revoked and apps made after that file may be undone |
 | `state_missing` | Snapshots exist but no state file | Recover each store from its snapshots (below) into a fresh install |
+| `state_rolled_back` | The state file is older than the newest one this machine has seen: an older copy of the data folder was put back, or its newest state file was deleted. Or the record of the newest is missing | If you restored a backup on purpose, run `knoggin stop`, then `knoggin state accept-restore`. It shows when the state file was written and asks first. API keys revoked, apps deleted and sessions ended after that time come back. If you did not, put the newest data folder back |
 | `snapshot_unreadable` (one store only) | A store's newest snapshot is missing or damaged | Recover that store from an older snapshot (below) |
 
 **Recovering a store from its snapshots.** Each folder under `data/stores/` holds that store's snapshots, the newest with the highest name. You need only the master key:

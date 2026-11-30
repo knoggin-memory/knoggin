@@ -684,3 +684,414 @@ fn a_plugin_token_does_not_open_the_rest_api_of_the_daemon() {
     assert_eq!(r.status, 200, "{}", r.text());
     assert_eq!(d.stop(), 0);
 }
+
+/// The newest state file's sequence, from its name.
+fn newest_sequence(home: &Home) -> u64 {
+    state_files(home)
+        .iter()
+        .filter_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            name.strip_prefix("state-")?
+                .strip_suffix(".kgs")?
+                .parse()
+                .ok()
+        })
+        .max()
+        .unwrap()
+}
+
+/// The state anchor file in `dir`, the key file's folder.
+fn anchor_file(dir: &Path) -> PathBuf {
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("state-anchor-"))
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.pop().unwrap()
+}
+
+/// The anchor's value; in key-file mode the key file is in the home's root.
+fn anchor_in(dir: &Path) -> u64 {
+    let text = std::fs::read_to_string(anchor_file(dir)).unwrap();
+    text.strip_suffix('\n').unwrap().parse().unwrap()
+}
+
+fn anchor(home: &Home) -> u64 {
+    anchor_in(&home.root())
+}
+
+/// `cp -Rp`: modes are kept, so the daemon's folder checks still pass.
+fn copy_dir(from: &Path, to: &Path) {
+    let ok = std::process::Command::new("cp")
+        .arg("-Rp")
+        .arg(from)
+        .arg(to)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "cp -Rp {} {}", from.display(), to.display());
+}
+
+fn personal_store(home: &Home) -> String {
+    let stores = home.sock("GET", "/v1/stores", &[], None).json();
+    stores["items"][0]["id"].as_str().unwrap().to_owned()
+}
+
+/// Makes an API key on the personal store: (its ID, its `Authorization` header).
+fn make_key(home: &Home) -> (String, String) {
+    let store = personal_store(home);
+    let r = home.sock(
+        "POST",
+        &format!("/v1/stores/{store}/keys"),
+        &[],
+        Some(&json!({ "name": "agent" })),
+    );
+    assert_eq!(r.status, 201, "{}", r.text());
+    let v = r.json();
+    (
+        v["key"]["id"].as_str().unwrap().to_owned(),
+        format!("Bearer {}", v["secret"].as_str().unwrap()),
+    )
+}
+
+fn revoke(home: &Home, key: &str) {
+    let store = personal_store(home);
+    let r = home.sock(
+        "DELETE",
+        &format!("/v1/stores/{store}/keys/{key}"),
+        &[],
+        None,
+    );
+    assert!(r.status < 300, "{}", r.text());
+}
+
+/// A home whose data folder was replaced, with the daemon stopped, by a copy made before
+/// an API key was revoked. Returns the key's `Authorization` header.
+fn rolled_back_home() -> (Home, String) {
+    let home = Home::new();
+    let mut d = home.daemon();
+    let (id, bearer) = make_key(&home);
+    let r = home.tcp("GET", "/v1/memories", &[("Authorization", &bearer)], None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+    let copy = home.dir.path().join("data-copy");
+    copy_dir(&home.data(), &copy);
+    let mut d = home.daemon();
+    revoke(&home, &id);
+    let r = home.tcp("GET", "/v1/memories", &[("Authorization", &bearer)], None);
+    assert_eq!(r.status, 401, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+    assert!(newest_sequence(&home) <= anchor(&home));
+    std::fs::remove_dir_all(home.data()).unwrap();
+    std::fs::rename(&copy, home.data()).unwrap();
+    assert!(newest_sequence(&home) < anchor(&home));
+    (home, bearer)
+}
+
+#[test]
+fn an_older_copy_of_the_data_folder_locks_the_daemon() {
+    let (home, bearer) = rolled_back_home();
+    let before = tree(&home.data());
+    let mut d = home.daemon();
+    // The revoked key does not come back.
+    let r = home.tcp("GET", "/v1/memories", &[("Authorization", &bearer)], None);
+    assert_eq!(r.json()["error"]["code"], "store_locked", "{}", r.text());
+    assert_eq!(r.json()["error"]["reason"], "state_rolled_back");
+    assert_locked(&home, "state_rolled_back");
+    let o = home.run(&["status"]);
+    assert_eq!(o.code, 4, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("state_rolled_back"), "{}", o.stdout);
+    assert!(
+        o.stdout.contains(
+            "The data folder is older than the newest one this machine has seen, or the record of it is missing. If you restored a backup on purpose: `knoggin stop`, then `knoggin state accept-restore`."
+        ),
+        "{}",
+        o.stdout
+    );
+    assert_eq!(d.stop(), 0);
+    assert!(d.stderr().contains("state_rolled_back"), "{}", d.stderr());
+    assert_eq!(
+        tree(&home.data()),
+        before,
+        "the locked daemon wrote into the data folder"
+    );
+}
+
+#[test]
+fn accept_restore_unlocks_and_lowers_the_anchor() {
+    let (home, bearer) = rolled_back_home();
+    let seen = anchor(&home);
+    let restored = newest_sequence(&home);
+    assert_eq!(home.run(&["state", "accept-restore", "--json"]).code, 2);
+    // Refused while the daemon runs.
+    let mut d = home.daemon();
+    assert_ne!(home.run(&["state", "accept-restore", "--yes"]).code, 0);
+    assert_eq!(d.stop(), 0);
+    // It shows what it would accept and asks first; no answer changes nothing.
+    let o = home.run(&["state", "accept-restore"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    for part in [
+        format!("(sequence {restored}). This machine last saw sequence {seen}."),
+        "Accepting it brings back what changed after".to_owned(),
+        "revoked API keys, deleted apps, ended sessions.".to_owned(),
+        "Nothing was changed.".to_owned(),
+    ] {
+        assert!(o.stdout.contains(&part), "{part}: {}", o.stdout);
+    }
+    assert_eq!(anchor(&home), seen);
+    let v = home.json(&["state", "accept-restore", "--yes"]);
+    assert_eq!(v["accepted"], true, "{v}");
+    assert_eq!(v["sequence"], restored);
+    assert_eq!(v["anchor"], seen);
+    assert_eq!(anchor(&home), restored);
+    // Once accepted there is nothing left to accept.
+    let o = home.run(&["state", "accept-restore", "--yes"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("nothing to accept"), "{}", o.stdout);
+    // The daemon serves the restored state, the key it holds included.
+    let mut d = home.daemon();
+    let r = home.tcp("GET", "/v1/memories", &[("Authorization", &bearer)], None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+}
+
+#[test]
+fn deleting_the_newest_state_file_locks_the_daemon() {
+    let home = used_home();
+    let seen = anchor(&home);
+    assert_eq!(seen, newest_sequence(&home));
+    std::fs::remove_file(state_files(&home).last().unwrap()).unwrap();
+    let before = tree(&home.data());
+    let mut d = home.daemon();
+    assert_locked(&home, "state_rolled_back");
+    assert_eq!(d.stop(), 0);
+    assert_eq!(tree(&home.data()), before);
+    assert_eq!(anchor(&home), seen);
+}
+
+#[test]
+fn use_previous_moves_the_anchor_down_and_does_not_lock() {
+    let home = used_home();
+    let seen = anchor(&home);
+    let o = home.run(&["state", "use-previous", "--yes", "--json"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let previous = o.json()["sequence"].as_u64().unwrap();
+    assert!(previous < seen, "{previous} {seen}");
+    assert_eq!(anchor(&home), previous);
+    assert_eq!(newest_sequence(&home), previous);
+    let mut d = home.daemon();
+    let r = home.sock("GET", "/v1/memories", &[], None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+}
+
+#[test]
+fn a_missing_anchor_locks_and_key_import_sets_it() {
+    let home = used_home();
+    let backup = home.dir.path().join("backup.json");
+    let b = backup.to_str().unwrap();
+    assert_eq!(home.run(&["key", "export", "--out", b]).code, 0);
+    std::fs::remove_file(anchor_file(&home.root())).unwrap();
+    let mut d = home.daemon();
+    assert_locked(&home, "state_rolled_back");
+    assert_eq!(d.stop(), 0);
+    let o = home.run(&["key", "import", b]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(anchor(&home), newest_sequence(&home));
+    let mut d = home.daemon();
+    let r = home.sock("GET", "/v1/memories", &[], None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+}
+
+#[test]
+fn key_rotate_moves_the_anchor_up() {
+    let home = used_home();
+    let seen = anchor(&home);
+    let o = home.run(&["key", "rotate"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(anchor(&home) > seen);
+    assert_eq!(anchor(&home), newest_sequence(&home));
+    let mut d = home.daemon();
+    let r = home.sock("GET", "/v1/memories", &[], None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+    // A rotation does not accept an older state file on the way.
+    let seen = anchor(&home);
+    std::fs::remove_file(state_files(&home).last().unwrap()).unwrap();
+    let before = tree(&home.data());
+    let o = home.run(&["key", "rotate"]);
+    assert_ne!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("accept-restore"), "{}", o.stderr);
+    assert_eq!(anchor(&home), seen);
+    assert_eq!(tree(&home.data()), before);
+}
+
+#[test]
+fn a_failed_anchor_write_does_not_fail_the_revoke() {
+    let home = Home::new();
+    let keys = home.dir.path().join("keys");
+    let home = home.with(
+        "KNOGGIN_LOCAL__MASTER_KEY_FILE",
+        keys.join("master.key").to_str().unwrap(),
+    );
+    let mut d = home.daemon();
+    let (id, bearer) = make_key(&home);
+    // The anchor's folder cannot be written: its next write fails.
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o500)).unwrap();
+    revoke(&home, &id);
+    let r = home.tcp("GET", "/v1/memories", &[("Authorization", &bearer)], None);
+    assert_eq!(r.status, 401, "{}", r.text());
+    // The write is tried within 10 seconds of the last one, and its failure is logged.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !d.stderr().contains("anchor_write_failed") {
+        assert!(std::time::Instant::now() < deadline, "{}", d.stderr());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // The stop writes it once more, after the last state write.
+    assert_eq!(d.stop(), 0);
+    assert_eq!(anchor_in(&keys), newest_sequence(&home));
+    let mut d = home.daemon();
+    let r = home.tcp("GET", "/v1/memories", &[("Authorization", &bearer)], None);
+    assert_eq!(r.status, 401, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+}
+
+#[test]
+fn an_older_store_folder_under_a_current_state_locks_that_store() {
+    let home = used_home();
+    let stores: Vec<PathBuf> = std::fs::read_dir(home.data().join("stores"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let copy = home.dir.path().join("store-copy");
+    copy_dir(&stores[0], &copy);
+    let mut d = home.daemon();
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({ "summary": "written after the copy" })),
+    );
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+    std::fs::remove_dir_all(&stores[0]).unwrap();
+    std::fs::rename(&copy, &stores[0]).unwrap();
+    let mut d = home.daemon();
+    // The install opens; the store whose folder is older than its record does not.
+    assert_eq!(home.sock("GET", "/v1/stores", &[], None).status, 200);
+    let r = home.sock("GET", "/v1/memories", &[], None);
+    assert_eq!(r.json()["error"]["code"], "store_locked", "{}", r.text());
+    assert_eq!(r.json()["error"]["reason"], "snapshot_unreadable");
+    assert_eq!(d.stop(), 0);
+}
+
+/// Deletes this home's two keychain items when dropped.
+struct KeychainItems(PathBuf);
+
+impl KeychainItems {
+    fn names(&self) -> [String; 2] {
+        [
+            knoggin_crypto::source::account_name(&self.0),
+            knoggin_crypto::source::anchor_name(&self.0),
+        ]
+    }
+
+    /// The item's text; `None` when it is missing.
+    fn read(&self, account: &str) -> Option<String> {
+        let out = if cfg!(target_os = "macos") {
+            std::process::Command::new("/usr/bin/security")
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    "knoggin",
+                    "-a",
+                    account,
+                    "-w",
+                ])
+                .output()
+        } else {
+            std::process::Command::new("secret-tool")
+                .args(["lookup", "service", "knoggin", "account", account])
+                .output()
+        }
+        .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        (out.status.success() && !text.is_empty()).then(|| text.trim().to_owned())
+    }
+}
+
+impl Drop for KeychainItems {
+    fn drop(&mut self) {
+        for account in self.names() {
+            let _ = if cfg!(target_os = "macos") {
+                std::process::Command::new("/usr/bin/security")
+                    .args(["delete-generic-password", "-s", "knoggin", "-a", &account])
+                    .output()
+            } else {
+                std::process::Command::new("secret-tool")
+                    .args(["clear", "service", "knoggin", "account", &account])
+                    .output()
+            };
+        }
+    }
+}
+
+/// With the master key in the system keychain, the anchor is a second item there, and
+/// the same rules hold. Uses the real keychain, so it runs only on request.
+#[test]
+#[ignore = "uses the system keychain; run with KNOGGIN_REAL_KEYCHAIN=1"]
+fn the_real_keychain_holds_the_master_key_and_the_anchor() {
+    if std::env::var("KNOGGIN_REAL_KEYCHAIN").as_deref() != Ok("1") {
+        eprintln!("KNOGGIN_REAL_KEYCHAIN is not 1: skipped");
+        return;
+    }
+    let mut home = Home::new().with("KNOGGIN_LOCAL__MASTER_KEY", "keychain");
+    // The Secret Service is reached over the session bus.
+    for var in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"] {
+        if let Ok(v) = std::env::var(var) {
+            home = home.with(var, &v);
+        }
+    }
+    let items = KeychainItems(home.root());
+    let [master, anchor_account] = items.names();
+    let mut d = home.daemon();
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.data().join("key-source.json")).unwrap())
+            .unwrap();
+    assert_eq!(record["source"], "keychain", "{}", d.stderr());
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({ "summary": "in the keychain" })),
+    );
+    assert_eq!(r.status, 201, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+    assert!(items.read(&master).is_some());
+    let seen: u64 = items.read(&anchor_account).unwrap().parse().unwrap();
+    assert_eq!(seen, newest_sequence(&home));
+    assert!(!home.root().join("master.key").exists());
+
+    std::fs::remove_file(state_files(&home).last().unwrap()).unwrap();
+    let mut d = home.daemon();
+    assert_locked(&home, "state_rolled_back");
+    assert_eq!(d.stop(), 0);
+    let o = home.run(&["state", "accept-restore", "--yes"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let accepted: u64 = items.read(&anchor_account).unwrap().parse().unwrap();
+    assert_eq!(accepted, newest_sequence(&home));
+    assert!(accepted < seen);
+    let mut d = home.daemon();
+    assert_eq!(home.sock("GET", "/v1/memories", &[], None).status, 200);
+    assert_eq!(d.stop(), 0);
+}

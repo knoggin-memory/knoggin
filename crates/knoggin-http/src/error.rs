@@ -154,6 +154,9 @@ pub enum LockReason {
     StateUnreadable,
     /// Local install: snapshot files exist without a state file.
     StateMissing,
+    /// Local install: the state file is older than the newest one this machine has
+    /// written, or the record of that sequence is missing.
+    StateRolledBack,
 }
 
 impl LockReason {
@@ -166,6 +169,7 @@ impl LockReason {
             Self::OutOfMemory => "out_of_memory",
             Self::StateUnreadable => "state_unreadable",
             Self::StateMissing => "state_missing",
+            Self::StateRolledBack => "state_rolled_back",
         }
     }
 }

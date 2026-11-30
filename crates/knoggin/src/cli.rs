@@ -227,6 +227,13 @@ enum StateCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Accept a state file older than the newest one this machine has seen, such as a
+    /// restored backup (daemon stopped).
+    AcceptRestore {
+        /// Do not ask.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -452,6 +459,9 @@ async fn dispatch(cli: Cli, env: &Env, warnings: Vec<&'static str>) -> anyhow::R
         Command::Key(c) => key(&ctx, &config, c).await,
         Command::Model(c) => model_command(&ctx, &config, c).await,
         Command::State(StateCommand::UsePrevious { yes }) => use_previous(&ctx, &config, yes).await,
+        Command::State(StateCommand::AcceptRestore { yes }) => {
+            accept_restore(&ctx, &config, yes).await
+        }
         Command::Config(ConfigCommand::Check { .. }) => {
             let values = config.effective();
             let mut object = serde_json::Map::new();
@@ -855,7 +865,11 @@ async fn status(ctx: &Ctx<'_>, config: &Config) -> anyhow::Result<u8> {
         }
         Err(f) if f.exit == EXIT_LOCKED => {
             ctx.print(&json!({ "running": true, "locked": f.message }), || {
-                format!("Knoggin is running, but its data is locked: {}", f.message)
+                let mut t = format!("Knoggin is running, but its data is locked: {}", f.message);
+                if f.message.ends_with(": state_rolled_back)") {
+                    t.push_str(ROLLED_BACK);
+                }
+                t
             });
             return Ok(EXIT_LOCKED);
         }
@@ -1341,6 +1355,67 @@ async fn model_command(ctx: &Ctx<'_>, config: &Config, c: ModelCommand) -> anyho
     }
 }
 
+/// What `knoggin status` adds for `state_rolled_back`.
+const ROLLED_BACK: &str = "\nThe data folder is older than the newest one this machine has seen, or the record \
+     of it is missing. If you restored a backup on purpose: `knoggin stop`, then `knoggin state \
+     accept-restore`.";
+
+async fn accept_restore(ctx: &Ctx<'_>, config: &Config, yes: bool) -> anyhow::Result<u8> {
+    if ctx.json && !yes {
+        // The question cannot be part of JSON output.
+        return Err(Failure {
+            exit: 2,
+            message: "`state accept-restore --json` needs `--yes`".into(),
+        }
+        .into());
+    }
+    let h = ctx.home.clone();
+    let _lock = tokio::task::spawn_blocking(move || keys::hold_daemon_lock(&h))
+        .await
+        .map_err(|_| anyhow!("internal error"))??;
+    let r = daemon::restore(config, &ctx.home).await?;
+    let mut out = serde_json::to_value(&r)?;
+    if !r.rolled_back() {
+        out["accepted"] = json!(false);
+        ctx.print(&out, || {
+            format!(
+                "This state file (sequence {}) is not older than the newest one this machine has \
+                 seen. There is nothing to accept.",
+                r.sequence
+            )
+        });
+        return Ok(0);
+    }
+    if !ctx.json {
+        let seen = r.anchor.map_or_else(
+            || "This machine has no record of the sequence it last saw.".to_owned(),
+            |a| format!("This machine last saw sequence {a}."),
+        );
+        println!(
+            "This state file was written at {} (sequence {}). {seen} Accepting it brings back \
+             what changed after {}: revoked API keys, deleted apps, ended sessions.",
+            r.written_at, r.sequence, r.written_at
+        );
+    }
+    if !yes {
+        print!("Accept it? Type yes: ");
+        let _ = std::io::stdout().flush();
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        if answer.trim() != "yes" {
+            println!("Nothing was changed.");
+            return Ok(1);
+        }
+    }
+    let sequence = r.sequence;
+    r.accept().await?;
+    out["accepted"] = json!(true);
+    ctx.print(&out, || {
+        format!("Accepted sequence {sequence}. Start Knoggin with `knoggin start`.")
+    });
+    Ok(0)
+}
+
 async fn use_previous(ctx: &Ctx<'_>, config: &Config, yes: bool) -> anyhow::Result<u8> {
     if ctx.json && !yes {
         // The question cannot be part of JSON output.
@@ -1375,7 +1450,7 @@ async fn use_previous(ctx: &Ctx<'_>, config: &Config, yes: bool) -> anyhow::Resu
             return Ok(1);
         }
     }
-    let bad = daemon::use_previous(config, &ctx.home).await?;
+    let bad = daemon::use_previous(config, &ctx.home, &p).await?;
     let moved = bad.map(|b| b.display().to_string());
     let mut out = serde_json::to_value(&p)?;
     out["setAside"] = json!(moved);
