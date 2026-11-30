@@ -87,6 +87,7 @@ let code: i32 = router::run_router(RouterStart {
                                // on Kubernetes the trial pod (KubernetesLauncher::dry_run) in place of attach
     backends: Backends { state_db, key_provider, launcher },
     timing: Timing::default(),
+    namespace,                 // launcher.kubernetes.namespace on Kubernetes, None for docker and ecs
 }, shutdown_signal).await;
 ```
 

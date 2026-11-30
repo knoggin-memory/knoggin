@@ -710,6 +710,9 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         None => (None, None, None),
     };
     let (stop, _watching) = stop_signal()?;
+    // Where user pods run, on Kubernetes only: neither launcher here runs containers that make
+    // start checks.
+    let namespace = None;
     // On one host the launcher service's client and its `attach`; on AWS ECS, whose spec is
     // the router's own task definition; on Kubernetes the launcher, whose spec it builds
     // from its settings, and the router's address for pods.
@@ -828,6 +831,7 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
             before_rollout: Some(before_rollout),
             backends,
             timing: Timing::default(),
+            namespace,
         },
         stopped(stop),
     )

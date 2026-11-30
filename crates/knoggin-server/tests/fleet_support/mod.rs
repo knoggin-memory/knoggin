@@ -112,6 +112,8 @@ pub struct Tweak<'a> {
     /// has them).
     pub relay: &'a mut bool,
     pub timing: &'a mut Timing,
+    /// Where user pods run when the launcher is on Kubernetes.
+    pub namespace: &'a mut Option<String>,
     /// The public listener's address.
     pub public: SocketAddr,
 }
@@ -323,6 +325,7 @@ impl Deployment {
         let mut edge = self.edge(&url);
         let mut one_host = true;
         let mut relay = false;
+        let mut namespace = None;
         let mut timing = Timing {
             silence: Duration::from_secs(2),
             events_silence: Duration::from_secs(3),
@@ -335,6 +338,7 @@ impl Deployment {
             one_host: &mut one_host,
             relay: &mut relay,
             timing: &mut timing,
+            namespace: &mut namespace,
             public: public_addr,
         });
         let start = RouterStart {
@@ -366,6 +370,7 @@ impl Deployment {
                 launcher: "docker",
             },
             timing,
+            namespace,
         };
         (start, url, internal_addr)
     }
