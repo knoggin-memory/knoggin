@@ -5,8 +5,8 @@
 //! still loads; an admin restore brings back an older snapshot; a forget outlives a kill
 //! right after its answer; the bucket self-test
 //! passes against SeaweedFS through the bucket gate, its no-delete check included; and the
-//! lifecycle task runs, keeping the snapshots from before a forget for a day, as the
-//! bucket's own listing shows.
+//! lifecycle task runs, keeping a forget's undo point for a day beside what routine
+//! thinning keeps, as the bucket's own listing shows.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -25,12 +25,16 @@ use reqwest::Method;
 use serde_json::Value;
 use stack::{Stack, docker, docker_ok, eventually, text};
 
-/// The store's snapshot names, newest first, from `knoggin admin snapshots`.
-fn snapshots(s: &Stack, store: &str) -> Vec<String> {
+/// `knoggin admin snapshots --json` for the store.
+fn listing(s: &Stack, store: &str) -> Value {
     let out = s.knoggin(&["admin", "snapshots", "--store", store, "--json"]);
     assert!(out.status.success(), "admin snapshots: {}", text(&out));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    v["items"]
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// The store's snapshot names, newest first, from `knoggin admin snapshots`.
+fn snapshots(s: &Stack, store: &str) -> Vec<String> {
+    listing(s, store)["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -263,6 +267,7 @@ async fn claim_serve_park_crash_and_restore() {
         .await;
     assert_eq!(forgot.status, 200, "{}", forgot.body);
     drop(alive);
+    let listed = listing(&s, &u.personal);
 
     // The lifecycle task runs once, exits 0 and says so in its own log.
     let name = format!("{}-lifecycle-once", s.project);
@@ -283,18 +288,43 @@ async fn claim_serve_park_crash_and_restore() {
         "lifecycle: {}{log}",
         text(&run)
     );
-    // Every snapshot from before that forget is still there, each removed about a day
-    // from now, and the bucket's own listing agrees.
-    let out = s.knoggin(&["admin", "snapshots", "--store", &u.personal, "--json"]);
-    assert!(out.status.success(), "admin snapshots: {}", text(&out));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    // A forget holds back no routine thinning: of the snapshots from before it, the pass
+    // keeps its undo point (the highest of them) and what the windows keep, which for
+    // snapshots of the last hour is the highest name of each 10-minute window they were
+    // written in. The forget undone by the restore keeps nothing. Exactly those are left,
+    // each from before the forget removed about a day from now, and the bucket's own
+    // listing agrees.
+    let mut windows = std::collections::BTreeMap::new();
+    for i in listed["items"].as_array().unwrap() {
+        let name: knoggin_core::snapshot::SnapshotName =
+            i["name"].as_str().unwrap().parse().unwrap();
+        let at = knoggin_core::Timestamp::parse_rfc3339(i["lastModified"].as_str().unwrap())
+            .unwrap()
+            .millis();
+        let top = windows.entry(at.div_euclid(600_000)).or_insert(name);
+        *top = (*top).max(name);
+    }
+    let undo = older[0].clone();
+    let mut expected: Vec<String> = windows.into_values().map(|n| n.to_string()).collect();
+    expected.push(undo.clone());
+    expected.sort();
+    expected.dedup();
+    let v = listing(&s, &u.personal);
     let items = v["items"].as_array().unwrap();
+    let mut names: Vec<String> = items
+        .iter()
+        .map(|i| i["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, expected, "before the pass: {listed}\nafter it: {v}");
     let now = knoggin_state::system_clock()();
-    for name in &older {
-        let item = items
-            .iter()
-            .find(|i| i["name"] == name.as_str())
-            .unwrap_or_else(|| panic!("{name} went: {v}"));
+    for item in items
+        .iter()
+        .filter(|i| older.iter().any(|n| i["name"] == n.as_str()))
+    {
+        if item["name"] == undo.as_str() {
+            assert_eq!(item["retainedBecause"], "undo", "{item}");
+        }
         assert_eq!(item["holdsForgotten"], true, "{item}");
         let at = knoggin_core::Timestamp::parse_rfc3339(item["removeAt"].as_str().unwrap())
             .unwrap()
@@ -303,11 +333,6 @@ async fn claim_serve_park_crash_and_restore() {
         assert!((23..=25).contains(&hours), "{item}");
         assert_eq!(item["removeBecause"], "forget", "{item}");
     }
-    let mut names: Vec<String> = items
-        .iter()
-        .map(|i| i["name"].as_str().unwrap().to_owned())
-        .collect();
-    names.sort();
     assert_eq!(bucket_snapshots(&s, &u.personal), names);
 }
 
