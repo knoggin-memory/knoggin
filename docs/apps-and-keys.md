@@ -43,11 +43,47 @@ Without `--app`, these commands act on your personal store. On a server, make ke
 Put the key in the environment variable `KNOGGIN_API_KEY`. Never write it into a config file.
 
 - **With `knoggin mcp`** on a local install: the bridge sends the key, and the agent reaches that key's store instead of your personal one.
-- **From another account on the same machine:** `knoggin mcp --socket <path>` reaches the local install's key-only socket with the key ([Local install](local-install.md)).
+- **From another account on the same machine:** `knoggin mcp --socket <path>` reaches the local install's key-only socket with the key ([below](#keeping-an-agent-away-from-your-other-memories)).
 - **By address:** send `Authorization: Bearer <key>` to `https://<your server>/mcp`. A local install has an address only with `server.bind` set, such as `127.0.0.1:7690`; then it is `http://127.0.0.1:7690/mcp`. Agents that can only run a command use `knoggin mcp --url <address>/mcp`, which reads `KNOGGIN_API_KEY` and refuses to send it over plain `http` to anything but a loopback address.
 - **The Python SDK** reads `KNOGGIN_API_KEY` too ([Python SDK](python-sdk.md)).
 
 A key cannot reach the account, other apps, other keys or admin pages. Only a signed-in browser, or on a local install your own account, can manage those.
+
+## Keeping an agent away from your other memories
+
+On a local install, give an agent one app and nothing else by running it under an OS account of its own, with that app's key, through the key-only socket ([Local install](local-install.md)).
+
+1. Make the app and a key:
+
+   ```sh
+   knoggin apps create research-agent
+   knoggin keys create --app research-agent
+   ```
+
+2. Once, with admin rights, make the agent's account and the socket's folder:
+
+   ```sh
+   # macOS
+   sudo sysadminctl -addUser knoggin-agent
+   sudo mkdir -p "/Library/Application Support/Knoggin/$USER"
+   sudo chown "$USER" "/Library/Application Support/Knoggin/$USER"
+   sudo chmod 755 "/Library/Application Support/Knoggin/$USER"
+   # Linux
+   sudo useradd --create-home knoggin-agent
+   sudo install -d -m 755 /var/lib/knoggin
+   sudo install -d -o "$USER" -m 755 "/var/lib/knoggin/$USER"
+   ```
+
+3. Set `server.key_socket` to `key.sock` in that folder, such as `/var/lib/knoggin/<you>/key.sock`, and restart Knoggin (`knoggin stop`, then `knoggin start`).
+
+4. Run the agent as `knoggin-agent`, with the key in `KNOGGIN_API_KEY`, and have it start `knoggin mcp --socket <that path>`, or use the Python SDK with `socket_path=` ([Python SDK](python-sdk.md)). Install the `knoggin` program where that account can run it, such as `/usr/local/bin`.
+
+What this gives you:
+
+- The agent's account cannot open your own socket and cannot read your data folder, your key file or your keychain. It cannot put anything into the socket's folder. Its key reaches the one app and no control route: not your personal store, your other apps, your keys or your account.
+- An app key used over your own socket keeps your own agents' memories apart, but it is not a wall between programs of one account: every program that runs as you is you, and can read your files.
+- On a server, an app can be marked isolated to get a container of its own ([Operations](operations.md)). On a local install the wall is the OS account.
+- An agent in a container or a virtual machine needs the socket's folder mounted into it, or the TCP listener (`server.bind`) with the risk described in [Local install](local-install.md).
 
 ## Where keys can be made
 
