@@ -11,7 +11,7 @@ export type ErrorBody = { code: Code, message: string,
  */
 field?: string, 
 /**
- * A fixed word, where the code has one (`store_locked`, `permission_denied`, `unavailable`).
+ * A fixed word, where the code has one (`store_locked`, `permission_denied`, `unavailable`, `resource_exhausted`).
  */
 reason?: string, 
 /**
