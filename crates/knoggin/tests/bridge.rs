@@ -312,3 +312,82 @@ fn a_key_socket_path_that_is_not_a_socket_is_refused() {
     assert_eq!(std::fs::read(&file).unwrap(), b"mine");
     assert!(!agent.root().exists());
 }
+
+/// What an agent under another account would run: the bridge with a cleared environment, a
+/// fresh empty home and only the key. It reaches the key's app and nothing else.
+#[test]
+fn an_app_key_over_the_key_socket_reaches_only_its_app() {
+    let dir = support::key_socket_dir();
+    let socket = dir.path().join("key.sock");
+    let path = socket.to_str().unwrap();
+    let home = Home::new().with("KNOGGIN_SERVER__KEY_SOCKET", path);
+    let mut d = home.daemon_with(|c| {
+        c.env_remove("KNOGGIN_SERVER__BIND");
+    });
+    let app = home.json(&["apps", "create", "research-agent"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let secret = home.json(&["keys", "create", "--app", "research-agent"])["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let personal = home.sock("GET", "/v1/session", &[], None).json()["personalStoreId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for (store, summary) in [
+        (personal.as_str(), "Marker of the personal store"),
+        (app.as_str(), "Marker of the research app"),
+    ] {
+        let r = home.sock(
+            "POST",
+            "/v1/memories",
+            &[("Knoggin-Store", store)],
+            Some(&json!({ "summary": summary })),
+        );
+        assert_eq!(r.status, 201, "{}", r.text());
+    }
+    let empty = tempfile::Builder::new().prefix("ag").tempdir().unwrap();
+    let mut cmd = std::process::Command::new(support::BIN);
+    cmd.args(["mcp", "--socket", path])
+        .env_clear()
+        .env("HOME", empty.path())
+        .env("KNOGGIN_HOME", empty.path())
+        .env("KNOGGIN_API_KEY", &secret);
+    let (out, err) = support::bridge_cmd(
+        cmd,
+        &[call(1, "recall_memories", json!({ "query": "marker" }))],
+    );
+    assert_eq!(out.len(), 1, "{err}");
+    let recalled = tool_json(&out[0]);
+    let found: Vec<&str> = recalled["memories"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{recalled}"))
+        .iter()
+        .map(|m| m["summary"].as_str().unwrap())
+        .collect();
+    assert_eq!(found, ["Marker of the research app"], "{err}");
+    assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0);
+    // On the socket itself: no control route, no other store, nothing without a key.
+    let auth = format!("Bearer {secret}");
+    let r = home.at(
+        &socket,
+        "GET",
+        "/v1/stores",
+        &[("Authorization", &auth)],
+        None,
+    );
+    assert_eq!(r.status, 403, "{}", r.text());
+    let r = home.at(
+        &socket,
+        "GET",
+        "/v1/memories",
+        &[("Authorization", &auth), ("Knoggin-Store", &personal)],
+        None,
+    );
+    assert_eq!(r.status, 400, "{}", r.text());
+    let r = home.at(&socket, "GET", "/v1/memories", &[], None);
+    assert_eq!(r.status, 401, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+}

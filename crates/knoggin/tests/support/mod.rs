@@ -294,6 +294,36 @@ impl Drop for Daemon {
     }
 }
 
+/// Runs `knoggin daemon`, which must refuse to start: exit code 1 within 20 seconds.
+pub fn refused(home: &Home) -> String {
+    let err = home.dir.path().join("refused.err");
+    let mut child = home
+        .cmd(&["daemon"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&err).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "the daemon started: {}",
+                std::fs::read_to_string(&err).unwrap()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let stderr = std::fs::read_to_string(&err).unwrap();
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    stderr
+}
+
 /// Stops a daemon that `knoggin start` started, whatever the test did.
 pub struct Started<'a>(pub &'a Home);
 
@@ -489,6 +519,11 @@ pub fn bridge(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    bridge_cmd(cmd, lines)
+}
+
+/// Runs a `knoggin mcp` command as given with `lines` on stdin and returns its output lines.
+pub fn bridge_cmd(mut cmd: Command, lines: &[Value]) -> (Vec<Value>, String) {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
