@@ -13,6 +13,7 @@ The one-host stack runs the Knoggin server on a single machine with Docker Compo
 | `db` | Postgres, the state database. Every record in it is sealed |
 | `backup` | A `pg_dump` at 03:00 UTC every night, to `./backups`, one file per weekday |
 | `s3`, `s3-init` | A SeaweedFS bucket, for trials only (profile `local-s3`) |
+| `s3-gate` | The router's only road to `s3`: passes reads and create-only uploads, refuses deletes and overwrites (profile `local-s3`) |
 
 A user's container loads that user's stores from the bucket, serves them, and parks after 10 idle minutes. It has no disk, no credentials and no way out but the router.
 
@@ -57,13 +58,14 @@ Every secret is a file in `./secrets`, mounted read-only into only the services 
 
 ## Your own bucket
 
-The bundled SeaweedFS is for trials: its internal interfaces have no sign-in, and the router's key there can delete, so `compose.yaml` sets `KNOGGIN_STORAGE__ROUTER_MAY_DELETE` for the router. For real use:
+The bundled SeaweedFS is for trials: its internal interfaces have no sign-in, so it sits on a network of its own, `bucket`, which only the lifecycle task and `s3-gate` join. The router reaches the bundled bucket only through that gate, which refuses deletes and overwrites (`s3-gate.Caddyfile`), so the router's self-test finds that its key cannot delete. Only the lifecycle task deletes snapshots, and the bundled bucket keeps no old versions, so a snapshot it deleted is gone for good. For real use:
 
 1. Point `[storage]` in `config.toml` at your S3-compatible bucket (`bucket`, `region`, `endpoint_url`, `force_path_style`).
-2. Give the router a key that can read, list and create objects but not delete them, in `secrets/s3_credentials`. Give the lifecycle task a key that can also delete, in `secrets/s3_credentials_lifecycle`. Remove the `KNOGGIN_STORAGE__ROUTER_MAY_DELETE` line from the router in `compose.yaml`: the router then refuses to start with a key that can delete.
-3. Leave the bucket's versioning and its own backups off, or accept that they keep an erased store readable for as long as they keep its objects.
-4. Drop `local-s3` from `COMPOSE_PROFILES` in `.env`.
-5. Run `docker compose exec router knoggin admin selftest`. The router also runs it at every start and refuses a bucket that fails.
+2. Remove the `KNOGGIN_STORAGE__ENDPOINT_URL` line from the router in `compose.yaml`, so that the router uses that bucket and not the gate.
+3. Give the router a key that can read, list and create objects but not delete them, in `secrets/s3_credentials`. Give the lifecycle task a key that can also delete, in `secrets/s3_credentials_lifecycle`. The router refuses to start with a key that can delete.
+4. A bucket-side undelete (versioning with an expiry for old versions) is optional: it adds its days to how long a forgotten memory or an erased store stays in the bucket. The bucket's own backups do the same for as long as they keep its objects.
+5. Drop `local-s3` from `COMPOSE_PROFILES` in `.env`.
+6. Run `docker compose exec router knoggin admin selftest`. The router also runs it at every start and refuses a bucket that fails.
 
 ## Upgrade
 
@@ -122,7 +124,7 @@ Measured in one run on a GitHub-hosted ubuntu-24.04 x86 runner, embedding 1,500 
 
 ## Networks, metrics and logs
 
-- The five networks take their ranges from `KNOGGIN_NET_PREFIX` (default `10.200`). A second stack on the same host needs another prefix.
+- The six networks take their ranges from `KNOGGIN_NET_PREFIX` (default `10.200`). A second stack on the same host needs another prefix.
 - Only the proxy is a trusted proxy. To scrape the router's metrics (port 9091), give the scraper a fixed address in the lower half of the `edge` network and add it to `KNOGGIN_SERVER__TRUSTED_PROXIES` in `compose.yaml`. That address is then trusted like the proxy.
 - **Nothing in front of Knoggin may log request addresses.** A request line can carry a search text, a tag or a one-time code. The bundled Caddy logs none. A proxy or tunnel of your own must not either.
 - `docker compose logs router` shows the router's log. Logs never hold memory text, keys or tokens.
