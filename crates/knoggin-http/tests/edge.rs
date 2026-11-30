@@ -2783,12 +2783,12 @@ async fn an_unchanged_setting_parks_nothing() {
 }
 
 /// The daemon's real routes, walked: every method of every route that names a store by
-/// its ID has a row in the role table (a server admin's routes under `/v1/admin/` act on
-/// any store), every row is a route the daemon serves, and the store layer's routes are
-/// exactly the routes with no store ID.
+/// its ID, a server admin's too, has a row in the role table (but the one route that has
+/// none, which is served), every row is a route the daemon serves, and the store layer's
+/// routes are exactly the routes with no store ID.
 #[tokio::test]
 async fn every_store_route_states_a_role() {
-    use knoggin_http::edge::access::{ROLES, SELECTED, names_a_store, role_of};
+    use knoggin_http::edge::access::{NO_ROW, ROLES, SELECTED, names_a_store, role_of};
     use knoggin_http::testing::{allowed_methods, path_of, route_patterns};
 
     let env = EdgeEnv::new().await;
@@ -2803,13 +2803,19 @@ async fn every_store_route_states_a_role() {
         }
     }
     for (method, pattern) in &served {
-        if !pattern.starts_with("/v1/admin/") {
+        if (method.as_str(), pattern.as_str()) != NO_ROW {
             assert!(
                 role_of(method, pattern).is_some(),
                 "{method} {pattern} has no row in the role table"
             );
         }
     }
+    assert!(
+        served
+            .iter()
+            .any(|(m, p)| (m.as_str(), p.as_str()) == NO_ROW),
+        "{NO_ROW:?} is not served"
+    );
     for (method, pattern, _) in ROLES {
         assert!(
             served.iter().any(|(m, p)| m == method && p == pattern),

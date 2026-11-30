@@ -70,6 +70,27 @@ pub fn test_field_keys() -> FieldKeys {
     FieldKeys::new(&knoggin_crypto::DataKey::from_bytes([0x42; 32]))
 }
 
+/// Takes `user`, whose email is in the email index, out of it and drops their
+/// `email_hash`: the user as written before the index existed.
+pub async fn unindex_email(db: &dyn StateDb, user: UserId) {
+    let item = db.get(&keys::user(user), ONE).await.unwrap().unwrap();
+    let mut doc = item.doc;
+    let hash = doc.as_object_mut().unwrap().remove("email_hash").unwrap();
+    db.write(vec![
+        Write::put(
+            Item::new(keys::user(user), ONE, doc),
+            Cond::Version(item.version),
+        ),
+        Write::delete(
+            keys::user_emails(hash.as_str().unwrap()),
+            user.to_string(),
+            Cond::Any,
+        ),
+    ])
+    .await
+    .unwrap();
+}
+
 /// Runs every case on `db`, which must start empty and read its time from `clock`.
 pub async fn conformance(db: Arc<dyn StateDb>, clock: &TestClock) {
     // Meta first: the field key may be made only while no user exists.
@@ -868,19 +889,7 @@ async fn the_email_index_follows_a_changed_email(
 
     // A user written before the index existed gets the item at the next write of the
     // record, as at a sign-in.
-    let item = db.get(&keys::user(id), ONE).await.unwrap().unwrap();
-    let hash = item.doc["email_hash"].as_str().unwrap().to_owned();
-    let mut doc = item.doc.clone();
-    doc.as_object_mut().unwrap().remove("email_hash");
-    db.write(vec![
-        Write::put(
-            Item::new(keys::user(id), ONE, doc),
-            Cond::Version(item.version),
-        ),
-        Write::delete(keys::user_emails(&hash), id.to_string(), Cond::Any),
-    ])
-    .await
-    .unwrap();
+    unindex_email(&**db, id).await;
     assert!(
         ids_by_email(&users, "marker-ann-again@example.com")
             .await

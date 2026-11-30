@@ -27,7 +27,7 @@ pub enum StoreRole {
 
 /// The role table: every route that names a store by `{id}`, by method and path pattern,
 /// with the least role it needs there. API keys and access tokens reach none of them.
-/// Routes under `/v1/admin/` are a server admin's, on any store, and have no row.
+/// A server admin's routes on a store need a row too; [`NO_ROW`] is the one route without.
 pub const ROLES: &[(&str, &str, StoreRole)] = &[
     ("GET", "/v1/stores/{id}", StoreRole::Viewer),
     ("PATCH", "/v1/stores/{id}", StoreRole::Admin),
@@ -43,6 +43,10 @@ pub const ROLES: &[(&str, &str, StoreRole)] = &[
     ),
     ("DELETE", "/v1/stores/{id}/keys/{keyId}", StoreRole::Admin),
 ];
+
+/// The one route that names a store and has no row in [`ROLES`]: a server admin reads any
+/// store's snapshots there, with no store check.
+pub const NO_ROW: (&str, &str) = ("GET", "/v1/admin/stores/{id}/snapshots");
 
 /// The routes with no store ID: they act on the store the credential selects, which is an
 /// API key's own store, an access token's personal store, or a session's `Knoggin-Store`

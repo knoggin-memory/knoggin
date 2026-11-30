@@ -565,16 +565,17 @@ async fn in_mode_none_the_router_refuses_a_state_database_with_another_user() {
 }
 
 /// The router's real routes, walked: every method of every route that names a store by
-/// its ID has a row in the role table (a server admin's routes under `/v1/admin/` act on
-/// any store), and every route with no store ID is forwarded.
+/// its ID, a server admin's too, has a row in the role table (but the one route that has
+/// none, which is served), and every route with no store ID is forwarded.
 #[tokio::test]
 async fn every_store_route_states_a_role() {
-    use knoggin_http::edge::access::{SELECTED, names_a_store, role_of};
+    use knoggin_http::edge::access::{NO_ROW, SELECTED, names_a_store, role_of};
     use knoggin_http::testing::{allowed_methods, path_of, route_patterns};
 
     let a = app(wide(), wide()).await;
     let patterns = route_patterns(&a.router);
     let mut checked = 0;
+    let mut no_row = false;
     for pattern in patterns.iter().filter(|p| names_a_store(p)) {
         // Sign-in is off: the request passes the check and the method router answers.
         let r = call(
@@ -587,7 +588,9 @@ async fn every_store_route_states_a_role() {
         .await;
         assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED, "{pattern}");
         for method in allowed_methods(r.headers()) {
-            if !pattern.starts_with("/v1/admin/") {
+            if (method.as_str(), pattern.as_str()) == NO_ROW {
+                no_row = true;
+            } else {
                 assert!(
                     role_of(&method, pattern).is_some(),
                     "{method} {pattern} has no row in the role table"
@@ -596,6 +599,7 @@ async fn every_store_route_states_a_role() {
             }
         }
     }
+    assert!(no_row, "{NO_ROW:?} is not served");
     assert!(checked >= 9, "{checked} routes checked: {patterns:?}");
     for pattern in SELECTED {
         assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
