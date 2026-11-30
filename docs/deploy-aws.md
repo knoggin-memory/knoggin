@@ -150,6 +150,8 @@ aws ecs run-task --cluster <cluster_name> --task-definition <name>-router --laun
 
 Replace `["admin","selftest"]` with the command you need. The output is in the router's log group. [Operations](operations.md) lists the commands.
 
+**Rotating keys:** run `admin retire-before now` until no lease is active, scale the router service to 0 and wait for a running lifecycle task to end (one that starts during the rotation refuses to start), then run `["admin","rotate-master-key"]` as above. It replaces the `state-key` item's key and the field key and seals every item again; KMS rotates the master key's own material. While it runs, the `state-key` item also holds the key before; the command removes it at the end. If it stops part-way, the router does not start; run it again. Then scale the router back up. [Operations](operations.md#rotating-keys) has the details.
+
 ## Restore
 
 **One store from an older snapshot:** list its snapshots with `admin snapshots --store <id>` (or the web UI's Server status page), then run `admin restore --store <id> --snapshot <generation>-<sequence>`. The user's container parks, and the next open loads that snapshot. Nothing is deleted, so a restore can be undone by restoring the snapshot that was newest before.
