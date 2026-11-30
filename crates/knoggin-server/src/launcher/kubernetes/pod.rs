@@ -157,7 +157,8 @@ pub(super) fn pod_name(id: Uuid) -> String {
 
 /// The first field that matters which the cluster changed in the echo of the trial pod.
 /// Fields that were not sent (default tolerations, a priority, a CPU value a cluster
-/// rewrites) are not compared.
+/// rewrites) are not compared, except that the container may neither override a security
+/// setting sent for the whole pod nor add a capability.
 pub(super) fn changed(sent: &Value, got: &Value, memory_mib: u64) -> Option<String> {
     let present = |v: &Value| v.as_array().is_some_and(|a| !a.is_empty());
     let (sent_pod, got_pod) = (&sent["spec"], &got["spec"]);
@@ -189,18 +190,24 @@ pub(super) fn changed(sent: &Value, got: &Value, memory_mib: u64) -> Option<Stri
             return Some(key.into());
         }
     }
-    let security = drift(
-        "securityContext",
-        &sent_pod["securityContext"],
-        &got_pod["securityContext"],
-    )
-    .or_else(|| {
-        drift(
-            "containers[0].securityContext",
-            &sent_c["securityContext"],
-            &got_c["securityContext"],
-        )
-    });
+    let (sent_pod_sc, got_sc) = (&sent_pod["securityContext"], &got_c["securityContext"]);
+    let at = "containers[0].securityContext";
+    let security = drift("securityContext", sent_pod_sc, &got_pod["securityContext"])
+        .or_else(|| drift(at, &sent_c["securityContext"], got_sc))
+        // The container's own value wins over the pod's, so the pod's must hold there too.
+        .or_else(|| {
+            sent_pod_sc.as_object()?.iter().find_map(|(k, v)| {
+                let own = &got_sc[k.as_str()];
+                if own.is_null() {
+                    None
+                } else {
+                    drift(&format!("{at}.{k}"), v, own)
+                }
+            })
+        })
+        .or_else(|| {
+            present(&got_sc["capabilities"]["add"]).then(|| format!("{at}.capabilities.add"))
+        });
     if security.is_some() {
         return security;
     }
@@ -260,13 +267,13 @@ pub(super) fn info(pod: &Pod) -> Option<ContainerInfo> {
         .any(|c| c.kind == "Ready" && c.status == "False");
     let state = if pod.ended() {
         RunState::Ended
-    } else if deleting && running.is_some() {
-        // It is parking.
-        RunState::Running
     } else {
         match status.phase.as_str() {
             "Pending" => RunState::Pending,
+            // Its node was lost, even while it was being deleted: with no readiness probe, a
+            // pod that parks stays ready until its container exits.
             "Running" if not_ready => return None,
+            // This includes a pod being deleted while it parks.
             "Running" if running.is_some() => RunState::Running,
             "Running" => RunState::Pending,
             _ => return None,

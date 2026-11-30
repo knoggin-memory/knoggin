@@ -178,6 +178,56 @@ fn status(code: u16, message: &str) -> ResponseTemplate {
     )
 }
 
+/// The log lines written on this thread while it is held; a `#[tokio::test]` runs the
+/// launcher's calls and tasks on its own thread.
+struct Logs {
+    sink: Arc<std::sync::Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl Logs {
+    fn capture() -> Self {
+        // A global subscriber that takes every line and writes none. With only this thread's
+        // subscriber, another test's thread that reaches a log line first records that
+        // nobody listens to it, for every thread, and this one never sees it.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
+        });
+        let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || LogWriter(writer.clone()))
+            .with_ansi(false)
+            .finish();
+        Self {
+            sink,
+            _guard: tracing::subscriber::set_default(subscriber),
+        }
+    }
+
+    /// The warnings written since the last call.
+    fn warnings(&self) -> Vec<String> {
+        let text = String::from_utf8(std::mem::take(&mut *self.sink.lock().unwrap())).unwrap();
+        text.lines()
+            .filter(|l| l.contains(" WARN "))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+struct LogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn mount_launch(rig: &Rig) {
     Mock::given(method("POST"))
         .and(path(PODS))
@@ -689,6 +739,7 @@ async fn a_spec_that_is_not_this_launchers_starts_nothing() {
 #[tokio::test]
 async fn launch_errors_map_without_the_apis_message() {
     let rig = Rig::new().await;
+    let logs = Logs::capture();
     let refused = LaunchError::Refused;
     let cases = [
         (
@@ -733,6 +784,13 @@ async fn launch_errors_map_without_the_apis_message() {
         assert_eq!(e, want, "{code} {message}");
         assert!(!e.to_string().contains(MARKER));
         assert!(!format!("{e:?}").contains(MARKER));
+        // The API's message goes to the log, as a warning of its own field.
+        let warnings = logs.warnings();
+        assert_eq!(warnings.len(), 1, "{code}: {warnings:?}");
+        assert!(
+            warnings[0].contains(&format!("api_message={message} {MARKER}")),
+            "{code}: {warnings:?}"
+        );
         // Nothing follows a refused pod.
         assert!(rig.calls("POST", SECRETS).await.is_empty());
     }
@@ -881,10 +939,20 @@ async fn pods_map_to_container_facts() {
     let mut s = running_status();
     s["conditions"] = json!([{"type": "Ready", "status": "False"}]);
     assert!(described(&rig, id, pod(id, s.clone())).await.is_empty());
-    // Being deleted while the container still runs: it is parking.
+    // Being deleted while the container still runs: it is parking, and still ready (it has
+    // no readiness probe).
+    let mut p = pod(id, running_status());
+    p["metadata"]["deletionTimestamp"] = json!("2026-11-30T11:59:00Z");
+    let i = one(described(&rig, id, p).await);
+    assert_eq!(
+        (i.state, i.address.unwrap().to_string()),
+        (RunState::Running, "10.1.2.3:8443".into())
+    );
+    // Being deleted and not ready: its node was lost while it parked, or the node's pods were
+    // evicted after it was lost. Unknown too.
     let mut p = pod(id, s);
     p["metadata"]["deletionTimestamp"] = json!("2026-11-30T11:59:00Z");
-    assert_eq!(one(described(&rig, id, p).await).state, RunState::Running);
+    assert!(described(&rig, id, p).await.is_empty());
     // Phase Unknown: unknown.
     assert!(
         described(&rig, id, pod(id, json!({"phase": "Unknown"})))
@@ -1029,6 +1097,7 @@ async fn with_node_reads_a_cordoned_or_marked_node_is_draining() {
             false,
         ),
     ];
+    let logs = Logs::capture();
     for (node, body, code, draining) in nodes {
         let id = Uuid::now_v7();
         let mut p = pod(id, running_status());
@@ -1059,7 +1128,46 @@ async fn with_node_reads_a_cordoned_or_marked_node_is_draining() {
         rig.advance(2_000);
         rig.launcher.describe(&handle).await.unwrap();
         assert_eq!(rig.calls("GET", &node_path).await.len(), 2, "{node}");
+        // A refused read is logged once, not on every read.
+        let warnings = logs.warnings();
+        if code == 403 {
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            assert!(
+                warnings[0].contains("the router may not read nodes"),
+                "{warnings:?}"
+            );
+        } else {
+            assert!(warnings.is_empty(), "{node}: {warnings:?}");
+        }
     }
+    // Nor again for another node.
+    let id = Uuid::now_v7();
+    let mut p = pod(id, running_status());
+    p["spec"]["nodeName"] = json!("node-refused-too");
+    rig.server.reset().await;
+    Mock::given(method("GET"))
+        .and(path(format!("{PODS}/{}", name(id))))
+        .respond_with(ResponseTemplate::new(200).set_body_json(p))
+        .mount(&rig.server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/nodes/node-refused-too"))
+        .respond_with(status(403, "forbidden"))
+        .mount(&rig.server)
+        .await;
+    let infos = rig
+        .launcher
+        .describe(&[LaunchHandle(name(id))])
+        .await
+        .unwrap();
+    assert!(!infos[0].draining);
+    assert_eq!(
+        rig.calls("GET", "/api/v1/nodes/node-refused-too")
+            .await
+            .len(),
+        1
+    );
+    assert!(logs.warnings().is_empty());
 }
 
 #[tokio::test]
@@ -1408,6 +1516,11 @@ async fn the_trial_pod_passes_when_the_cluster_keeps_it() {
         c["resources"]["limits"]["cpu"] = json!("1");
         c["resources"]["limits"]["memory"] = json!("1536Mi");
         c["securityContext"]["seLinuxOptions"] = json!({"type": "added"});
+        // The pod's own security values, repeated for the container, change nothing.
+        c["securityContext"]["runAsUser"] = json!(65532);
+        c["securityContext"]["runAsNonRoot"] = json!(true);
+        c["securityContext"]["seccompProfile"] = json!({"type": "RuntimeDefault"});
+        c["securityContext"]["capabilities"]["add"] = json!([]);
         c["terminationMessagePath"] = json!("/dev/termination-log");
     })
     .await;
@@ -1449,7 +1562,7 @@ async fn memory_written_back_in_another_unit_is_the_same() {
 async fn the_trial_pod_refuses_a_rewritten_pod() {
     let rig = Rig::new().await;
     let env = env(Uuid::now_v7());
-    let cases: [(Change, &str); 11] = [
+    let cases: [(Change, &str); 16] = [
         (
             |p| {
                 p["spec"]["containers"]
@@ -1504,6 +1617,33 @@ async fn the_trial_pod_refuses_a_rewritten_pod() {
         (
             |p| p["spec"]["securityContext"]["seccompProfile"]["type"] = json!("Unconfined"),
             "securityContext.seccompProfile.type",
+        ),
+        // A container's own value overrides the pod's.
+        (
+            |p| p["spec"]["containers"][0]["securityContext"]["runAsUser"] = json!(0),
+            "containers[0].securityContext.runAsUser",
+        ),
+        (
+            |p| p["spec"]["containers"][0]["securityContext"]["runAsGroup"] = json!(0),
+            "containers[0].securityContext.runAsGroup",
+        ),
+        (
+            |p| p["spec"]["containers"][0]["securityContext"]["runAsNonRoot"] = json!(false),
+            "containers[0].securityContext.runAsNonRoot",
+        ),
+        (
+            |p| {
+                p["spec"]["containers"][0]["securityContext"]["seccompProfile"] =
+                    json!({"type": "Unconfined"});
+            },
+            "containers[0].securityContext.seccompProfile.type",
+        ),
+        (
+            |p| {
+                p["spec"]["containers"][0]["securityContext"]["capabilities"]["add"] =
+                    json!(["SYS_ADMIN"]);
+            },
+            "containers[0].securityContext.capabilities.add",
         ),
         (
             |p| p["spec"]["dnsPolicy"] = json!("ClusterFirst"),
@@ -1591,6 +1731,7 @@ async fn the_trial_pod_reports_the_clusters_refusal() {
             .contains("admission policy denied the request")
     );
     // A full namespace only warns.
+    let logs = Logs::capture();
     refuse(
         &rig,
         &env,
@@ -1599,6 +1740,14 @@ async fn the_trial_pod_reports_the_clusters_refusal() {
     )
     .await
     .unwrap();
+    let warnings = logs.warnings();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0]
+            .contains("the users namespace is full; the trial user pod could not be checked")
+            && warnings[0].contains("namespace=users"),
+        "{warnings:?}"
+    );
     // No answer, or not yet: worth another try.
     for code in [401, 429, 500, 503] {
         assert_eq!(

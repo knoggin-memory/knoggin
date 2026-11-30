@@ -336,7 +336,7 @@ impl Inner {
     /// A refused call as a `LaunchError`; the API's message goes to the log only.
     fn refused(&self, what: &str, status: u16, body: &[u8]) -> LaunchError {
         let message = message(body);
-        tracing::warn!(kind = "kubernetes", status, message = %message, "the cluster refused to {what}");
+        tracing::warn!(kind = "kubernetes", status, api_message = %message, "the cluster refused to {what}");
         refusal(status, &message)
     }
 
