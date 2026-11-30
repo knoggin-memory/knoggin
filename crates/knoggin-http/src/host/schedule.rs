@@ -25,6 +25,9 @@ const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// When the timers of `open` next want a snapshot.
 fn timer_deadline(open: &OpenStore, timing: SnapshotTiming) -> Option<Instant> {
     let t = lock(&open.timers);
+    if let Some(at) = t.urgent {
+        return Some(at);
+    }
     let content = match (t.content_first, t.content_last) {
         (Some(first), Some(last)) => Some((last + timing.quiet).min(first + timing.longest)),
         _ => None,
@@ -50,17 +53,14 @@ pub(super) async fn store_task(host: Weak<StoreHost>, open: Arc<OpenStore>) {
     };
     let mut next_sweep = Instant::now() + SWEEP_EVERY;
     // A restored store is saved at once: its first commit records the restore.
-    let mut retry: Option<(Instant, Duration)> = open
-        .restoring
-        .load(Ordering::Relaxed)
-        .then(|| (Instant::now(), Duration::from_millis(500)));
+    let mut retry: Option<Instant> = open.restoring.load(Ordering::Relaxed).then(Instant::now);
     let mut idle_not_before = Instant::now();
     loop {
         let now = Instant::now();
         let timer = timer_deadline(&open, timing);
         let mut wake = next_sweep;
         // While a failed snapshot waits for its retry, new changes do not cut the wait.
-        if let Some(at) = retry.map(|r| r.0).or(timer) {
+        if let Some(at) = retry.or(timer) {
             wake = wake.min(at);
         }
         if let Some(idle) = idle {
@@ -83,7 +83,7 @@ pub(super) async fn store_task(host: Weak<StoreHost>, open: Arc<OpenStore>) {
             next_sweep = now + SWEEP_EVERY;
         }
         let due = match retry {
-            Some((at, _)) => now >= at,
+            Some(at) => now >= at,
             None => timer_deadline(&open, timing).is_some_and(|t| now >= t),
         };
         if due {
@@ -92,9 +92,8 @@ pub(super) async fn store_task(host: Weak<StoreHost>, open: Arc<OpenStore>) {
                 Ok(()) => retry = None,
                 Err(BackendError::LeaseLost | BackendError::Deleted) => return,
                 Err(_) => {
-                    let backoff =
-                        retry.map_or(Duration::from_secs(1), |r| (r.1 * 2).min(MAX_BACKOFF));
-                    retry = Some((Instant::now() + backoff, backoff));
+                    let backoff = Duration::from_secs(open.backoff.load(Ordering::Relaxed));
+                    retry = Some(Instant::now() + backoff);
                 }
             }
         }
@@ -202,6 +201,7 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
             last_write_at: summary.last_write_at,
             last_write_client: summary.last_write_client,
             restored: state.restored,
+            forget_epoch: counters.forgets,
         };
         match host.backend.save(id, snap).await {
             Ok(()) => {
@@ -214,6 +214,9 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
                 open.restoring.store(false, Ordering::Relaxed);
                 open.last_sequence.store(name.sequence(), Ordering::Relaxed);
                 open.upload_blocked.store(false, Ordering::Relaxed);
+                open.backoff.store(0, Ordering::Relaxed);
+                open.durable
+                    .send_modify(|d| d.forgets = d.forgets.max(counters.forgets));
                 let elapsed = started.elapsed();
                 let c = &host.counters;
                 c.snapshot_count.fetch_add(1, Ordering::Relaxed);
@@ -228,6 +231,12 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
             Err(BackendError::NameTaken) => state.next_sequence += 1,
             Err(e) => {
                 open.snapshot_failed.store(true, Ordering::Relaxed);
+                let backoff = match open.backoff.load(Ordering::Relaxed) {
+                    0 => 1,
+                    b => (b * 2).min(MAX_BACKOFF.as_secs()),
+                };
+                open.backoff.store(backoff, Ordering::Relaxed);
+                open.durable.send_modify(|d| d.failures += 1);
                 host.counters
                     .snapshot_failures
                     .fetch_add(1, Ordering::Relaxed);

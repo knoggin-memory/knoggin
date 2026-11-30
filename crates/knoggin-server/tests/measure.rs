@@ -11,7 +11,7 @@
 //! - `server`: the one-host stack with the real model. Fills the personal store through
 //!   the import route from a `knoggin-bench gen-export` file and waits until the embedding
 //!   queue is empty (the first-answer time is measured only then), then measures peak memory, the
-//!   first-answer time and snapshots.
+//!   first-answer time, snapshots and the time a forget takes to answer.
 //! - `local_daemon`: `knoggin daemon` in a temporary `KNOGGIN_HOME`, filled the same way,
 //!   for snapshots on local disk.
 //! - `seaweedfs`: the bucket self-test and an upload that outlasts its link.
@@ -896,6 +896,27 @@ async fn server() {
             "no snapshot"
         );
         phases.push(row("snapshot".into(), &w, t));
+        // A forget answers once a snapshot that holds it is saved.
+        let id = saved.json()["id"].as_str().unwrap().to_owned();
+        let t = Instant::now();
+        let forgot = s
+            .call(
+                Method::DELETE,
+                &format!("/v1/memories/{id}"),
+                &Cred::None,
+                &[],
+                None,
+            )
+            .await;
+        let took = t.elapsed();
+        assert_eq!(forgot.status, 200, "{}", forgot.body);
+        println!(
+            "forget at {} memories: answered in {:.0} ms",
+            e.size,
+            took.as_secs_f64() * 1000.0
+        );
+        assert!(took < Duration::from_secs(20), "a forget took {took:?}");
+        phases.push(row("forget".into(), &w, t));
     } else {
         println!("snapshot phase skipped: the save answered {}", saved.body);
     }

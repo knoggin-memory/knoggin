@@ -88,6 +88,8 @@ const MAX_SNAPSHOT_TRIES: usize = 3;
 const UPLOAD_BLOCKED_RETRY: u32 = 60;
 /// `Retry-After` of a write to a restored store whose first save has not committed.
 const RESTORING_RETRY: u32 = 2;
+/// How long a forget waits for the snapshot that holds it before it answers `not_saved`.
+const FORGET_SAVE_WAIT: Duration = Duration::from_secs(20);
 
 /// What a host is built with.
 #[derive(Debug, Clone)]
@@ -189,6 +191,17 @@ struct Timers {
     content_first: Option<Instant>,
     content_last: Option<Instant>,
     bookkeeping_first: Option<Instant>,
+    /// When a forget began to wait: save now (a failed snapshot's retry wait still holds).
+    urgent: Option<Instant>,
+}
+
+/// How far the saved snapshots of an open store reach, for the forgets that wait on them.
+#[derive(Debug, Clone, Copy)]
+struct Durable {
+    /// The forget counter of the last saved snapshot.
+    forgets: u64,
+    /// Failed snapshots so far; a waiting forget gives up at the next one.
+    failures: u64,
 }
 
 /// What the scheduler knows about saving one store.
@@ -242,6 +255,11 @@ pub(crate) struct OpenStore {
     snapshot_failed: AtomicBool,
     /// The size of the last snapshot read or written, when known.
     snapshot_bytes: Mutex<Option<u64>>,
+    /// What the saved snapshots hold, for forgets that answer only once saved.
+    durable: watch::Sender<Durable>,
+    /// Seconds before the next try after a failed snapshot: 1, doubling up to 60; 0 after
+    /// a snapshot went through.
+    backoff: AtomicU64,
 }
 
 impl fmt::Debug for OpenStore {
@@ -799,6 +817,11 @@ impl StoreHost {
             last_sweep: Mutex::new(now()),
             snapshot_failed: AtomicBool::new(false),
             snapshot_bytes: Mutex::new(snapshot_bytes),
+            durable: watch::Sender::new(Durable {
+                forgets: current.forgets,
+                failures: 0,
+            }),
+            backoff: AtomicU64::new(0),
         });
         if current.bookkeeping != saved.bookkeeping {
             lock(&open.timers).bookkeeping_first = Some(Instant::now());
@@ -1023,6 +1046,8 @@ impl StoreHost {
         if let Some(task) = lock(&open.task).take() {
             task.abort();
         }
+        // Nothing more is saved in this open: forgets that wait give up.
+        open.durable.send_modify(|d| d.failures += 1);
         metrics::gauge!("knoggin_open_stores").decrement(1.0);
         self.recheck_budget();
         self.report_queue_depth();
@@ -1169,6 +1194,35 @@ impl StoreHost {
 
     pub(crate) fn notify_work(&self) {
         self.work.notify_one();
+    }
+
+    /// Returns once a saved snapshot holds the forget counter `target`, asking the store
+    /// task to save now when none does yet. A failed snapshot, or none within
+    /// `FORGET_SAVE_WAIT`, answers `unavailable` with reason `not_saved`; the change stays
+    /// and the store task keeps trying. A request that gives up drops only its own wait.
+    pub(crate) async fn wait_durable(&self, open: &OpenStore, target: u64) -> Result<(), ApiError> {
+        let mut durable = open.durable.subscribe();
+        let failures = {
+            let d = durable.borrow_and_update();
+            if d.forgets >= target {
+                return Ok(());
+            }
+            d.failures
+        };
+        lock(&open.timers).urgent.get_or_insert_with(Instant::now);
+        open.wake.notify_one();
+        let waited = tokio::time::timeout(
+            FORGET_SAVE_WAIT,
+            durable.wait_for(|d| d.forgets >= target || d.failures != failures),
+        )
+        .await;
+        let saved = matches!(&waited, Ok(Ok(d)) if d.forgets >= target);
+        drop(waited);
+        if saved {
+            return Ok(());
+        }
+        let backoff = open.backoff.load(Ordering::Relaxed).clamp(1, 60);
+        Err(ApiError::not_saved(u32::try_from(backoff).unwrap_or(60)))
     }
 }
 

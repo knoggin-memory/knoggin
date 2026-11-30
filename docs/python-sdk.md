@@ -151,6 +151,8 @@ The model is called once. It is shown the conversation as data, never as instruc
 
 Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError` (with the narrower `StorageFull` and `SnapshotLimit`, picked by `reason`), `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.
 
+When a forget answers, it has been saved. If saving fails, the forget answers `unavailable`; send it again with the same idempotency key, which the client's own retries do. This covers `forget`, `forget_many`, `namespaces.delete` and `forget_user`.
+
 Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout` are retried with back-off, honouring `Retry-After`. Every write but an import carries one idempotency key for all its attempts, so a retry is never applied twice. A write that ends without a known outcome raises `WriteOutcomeUnknown`. Knoggin answers `rate_limited` and `upgrading` only before it starts on a request (a server that had to send a request again to a new container answers every refusal but `invalid_argument` with `unavailable` instead, because the first try may have been applied), so a write refused with one of those two was not applied and ends with the last error; after `unavailable`, `timeout` or no answer its outcome is unknown. An import is sent once; sending the same file again is safe, because lines already there are skipped.
 
 ## Typed memories

@@ -87,19 +87,23 @@ fn client(w: &WriteContext) -> Option<&str> {
 }
 
 impl StoreHost {
-    /// One client write, idempotent when it has a key (and is not a dry run).
+    /// One client write, idempotent when it has a key (and is not a dry run). A `durable`
+    /// write that removed memories answers only once a saved snapshot holds it, and so does
+    /// its replayed answer.
     async fn idempotent<T: Serialize + Send + 'static>(
         &self,
         ctx: &RequestContext,
         kind: WriteKind,
+        durable: bool,
         keyed: Option<(String, [u8; 32])>,
         at: Timestamp,
         op: Op<T>,
     ) -> Result<Reply<T>, ApiError> {
         let write = ctx.write_context();
         let (open, _permit) = self.open_for(ctx).await?;
-        let (reply, events) = self
+        let (reply, events, wait) = self
             .write_on(&open, kind, move |s| {
+                let before = s.changes().forgets;
                 let mut events = Vec::new();
                 let reply = match keyed {
                     Some((key, hash)) => s
@@ -110,10 +114,18 @@ impl StoreHost {
                         }),
                     None => op(s, &write, at, &mut events).map(|(t, _)| Reply::Fresh(t)),
                 };
-                reply.map(|r| (r, events)).map_err(ApiError::from)
+                let reply = reply.map_err(ApiError::from)?;
+                // A replayed answer waits for the counter as it is now, which covers the
+                // run that recorded it.
+                let after = s.changes().forgets;
+                let wait = (durable && (after > before || reply.is_replayed())).then_some(after);
+                Ok((reply, events, wait))
             })
             .await?;
         open.events().publish(events);
+        if let Some(target) = wait {
+            self.wait_durable(&open, target).await?;
+        }
         Ok(reply)
     }
 
@@ -178,6 +190,7 @@ impl StoreHost {
             .idempotent(
                 ctx,
                 WriteKind::Client,
+                false,
                 keyed,
                 at,
                 Box::new(move |s, w, at, ev| {
@@ -217,6 +230,7 @@ impl StoreHost {
             .idempotent(
                 ctx,
                 WriteKind::Client,
+                false,
                 keyed,
                 at,
                 Box::new(move |s, w, at, ev| {
@@ -256,6 +270,7 @@ impl StoreHost {
             .idempotent(
                 ctx,
                 WriteKind::Client,
+                false,
                 keyed,
                 at,
                 Box::new(move |s, w, at, ev| {
@@ -285,6 +300,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             WriteKind::Client,
+            false,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
@@ -318,6 +334,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             WriteKind::MakesRoom,
+            true,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
@@ -349,6 +366,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             kind,
+            true,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {
@@ -380,6 +398,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             WriteKind::Client,
+            false,
             keyed,
             now(),
             Box::new(move |s, w, at, _| Ok((s.move_memories(req, w, at)?, Vec::new()))),
@@ -399,6 +418,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             WriteKind::Client,
+            false,
             keyed,
             now(),
             Box::new(move |s, w, at, _| Ok((s.create_namespace(req, w, at)?, Vec::new()))),
@@ -424,6 +444,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             kind,
+            false,
             keyed,
             now(),
             Box::new(move |s, w, at, _| Ok((s.update_namespace_policy(req, w, at)?, Vec::new()))),
@@ -450,6 +471,7 @@ impl StoreHost {
         self.idempotent(
             ctx,
             kind,
+            true,
             keyed,
             now(),
             Box::new(move |s, w, at, ev| {

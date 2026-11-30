@@ -2,7 +2,8 @@
 //! The one-host stack's lifecycle: a request
 //! claims a container, which serves and parks when idle; a container that crashes after
 //! its snapshot loses nothing, one that crashes before it loses that write and the store
-//! still loads; an admin restore brings back an older snapshot; the bucket self-test
+//! still loads; a forget outlives a kill right after its answer; an admin restore brings
+//! back an older snapshot; the bucket self-test
 //! passes against SeaweedFS; and the lifecycle task runs.
 #![allow(
     clippy::unwrap_used,
@@ -18,6 +19,7 @@ mod stack;
 
 use std::time::Duration;
 
+use reqwest::Method;
 use serde_json::Value;
 use stack::{Stack, docker, docker_ok, eventually, text};
 
@@ -81,7 +83,8 @@ async fn claim_serve_park_crash_and_restore() {
     // A crash after the snapshot loses nothing.
     let before = snapshots(&s, &u.personal).len();
     let alive = s.keep_alive(vec![u.token.clone()]);
-    assert_eq!(s.save(&u.token, None, "second memory").await.status, 201);
+    let second_memory = s.save(&u.token, None, "second memory").await;
+    assert_eq!(second_memory.status, 201, "{}", second_memory.body);
     assert!(
         eventually(limit, || async {
             snapshots(&s, &u.personal).len() > before
@@ -109,6 +112,25 @@ async fn claim_serve_park_crash_and_restore() {
             200,
             vec!["second memory".to_owned(), "first memory".to_owned()]
         )
+    );
+
+    // A forget answers once it is saved: a kill right after the answer keeps it forgotten.
+    let id = second_memory.json()["id"].as_str().unwrap().to_owned();
+    let forgot = s
+        .call(
+            Method::DELETE,
+            &format!("/v1/memories/{id}"),
+            &u.token,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(forgot.status, 200, "{}", forgot.body);
+    let fourth = s.container_of(&u).unwrap();
+    docker_ok(&["kill", "-s", "KILL", &fourth.docker_id]);
+    assert_eq!(
+        s.summaries(&u.token, None).await,
+        (200, vec!["first memory".to_owned()])
     );
 
     // Restore the first snapshot: the command parks the container and waits for it.

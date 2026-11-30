@@ -466,6 +466,7 @@ impl StoreBackend for RouterBackend {
             last_write_at,
             last_write_client,
             restored,
+            forget_epoch,
         } = snapshot;
         let request = SnapshotsRequest {
             sequence: name.sequence(),
@@ -528,6 +529,7 @@ impl StoreBackend for RouterBackend {
             last_write_client,
             size_bytes: len,
             restored: restored.map(|n| n.to_string()),
+            forget_epoch,
         };
         let body = to_json(&commit)?;
         self.pending().insert(
@@ -636,6 +638,7 @@ mod tests {
             last_write_at: None,
             last_write_client: None,
             restored: None,
+            forget_epoch: 0,
         };
         assert_eq!(
             backend.save(other, snapshot).await.err(),

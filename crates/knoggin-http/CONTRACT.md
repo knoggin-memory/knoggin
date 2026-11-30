@@ -53,6 +53,11 @@ recording (only with `memory:write`), the budget and the upload block.
   match. Dry runs are never recorded. Names: `store_memory`, `store_memories`,
   `supersede_memory`, `reinforce_memory`, `forget_memory`, `forget_memories`, `move_memories`,
   `create_namespace`, `update_namespace_policy`, `delete_namespace`.
+- `forget_memory`, `forget_memories` and `delete_namespace` answer only once a saved snapshot
+  holds what they removed, a replayed answer too (the store task saves at once). A failed save,
+  or none within 20 seconds, answers 503 `unavailable`, reason `not_saved`, `Retry-After` the
+  store's back-off; the change stays and the store keeps trying. A dry run or a forget that
+  removed nothing answers at once.
 - Reads: `get_memory`, `find_similar`, `list_memories`, `list_namespaces`, `list_tags`,
   `namespace_stats`, `recall` (returns `RecallResponse`), `context` (returns the whole
   `Context` with `model` and `webUrl`).
