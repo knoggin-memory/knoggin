@@ -361,7 +361,7 @@ pub trait ItemKey: Send + Sync {
     /// mode. Run again after a run that stopped, it adds at most a key that nothing uses.
     async fn replace(&self, keys: &dyn KeyProvider) -> Result<(), AdminError>;
     /// Only the current item key is kept. `false` when the key set file cannot be written:
-    /// the next `--prepare` drops the old key.
+    /// the old key stays in it and opens nothing.
     async fn finish(&self, keys: &dyn KeyProvider) -> Result<bool, AdminError>;
     /// Whether the item key is a key set file (one host), which `--prepared` takes as it is.
     /// Otherwise it is in the database, and the rotation replaces it there (AWS).
@@ -385,7 +385,7 @@ pub struct Rotated {
     /// What the walk did.
     pub walk: reseal::Report,
     /// Whether the state key set file kept only its current key. When it could not be
-    /// written, the next `--prepare` drops the old one.
+    /// written, the old key stays in it and opens nothing.
     pub state_key_set_trimmed: bool,
     /// This run finished a rotation that an earlier run started and made the keys of; it
     /// made no key itself.
@@ -564,33 +564,30 @@ pub struct Prepared {
 }
 
 /// `admin rotate-master-key --prepare`, where the key files can be written. It touches no
-/// database. The master key set gets a new current key first; then the state key set
-/// keeps only its current key (dropping the key a rotation before replaced, when it could
-/// not write the file) and gets a new current key. A master key file that cannot be
-/// written leaves the state key file as it was. `--prepared` then rotates with the files
-/// as they are.
+/// database and removes no key: the master key set gets a new current key first, then the
+/// state key set. A key set keeps the keys before, which open nothing: a rotation reads
+/// only with the current state key and the one the database is still under, so running
+/// this twice before `--prepared` is safe. A master key file that cannot be written leaves
+/// the state key file as it was. `--prepared` then rotates with the files as they are.
 pub async fn prepare_rotation(
     master_key_file: Option<&Path>,
     state_key_file: Option<&Path>,
 ) -> Result<Prepared, AdminError> {
-    let add = |path: Option<&Path>, trim: bool| {
+    let add = |path: Option<&Path>| {
         let path = path.map(Path::to_path_buf);
         key_file(move || {
             let Some(path) = path else {
                 return Ok(None);
             };
             let mut set = read_set(&path)?;
-            if trim {
-                set.keep_only_current();
-            }
             set.rotate().map_err(|e| AdminError::Keys(e.to_string()))?;
             replace_key_set(&path, &set)
                 .map_err(|e| AdminError::Keys(format!("{}: {e}", path.display())))?;
             Ok(Some(set.current_kek_id()))
         })
     };
-    let master_kek_id = add(master_key_file, false).await?;
-    let state_key_id = add(state_key_file, true).await?;
+    let master_kek_id = add(master_key_file).await?;
+    let state_key_id = add(state_key_file).await?;
     Ok(Prepared {
         master_kek_id,
         state_key_id,

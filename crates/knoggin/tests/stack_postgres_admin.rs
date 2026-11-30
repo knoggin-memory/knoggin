@@ -3,7 +3,8 @@
 //! master key file and the state key set file beside it: a rotation with key files it can
 //! write, the same on a read-only mount in two steps (`--prepare`, then `--prepared`), and
 //! a rotation that stopped part-way, which keeps the other admin commands out until the
-//! command is run again.
+//! command is run again, and the old state keys a read-only mount keeps, which open
+//! nothing.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,7 +25,10 @@ use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::source::{FileRule, create_key_file, read_key_file};
 use knoggin_crypto::{LocalKeyProvider, MasterKeySet};
 use knoggin_server::admin::replace_key_set;
-use knoggin_state::{Meta, NewStore, NewUser, PostgresDb, Sessions, StateDb, Users, reseal};
+use knoggin_state::{
+    Cond, Item, Meta, NewStore, NewUser, PostgresDb, Sessions, StateDb, StateError, Users, Write,
+    reseal,
+};
 use support::{Home, Out};
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
@@ -357,5 +361,60 @@ async fn an_interrupted_rotation_on_postgres_is_finished_by_running_the_command_
     finish(0);
     assert_eq!(s.state_set().len(), 1);
     s.opens(id).await;
+    container.rm().await.unwrap();
+}
+
+/// Running `--prepare` twice before `--prepared` only adds keys, so `--prepared` rotates
+/// from the state key the database is still under and everything opens. The state key file
+/// keeps the keys before, and they open nothing: a record sealed with one of them is refused
+/// by a router's reads and stops the next rotation's walk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn preparing_twice_still_rotates_and_the_old_state_keys_open_nothing() {
+    let (container, url) = postgres().await;
+    let s = Server::new(&url);
+    let id = s.fill().await;
+    let clock = knoggin_state::system_clock;
+    // Whoever keeps the first state key.
+    let old = PostgresDb::connect(&url, &s.state_set(), clock())
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let o = s.admin(&["rotate-master-key", "--prepare"]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    }
+    let master = s.master_set();
+    assert_eq!((master.len(), s.state_set().len()), (3, 3));
+
+    s.read_only(true);
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let r = o.json();
+    assert_eq!(r["fieldKey"], "replaced");
+    assert_eq!(r["kekId"], master.current_kek_id().as_str());
+    assert_eq!(r["sessionsEnded"], 1);
+    assert_eq!(s.state_set().len(), 3);
+    s.opens(id).await;
+
+    old.write(vec![Write::put(
+        Item::new("users", "planted", serde_json::json!({})),
+        Cond::Any,
+    )])
+    .await
+    .unwrap();
+    let router = PostgresDb::connect(&url, &s.state_set(), clock())
+        .await
+        .unwrap();
+    assert!(matches!(
+        router.get("users", "planted").await,
+        Err(StateError::Corrupt(_))
+    ));
+    s.read_only(false);
+    let o = s.admin(&["rotate-master-key", "--prepare"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    s.read_only(true);
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_refused(&o, "an item does not open");
+    s.read_only(false);
     container.rm().await.unwrap();
 }

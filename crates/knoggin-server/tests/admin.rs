@@ -304,7 +304,8 @@ async fn retire_before_sets_and_clears_the_time_and_counts_active_leases() {
 
 /// A state key set file over a database in memory, as Postgres's would be: the database
 /// opens for a router only under the key that sealed its schema record, which the end of a
-/// rotation seals again under the current key.
+/// rotation seals again under the current key. In re-seal mode it opens while that key is
+/// still in the file.
 struct FileItemKey {
     db: Arc<dyn StateDb>,
     file: PathBuf,
@@ -335,6 +336,12 @@ fn current_id(file: &Path) -> String {
         .current_kek_id()
 }
 
+/// Whether the key set file holds the key `id`.
+fn holds(file: &Path, id: &str) -> bool {
+    let id = id.strip_prefix("local:").unwrap();
+    std::fs::read_to_string(file).unwrap().contains(id)
+}
+
 #[async_trait::async_trait]
 impl ItemKey for FileItemKey {
     async fn open(
@@ -342,7 +349,8 @@ impl ItemKey for FileItemKey {
         _: &dyn KeyProvider,
         reseal: bool,
     ) -> Result<Arc<dyn StateDb>, AdminError> {
-        if reseal || current_id(&self.file) == *self.sealed_with.lock().unwrap() {
+        let sealed_with = self.sealed_with.lock().unwrap().clone();
+        if current_id(&self.file) == sealed_with || (reseal && holds(&self.file, &sealed_with)) {
             return Ok(self.db.clone());
         }
         Ok(Arc::new(Closed))
@@ -759,7 +767,8 @@ async fn an_interrupted_rotation_keeps_the_routers_out_until_it_is_run_again() {
 
 /// Where the key files are a read-only mount: the rotation refuses and names both flags,
 /// `--prepare` (where the files can be written) adds the keys, and `--prepared` rotates with
-/// the files as they are. The state key set keeps its old key until the next `--prepare`.
+/// the files as they are. The state key set keeps its old keys; the next round adds one
+/// more and rotates from the key the database is under.
 #[tokio::test]
 async fn read_only_key_files_rotate_in_two_steps() {
     let dir = tempfile::tempdir().unwrap();
@@ -821,21 +830,64 @@ async fn read_only_key_files_rotate_in_two_steps() {
         other => panic!("{other:?}"),
     }
 
-    // The next prepare drops the old state key, then adds a new one.
+    // The next prepare keeps every state key and adds a new one.
     read_only(false);
-    prepare_rotation(Some(&d.master), Some(&d.state))
+    let next = prepare_rotation(Some(&d.master), Some(&d.state))
         .await
         .unwrap();
-    let ids = |id: &str| id.strip_prefix("local:").unwrap().to_owned();
-    let text = std::fs::read_to_string(&d.state).unwrap();
-    assert!(!text.contains(&ids(&old_state)), "{text}");
-    assert!(text.contains(&ids(prepared.state_key_id.as_deref().unwrap())));
+    let state_ids = [&old_state, prepared.state_key_id.as_ref().unwrap()];
+    assert!(state_ids.iter().all(|id| holds(&d.state, id)));
+    assert_eq!(next.state_key_id, Some(current_id(&d.state)));
+    assert!(!state_ids.contains(&next.state_key_id.as_ref().unwrap()));
     assert_eq!(
         read_key_file(&d.state, FileRule::NotWritableByOthers)
             .unwrap()
             .len(),
-        2
+        3
     );
+    read_only(true);
+    let r = d.rotate(&key, true).await.unwrap();
+    read_only(false);
+    assert_eq!(Some(r.kek_id), next.master_kek_id);
+    assert!(!r.finished_earlier);
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
+}
+
+/// Running `--prepare` twice before `--prepared` only adds keys: the state key the database
+/// is still under stays in the file, and `--prepared` rotates from it.
+#[tokio::test]
+async fn preparing_twice_before_prepared_still_rotates() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    std::fs::create_dir(&keys).unwrap();
+    let d = Deployment::new(&keys).await;
+    let key = d.item_key();
+    let old_state = current_id(&d.state);
+    prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    let prepared = prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    assert!(holds(&d.state, &old_state));
+    assert_eq!(d.master_set().len(), 3);
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let r = d.rotate(&key, true).await;
+    std::fs::set_permissions(&keys, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let r = r.unwrap();
+    assert_eq!(Some(r.kek_id), prepared.master_kek_id);
+    assert!(!r.finished_earlier);
+    assert!(!r.state_key_set_trimmed);
+    assert_eq!(Some(current_id(&d.state)), prepared.state_key_id);
+    assert_eq!(
+        read_key_file(&d.state, FileRule::NotWritableByOthers)
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
 }
 
 /// `--prepared` takes the key files as they are, so it refuses unless each holds its new

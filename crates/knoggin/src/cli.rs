@@ -287,7 +287,9 @@ enum AdminCommand {
     /// (routers and the lifecycle task stopped). Everyone signs in again.
     RotateMasterKey {
         /// Where the key files are a read-only mount: add the new keys to the files, where
-        /// they can be written. Touches no database.
+        /// they can be written. Touches no database and removes no key: the state key file
+        /// keeps the keys before, which open nothing once the rotation has finished and may
+        /// then be removed by hand.
         #[arg(long, conflicts_with = "prepared")]
         prepare: bool,
         /// Rotate with the key files as they are, after `--prepare`.
@@ -777,8 +779,7 @@ async fn rotate_master_key(
     if !r.state_key_set_trimmed {
         eprintln!(
             "knoggin: the state key file could not be written, so it still holds the key this \
-             rotation replaced, which no reader accepts any more; the next rotation removes it \
-             (with read-only key files, the next `knoggin admin rotate-master-key --prepare`)"
+             rotation replaced, which no reader accepts any more; it may be removed by hand"
         );
     }
     let made = if r.finished_earlier {
