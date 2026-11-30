@@ -26,7 +26,9 @@ use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::KeyProvider;
 use knoggin_http::ctx::{CredentialKind, CredentialRef, Permissions, RequestContext};
 use knoggin_server::broker::{AskPark, BrokerConfig, OnParked, PeerLimits, broker_router};
-use knoggin_server::container::{ServeConfig, ServeEnd, ServeModel, ServeTimings, serve_on};
+use knoggin_server::container::{
+    ServeConfig, ServeEnd, ServeModel, ServeTimings, StartChecks, serve_on,
+};
 use knoggin_server::launcher::{BuildInfo, ContainerEnv, LogLevel};
 use knoggin_server::link::api::{
     ClaimLimits, ClaimRequest, ClaimSettings, HelloAnswer, ParkRequest, StatusAnswer, paths,
@@ -335,6 +337,31 @@ impl Rig {
 
     /// Starts a container role on a loopback port and passes `hello` with it.
     pub async fn container(&self, timings: ServeTimings) -> Container {
+        let mut c = self
+            .unchecked_container(timings, StartChecks::default(), None)
+            .await;
+        let nonce = Nonce::random().unwrap();
+        let (answer, cert) = c.hello(&nonce).await;
+        let answer = answer.expect("hello");
+        assert_eq!(answer.container_id, c.id);
+        assert!(c.launch.check_proof(&nonce, &cert, &answer.proof));
+        let pin = CertPin::of(&cert);
+        c.pin = Some(pin);
+        let std::net::SocketAddr::V4(v4) = c.addr else {
+            unreachable!()
+        };
+        c.peers.set(c.id, Peer { address: v4, pin });
+        c
+    }
+
+    /// Starts a container role on a loopback port with these start checks and cgroup
+    /// memory limit, without `hello`.
+    pub async fn unchecked_container(
+        &self,
+        timings: ServeTimings,
+        checks: StartChecks,
+        memory_max: Option<u64>,
+    ) -> Container {
         let id = Uuid::now_v7();
         let launch = self.secret.launch_secret(id);
         let env = ContainerEnv {
@@ -356,13 +383,15 @@ impl Rig {
                 local_address: None,
                 model: ServeModel::fake(),
                 timings,
+                checks,
+                memory_max,
             },
             async {
                 let _ = stopped.await;
             },
         ));
         let peers = Arc::new(Peers::default());
-        let mut c = Container {
+        Container {
             id,
             addr,
             launch,
@@ -371,19 +400,7 @@ impl Rig {
             client: forwarding_client(peers).unwrap(),
             task: Some(task),
             stop: Some(stop),
-        };
-        let nonce = Nonce::random().unwrap();
-        let (answer, cert) = c.hello(&nonce).await;
-        let answer = answer.expect("hello");
-        assert_eq!(answer.container_id, id);
-        assert!(c.launch.check_proof(&nonce, &cert, &answer.proof));
-        let pin = CertPin::of(&cert);
-        c.pin = Some(pin);
-        let std::net::SocketAddr::V4(v4) = addr else {
-            unreachable!()
-        };
-        c.peers.set(id, Peer { address: v4, pin });
-        c
+        }
     }
 
     /// The rig's pooled client to the broker (a clone shares its connections).
@@ -446,6 +463,12 @@ impl Container {
     /// `hello` with `nonce` on a connection of its own: the answer (if 200) and the
     /// certificate of that connection.
     pub async fn hello(&self, nonce: &Nonce) -> (Option<HelloAnswer>, Vec<u8>) {
+        let (_, answer, cert) = self.hello_reply(nonce).await;
+        (answer, cert)
+    }
+
+    /// [`Container::hello`] with the answer's status.
+    pub async fn hello_reply(&self, nonce: &Nonce) -> (StatusCode, Option<HelloAnswer>, Vec<u8>) {
         let req = http::Request::get(format!("{}?nonce={}", paths::HELLO, nonce.to_hex()))
             .header(http::header::HOST, self.id.to_string())
             .header("knoggin-protocol", "2")
@@ -456,7 +479,7 @@ impl Container {
             .unwrap();
         let answer =
             (reply.status == StatusCode::OK).then(|| serde_json::from_slice(&reply.body).unwrap());
-        (answer, reply.cert_der)
+        (reply.status, answer, reply.cert_der)
     }
 
     /// A call to one of the container's routes with the router token (or `token`).

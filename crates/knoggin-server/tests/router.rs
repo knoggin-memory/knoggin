@@ -241,6 +241,17 @@ async fn two_routers_race_to_claim_one_user_and_both_are_served() {
 }
 
 #[tokio::test]
+async fn a_hello_with_start_check_warnings_still_gives_a_ready_container() {
+    let w = World::new().await;
+    *w.control.warnings.lock().unwrap() =
+        vec!["cluster_api_reachable".into(), "swap_enabled".into()];
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    warm(&f, u).await;
+    assert_eq!(w.count(ContainerState::Claimed).await, 1);
+}
+
+#[tokio::test]
 async fn two_routers_claim_one_ready_container_for_two_users_and_the_loser_keeps_it() {
     let w = World::new().await;
     let (a, b) = (w.fleet(BUILD, true, |_| {}), w.fleet(BUILD, true, |_| {}));

@@ -116,6 +116,10 @@ async fn hello(State(s): S, headers: HeaderMap, Query(query): Query<HelloQuery>)
     if model.state != knoggin_core::ops::ModelStatus::Ready {
         return ApiError::unavailable(1).into_response();
     }
+    // Not yet, like a model that still loads, until the start checks are done.
+    let Some(warnings) = s.warnings.get() else {
+        return ApiError::unavailable(1).into_response();
+    };
     {
         let mut seen = lock(&s.nonces);
         let hex = nonce.to_hex();
@@ -139,6 +143,7 @@ async fn hello(State(s): S, headers: HeaderMap, Query(query): Query<HelloQuery>)
             .hello_proof(&nonce, &s.cert_der)
             .expose()
             .to_owned(),
+        warnings: warnings.clone(),
     })
 }
 
@@ -161,7 +166,10 @@ async fn claim(State(s): S, body: Body) -> Response {
         timing: SnapshotTiming::SERVER,
         model: s.model.identity.clone(),
         limits,
-        memory_budget: Some(store_budget(settings.memory_limit_bytes)),
+        memory_budget: Some(store_budget(memory_limit(
+            settings.memory_limit_bytes,
+            s.memory_max,
+        ))),
         idle_close: Some(idle),
         embed_allowance: Some(EMBED_ALLOWANCE),
         web_url: Some(settings.public_url.clone()),
@@ -279,6 +287,13 @@ async fn status(State(s): S, Query(query): Query<StatusQuery>) -> Response {
         snapshot_failures,
         counters,
     })
+}
+
+/// The memory the budget follows: the claim's `memory_limit_bytes` is the claiming
+/// router's setting, which during a size rollout is not this container's, so the cgroup
+/// limit caps it.
+fn memory_limit(claim: u64, memory_max: Option<u64>) -> u64 {
+    memory_max.map_or(claim, |m| m.min(claim))
 }
 
 /// The 503 of a parking container: the router waits and tries again.
@@ -436,6 +451,14 @@ impl HttpBody for Watched {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_budget_follows_the_smaller_of_the_claim_and_the_cgroup() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(memory_limit(2 * GIB, Some(GIB)), GIB);
+        assert_eq!(memory_limit(GIB, Some(2 * GIB)), GIB);
+        assert_eq!(memory_limit(GIB, None), GIB);
+    }
 
     #[test]
     fn a_body_reserves_its_length_or_the_batch_limit() {

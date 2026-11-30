@@ -841,7 +841,9 @@ fn exit_code(code: i32) -> u8 {
 
 /// `knoggin serve`, inside a user container: five environment values and the model.
 pub(crate) async fn serve(config: &Config, env: &Env) -> anyhow::Result<u8> {
-    use knoggin_server::container::{ServeConfig, ServeModel, ServeTimings, serve};
+    use knoggin_server::container::{
+        ServeConfig, ServeModel, ServeTimings, StartChecks, memory_max, serve, swap_enabled,
+    };
     let container_env = ContainerEnv::from_lookup(|k| env.vars.get(k).map(|v| v.expose().clone()))
         .map_err(|e| anyhow!("{e}: knoggin serve runs in a container a launcher started"))?;
     // The sender must outlive the role (a dropped sender makes the host's wait spin).
@@ -855,6 +857,19 @@ pub(crate) async fn serve(config: &Config, env: &Env) -> anyhow::Result<u8> {
             Some(m),
         )
     };
+    // The start checks run on Kubernetes only; the memory limit is read everywhere.
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    let checks = match std::env::var("KUBERNETES_SERVICE_HOST") {
+        Ok(host) if !host.is_empty() => StartChecks::kubernetes(
+            &host,
+            std::env::var("KUBERNETES_SERVICE_PORT").ok().as_deref(),
+            swap_enabled(
+                read("/sys/fs/cgroup/memory.swap.max").as_deref(),
+                read("/proc/meminfo").as_deref(),
+            ),
+        ),
+        _ => StartChecks::default(),
+    };
     let (stop, _watching) = stop_signal()?;
     let end = serve(
         SocketAddr::from(([0, 0, 0, 0], 8443)),
@@ -865,6 +880,8 @@ pub(crate) async fn serve(config: &Config, env: &Env) -> anyhow::Result<u8> {
             local_address: None,
             model,
             timings: ServeTimings::default(),
+            checks,
+            memory_max: memory_max(read("/sys/fs/cgroup/memory.max").as_deref()),
         },
         stopped(stop),
     )

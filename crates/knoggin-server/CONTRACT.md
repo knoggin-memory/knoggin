@@ -62,7 +62,8 @@ Outside the crate: `knoggin_http::ctx::headers::{CONTAINER_ID, INTERNAL_STATUS}`
   `SignedRequest` exactly as given (method, URL, every header). `names::snapshot_key(store,
   name)` is the only way to build a key.
 - **Memory budget.** `settings::store_budget(memory_limit_bytes)` on both sides; the broker's
-  `sizeBytes` bound is twice `store_budget(containers.memory_limit_bytes())`.
+  `sizeBytes` bound is twice `store_budget(containers.memory_limit_bytes())`. A container
+  budgets on the smaller of its claim's `memory_limit_bytes` and its own cgroup limit.
 
 ## The router side
 
@@ -131,12 +132,15 @@ let end: ServeEnd = container::serve_on(listener, ServeConfig {
     local_address: None,       // Some(127.0.0.x) in the fleet tests on Linux
     model: ServeModel::fake(), // or ServeModel::new(identity, state_rx, providers) in main
     timings: ServeTimings::default(),
+    checks: StartChecks::default(), // main: StartChecks::kubernetes(..) when KUBERNETES_SERVICE_HOST is set
+    memory_max: None,          // main: container::memory_max(text of /sys/fs/cgroup/memory.max)
 }, stop_signal).await;         // `serve(addr, ..)` binds first; main uses `container::runtime()`
 // end.exit_code: 0 after a park or an unclaimed stop, 1 after lease_lost or a failed start;
 // end.reason: EndReason::{Parked, Stopped, LeaseLost, Failed}.
 ```
 
-The role answers `hello` (needs `Knoggin-Protocol`; a nonce is answered once), `claim`
+The role answers `hello` (needs `Knoggin-Protocol`; a nonce is answered once; 503 until the
+model is ready and the start checks are done, whose warnings it then lists), `claim`
 (409 `conflict` on a second one), `park` (202) and `status` behind the router token, and any
 other path as a forwarded store request (`RequestContext::write_internal_headers` plus
 `write_router_call`). While parking it answers 503 with `Knoggin-Internal-Status: parking`.

@@ -55,6 +55,9 @@ pub struct HelloAnswer {
     pub test_mode: bool,
     /// Lower-case hex HMAC over `knoggin-hello-v1`, the nonce and the certificate's SHA-256.
     pub proof: String,
+    /// Start-check warnings: `cluster_api_reachable`, `metadata_reachable`, `swap_enabled`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// The body of `claim`. From then on the container serves this slot only.
@@ -310,11 +313,24 @@ mod tests {
             model: model(),
             test_mode: true,
             proof: "ab".into(),
+            warnings: vec![],
         };
         let json = serde_json::to_value(&hello).unwrap();
         assert_eq!(json["containerId"], "00000000-0000-0000-0000-000000000000");
         assert_eq!(json["testMode"], true);
+        // No warnings: the field is left out, as an older build sends it.
+        assert!(json.get("warnings").is_none());
         assert_eq!(serde_json::from_value::<HelloAnswer>(json).unwrap(), hello);
+        let warned = HelloAnswer {
+            warnings: vec!["metadata_reachable".into(), "swap_enabled".into()],
+            ..hello
+        };
+        let json = serde_json::to_value(&warned).unwrap();
+        assert_eq!(
+            json["warnings"],
+            serde_json::json!(["metadata_reachable", "swap_enabled"])
+        );
+        assert_eq!(serde_json::from_value::<HelloAnswer>(json).unwrap(), warned);
     }
 
     #[test]
