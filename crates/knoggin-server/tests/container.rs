@@ -1019,6 +1019,32 @@ async fn the_memory_budget_refuses_writes_and_locks_a_store_that_cannot_fit() {
 }
 
 #[tokio::test]
+async fn a_cgroup_limit_below_the_claim_sets_the_memory_budget() {
+    const MODEL: u64 = 928 * 1024 * 1024;
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    // The claiming router's setting is a GiB more than this container's cgroup allows,
+    // as in a size rollout: the cgroup's 40,000 bytes of budget hold.
+    let c = rig.limited_container(quick(), Some(MODEL + 100_000)).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, MODEL + GIB)).await;
+    let mut refused = false;
+    for i in 0..400 {
+        let summary = format!("memory number {i} with some words to take room in the store");
+        match c.save(a, &summary).await {
+            StatusCode::CREATED => {}
+            StatusCode::INSUFFICIENT_STORAGE => {
+                refused = true;
+                break;
+            }
+            other => panic!("{other}"),
+        }
+    }
+    assert!(refused, "the cgroup limit never refused a write");
+}
+
+#[tokio::test]
 async fn request_bodies_in_flight_are_capped_at_64_mib() {
     const MIB: u64 = 1024 * 1024;
     let rig = Rig::start(Options::default()).await;

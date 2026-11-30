@@ -337,8 +337,17 @@ impl Rig {
 
     /// Starts a container role on a loopback port and passes `hello` with it.
     pub async fn container(&self, timings: ServeTimings) -> Container {
+        self.limited_container(timings, None).await
+    }
+
+    /// [`Rig::container`] with this cgroup memory limit.
+    pub async fn limited_container(
+        &self,
+        timings: ServeTimings,
+        memory_max: Option<u64>,
+    ) -> Container {
         let mut c = self
-            .unchecked_container(timings, StartChecks::default(), None)
+            .unchecked_container(timings, StartChecks::default(), memory_max)
             .await;
         let nonce = Nonce::random().unwrap();
         let (answer, cert) = c.hello(&nonce).await;
