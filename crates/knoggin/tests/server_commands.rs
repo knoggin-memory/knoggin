@@ -302,14 +302,17 @@ fn the_other_roles_refuse_what_they_miss_and_wrong_usage_exits_2() {
         1,
         "state.backend is required",
     );
-    // With KMS and the table holding the state key there is no key file to prepare.
-    refused(
-        &home,
-        &format!("{kms}[state]\nbackend = \"dynamodb\"\ndynamodb_table = \"t\"\n"),
-        &["admin", "rotate-master-key", "--prepare"],
-        1,
-        "no key file to prepare",
-    );
+    // With KMS and the table holding the state key there is no key file to prepare, nor
+    // one prepared.
+    for flag in ["--prepare", "--prepared"] {
+        refused(
+            &home,
+            &format!("{kms}[state]\nbackend = \"dynamodb\"\ndynamodb_table = \"t\"\n"),
+            &["admin", "rotate-master-key", flag],
+            1,
+            "no key file to prepare",
+        );
+    }
     refused(
         &home,
         kms,

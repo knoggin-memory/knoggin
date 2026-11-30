@@ -363,6 +363,9 @@ pub trait ItemKey: Send + Sync {
     /// Only the current item key is kept. `false` when the key set file cannot be written:
     /// the next `--prepare` drops the old key.
     async fn finish(&self, keys: &dyn KeyProvider) -> Result<bool, AdminError>;
+    /// Whether the item key is a key set file (one host), which `--prepared` takes as it is.
+    /// Otherwise it is in the database, and the rotation replaces it there (AWS).
+    fn in_file(&self) -> bool;
 }
 
 /// Where a rotation's master key lives.
@@ -384,6 +387,9 @@ pub struct Rotated {
     /// Whether the state key set file kept only its current key. When it could not be
     /// written, the next `--prepare` drops the old one.
     pub state_key_set_trimmed: bool,
+    /// This run finished a rotation that an earlier run started and made the keys of; it
+    /// made no key itself.
+    pub finished_earlier: bool,
     /// Snapshots written before the rotation stay readable with the old key until they
     /// expire, about this time.
     pub older_snapshots_readable_until: Timestamp,
@@ -394,9 +400,9 @@ pub const CONTAINERS_RUN: &str = "containers are still running: run \"knoggin ad
      retire-before now\", wait for 0 active leases, then stop the routers";
 
 /// `--prepared` without new keys in the files.
-pub const NOT_PREPARED: &str = "--prepared: the key files hold no new state key, and no \
+pub const NOT_PREPARED: &str = "--prepared: a key file does not hold its new key, and no \
      rotation is unfinished; run \"knoggin admin rotate-master-key --prepare\" where the key \
-     files can be written, and put the new files in place first";
+     files can be written, and put every new file in place first";
 
 /// Why a key set file that cannot be written stops a rotation, and the way round it.
 pub fn cannot_write(path: &Path, e: &SourceError) -> AdminError {
@@ -446,9 +452,10 @@ fn read_set(path: &Path) -> Result<MasterKeySet, AdminError> {
 ///    key record forgets the old field key. Until then the routers refuse to start.
 /// 8. Every container is retired.
 ///
-/// With `prepared` the key files are used as they are (after `prepare_rotation`), and the
-/// command refuses unless they hold a new state key or a rotation is unfinished. Each step
-/// can be repeated: a run that stopped is run again.
+/// With `prepared` the key files are used as they are (after `prepare_rotation`): the
+/// command refuses unless each of them holds a new current key or a rotation is
+/// unfinished. An item key in the database (AWS) is still replaced here. Each step can be
+/// repeated: a run that stopped is run again.
 pub async fn rotate_master_key(
     item_key: &dyn ItemKey,
     master: MasterKey<'_>,
@@ -456,12 +463,14 @@ pub async fn rotate_master_key(
     clock: Clock,
     retention_days: u32,
 ) -> Result<Rotated, AdminError> {
+    // The current key of a master key set file.
+    let mut master_kek = None;
     let mut keys: Arc<dyn KeyProvider> = match &master {
         MasterKey::File(path) => {
             let path = path.to_path_buf();
-            Arc::new(LocalKeyProvider::new(
-                key_file(move || read_set(&path)).await?,
-            ))
+            let set = key_file(move || read_set(&path)).await?;
+            master_kek = Some(set.current_kek_id());
+            Arc::new(LocalKeyProvider::new(set))
         }
         MasterKey::Service(keys) => keys.clone(),
     };
@@ -473,29 +482,23 @@ pub async fn rotate_master_key(
     {
         return Err(AdminError::Refused(CONTAINERS_RUN.into()));
     }
-    if !Meta::new(db.clone()).rotation_unfinished().await? {
+    let unfinished = Meta::new(db.clone()).rotation_unfinished().await?;
+    if !unfinished {
         if prepared {
-            // The prepared state key is current, so it does not open the schema record yet.
-            match Meta::new(item_key.open(&*keys, false).await?)
-                .schema_opens()
-                .await
-            {
-                Err(StateError::Corrupt(_)) => {}
-                Ok(()) => return Err(AdminError::Refused(NOT_PREPARED.into())),
-                Err(e) => return Err(e.into()),
-            }
-        } else {
-            if let MasterKey::File(path) = &master {
-                let path = path.to_path_buf();
-                let set = key_file(move || {
-                    let mut set = read_set(&path)?;
-                    set.rotate().map_err(|e| AdminError::Keys(e.to_string()))?;
-                    replace_key_set(&path, &set).map_err(|e| cannot_write(&path, &e))?;
-                    Ok(set)
-                })
-                .await?;
-                keys = Arc::new(LocalKeyProvider::new(set));
-            }
+            prepared_keys_are_new(item_key, &*keys, &db, master_kek.as_deref()).await?;
+        } else if let MasterKey::File(path) = &master {
+            let path = path.to_path_buf();
+            let set = key_file(move || {
+                let mut set = read_set(&path)?;
+                set.rotate().map_err(|e| AdminError::Keys(e.to_string()))?;
+                replace_key_set(&path, &set).map_err(|e| cannot_write(&path, &e))?;
+                Ok(set)
+            })
+            .await?;
+            keys = Arc::new(LocalKeyProvider::new(set));
+        }
+        // A prepared key file holds the new state key already; a table's is made here.
+        if !prepared || !item_key.in_file() {
             item_key.replace(&*keys).await?;
             db = item_key.open(&*keys, true).await?;
         }
@@ -515,8 +518,40 @@ pub async fn rotate_master_key(
         kek_id: field.kek_id,
         walk,
         state_key_set_trimmed,
+        finished_earlier: unfinished,
         older_snapshots_readable_until: Timestamp::from_millis(now.saturating_add(days)),
     })
+}
+
+/// `--prepared` takes the key files as they are, so each must hold a new current key, one
+/// that seals nothing yet: the master key wraps no field key, and the state key does not
+/// open the schema record. Refuses when there is no key file at all.
+async fn prepared_keys_are_new(
+    item_key: &dyn ItemKey,
+    keys: &dyn KeyProvider,
+    db: &Arc<dyn StateDb>,
+    master_kek: Option<&str>,
+) -> Result<(), AdminError> {
+    let not_prepared = || Err(AdminError::Refused(NOT_PREPARED.into()));
+    if master_kek.is_none() && !item_key.in_file() {
+        return not_prepared();
+    }
+    if master_kek.is_some()
+        && Meta::new(db.clone()).field_key_kek_id().await?.as_deref() == master_kek
+    {
+        return not_prepared();
+    }
+    if item_key.in_file() {
+        match Meta::new(item_key.open(keys, false).await?)
+            .schema_opens()
+            .await
+        {
+            Err(StateError::Corrupt(_)) => {}
+            Ok(()) => return not_prepared(),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 /// What `admin rotate-master-key --prepare` wrote: the new current keys' IDs.
@@ -529,10 +564,11 @@ pub struct Prepared {
 }
 
 /// `admin rotate-master-key --prepare`, where the key files can be written. It touches no
-/// database. The state key set first keeps only its current key (dropping the key a
-/// rotation before replaced, when it could not write the file), then gets a new current
-/// key; the master key set gets a new current key. `--prepared` then rotates with the
-/// files as they are.
+/// database. The master key set gets a new current key first; then the state key set
+/// keeps only its current key (dropping the key a rotation before replaced, when it could
+/// not write the file) and gets a new current key. A master key file that cannot be
+/// written leaves the state key file as it was. `--prepared` then rotates with the files
+/// as they are.
 pub async fn prepare_rotation(
     master_key_file: Option<&Path>,
     state_key_file: Option<&Path>,
@@ -553,8 +589,8 @@ pub async fn prepare_rotation(
             Ok(Some(set.current_kek_id()))
         })
     };
-    let state_key_id = add(state_key_file, true).await?;
     let master_kek_id = add(master_key_file, false).await?;
+    let state_key_id = add(state_key_file, true).await?;
     Ok(Prepared {
         master_kek_id,
         state_key_id,

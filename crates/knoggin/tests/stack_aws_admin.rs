@@ -377,6 +377,11 @@ async fn admin_rotate_master_key_on_dynamodb_and_kms() {
     let m = moto().await;
     let home = m.home();
     let db: Arc<dyn StateDb> = Arc::new(m.open(&home, true).await);
+    // The schema record, as a router's start writes it.
+    knoggin_state::Meta::new(db.clone())
+        .check_schema()
+        .await
+        .unwrap();
     let fields = Arc::new(m.fields(&home, db.clone()).await);
     let id = UserId::from_uuid(uuid::Uuid::now_v7());
     let issuer = "https://issuer.example";
@@ -481,6 +486,124 @@ async fn admin_rotate_master_key_on_dynamodb_and_kms() {
             .unwrap()
             .is_none()
     );
+    drop(home);
+    m.container.rm().await.unwrap();
+}
+
+/// A rotation that stopped part-way keeps the other admin commands out with a message that
+/// names the command; `admin rotate-master-key` gets past that check and finishes it with
+/// the keys the stopped run made. First stopped right after the new state key and field
+/// key, then after the walk and the schema record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn an_interrupted_rotation_on_dynamodb_is_finished_by_running_the_command_again() {
+    use knoggin_core::{Sensitive, StoreId, UserId};
+    use knoggin_state::{DynamoDb, Meta, NewStore, NewUser, Sessions, StateDb, Users, reseal};
+    use std::sync::Arc;
+
+    let m = moto().await;
+    let home = m.home();
+    let db: Arc<dyn StateDb> = Arc::new(m.open(&home, true).await);
+    Meta::new(db.clone()).check_schema().await.unwrap();
+    let fields = Arc::new(m.fields(&home, db.clone()).await);
+    let id = UserId::from_uuid(uuid::Uuid::now_v7());
+    let issuer = "https://issuer.example";
+    let now = knoggin_state::system_clock()();
+    Users::new(db.clone(), fields.clone())
+        .create(
+            NewUser {
+                id,
+                issuer: issuer.into(),
+                subject: Sensitive::new("user_ann".into()),
+                email: None,
+                email_verified: false,
+                name: None,
+            },
+            NewStore {
+                id: StoreId::from_uuid(uuid::Uuid::now_v7()),
+                name: Sensitive::new("Personal".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    Sessions::new(db.clone(), fields)
+        .create(&[1; 32], id, now, 86_400_000, None, None)
+        .await
+        .unwrap();
+    let (config, home) = write_config(home, &m.arn, &m.endpoint);
+    let sdk = m.sdk(&home).await;
+    let kms = knoggin_server::kms::KmsKeyProvider::new(&sdk, &m.arn);
+    let resealing = || async {
+        DynamoDb::open_resealing(
+            aws_sdk_dynamodb::config::Builder::from(&sdk),
+            "knoggin-state",
+            knoggin_state::system_clock(),
+            &kms,
+        )
+        .await
+        .unwrap()
+    };
+    let admin = |args: &[&str]| {
+        let mut all = vec!["--json", "--config", config.to_str().unwrap(), "admin"];
+        all.extend_from_slice(args);
+        tokio::task::block_in_place(|| home.run(&all))
+    };
+    let finish = |sessions: u64| {
+        let o = admin(&["rotate-master-key"]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        let r = o.json();
+        assert_eq!(r["fieldKey"], "replaced by an earlier run");
+        assert_eq!(r["stateKey"], "replaced by an earlier run");
+        assert_eq!(r["sessionsEnded"], sessions);
+        let o = admin(&["selftest"]);
+        assert_eq!(o.json()["stateDatabase"], "ok", "{}", o.stderr);
+    };
+
+    // Stopped after the new state key and the new field key.
+    resealing().await.replace_state_key(&kms).await.unwrap();
+    let walk: Arc<dyn StateDb> = Arc::new(resealing().await);
+    Meta::new(walk).replace_field_key(&kms).await.unwrap();
+    let o = admin(&["selftest"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stderr.contains(
+            "does not open with the current state key; if a key rotation was interrupted, run \
+             \"knoggin admin rotate-master-key\" again"
+        ),
+        "{}",
+        o.stderr
+    );
+    finish(1);
+
+    // Stopped after the walk and the schema record, before the field key record forgot the
+    // old field key.
+    resealing().await.replace_state_key(&kms).await.unwrap();
+    let walk: Arc<dyn StateDb> = Arc::new(resealing().await);
+    let meta = Meta::new(walk.clone());
+    let field = meta.replace_field_key(&kms).await.unwrap();
+    reseal::run(&*walk, &field.old, &field.new).await.unwrap();
+    meta.reseal_schema().await.unwrap();
+    let o = admin(&["selftest"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stderr.contains(
+            "a key rotation did not finish: run \"knoggin admin rotate-master-key\" again"
+        ),
+        "{}",
+        o.stderr
+    );
+    finish(0);
+
+    // The person is found under the field key the table holds now.
+    let db: Arc<dyn StateDb> = Arc::new(m.open(&home, false).await);
+    let fields = Arc::new(m.fields(&home, db.clone()).await);
+    let found = Users::new(db, fields)
+        .find(issuer, "user_ann")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.value.id, id);
     drop(home);
     m.container.rm().await.unwrap();
 }

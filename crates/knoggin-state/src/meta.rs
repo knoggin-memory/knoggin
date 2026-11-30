@@ -65,6 +65,11 @@ impl Meta {
             .is_some_and(|r| r.value.previous.is_some()))
     }
 
+    /// The `kek_id` of the master key that wraps the field key, if there is a field key.
+    pub async fn field_key_kek_id(&self) -> Result<Option<String>, StateError> {
+        Ok(self.field_key_record().await?.map(|r| r.value.key.kek_id))
+    }
+
     /// Writes the schema record if it is missing, and refuses a newer schema. This read
     /// is also the health check.
     pub async fn check_schema(&self) -> Result<(), StateError> {

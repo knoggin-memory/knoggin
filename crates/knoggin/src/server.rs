@@ -280,6 +280,10 @@ impl ItemKey for PostgresItemKey {
         keys.keep_only_current();
         Ok(replace_key_set(&self.file, &keys).is_ok())
     }
+
+    fn in_file(&self) -> bool {
+        true
+    }
 }
 
 /// AWS: the state key record in the table, with the previous key beside it while a
@@ -321,6 +325,10 @@ impl ItemKey for DynamoItemKey {
             .drop_previous_state_key()
             .await?;
         Ok(true)
+    }
+
+    fn in_file(&self) -> bool {
+        false
     }
 }
 

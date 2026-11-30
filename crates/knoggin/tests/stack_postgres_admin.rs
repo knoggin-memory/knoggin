@@ -1,0 +1,361 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! `knoggin admin rotate-master-key` on one host's Postgres, through the binary, with the
+//! master key file and the state key set file beside it: a rotation with key files it can
+//! write, the same on a read-only mount in two steps (`--prepare`, then `--prepared`), and
+//! a rotation that stopped part-way, which keeps the other admin commands out until the
+//! command is run again.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    dead_code,
+    unreachable_pub
+)]
+
+mod support;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use knoggin_core::{Sensitive, StoreId, UserId};
+use knoggin_crypto::source::{FileRule, create_key_file, read_key_file};
+use knoggin_crypto::{LocalKeyProvider, MasterKeySet};
+use knoggin_server::admin::replace_key_set;
+use knoggin_state::{Meta, NewStore, NewUser, PostgresDb, Sessions, StateDb, Users, reseal};
+use support::{Home, Out};
+use testcontainers::core::{IntoContainerPort, WaitFor};
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{ContainerAsync, GenericImage, ImageExt};
+
+const ISSUER: &str = "https://issuer.example";
+const SESSION: [u8; 32] = [1; 32];
+
+/// `<repository>@sha256:<digest>` from `tests/images.toml`.
+fn pinned_image(name: &str) -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/images.toml");
+    let file: toml::Table = std::fs::read_to_string(path).unwrap().parse().unwrap();
+    file["images"][name].as_str().unwrap().to_owned()
+}
+
+/// A Postgres container and its superuser's URL, once it takes connections.
+async fn postgres() -> (ContainerAsync<GenericImage>, String) {
+    let image = pinned_image("postgres");
+    // testcontainers joins name and tag with `:`, which turns this back into `<repo>@sha256:<hex>`.
+    let (name, digest) = image.rsplit_once(':').unwrap();
+    let container = GenericImage::new(name, digest)
+        .with_exposed_port(5432.tcp())
+        .with_wait_for(WaitFor::message_on_stdout(
+            "PostgreSQL init process complete",
+        ))
+        .with_env_var("POSTGRES_PASSWORD", "knoggin-test")
+        .with_cmd(["postgres", "-c", "fsync=off"])
+        .start()
+        .await
+        .unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:knoggin-test@127.0.0.1:{port}/postgres?sslmode=disable");
+    (container, url)
+}
+
+/// One host's admin side: a home whose commands reach the Postgres at `url`, the two key
+/// files in `keys/`, and the config that names them.
+struct Server {
+    home: Home,
+    url: String,
+    keys: PathBuf,
+    master: PathBuf,
+    state: PathBuf,
+    config: PathBuf,
+}
+
+impl Server {
+    fn new(url: &str) -> Self {
+        let home = Home::new()
+            .with("KNOGGIN_STATE__POSTGRES_URL", url)
+            .with("AWS_REGION", "us-east-1")
+            .with("AWS_ACCESS_KEY_ID", "testing")
+            .with("AWS_SECRET_ACCESS_KEY", "testing")
+            .with("AWS_CONFIG_FILE", "/dev/null")
+            .with("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .with("AWS_EC2_METADATA_DISABLED", "true");
+        let keys = home.dir.path().join("keys");
+        std::fs::create_dir(&keys).unwrap();
+        let (master, state) = (keys.join("master_key"), keys.join("state_key"));
+        for f in [&master, &state] {
+            create_key_file(f, &MasterKeySet::generate().unwrap()).unwrap();
+        }
+        let config = home.dir.path().join("server.toml");
+        // The bucket is never reached by these commands.
+        std::fs::write(
+            &config,
+            format!(
+                "[keys]\nprovider = \"key_file\"\nmaster_key_file = \"{}\"\n\
+                 [state]\nbackend = \"postgres\"\npostgres_doc_key_file = \"{}\"\n\
+                 [storage]\nbucket = \"snapshots\"\nregion = \"us-east-1\"\n\
+                 endpoint_url = \"http://127.0.0.1:9\"\nforce_path_style = true\n",
+                master.display(),
+                state.display()
+            ),
+        )
+        .unwrap();
+        Self {
+            home,
+            url: url.to_owned(),
+            keys,
+            master,
+            state,
+            config,
+        }
+    }
+
+    /// `knoggin --json admin <args>`.
+    fn admin(&self, args: &[&str]) -> Out {
+        let mut all = vec!["--json", "--config", self.config.to_str().unwrap(), "admin"];
+        all.extend_from_slice(args);
+        tokio::task::block_in_place(|| self.home.run(&all))
+    }
+
+    fn set(path: &Path) -> MasterKeySet {
+        read_key_file(path, FileRule::NotWritableByOthers).unwrap()
+    }
+
+    fn master_set(&self) -> MasterKeySet {
+        Self::set(&self.master)
+    }
+
+    fn state_set(&self) -> MasterKeySet {
+        Self::set(&self.state)
+    }
+
+    fn read_only(&self, yes: bool) {
+        let mode = if yes { 0o500 } else { 0o700 };
+        std::fs::set_permissions(&self.keys, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The database as a router opens it with the state key file, migrated, with the schema
+    /// record, the field key, one person and their session.
+    async fn fill(&self) -> UserId {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // The server restarts once after its init scripts; wait until it takes connections.
+        let db = loop {
+            match PostgresDb::connect(&self.url, &self.state_set(), knoggin_state::system_clock())
+                .await
+            {
+                Ok(db) => break db,
+                Err(e) if Instant::now() < deadline => {
+                    eprintln!("waiting for postgres: {e}");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => panic!("postgres did not start: {e}"),
+            }
+        };
+        db.migrate().await.unwrap();
+        let db: Arc<dyn StateDb> = Arc::new(db);
+        let meta = Meta::new(db.clone());
+        meta.check_schema().await.unwrap();
+        let provider = LocalKeyProvider::new(self.master_set());
+        let fields = Arc::new(meta.field_keys(&provider).await.unwrap());
+        let id = UserId::from_uuid(uuid::Uuid::now_v7());
+        let now = knoggin_state::system_clock()();
+        Users::new(db.clone(), fields.clone())
+            .create(
+                NewUser {
+                    id,
+                    issuer: ISSUER.into(),
+                    subject: Sensitive::new("user_ann".into()),
+                    email: Some(Sensitive::new("ann@example.com".into())),
+                    email_verified: true,
+                    name: None,
+                },
+                NewStore {
+                    id: StoreId::from_uuid(uuid::Uuid::now_v7()),
+                    name: Sensitive::new("Personal".into()),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        Sessions::new(db, fields)
+            .create(&SESSION, id, now, 86_400_000, None, None)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// The database opens as a router opens it, with the current state key alone; the
+    /// person is found by their sign-in under the field key the master key file opens, and
+    /// the session is gone. The other admin commands start again.
+    async fn opens(&self, id: UserId) {
+        let db: Arc<dyn StateDb> = Arc::new(
+            PostgresDb::connect(&self.url, &self.state_set(), knoggin_state::system_clock())
+                .await
+                .unwrap(),
+        );
+        Meta::new(db.clone()).schema_opens().await.unwrap();
+        let provider = LocalKeyProvider::new(self.master_set());
+        let fields = Arc::new(Meta::new(db.clone()).field_keys(&provider).await.unwrap());
+        let found = Users::new(db.clone(), fields.clone())
+            .find(ISSUER, "user_ann")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.value.id, id);
+        assert!(
+            Sessions::new(db, fields)
+                .get(&SESSION)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let o = self.admin(&["retire-before", "now"]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    }
+
+    /// A rotation's first steps, as a run that stopped makes them: a new current key in the
+    /// state key set file and a new field key beside the old one. Returns the database in
+    /// re-seal mode and the two field keys.
+    async fn start_rotation(&self) -> (Arc<dyn StateDb>, knoggin_state::FieldKeyRotation) {
+        let mut set = self.state_set();
+        set.rotate().unwrap();
+        replace_key_set(&self.state, &set).unwrap();
+        let db: Arc<dyn StateDb> = Arc::new(
+            PostgresDb::connect_resealing(&self.url, &set, knoggin_state::system_clock())
+                .await
+                .unwrap(),
+        );
+        let provider = LocalKeyProvider::new(self.master_set());
+        let field = Meta::new(db.clone())
+            .replace_field_key(&provider)
+            .await
+            .unwrap();
+        (db, field)
+    }
+}
+
+fn assert_refused(o: &Out, text: &str) {
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains(text), "{}", o.stderr);
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+const STATE_KEY_WRONG: &str = "does not open with the current state key; if a key rotation was \
+     interrupted, run \"knoggin admin rotate-master-key\" again";
+
+/// With key files it can write, one run replaces every key; on a read-only mount it refuses
+/// and names both flags, and `--prepare` (where the files can be written) then `--prepared`
+/// rotate with the files as they are. Until `--prepared` has run, the new state key keeps
+/// the other commands out. The state key file keeps the replaced key, which no reader
+/// accepts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn admin_rotate_master_key_on_postgres_and_on_read_only_key_files() {
+    let (container, url) = postgres().await;
+    let s = Server::new(&url);
+    let id = s.fill().await;
+    let (master_before, state_before) = (s.master_set(), s.state_set());
+
+    let o = s.admin(&["rotate-master-key"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let r = o.json();
+    assert_eq!(r["fieldKey"], "replaced");
+    assert_eq!(r["stateKey"], "replaced");
+    assert_eq!(r["sessionsEnded"], 1);
+    assert_eq!(r["containersRetired"], true);
+    let (master, state) = (s.master_set(), s.state_set());
+    assert_eq!(r["kekId"], master.current_kek_id().as_str());
+    assert_ne!(master.current_kek_id(), master_before.current_kek_id());
+    assert_eq!(master.len(), 2);
+    assert_ne!(state.current_kek_id(), state_before.current_kek_id());
+    assert_eq!(state.len(), 1);
+    assert_eq!((mode(&s.master), mode(&s.state)), (0o444, 0o444));
+    s.opens(id).await;
+
+    // A read-only mount: the rotation refuses and names both flags, and `--prepared` with
+    // nothing new in the files refuses too. Neither changes anything.
+    s.read_only(true);
+    let o = s.admin(&["rotate-master-key"]);
+    assert_refused(&o, "--prepare\"");
+    assert_refused(&o, "--prepared\"");
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_refused(&o, "--prepared: a key file does not hold its new key");
+    assert_eq!(s.master_set().len(), 2);
+    s.opens(id).await;
+
+    s.read_only(false);
+    let o = s.admin(&["rotate-master-key", "--prepare"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let p = o.json();
+    s.read_only(true);
+    let (master, state) = (s.master_set(), s.state_set());
+    assert_eq!(p["masterKekId"], master.current_kek_id().as_str());
+    assert_eq!(p["stateKeyId"], state.current_kek_id().as_str());
+    assert_eq!((master.len(), state.len()), (3, 2));
+    let o = s.admin(&["retire-before", "now"]);
+    assert_refused(&o, STATE_KEY_WRONG);
+
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("could not be written"), "{}", o.stderr);
+    let r = o.json();
+    assert_eq!(r["fieldKey"], "replaced");
+    assert_eq!(r["kekId"], p["masterKekId"]);
+    assert_eq!(r["sessionsEnded"], 0);
+    let state = s.state_set();
+    assert_eq!(state.len(), 2);
+    assert_eq!(p["stateKeyId"], state.current_kek_id().as_str());
+    s.opens(id).await;
+    s.read_only(false);
+    container.rm().await.unwrap();
+}
+
+/// A rotation that stopped part-way keeps the other admin commands out with a message that
+/// names the command; `admin rotate-master-key` gets past that check and finishes it with
+/// the keys the stopped run made. First stopped right after the new state key and field
+/// key, then after the walk and the schema record, before the field key record forgot the
+/// old field key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn an_interrupted_rotation_on_postgres_is_finished_by_running_the_command_again() {
+    let (container, url) = postgres().await;
+    let s = Server::new(&url);
+    let id = s.fill().await;
+    let finish = |sessions: u64| {
+        let o = s.admin(&["rotate-master-key"]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        let r = o.json();
+        assert_eq!(r["fieldKey"], "replaced by an earlier run");
+        assert_eq!(r["stateKey"], "replaced by an earlier run");
+        assert_eq!(r["sessionsEnded"], sessions);
+        r
+    };
+
+    let (_, field) = s.start_rotation().await;
+    let made = s.state_set().current_kek_id();
+    let o = s.admin(&["retire-before", "now"]);
+    assert_refused(&o, STATE_KEY_WRONG);
+    let r = finish(1);
+    assert_eq!(r["kekId"], field.kek_id.as_str());
+    let state = s.state_set();
+    assert_eq!((state.len(), state.current_kek_id()), (1, made));
+    s.opens(id).await;
+
+    let (db, field) = s.start_rotation().await;
+    let meta = Meta::new(db.clone());
+    reseal::run(&*db, &field.old, &field.new).await.unwrap();
+    meta.reseal_schema().await.unwrap();
+    let o = s.admin(&["retire-before", "now"]);
+    assert_refused(
+        &o,
+        "a key rotation did not finish: run \"knoggin admin rotate-master-key\" again",
+    );
+    finish(0);
+    assert_eq!(s.state_set().len(), 1);
+    s.opens(id).await;
+    container.rm().await.unwrap();
+}
