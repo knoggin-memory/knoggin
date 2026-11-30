@@ -93,12 +93,13 @@ To try sign-in without an account anywhere, run Keycloak in development mode on 
 
 A local install can be reached from a hosted chat client, such as claude.ai or ChatGPT, through a tunnel. Turn sign-in on only for that.
 
-1. Start a tunnel that gives an `https` address and forwards to `127.0.0.1:7690`. The tunnel must not log request addresses.
+1. Start a tunnel that gives an `https` address and forwards to the daemon: either to the key-only socket, with a `unix:` origin such as `unix:/var/lib/knoggin/<you>/key.sock` and `server.key_socket` set to that path ([Local install](local-install.md)), or to a loopback port, with `server.bind = "127.0.0.1:7690"`. The socket leaves no port for another account to take while Knoggin is stopped. The tunnel must not log request addresses.
 2. In `~/.knoggin/config.toml`:
 
    ```toml
    [server]
    public_url = "https://my-tunnel.example.com"
+   key_socket = "/var/lib/knoggin/you/key.sock"   # or bind = "127.0.0.1:7690"
 
    [auth]
    mode = "oauth"
@@ -108,7 +109,7 @@ A local install can be reached from a hosted chat client, such as claude.ai or C
    allowed_emails = ["you@example.com"]
    ```
 
-   The daemon refuses this mode without `auth.allowed_emails`, refuses `auth.allowed_email_domains` (a domain would let in everyone at it), and refuses a `public_url` that is not `https`. Keep the secret file readable by you alone (mode 0600).
+   The daemon refuses this mode without `server.key_socket` or `server.bind`, without `auth.allowed_emails`, refuses `auth.allowed_email_domains` (a domain would let in everyone at it), and refuses a `public_url` that is not `https`. Keep the secret file readable by you alone (mode 0600).
 3. `knoggin stop` and `knoggin start`.
 4. Add the connector in the chat client with `<public_url>/mcp` ([claude.ai](../integrations/connectors/claude-ai/README.md), [ChatGPT](../integrations/connectors/chatgpt/README.md)).
 
