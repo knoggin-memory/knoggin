@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from collections.abc import Iterator
 
@@ -12,8 +13,7 @@ import pytest
 from knoggin import AsyncClient, Client, PermissionDeniedError
 from knoggin.testing import fake
 
-from ..daemon import Daemon
-from .conftest import Target
+from .conftest import Live, Target
 from .test_memories import wait_embedded
 
 
@@ -55,7 +55,19 @@ def read_only(request: pytest.FixtureRequest) -> Iterator[tuple[Client, str]]:
         with fake(read_only=True) as memory:
             yield memory.client, memory.seed("Maya prefers aisle seats").id
         return
-    daemon: Daemon = request.getfixturevalue("daemon")
+    live: Live = request.getfixturevalue("live")
+    if live.daemon is None:
+        # Against a stack: its test makes the app, a writer key (the run's key) and a read-only key.
+        reader_key = os.environ.get("KNOGGIN_TEST_READ_ONLY_KEY")
+        if not reader_key:
+            pytest.skip("needs a daemon this run started, or KNOGGIN_TEST_READ_ONLY_KEY")
+        with Client(base_url=live.base_url, api_key=live.api_key) as w:
+            saved = w.memories.store("Maya prefers aisle seats")
+            wait_embedded(w, saved.id)
+        with Client(base_url=live.base_url, api_key=reader_key) as reader:
+            yield reader, saved.id
+        return
+    daemon = live.daemon
     store, _, writer = daemon.app_key(f"ro-tools-{uuid.uuid4().hex[:8]}")
     with Client(base_url=daemon.base_url, api_key=writer) as w:
         saved = w.memories.store("Maya prefers aisle seats")

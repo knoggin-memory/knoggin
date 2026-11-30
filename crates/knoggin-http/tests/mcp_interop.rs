@@ -14,6 +14,7 @@
 mod support;
 
 use axum::extract::Request;
+use axum::http::Method;
 use axum::middleware::{self, Next};
 use knoggin_http::Permissions;
 use rmcp::model::{CallToolRequestParams, ProtocolVersion};
@@ -97,4 +98,37 @@ async fn rmcp_lists_stores_and_recalls_on_both_revisions() {
         );
         client.cancel().await.unwrap();
     }
+}
+
+/// A client that initializes and lists the tools, as an agent does before it asks its user
+/// whether a tool may run, leaves the store untouched: nothing is saved or queued on the
+/// server. One `store_memory` then saves exactly one memory.
+#[tokio::test]
+async fn nothing_is_pending_on_the_server_until_a_call_arrives() {
+    let env = Env::new(true).await;
+    let url = serve(&env).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let items = || async {
+        let list = env
+            .call(Some(&ctx), Method::GET, "/v1/memories", None, &[])
+            .await;
+        list.json["items"].as_array().unwrap().len()
+    };
+    let transport = StreamableHttpClientTransport::from_uri(url);
+    let client = ().serve_with_lifecycle(transport, ClientLifecycleMode::Initialize).await.unwrap();
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 18);
+    // Time for anything the server might have queued to be written.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(items().await, 0);
+    assert_eq!(env.counting.count(), 0);
+    let saved = client
+        .call_tool(
+            CallToolRequestParams::new("store_memory")
+                .with_arguments(args(json!({ "summary": "Maya prefers window seats" }))),
+        )
+        .await
+        .unwrap();
+    text(&saved);
+    assert_eq!(items().await, 1);
+    client.cancel().await.unwrap();
 }

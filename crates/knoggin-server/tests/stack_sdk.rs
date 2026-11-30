@@ -19,9 +19,16 @@ mod stack;
 
 use std::process::Command;
 
+use reqwest::Method;
+use serde_json::json;
+
 use stack::{Cred, ROOT, Stack};
 
 fn contract_tests(stack: &Stack, credential: &str, what: &str) {
+    run_sdk_tests(stack, credential, what, &[], &[]);
+}
+
+fn run_sdk_tests(stack: &Stack, credential: &str, what: &str, only: &[&str], env: &[(&str, &str)]) {
     // The core contract tests, then the live tests of the two adapters that have them, each
     // with its framework's dependency group.
     let runs: [(&[&str], &str); 3] = [
@@ -36,6 +43,12 @@ fn contract_tests(stack: &Stack, credential: &str, what: &str) {
         ),
     ];
     for (group, path) in runs {
+        // `only` names the one test the run is for; the adapters' live tests are left out.
+        let path = match only {
+            [] => path,
+            [one] if group.is_empty() => *one,
+            _ => continue,
+        };
         let status = Command::new("uv")
             .args(["run", "--locked"])
             .args(group)
@@ -43,6 +56,7 @@ fn contract_tests(stack: &Stack, credential: &str, what: &str) {
             .current_dir(format!("{ROOT}/sdk/python"))
             .env("KNOGGIN_TEST_URL", &stack.base)
             .env("KNOGGIN_TEST_API_KEY", credential)
+            .envs(env.iter().copied())
             .env_remove("KNOGGIN_BASE_URL")
             .env_remove("KNOGGIN_API_KEY")
             .env_remove("KNOGGIN_NAMESPACE")
@@ -70,4 +84,31 @@ async fn the_sdk_contract_tests_pass_against_the_one_host_stack() {
     // A fresh token: the test issuer's tokens live 5 minutes.
     let token = s.token("ana").await;
     contract_tests(&s, &token, "an OAuth access token");
+    // A read-only key: every save is refused and recall works. The contract suite's read-only test
+    // takes the writer key (to seed one memory) and the read-only key of the same fresh app.
+    let reader = s.app(&ana, "sdk-read-only").await;
+    let (_, writer) = s.key(&ana, &reader, "writer").await;
+    let Cred::Bearer(writer) = writer else {
+        unreachable!("a key is a bearer credential")
+    };
+    let made = s
+        .call(
+            Method::POST,
+            &format!("/v1/stores/{reader}/keys"),
+            &ana.session,
+            &[],
+            Some(json!({ "name": "read-only", "permissions": ["memory:read"] })),
+        )
+        .await;
+    assert_eq!(made.status, 201, "{}", made.body);
+    let read_only = made.json()["secret"].as_str().unwrap().to_owned();
+    run_sdk_tests(
+        &s,
+        &writer,
+        "a read-only key",
+        &[
+            "tests/contract/test_tools.py::test_a_read_only_credential_saves_nothing_and_still_recalls",
+        ],
+        &[("KNOGGIN_TEST_READ_ONLY_KEY", &read_only)],
+    );
 }

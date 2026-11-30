@@ -164,3 +164,32 @@ async fn claim_serve_park_crash_and_restore() {
         text(&run)
     );
 }
+
+/// With sign-in on, no allow-list and open sign-up not chosen, a router started on the stack's
+/// own database and bucket exits with code 1 and says that nobody may use sign-in.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker"]
+async fn a_router_with_sign_in_and_nobody_allowed_exits_1_and_says_so() {
+    let s = Stack::up().await;
+    let name = format!("{}-router-nobody", s.project);
+    let run = s.compose(&[
+        "run",
+        "-T",
+        "--no-deps",
+        "--name",
+        &name,
+        "-e",
+        "KNOGGIN_AUTH__ALLOWED_EMAIL_DOMAINS=",
+        "-e",
+        "KNOGGIN_AUTH__ALLOWED_EMAILS=",
+        "router",
+    ]);
+    let log = text(&docker(&["logs", &name]));
+    let _ = docker(&["rm", "-f", &name]);
+    assert_eq!(run.status.code(), Some(1), "{}{log}", text(&run));
+    assert!(
+        log.contains("sign-in is on but nobody may use it"),
+        "{}{log}",
+        text(&run)
+    );
+}
