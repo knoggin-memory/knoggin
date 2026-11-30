@@ -63,8 +63,9 @@ On a local install, give an agent one app and nothing else by running it under a
 2. Once, with admin rights, make the agent's account and the socket's folder:
 
    ```sh
-   # macOS
-   sudo sysadminctl -addUser knoggin-agent
+   # macOS: a random password that nobody keeps, and no place on the login window
+   sudo sysadminctl -addUser knoggin-agent -password "$(openssl rand -base64 24)"
+   sudo dscl . create /Users/knoggin-agent IsHidden 1
    sudo mkdir -p "/Library/Application Support/Knoggin/$USER"
    sudo chown "$USER" "/Library/Application Support/Knoggin/$USER"
    sudo chmod 755 "/Library/Application Support/Knoggin/$USER"
