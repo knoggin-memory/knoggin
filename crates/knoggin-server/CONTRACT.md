@@ -214,7 +214,8 @@ serve_tls(listener, tls, router, move |peer| {
   (no restore waiting) against `hard_line(limit)` and refuses it 507 `resource_exhausted`,
   reason `quota`; `commit` reads the object's size from the bucket (a commit whose object is
   missing is `invalid_argument` under a cap; one larger than the counted size of the record
-  it writes is checked like a link, a waiting restore sparing only that restore's own commit),
+  it writes is checked like a link; a waiting restore spares only that restore's own commit,
+  and only up to `max(counted, target's listed size) + ROOM_CHUNK`),
   sets `snapshot_bytes` to it and keeps `min(keepBytes, counted - size)` reserved (0
   without a cap). The hourly upload and download budgets are kept per account.
 

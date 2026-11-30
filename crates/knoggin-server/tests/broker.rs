@@ -2820,30 +2820,13 @@ async fn a_restore_waiting_spares_only_its_own_commit() {
     // The account is far past its hard line through another store.
     let app = rig.app(a.user, "big").await;
     sizes(&rig, app, 500 * MIB, 0).await;
-    let commit = |sequence: u64, restored: Option<&str>| {
-        let mut body = serde_json::json!({
-            "memoryCount": 1,
-            "namespaceCount": 1,
-            "sizeBytes": 70 * MIB,
-            "keepBytes": 0,
-        });
-        if let Some(restored) = restored {
-            body["restored"] = restored.into();
-        }
-        put_bytes(&rig, a.store, g, sequence, vec![0; 70 * MIB as usize]);
-        let (rig, slot, path) = (&rig, a.slot(), paths::commit(a.store, sequence));
-        async move {
-            rig.broker_call(id, slot, Method::POST, &path, body.to_string())
-                .await
-        }
-    };
     // Links are granted while the restore waits; a commit that is not the restore's is
     // checked all the same.
     assert_eq!(
         link_as(&rig, id, a.slot(), a.store, 1, 70 * MIB).await.0,
         StatusCode::OK
     );
-    let (status, _, body) = commit(1, None).await;
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 1), 70 * MIB, None).await;
     assert_eq!(
         (status, code(&body)),
         (
@@ -2851,11 +2834,116 @@ async fn a_restore_waiting_spares_only_its_own_commit() {
             ("resource_exhausted".into(), Some("quota".into()))
         )
     );
-    let target = SnapshotName::new(g - 1, 1).unwrap().to_string();
-    let (status, _, body) = commit(2, Some(&target)).await;
+    let target = (g - 1, 1);
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 2), 2 * MIB, Some(target)).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let r = record(&rig, a.store).await;
-    assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, 70 * MIB));
+    assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, 2 * MIB));
+}
+
+/// A commit of `name` whose object is `size` bytes, completing the restore of `restored`
+/// when given.
+async fn restore_commit(
+    rig: &Rig,
+    id: Uuid,
+    a: Account,
+    name: (u64, u64),
+    size: u64,
+    restored: Option<(u64, u64)>,
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    let mut body = serde_json::json!({
+        "memoryCount": 1,
+        "namespaceCount": 1,
+        "sizeBytes": size,
+        "keepBytes": 0,
+    });
+    if let Some((g, s)) = restored {
+        body["restored"] = SnapshotName::new(g, s).unwrap().to_string().into();
+    }
+    put_bytes(rig, a.store, name.0, name.1, vec![0; size as usize]);
+    rig.broker_call(
+        id,
+        a.slot(),
+        Method::POST,
+        &paths::commit(a.store, name.1),
+        body.to_string(),
+    )
+    .await
+}
+
+/// A store whose restore of (g - 1, 1), `target` bytes, waits and is opened, while the
+/// account is far past its hard line (1 MiB cap, 65 MiB line) through another store.
+async fn restore_opened_past_the_line(rig: &Rig, target: u64) -> (Account, Uuid) {
+    let a = rig.account().await;
+    let g = rig.generation();
+    put_bytes(rig, a.store, g - 1, 1, vec![0; target as usize]);
+    put_bytes(rig, a.store, g - 1, 2, vec![0; 10]);
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(Newest {
+                generation: g - 1,
+                sequence: 2,
+            });
+            r.restore = Some(restore_of(g - 1, 1, now));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let id = warm_lease(rig, a.slot(), g).await;
+    let (status, body) = open_as(rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened(&body).restore);
+    let app = rig.app(a.user, "big").await;
+    sizes(rig, app, 500 * MIB, 0).await;
+    (a, id)
+}
+
+/// A restore's own commit is spared the hard line only up to its target's size (or what
+/// the store counts, if more) plus one chunk of room: hostile code cannot make it any
+/// size once the user asks for a restore.
+#[tokio::test]
+async fn a_restore_commit_is_spared_only_up_to_its_target_and_one_chunk() {
+    let rig = capped(MIB, MIB).await;
+    let (a, id) = restore_opened_past_the_line(&rig, 3 * MIB).await;
+    let g = rig.generation();
+    let target = Some((g - 1, 1));
+    let bound = 3 * MIB + knoggin_http::host::ROOM_CHUNK;
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 1), bound + 1, target).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    let r = record(&rig, a.store).await;
+    assert_eq!(
+        (
+            r.restore.is_some(),
+            r.newest.unwrap().sequence,
+            r.counted_bytes()
+        ),
+        (true, 2, 3 * MIB),
+        "nothing was written"
+    );
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 2), bound, target).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, bound));
+}
+
+/// An honest restore of a target far past the hard line, saved with a little more than
+/// it loaded, is still accepted.
+#[tokio::test]
+async fn an_honest_restore_of_a_large_target_is_accepted() {
+    let rig = capped(MIB, MIB).await;
+    let (a, id) = restore_opened_past_the_line(&rig, 80 * MIB).await;
+    let g = rig.generation();
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 1), 81 * MIB, Some((g - 1, 1))).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, 81 * MIB));
 }
 
 /// Container code that lies: it calls `room`, `snapshots`, `commit` and `open` directly

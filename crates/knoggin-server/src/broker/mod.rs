@@ -56,7 +56,7 @@ use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, container};
 use knoggin_http::error::{Code, LockReason, QUOTA};
-use knoggin_http::host::header_key;
+use knoggin_http::host::{ROOM_CHUNK, header_key};
 use knoggin_state::record::{
     Account, Holder, Lease, LeaseState, Newest, ParkReason, Slot, StoreRecord,
 };
@@ -953,25 +953,26 @@ async fn commit(
         ),
         None => None,
     };
-    let restored = match &request.restored {
-        Some(text) => Some(Newest::from(
+    let restored_name = match &request.restored {
+        Some(text) => Some(
             text.parse::<SnapshotName>()
                 .map_err(|_| BrokerError::invalid())?,
-        )),
+        ),
         None => None,
     };
+    let restored = restored_name.map(Newest::from);
     // Rule 4 counts the object as the bucket lists it, never the size the body claims.
-    let object = names::snapshot_key(record.value.id, name);
-    let real = broker
-        .config
-        .storage
-        .list(&object)
-        .await
-        .map_err(storage_failed)?
-        .into_iter()
-        .find(|o| o.key == object)
-        .map(|o| o.size);
+    let real = listed_size(&broker, record.value.id, name).await?;
     let limit = broker.limit_of(record.value.account());
+    // A restore's own commit is spared the hard line up to the larger of what the store
+    // counts and its target's size, plus one chunk of room: an honest restore saves its
+    // target and what it gained since its open. Past that it is checked like any commit.
+    let restore_bytes = match (restored_name, limit) {
+        (Some(target), Some(_)) => listed_size(&broker, record.value.id, target)
+            .await?
+            .unwrap_or(0),
+        _ => 0,
+    };
     // Under a cap a commit without its object is refused: an object uploaded after its
     // commit would never be counted.
     if limit.is_some() && real.is_none() {
@@ -1027,9 +1028,15 @@ async fn commit(
                 if r.newest.and_then(name_of).is_some_and(|n| n >= name) {
                     return Ok(Committed::Done(false));
                 }
-                // Only the restore's own commit is never refused; a mismatched `restored` was
-                // refused above.
-                if limit.is_some() && restored.is_none() && real > r.counted_bytes() {
+                // A mismatched `restored` was refused above.
+                let spared = match restored {
+                    Some(_) => r
+                        .counted_bytes()
+                        .max(restore_bytes)
+                        .saturating_add(ROOM_CHUNK),
+                    None => r.counted_bytes(),
+                };
+                if limit.is_some() && real > spared {
                     return Err(CommitError::Grew);
                 }
                 r.newest = Some(Newest::from(name));
@@ -1087,6 +1094,24 @@ async fn commit(
         );
     }
     Ok(StatusCode::OK.into_response())
+}
+
+/// The size the bucket lists for one snapshot of a store, `None` when it is not there.
+async fn listed_size(
+    broker: &Broker,
+    store: StoreId,
+    name: SnapshotName,
+) -> Result<Option<u64>, BrokerError> {
+    let object = names::snapshot_key(store, name);
+    Ok(broker
+        .config
+        .storage
+        .list(&object)
+        .await
+        .map_err(storage_failed)?
+        .into_iter()
+        .find(|o| o.key == object)
+        .map(|o| o.size))
 }
 
 enum CommitError {
