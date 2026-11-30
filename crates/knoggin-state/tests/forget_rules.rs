@@ -225,15 +225,25 @@ fn a_ninth_range_merges_the_two_oldest() {
 }
 
 #[test]
-fn lowering_the_floor_folds_due_purges_and_never_raises_it() {
+fn lowering_the_floor_drops_due_purges_to_the_target_and_never_raises_it() {
     let mut r = record();
     r.note_forget(n(1, 6), 1, T0);
     let due = r.pending_purges[0].due_ms;
     r.lower_floor(n(1, 2), due);
-    assert_eq!(r.purge_below, Some(n(1, 2)));
+    assert_eq!(r.purge_below, None, "nothing folded");
     assert_eq!(r.floor_at(due), Some(n(1, 2)));
-    // The old floor comes back a day from now, apart from the purges of forgets.
-    assert!(r.pending_purges.is_empty());
+    assert_eq!(r.floor_at(due - 1), None);
+    // The due purge drops to the target at its own time; the old floor comes back a day
+    // from now, apart from the purges of forgets.
+    assert_eq!(
+        r.pending_purges,
+        [PendingPurge {
+            first: n(1, 2),
+            below: n(1, 2),
+            due_ms: due,
+            last_epoch: 1,
+        }]
+    );
     let p = r.floor_again.unwrap();
     assert_eq!((p.first, p.below), (n(1, 6), n(1, 6)));
     assert!(p.due_ms > due + DAY && p.due_ms <= due + DAY + HOUR);
@@ -446,6 +456,42 @@ fn an_operators_restore_never_folds_purges_by_the_operators_clock() {
     // Cancelled; an undo asked two hours before the due time is still allowed.
     r.abandon_restore(None);
     assert_eq!(r.ask_restore(n(1, 3), true, false, due - 2 * HOUR), Ok(()));
+}
+
+/// The bucket-versions runbook asked by an operator whose clock is past a purge's due time
+/// while the routers' clocks are three hours before it: by the routers' clocks nothing is
+/// below the floor yet, and nothing goes sooner than it would have.
+#[test]
+fn a_floor_lowered_by_a_fast_operator_clock_moves_no_purge_sooner() {
+    let mut r = record();
+    r.note_forget(n(1, 5), 1, T0);
+    let due = r.pending_purges[0].due_ms;
+    let router = due - 3 * HOUR;
+    let before = r.clone();
+    // The operator's clock sees the target below the floor and follows the runbook.
+    assert_eq!(
+        r.clone().ask_restore(n(1, 3), true, false, due + HOUR),
+        Err(RestoreRefused::BelowFloor)
+    );
+    r.ask_restore(n(1, 3), true, true, due + HOUR).unwrap();
+    assert_eq!(r.purge_below, None, "nothing folded");
+    assert_eq!(r.pending_purges.len(), 1, "the purge keeps its place");
+    assert_eq!(r.pending_purges[0].due_ms, due);
+    assert_eq!(r.floor_at(router), None);
+    assert_eq!(r.floor_at(due), Some(n(1, 3)));
+    for name in [n(1, 1), n(1, 2)] {
+        assert_eq!(
+            r.remove_at(name, router),
+            before.remove_at(name, router),
+            "{name:?}"
+        );
+    }
+    assert!(!r.restore_expired(router));
+    // Cancelled: the older snapshots still go at the due time, and an undo asked two hours
+    // before it is still allowed.
+    r.abandon_restore(None);
+    assert_eq!(r.floor_at(due), Some(n(1, 3)));
+    assert_eq!(r.ask_restore(n(1, 2), true, false, due - 2 * HOUR), Ok(()));
 }
 
 #[test]
@@ -1319,7 +1365,7 @@ mod walk {
                 // Refused: the update is not written.
                 Err(_) => self.r = before,
                 Ok(()) => {
-                    if self.r.purge_below < before.floor_at(self.now) {
+                    if self.r.floor_at(self.now) < before.floor_at(self.now) {
                         // The bucket-versions runbook: a lowered floor starts the day again.
                         for f in self.forgotten.values_mut() {
                             f.gone_by = f.gone_by.max(self.now + DAY + HOUR);

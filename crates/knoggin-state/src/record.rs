@@ -1005,8 +1005,11 @@ impl StoreRecord {
     }
 
     /// The operator's restore of a snapshot below the floor, brought back from bucket
-    /// versions: folds the purges that are due and lowers the floor to `target`. It never
-    /// raises the floor.
+    /// versions: lowers the floor in effect at `now_ms` to `target`. It never raises the
+    /// floor, and folds nothing: `now_ms` is the operator's clock, so `purge_below` and every
+    /// purge due by it that lies above `target` only drop to `target`, each keeping its due
+    /// time. A purge the routers do not see as due yet still waits for its own time, and
+    /// can still be undone until then.
     ///
     /// The old floor comes back 24 to 25 hours from now (`floor_again`), like a new forget,
     /// so the restore's commit sees that it undid forgets (and remembers the names it
@@ -1014,25 +1017,31 @@ impl StoreRecord {
     /// again a day later. It is kept apart from the purges of forgets: no restore takes it
     /// back, as the forgets it stands for were past their day (a restore above `target`
     /// does not bring back what lies below the old floor), and no forget's undo point
-    /// moves for it. Abandoned ranges are dropped against the lowered floor.
+    /// moves for it.
     pub fn lower_floor(&mut self, target: Newest, now_ms: i64) {
-        let Some(floor) = self.fold_purges(now_ms) else {
+        let Some(floor) = self.floor_at(now_ms).filter(|&f| target < f) else {
             return;
         };
-        if target < floor {
-            self.purge_below = Some(target);
-            let due_ms = due_after(now_ms);
-            let again = self.floor_again.get_or_insert(PendingPurge {
-                first: floor,
-                below: floor,
-                due_ms,
-                last_epoch: self.forget_epoch,
-            });
-            again.below = again.below.max(floor);
-            again.first = again.below;
-            again.due_ms = again.due_ms.max(due_ms);
+        self.purge_below = self.purge_below.map(|b| b.min(target));
+        for p in &mut self.pending_purges {
+            if p.due_ms <= now_ms && p.below > target {
+                p.below = target;
+                p.first = p.first.min(target);
+            }
         }
-        self.drop_spent(self.floor_at(now_ms));
+        let due_ms = due_after(now_ms);
+        // ponytail: one slot, so an earlier lowered floor's return merges into this one and
+        // waits for the later time, even below `target`; never sooner. Keep both if a
+        // second runbook restore inside a day matters.
+        let again = self.floor_again.get_or_insert(PendingPurge {
+            first: floor,
+            below: floor,
+            due_ms,
+            last_epoch: self.forget_epoch,
+        });
+        again.below = again.below.max(floor);
+        again.first = again.below;
+        again.due_ms = again.due_ms.max(due_ms);
     }
 }
 
