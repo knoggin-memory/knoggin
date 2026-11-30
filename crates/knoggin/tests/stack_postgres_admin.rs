@@ -25,10 +25,10 @@ use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::source::{FileRule, create_key_file, read_key_file};
 use knoggin_crypto::{LocalKeyProvider, MasterKeySet};
 use knoggin_server::admin::replace_key_set;
-use knoggin_state::record::BuildSpec;
+use knoggin_state::record::{BuildSpec, Container, ContainerState};
 use knoggin_state::{
-    Cond, Item, Meta, NewStore, NewUser, PostgresDb, Sessions, StateDb, StateError, Users, Write,
-    reseal,
+    Cond, Containers, Item, Meta, NewStore, NewUser, PostgresDb, Sessions, StateDb, StateError,
+    Users, Write, reseal,
 };
 use support::{Home, Out};
 use testcontainers::core::{IntoContainerPort, WaitFor};
@@ -235,7 +235,10 @@ impl Server {
         // No container runs, so the wait ends at its first look.
         let o = self.admin(&["retire-before", "now", "--wait", "5"]);
         assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
-        assert!(o.stdout.contains(r#"{"running":0}"#), "{}", o.stdout);
+        assert_eq!(
+            o.json(),
+            serde_json::json!({ "activeLeases": 0, "running": 0 })
+        );
     }
 
     /// A rotation's first steps, as a run that stopped makes them: a new current key in the
@@ -657,5 +660,54 @@ async fn a_forged_rotation_marker_is_ignored_and_a_missing_key_refuses() {
     assert_eq!(r["fieldKey"], "replaced by an earlier run");
     s.opens(id).await;
     s.read_only(false);
+    container.rm().await.unwrap();
+}
+
+/// `admin retire-before now --wait`: an older container that keeps running fails the
+/// command at its deadline, with the count in the text; once it is gone the command
+/// passes, and with `--json` prints one document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn admin_retire_before_wait_exits_1_while_an_older_container_runs() {
+    let (container, url) = postgres().await;
+    let s = Server::new(&url);
+    let containers = Containers::new(s.start().await);
+    let id = uuid::Uuid::now_v7();
+    let mut c = Container::starting(id, "0.1.0".into(), String::new(), 0, i64::MAX);
+    c.state = ContainerState::Ready;
+    containers.put(&c, Cond::Absent).await.unwrap();
+
+    let config = s.config.to_str().unwrap();
+    let o = tokio::task::block_in_place(|| {
+        s.home.run(&[
+            "--config",
+            config,
+            "admin",
+            "retire-before",
+            "now",
+            "--wait",
+            "2",
+        ])
+    });
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", o.stdout);
+    assert_eq!(lines[0], "0 leases are still active.");
+    let at = lines[1]
+        .strip_prefix("1 containers started before ")
+        .and_then(|rest| rest.strip_suffix(" are still running after 2 s"))
+        .unwrap_or_else(|| panic!("{}", o.stdout));
+    assert!(knoggin_core::Timestamp::parse_rfc3339(at).is_ok(), "{at}");
+
+    let read = containers.get(id).await.unwrap().unwrap();
+    let mut gone = read.value.clone();
+    gone.state = ContainerState::Gone;
+    containers.put(&gone, read.cond()).await.unwrap();
+    let o = s.admin(&["retire-before", "now", "--wait", "2"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(
+        o.json(),
+        serde_json::json!({ "activeLeases": 0, "running": 0 })
+    );
     container.rm().await.unwrap();
 }

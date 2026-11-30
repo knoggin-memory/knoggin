@@ -311,7 +311,8 @@ impl Admin {
     /// `admin retire-before --wait`: looks every 2 s, for up to `wait`, until no container
     /// record that started before `before` is starting, ready or claimed (a parking
     /// container stays claimed until its park ends). Returns how many still are: 0 once
-    /// none is.
+    /// none is. A look that cannot read the records is tried again at the next one; only
+    /// a failed last look is an error.
     pub async fn wait_retired(
         &self,
         before: Timestamp,
@@ -320,17 +321,22 @@ impl Admin {
         let containers = Containers::new(self.db.clone());
         let deadline = tokio::time::Instant::now() + wait;
         loop {
-            let running = containers
-                .list()
-                .await?
-                .iter()
-                .filter(|c| {
-                    c.value.state != ContainerState::Gone && c.value.started_ms < before.millis()
-                })
-                .count();
+            let looked = containers.list().await.map(|list| {
+                list.iter()
+                    .filter(|c| {
+                        c.value.state != ContainerState::Gone
+                            && c.value.started_ms < before.millis()
+                    })
+                    .count()
+            });
             let now = tokio::time::Instant::now();
-            if running == 0 || now >= deadline {
-                return Ok(running);
+            match looked {
+                Ok(n) if n == 0 || now >= deadline => return Ok(n),
+                Err(e) if now >= deadline => return Err(e.into()),
+                Err(e) => {
+                    tracing::warn!(kind = "state", error = %e, "the container records cannot be read; trying again");
+                }
+                Ok(_) => {}
             }
             tokio::time::sleep(RETIRE_POLL.min(deadline - now)).await;
         }

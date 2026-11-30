@@ -772,50 +772,24 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 at => at,
             };
             let active = admin.retire_before(at).await?;
-            ctx.print(&json!({ "activeLeases": active }), || {
-                format!("{active} leases are still active.")
-            });
-            let (Some(seconds), admin::RetireBefore::At(t)) = (wait, at) else {
-                return Ok(0);
+            let waited = match (wait, at) {
+                (Some(seconds), admin::RetireBefore::At(t)) => {
+                    let running = admin
+                        .wait_retired(t, Duration::from_secs(seconds))
+                        .await
+                        // `--stop-all` still runs.
+                        .inspect_err(|e| eprintln!("knoggin: waiting for the containers: {e}"))
+                        .ok();
+                    Some((t, seconds, running))
+                }
+                _ => None,
             };
-            let mut code = 0;
-            match admin.wait_retired(t, Duration::from_secs(seconds)).await {
-                Ok(0) => ctx.print(&json!({ "running": 0 }), || {
-                    format!("no container started before {t} is running")
-                }),
-                Ok(n) => {
-                    code = 1;
-                    ctx.print(&json!({ "running": n }), || {
-                        format!(
-                            "{n} containers started before {t} are still running after {seconds} s"
-                        )
-                    });
-                }
-                // `--stop-all` still runs.
-                Err(e) => {
-                    code = 1;
-                    eprintln!("knoggin: waiting for the containers: {e}");
-                }
-            }
-            if let Some(pods) = pods {
-                let done = admin::stop_all(&pods, admin::STOP_ALL_WAIT).await;
-                let stopped = done.stopped;
-                ctx.print(&json!({ "stoppedPods": stopped, "podsLeft": done.left }), || {
-                    let wait = admin::STOP_ALL_WAIT.as_secs();
-                    match done.left {
-                        Some(0) => format!("stopped {stopped} user pods"),
-                        Some(n) => format!(
-                            "stopped {stopped} user pods\n{n} user pods are still there after {wait} s"
-                        ),
-                        None => format!(
-                            "stopped {stopped} user pods\nthe cluster API could not be reached to see whether user pods are left after {wait} s"
-                        ),
-                    }
-                });
-                if done.left != Some(0) {
-                    code = 1;
-                }
-            }
+            let stopped = match pods {
+                Some(pods) => Some(admin::stop_all(&pods, admin::STOP_ALL_WAIT).await),
+                None => None,
+            };
+            let (value, text, code) = retire_report(active, waited, stopped);
+            ctx.print(&value, || text);
             Ok(code)
         }
         AdminCommand::Snapshot(_)
@@ -824,6 +798,49 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         | AdminCommand::InternalCert { .. }
         | AdminCommand::Users(_) => Ok(0),
     }
+}
+
+/// `admin retire-before`'s one JSON document, its text and its exit code, from the leases
+/// still active, `--wait`'s time, seconds and older containers still running (`None` when
+/// the last look failed), and what `--stop-all` did. 1 when the wait failed or pods remain.
+fn retire_report(
+    active: usize,
+    waited: Option<(knoggin_core::Timestamp, u64, Option<usize>)>,
+    stopped: Option<knoggin_server::admin::StopAll>,
+) -> (Value, String, u8) {
+    let mut value = json!({ "activeLeases": active });
+    let mut lines = vec![format!("{active} leases are still active.")];
+    let mut code = 0;
+    if let Some((t, seconds, running)) = waited {
+        value["running"] = json!(running);
+        match running {
+            Some(0) => lines.push(format!("no container started before {t} is running")),
+            Some(n) => {
+                code = 1;
+                lines.push(format!(
+                    "{n} containers started before {t} are still running after {seconds} s"
+                ));
+            }
+            None => code = 1,
+        }
+    }
+    if let Some(done) = stopped {
+        value["stoppedPods"] = json!(done.stopped);
+        value["podsLeft"] = json!(done.left);
+        lines.push(format!("stopped {} user pods", done.stopped));
+        let wait = knoggin_server::admin::STOP_ALL_WAIT.as_secs();
+        match done.left {
+            Some(0) => {}
+            Some(n) => lines.push(format!("{n} user pods are still there after {wait} s")),
+            None => lines.push(format!(
+                "the cluster API could not be reached to see whether user pods are left after {wait} s"
+            )),
+        }
+        if done.left != Some(0) {
+            code = 1;
+        }
+    }
+    (value, lines.join("\n"), code)
 }
 
 /// `knoggin admin rotate-master-key [--prepare | --prepared]`. It connects in re-seal mode,
@@ -1857,5 +1874,78 @@ mod tests {
             "0193b7c2  Agent (app, active, isolated), 3 memories"
         );
         assert_eq!(app(false), "0193b7c2  Agent (app, active), 3 memories");
+    }
+
+    #[test]
+    fn retire_before_prints_one_document_and_exits_1_when_the_wait_or_the_stop_falls_short() {
+        use knoggin_core::Timestamp;
+        use knoggin_server::admin::StopAll;
+        use serde_json::json;
+
+        use super::retire_report;
+        let t = Timestamp::from_millis(1_700_000_000_000);
+        let at = t.to_string();
+        let stop = |stopped, left| Some(StopAll { stopped, left });
+
+        assert_eq!(
+            retire_report(2, None, None),
+            (
+                json!({ "activeLeases": 2 }),
+                "2 leases are still active.".into(),
+                0
+            )
+        );
+        assert_eq!(
+            retire_report(0, Some((t, 300, Some(0))), None),
+            (
+                json!({ "activeLeases": 0, "running": 0 }),
+                format!("0 leases are still active.\nno container started before {at} is running"),
+                0
+            )
+        );
+        assert_eq!(
+            retire_report(1, Some((t, 300, Some(3))), None),
+            (
+                json!({ "activeLeases": 1, "running": 3 }),
+                format!(
+                    "1 leases are still active.\n3 containers started before {at} are still running after 300 s"
+                ),
+                1
+            )
+        );
+        // The last look failed (the error went to stderr).
+        assert_eq!(
+            retire_report(1, Some((t, 5, None)), None),
+            (
+                json!({ "activeLeases": 1, "running": null }),
+                "1 leases are still active.".into(),
+                1
+            )
+        );
+        assert_eq!(
+            retire_report(0, Some((t, 300, Some(0))), stop(2, Some(0))),
+            (
+                json!({ "activeLeases": 0, "running": 0, "stoppedPods": 2, "podsLeft": 0 }),
+                format!(
+                    "0 leases are still active.\nno container started before {at} is running\nstopped 2 user pods"
+                ),
+                0
+            )
+        );
+        // A failed wait still fails the command when the stop goes well.
+        assert_eq!(
+            retire_report(0, Some((t, 300, Some(1))), stop(3, Some(0))).2,
+            1
+        );
+        let (value, text, code) = retire_report(0, Some((t, 300, Some(0))), stop(1, Some(2)));
+        assert_eq!(code, 1);
+        assert_eq!(value["podsLeft"], 2);
+        assert!(text.ends_with("stopped 1 user pods\n2 user pods are still there after 150 s"));
+        let (value, text, code) = retire_report(0, Some((t, 300, Some(0))), stop(1, None));
+        assert_eq!(code, 1);
+        assert_eq!(value["podsLeft"], json!(null));
+        assert!(text.ends_with(
+            "stopped 1 user pods\nthe cluster API could not be reached to see whether user pods are left after 150 s"
+        ));
     }
 }

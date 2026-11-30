@@ -15,7 +15,7 @@ mod support;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -393,6 +393,86 @@ async fn retire_before_wait_ends_when_the_last_older_container_is_gone() {
     );
     assert_eq!(started.elapsed(), Duration::from_secs(6));
     ending.await.unwrap();
+}
+
+/// A database whose reads fail while `down` is set: a failover or a dropped connection.
+#[derive(Debug)]
+struct Flaky {
+    inner: Arc<dyn StateDb>,
+    down: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl StateDb for Flaky {
+    async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
+        self.inner.get(pk, sk).await
+    }
+    async fn query(
+        &self,
+        pk: &str,
+        sk_prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<Item>, StateError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(StateError::Unavailable("the connection dropped".into()));
+        }
+        self.inner.query(pk, sk_prefix, limit, after).await
+    }
+    async fn write(&self, writes: Vec<knoggin_state::Write>) -> Result<(), StateError> {
+        self.inner.write(writes).await
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn retire_before_wait_looks_again_after_a_failed_read() {
+    let clock = TestClock::new();
+    let inner: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+    let down = Arc::new(AtomicBool::new(true));
+    let storage = MemoryStorage::start(clock.clock()).await.unwrap();
+    let admin = Admin::new(
+        Arc::new(Flaky {
+            inner: inner.clone(),
+            down: down.clone(),
+        }),
+        Arc::new(knoggin_state::testing::test_field_keys()),
+        Arc::new(storage.without_delete()),
+        clock.clock(),
+    );
+    let containers = Containers::new(inner);
+    let before = Timestamp::from_millis(1_000_000);
+    let old = container_record(&containers, ContainerState::Claimed, 0).await;
+    // The database is back 5 s in, and the old container is gone by then.
+    let back = {
+        let (containers, down) = (containers.clone(), down.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let c = containers.get(old).await.unwrap().unwrap();
+            let mut gone = c.value.clone();
+            gone.state = ContainerState::Gone;
+            containers.put(&gone, c.cond()).await.unwrap();
+            down.store(false, Ordering::SeqCst);
+        })
+    };
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        admin
+            .wait_retired(before, Duration::from_secs(300))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(6));
+    back.await.unwrap();
+
+    // Still down at the deadline: an error, at the deadline and not before.
+    down.store(true, Ordering::SeqCst);
+    let started = tokio::time::Instant::now();
+    assert!(matches!(
+        admin.wait_retired(before, Duration::from_secs(10)).await,
+        Err(AdminError::State(StateError::Unavailable(_)))
+    ));
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
 }
 
 /// A user container's launch for the fake launcher.
