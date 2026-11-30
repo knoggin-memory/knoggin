@@ -165,6 +165,22 @@ impl ApiKeys {
         ))
     }
 
+    /// Revokes every key of the store that is not revoked. A key whose `key#` copy is gone
+    /// cannot be used and is passed over.
+    pub async fn revoke_all(&self, store: StoreId, now: i64) -> Result<(), StateError> {
+        // ponytail: one write per key, at most 1,000 per store; batch it if undoing a heavy account is ever slow
+        for k in self.list(store).await? {
+            if k.value.key.revoked_ms.is_some() {
+                continue;
+            }
+            match self.revoke(store, k.value.key.id, now).await {
+                Ok(_) | Err(StateError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// The listing copy (`store-keys#<store>`) of `key`, if it exists.
     pub async fn twin(&self, key: &ApiKey) -> Result<Option<Versioned<StoreKey>>, StateError> {
         read(

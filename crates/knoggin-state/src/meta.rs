@@ -1,21 +1,33 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The `meta` partition (schema, field key, rollout), the reconcile leader, and
-//! re-wrapping the field key under a new master key.
+//! The `meta` partition (schema, field key, rollout, the identity provider's event
+//! cursor), the reconcile leader, and re-wrapping the field key under a new master key.
 
 use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use knoggin_crypto::{KeyProvider, KeyScope, LocalKeyProvider, WrappedKey};
+use serde::{Deserialize, Serialize};
 
 use crate::db::{Cond, StateDb, StateError};
 use crate::keys;
-use crate::record::{FieldKeyRecord, Leader, Rollout, Schema, Versioned};
+use crate::record::{FieldKeyRecord, Leader, Record, Rollout, Schema, Versioned};
 use crate::seal::FieldKeys;
 use crate::typed::{put, read};
 
 /// The schema version this build writes and the highest it runs against.
 pub const SCHEMA_VERSION: u64 = 1;
+
+/// `meta` / `provider-events`: how far the identity provider's event sync got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCursor {
+    /// The ID of the last event fully handled; empty to start from a time instead.
+    pub after: String,
+    /// When it was written.
+    pub updated_ms: i64,
+}
+
+impl Record for ProviderCursor {}
 
 /// Typed access to the `meta` partition and the reconcile leader.
 #[derive(Debug, Clone)]
@@ -115,6 +127,30 @@ impl Meta {
             keys::META.into(),
             keys::ROLLOUT.into(),
             rollout,
+            None,
+            cond,
+            None,
+        )?;
+        self.db.write(vec![w]).await
+    }
+
+    /// The identity provider's event cursor.
+    pub async fn provider_cursor(&self) -> Result<Option<Versioned<ProviderCursor>>, StateError> {
+        read(&*self.db, None, keys::META, keys::PROVIDER_EVENTS).await
+    }
+
+    /// Writes the event cursor under `cond`. It is never deleted: the router may not delete
+    /// in `meta`, so a cursor to start over is written empty.
+    pub async fn put_provider_cursor(
+        &self,
+        cursor: &ProviderCursor,
+        cond: Cond,
+    ) -> Result<(), StateError> {
+        let w = put(
+            None,
+            keys::META.into(),
+            keys::PROVIDER_EVENTS.into(),
+            cursor,
             None,
             cond,
             None,

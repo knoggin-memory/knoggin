@@ -26,7 +26,7 @@ use crate::db::{Clock, Cond, Item, MAX_WRITES, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::record::{
     Container, ContainerState, EndKind, Holder, Leader, Lease, LeaseState, ParkReason, Permission,
-    Rollout, Slot, StopReason, StoreKind, StoreRecord, Versioned, utc_day,
+    Rollout, Slot, StopReason, StoreKey, StoreKind, StoreRecord, Versioned, utc_day,
 };
 use crate::seal::FieldKeys;
 use crate::stores::{MAX_APPS, store_writes};
@@ -1092,9 +1092,35 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
         })
         .await
         .unwrap();
-    api.create(erin.id, store, k4, s("k4"), both.to_vec(), now)
+    api.create(erin.id, store, k4.clone(), s("k4"), both.to_vec(), now)
         .await
         .unwrap();
+
+    // Revoking every key of a store: each live key's two copies get the time, a revoked
+    // key keeps its own, and a second run writes nothing.
+    let before = api.list(store).await.unwrap();
+    assert!(before.iter().any(|k| k.value.key.revoked_ms.is_none()));
+    api.revoke_all(store, now + 20).await.unwrap();
+    let after = api.list(store).await.unwrap();
+    assert_eq!(after.len(), before.len());
+    for (b, a) in before.iter().zip(&after) {
+        let want = b.value.key.revoked_ms.or(Some(now + 20));
+        assert_eq!(a.value.key.revoked_ms, want, "{}", a.value.key.id);
+    }
+    for hash in [&k3.hash, &k4.hash] {
+        let k = api.get(hash).await.unwrap().unwrap();
+        assert_eq!(k.value.revoked_ms, Some(now + 20));
+        assert!(!k.value.is_active(now + 20));
+    }
+    let versions =
+        |list: &[Versioned<StoreKey>]| list.iter().map(|k| k.version).collect::<Vec<_>>();
+    api.revoke_all(store, now + 30).await.unwrap();
+    let again = api.list(store).await.unwrap();
+    assert_eq!(versions(&again), versions(&after), "nothing written twice");
+    assert_eq!(
+        api.get(&k3.hash).await.unwrap().unwrap().value.revoked_ms,
+        Some(now + 20)
+    );
 
     // At most 1,000 key records per store, revoked ones included.
     let app = new_store("keys app");
@@ -1608,6 +1634,24 @@ async fn leader_and_rollout(db: &Arc<dyn StateDb>, clock: &TestClock) {
     assert_eq!(got.value, r);
     conflict(meta.put_rollout(&r, Cond::Absent).await);
     meta.put_rollout(&r, got.cond()).await.unwrap();
+
+    // The identity provider's event cursor: written under a version, cleared by a write.
+    assert!(meta.provider_cursor().await.unwrap().is_none());
+    let c = crate::ProviderCursor {
+        after: "event_01".into(),
+        updated_ms: now,
+    };
+    meta.put_provider_cursor(&c, Cond::Absent).await.unwrap();
+    let got = meta.provider_cursor().await.unwrap().unwrap();
+    assert_eq!(got.value, c);
+    conflict(meta.put_provider_cursor(&c, Cond::Absent).await);
+    let empty = crate::ProviderCursor {
+        after: String::new(),
+        updated_ms: now + 1,
+    };
+    meta.put_provider_cursor(&empty, got.cond()).await.unwrap();
+    conflict(meta.put_provider_cursor(&c, got.cond()).await);
+    assert_eq!(meta.provider_cursor().await.unwrap().unwrap().value, empty);
 }
 
 async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock) {
