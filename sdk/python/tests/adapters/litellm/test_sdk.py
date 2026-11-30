@@ -18,7 +18,7 @@ from litellm.router import Router
 import knoggin
 from knoggin import _flows, _render
 from knoggin.errors import ConfigurationError
-from knoggin.litellm import IDS, KnogginCallback, Request, acompletion, completion
+from knoggin.litellm import IDS, SYNC, KnogginCallback, Request, acompletion, completion
 from knoggin.testing import FakeMemory, fake
 
 from .conftest import Finished, Scripted
@@ -221,6 +221,47 @@ def test_a_sync_call_says_once_that_it_carries_no_memory_and_names_the_drop_in(
     assert [len(notes_of(c.messages[-1])) for c in scripted.calls] == [0, 0, 1]
 
 
+@pytest.mark.parametrize("kind", ["sync", "async"])
+def test_a_drop_in_call_is_seen_to_once_whatever_its_recall_found(
+    kind: str,
+    scripted: Scripted,
+    memory: FakeMemory,
+    finished: Finished,
+    recalls: list[dict[str, Any]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, "knoggin")
+    memory.seed(TEXT, namespace="u-maya")
+    using(finished, client=memory.client)
+    memory.fail_next("unavailable")  # the drop-in's recall fails
+    run(kind, drop_in(kind), model="scripted/chat", messages=ASK, user="maya", finished=finished)
+    blank = [{"role": "user", "content": " "}]  # nothing to recall by
+    run(kind, drop_in(kind), model="scripted/chat", messages=blank, user="maya", finished=finished)
+    # The callback recalls no second time, and never says that a drop-in's call carried no memory.
+    assert recalls == [] and [c.messages for c in scripted.calls] == [ASK, blank]
+    assert [c.metadata[IDS] for c in scripted.calls] == [[], []]
+    assert logs(caplog) == ["WARNING"]  # the outage, once
+
+
+def test_the_sync_warning_is_only_for_a_chat_call(
+    scripted: Scripted, memory: FakeMemory, finished: Finished, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, "knoggin")
+    using(finished, client=memory.client)
+    embed: Callable[..., Any] = litellm.embedding  # pyright: ignore[reportUnknownMemberType]
+    run(
+        "sync",
+        embed,
+        model="openai/text-embedding-3-small",
+        input=["Maya"],
+        mock_response=[0.0, 1.0],
+        finished=finished,
+    )
+    assert logs(caplog) == []  # a call type no drop-in serves
+    run("sync", litellm.completion, model="scripted/chat", messages=ASK, finished=finished)  # pyright: ignore[reportUnknownMemberType]
+    assert [r.getMessage() for r in caplog.records if r.name == "knoggin"] == [SYNC]
+
+
 def test_the_callback_swallows_what_goes_wrong_and_the_call_goes_ahead(
     scripted: Scripted, memory: FakeMemory, finished: Finished, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -233,7 +274,8 @@ def test_the_callback_swallows_what_goes_wrong_and_the_call_goes_ahead(
     for _ in range(2):
         assert acall(finished, model="scripted/chat", messages=ASK).choices[0].message.content == "Done."
     assert [c.messages for c in scripted.calls] == [ASK, ASK]
-    assert logs(caplog) == ["ERROR", "ERROR"]  # every time, never quiet
+    # Every time, never quiet: the recall before each call and `ingest` after it, once each.
+    assert logs(caplog) == ["ERROR"] * 4
 
 
 def test_a_user_function_that_names_no_one_makes_no_request(
@@ -252,7 +294,7 @@ def test_a_user_function_that_names_no_one_makes_no_request(
     acall(finished, model="scripted/chat", messages=ASK, user="maya")
     assert recalls == [] and memory.stored == []
     assert [c.model for c in scripted.calls] == ["chat"]  # no extraction call
-    assert logs(caplog) == ["DEBUG"]
+    assert logs(caplog) == ["DEBUG", "DEBUG"]  # the recall before the call and `ingest` after it, once each
 
 
 def test_a_user_or_namespace_function_of_the_request_picks_the_memory(
@@ -320,6 +362,25 @@ def test_ingest_saves_each_finished_calls_new_turn_at_once(
         {"role": "assistant", "content": "Lentils."},
     ]
     assert extraction.optional_params["response_format"] == _flows.RESPONSE_FORMAT
+
+
+def test_ingest_saves_the_turn_of_a_sync_litellm_call_too(
+    scripted: Scripted, memory: FakeMemory, finished: Finished, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.WARNING, "knoggin")
+    memory.seed(TEXT, namespace="u-maya")
+    using(finished, client=memory.client, ingest="scripted/extractor")
+    scripted.answers = ["Lentils.", extracted("Maya likes lentils")]
+    run("sync", litellm.completion, model="scripted/chat", messages=ASK, user="maya", finished=finished)  # pyright: ignore[reportUnknownMemberType]
+    assert [(m.namespace, m.summary) for m in memory.stored] == [("u-maya", "Maya likes lentils")]
+    chat, extraction = scripted.calls
+    assert chat.messages == ASK  # LiteLLM lets no hook change a sync call
+    assert extraction.metadata[_flows.OWN_CALL] is True
+    assert json.loads(extraction.messages[-1]["content"])["conversation"] == [
+        {"role": "user", "content": "What should Maya eat?"},
+        {"role": "assistant", "content": "Lentils."},
+    ]
+    assert [r.getMessage() for r in caplog.records if r.name == "knoggin"] == [SYNC]
 
 
 def test_redacted_messages_are_never_ingested(scripted: Scripted, memory: FakeMemory, finished: Finished) -> None:

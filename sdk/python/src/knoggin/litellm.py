@@ -19,13 +19,13 @@ litellm.callbacks = [KnogginCallback()]
 reply = await litellm.acompletion(model="gpt-...", messages=messages, user="u_123")
 ```
 
-LiteLLM has no hook that can change a sync call's messages, so a sync `litellm.completion` carries no
-memory from the callback: it says so in one WARNING, naming `knoggin.litellm.completion`. A call that
-passes its messages by position is left alone, since LiteLLM's hooks do not see them. The callback
-injects once per attempt, also across retries and fallbacks; the extraction model's own call (marked in
-its metadata) is never touched. With `ingest=`, each finished call's new turn, the last user message and
-the reply, goes through `client.ingest` and is saved at once, unless LiteLLM redacted the messages
-(`turn_off_message_logging`).
+LiteLLM has no hook that can change a sync call's messages, so a sync `litellm.completion` gets no
+memories from the callback: it says so in one WARNING, naming `knoggin.litellm.completion`. Nor does a
+call that passes its messages by position, since LiteLLM's hooks before a call do not see them. The
+callback injects once per attempt, also across retries and fallbacks; the extraction model's own call
+(marked in its metadata) is never touched. With `ingest=`, each finished call's new turn, the last user
+message and the reply, goes through `client.ingest` and is saved at once, sync calls included, unless
+LiteLLM redacted the messages (`turn_off_message_logging`).
 
 On the Proxy, `callbacks: ["knoggin.litellm.callback"]` in `litellm_settings` loads the ready
 instance, configured by `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY`. Whose memory is a function of the
@@ -144,7 +144,8 @@ def _meta(data: Mapping[str, Any], name: str) -> object:
 
 
 def _served(data: Mapping[str, Any]) -> bool:
-    """Whether Knoggin gave the call its memories (or found none to give)."""
+    """Whether Knoggin has seen to the call's memories already: it gave them, found none, or could not reach
+    them."""
     return any(IDS in m for m in _metadatas(data))
 
 
@@ -318,13 +319,10 @@ def _rebuilt(
 
 
 def _drop_in(data: dict[str, Any]) -> tuple[str, Where] | None:
-    """What a drop-in recalls by, and where the notes go. None for the extraction model's own call, for a call
-    that has its memory already, and for one with nothing to recall by."""
+    """What a drop-in recalls by, and where the notes go; None when there is nothing to recall by."""
     where = _turn(data, ("messages",))
     query = _query(where)
-    if where is None or query is None or _own(data) or _served(data):
-        return None
-    return query, where
+    return None if where is None or query is None else (query, where)
 
 
 _DROP_IN = _Memory(None, None, None, 5)
@@ -338,32 +336,39 @@ def completion(*args: Any, **kwargs: Any) -> Any:
     reached is logged, and the call goes ahead without it.
     """
     data = _arguments(args, kwargs)
-    if (job := _drop_in(data)) is not None:
-        query, where = job
-        try:
-            t = _DROP_IN.target(Client, Request(data), proxy=False)
-            assert t is not None  # outside the proxy, a call without user= takes the precedence line
-            found = t[0].memories.recall(query, namespace=t[1], limit=_DROP_IN.limit, record_access=False)
-            change, ids = _notes(found, data, where)
-            args, kwargs = _rebuilt(args, kwargs, {**change, **_with_ids(data, ids)})
-        except Exception as e:
-            _tools.log_failure(e, saving=False)
+    if not (_own(data) or _served(data)):
+        change: dict[str, Any] = {}
+        ids: list[str] = []
+        if (job := _drop_in(data)) is not None:
+            query, where = job
+            try:
+                t = _DROP_IN.target(Client, Request(data), proxy=False)
+                assert t is not None  # outside the proxy, a call without user= takes the precedence line
+                found = t[0].memories.recall(query, namespace=t[1], limit=_DROP_IN.limit, record_access=False)
+                change, ids = _notes(found, data, where)
+            except Exception as e:
+                _tools.log_failure(e, saving=False)
+        # Marked as served whatever the recall found, so `KnogginCallback` neither recalls again nor warns.
+        args, kwargs = _rebuilt(args, kwargs, {**change, **_with_ids(data, ids)})
     return litellm.completion(*args, **kwargs)  # pyright: ignore[reportUnknownMemberType]
 
 
 async def acompletion(*args: Any, **kwargs: Any) -> Any:
     """`litellm.acompletion` with the user's memories, as `completion` does it."""
     data = _arguments(args, kwargs)
-    if (job := _drop_in(data)) is not None:
-        query, where = job
-        try:
-            t = _DROP_IN.target(AsyncClient, Request(data), proxy=False)
-            assert t is not None
-            found = await t[0].memories.recall(query, namespace=t[1], limit=_DROP_IN.limit, record_access=False)
-            change, ids = _notes(found, data, where)
-            args, kwargs = _rebuilt(args, kwargs, {**change, **_with_ids(data, ids)})
-        except Exception as e:
-            _tools.log_failure(e, saving=False)
+    if not (_own(data) or _served(data)):
+        change: dict[str, Any] = {}
+        ids: list[str] = []
+        if (job := _drop_in(data)) is not None:
+            query, where = job
+            try:
+                t = _DROP_IN.target(AsyncClient, Request(data), proxy=False)
+                assert t is not None
+                found = await t[0].memories.recall(query, namespace=t[1], limit=_DROP_IN.limit, record_access=False)
+                change, ids = _notes(found, data, where)
+            except Exception as e:
+                _tools.log_failure(e, saving=False)
+        args, kwargs = _rebuilt(args, kwargs, {**change, **_with_ids(data, ids)})
     return await litellm.acompletion(*args, **kwargs)  # pyright: ignore[reportUnknownMemberType]
 
 
@@ -376,7 +381,8 @@ class KnogginCallback(CustomLogger):
     - `limit`: memories per recall (1 to 100).
     - `ingest`: a model (a LiteLLM model name, on the proxy one of its `model_list`, or a function given the
       messages and answering the model's text) that turns each finished call's new turn into memories, saved
-      at once with `client.ingest`. A read-only key stops it calling the model after one WARNING.
+      at once with `client.ingest`, sync calls included. A read-only key stops it calling the model after one
+      WARNING.
 
     Before each call it recalls and puts the notes block at the start of the last user message. It is
     automatic memory: 2 seconds, no retries, never counted as use. It never fails a call: whatever goes
@@ -475,9 +481,10 @@ class KnogginCallback(CustomLogger):
         self, kind: type[C], kwargs: Mapping[str, Any], response: object
     ) -> tuple[C, str | None, Messages] | None:
         """What `ingest` saves from: the client, the namespace and the call's new turn. None when there is
-        nothing to do: Knoggin did not serve the call, its messages were redacted, there is no identity, or
-        the key is known to be read-only."""
-        if self.ingest is None or _own(kwargs) or not _served(kwargs):
+        nothing to do: it is the extraction model's own call, it holds no turn or LiteLLM redacted it, there is
+        no identity, or the key is known to be read-only. A call that got no memories, such as a sync
+        `litellm.completion`, is saved too."""
+        if self.ingest is None or _own(kwargs):
             return None
         where = _turn(kwargs, ("messages",))
         turn = [
@@ -517,9 +524,10 @@ class KnogginCallback(CustomLogger):
         return through_the_proxy
 
     def log_success_event(self, kwargs: dict[str, Any], response_obj: Any, start_time: Any, end_time: Any) -> None:
-        """A sync call, after its answer: one WARNING when it carried no memory, and `ingest`."""
+        """A sync call, after its answer: one WARNING for a chat call that carried no memory, and `ingest`."""
         try:
-            if not _own(kwargs) and not _served(kwargs) and not self._warned:
+            chat = str(kwargs.get("call_type")) == "completion"  # what the drop-in would have served
+            if chat and not _own(kwargs) and not _served(kwargs) and not self._warned:
                 self._warned = True
                 log.warning(SYNC)
             if (job := self._ingesting(Client, kwargs, response_obj)) is None:
