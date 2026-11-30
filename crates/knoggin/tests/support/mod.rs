@@ -451,9 +451,14 @@ pub fn key_socket_dir() -> TempDir {
 pub fn listening_ports(pid: u32) -> Vec<u16> {
     let inodes: std::collections::HashSet<String> = std::fs::read_dir(format!("/proc/{pid}/fd"))
         .expect("reading /proc/<pid>/fd")
-        .map(|e| {
+        .filter_map(|e| {
             let path = e.expect("reading a /proc fd entry").path();
-            std::fs::read_link(&path).unwrap_or_else(|e| panic!("reading {path:?}: {e}"))
+            // An fd the daemon closes between the listing and this read is gone, not an error.
+            match std::fs::read_link(&path) {
+                Ok(l) => Some(l),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => panic!("reading {path:?}: {e}"),
+            }
         })
         .filter_map(|l| {
             let l = l.to_string_lossy().into_owned();
