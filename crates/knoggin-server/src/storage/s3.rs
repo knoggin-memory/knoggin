@@ -431,6 +431,40 @@ mod tests {
         );
     }
 
+    /// A delete the bucket refuses is `Refused("AccessDenied")`, whether the whole call gets
+    /// a 403 (as from the one-host bucket gate) or a 200 lists the refusal per object: the
+    /// bucket self-test's no-delete check passes on exactly that code.
+    #[tokio::test]
+    async fn a_refused_delete_keeps_its_code() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for answer in [
+            ResponseTemplate::new(200).set_body_string(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><DeleteResult><Error>\
+                 <Key>stores/k</Key><Code>AccessDenied</Code><Message>Access Denied</Message>\
+                 </Error></DeleteResult>",
+            ),
+            ResponseTemplate::new(403)
+                .insert_header("content-type", "application/xml")
+                .set_body_string(
+                    "<Error><Code>AccessDenied</Code><Message>refused by the bucket gate\
+                     </Message></Error>",
+                ),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(query_param("delete", ""))
+                .respond_with(answer)
+                .mount(&server)
+                .await;
+            let st = storage(&settings(Some(&server.uri()), true));
+            assert_eq!(
+                st.delete(&["stores/k".to_owned()]).await.unwrap_err(),
+                StorageError::Refused("AccessDenied".into())
+            );
+        }
+    }
+
     /// A bucket that accepts connections and never answers: every call still ends, as
     /// `unavailable`, within the operation timeout.
     #[tokio::test(start_paused = true)]
