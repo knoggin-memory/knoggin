@@ -48,6 +48,8 @@ pub(crate) struct StoreView {
     pub(crate) status: Status,
     pub(crate) deleted_at: Option<Timestamp>,
     pub(crate) delete_after: Option<Timestamp>,
+    /// Served by a container of its own on a server.
+    pub(crate) isolated: bool,
 }
 
 impl StoreView {
@@ -72,6 +74,7 @@ impl StoreView {
             },
             deleted_at: r.deleted_at_ms.map(Timestamp::from_millis),
             delete_after: r.deleted_at_ms.map(|t| delete_after(t, soft_delete_days)),
+            isolated: r.isolated,
         }
     }
 }
@@ -135,13 +138,29 @@ pub(crate) struct CreatedKey {
     pub(crate) secret: String,
 }
 
-/// The body of `POST /v1/stores` and `PATCH /v1/stores/{id}`.
+/// The body of `POST /v1/stores`.
 #[derive(Deserialize, ToSchema, ts_rs::TS)]
 #[serde(deny_unknown_fields)]
-#[schema(as = StoreName)]
-#[ts(rename = "StoreName")]
-pub(crate) struct NameBody {
+#[schema(as = CreateStore)]
+#[ts(rename = "CreateStore")]
+pub(crate) struct CreateStore {
     pub(crate) name: String,
+    /// Serve the app from a container of its own (a server only); `false` by default.
+    #[ts(optional)]
+    pub(crate) isolated: Option<bool>,
+}
+
+/// The body of `PATCH /v1/stores/{id}`: what to change.
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+#[schema(as = UpdateStore)]
+#[ts(rename = "UpdateStore")]
+pub(crate) struct UpdateStore {
+    #[ts(optional)]
+    pub(crate) name: Option<String>,
+    /// Serve the app from a container of its own (a server only).
+    #[ts(optional)]
+    pub(crate) isolated: Option<bool>,
 }
 
 /// The body of `POST /v1/stores/{id}/keys`.

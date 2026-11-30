@@ -214,6 +214,52 @@ fn apps_keys_export_import_and_reembed() {
     }
 }
 
+/// On a local install an app cannot be isolated: the flag and the command are refused with
+/// what to do instead, and turning it off is what every local app already is.
+#[test]
+fn apps_isolated_on_a_local_install() {
+    let home = Home::new();
+    let mut d = home.daemon();
+    let refused = |o: &support::Out| {
+        assert_ne!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert!(
+            o.stderr.contains("Isolated apps need a Knoggin server"),
+            "{}",
+            o.stderr
+        );
+    };
+    refused(&home.run(&["apps", "create", "Agent", "--isolated"]));
+    let list = home.json(&["apps", "list"]);
+    assert_eq!(list["items"].as_array().unwrap().len(), 1, "no app made");
+    let made = home.json(&["apps", "create", "Agent"]);
+    assert_eq!(made["isolated"], false);
+    refused(&home.run(&["apps", "isolate", "agent"]));
+    let off = home.run(&["apps", "isolate", "agent", "--off"]);
+    assert_eq!(off.code, 0, "{}", off.stderr);
+    assert!(
+        off.stdout.contains("owner's container again"),
+        "{}",
+        off.stdout
+    );
+    let list = home.run(&["apps", "list"]);
+    assert!(
+        list.stdout.contains("Agent (app, active), 0 memories"),
+        "{}",
+        list.stdout
+    );
+    let listed = home.json(&["apps", "list"]);
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["isolated"] == false),
+        "{listed}"
+    );
+    assert_ne!(home.run(&["apps", "isolate", "nope"]).code, 0);
+    d.stop();
+}
+
 #[test]
 fn import_recalld_prints_the_expected_counts() {
     let home = Home::new();

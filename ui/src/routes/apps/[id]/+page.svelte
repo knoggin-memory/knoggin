@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <!-- App overview: figures from the Store shape, the key list from GET /v1/stores/{id}/keys.
-     Both are control routes, so the app's container is not woken. -->
+     Both are control routes, so the app's container is not woken. On a server, its settings:
+     whether it runs in a container of its own. -->
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
   import { goto } from '$app/navigation';
@@ -12,12 +13,13 @@
   import Dialog from '$lib/components/Dialog.svelte';
   import Icon from '$lib/components/Icon.svelte';
   import AppNameDialog from '$lib/components/AppNameDialog.svelte';
+  import IsolatedCheck from '$lib/components/IsolatedCheck.svelte';
   import LoadFailed from '$lib/components/LoadFailed.svelte';
   import Loading from '$lib/components/Loading.svelte';
   import { keysQuery, liveKey, storesQuery } from '$lib/queries';
   import { store } from '$lib/store.svelte';
   import { session } from '$lib/session.svelte';
-  import { ApiError, del, downloadExport, post } from '$lib/api/client';
+  import { ApiError, del, downloadExport, patch, post } from '$lib/api/client';
   import { queryClient } from '$lib/query';
   import { ago, count, days, daysUntil, ms } from '$lib/format';
   import { KEYS_ELSEWHERE } from '$lib/sentences';
@@ -68,6 +70,19 @@
       await queryClient.invalidateQueries({ queryKey: ['stores'] });
     });
   const exportFirst = () => act(() => downloadExport(id, `knoggin-${app?.name ?? 'app'}.jsonl`));
+  // The checkbox follows the saved value; a refused change puts it back.
+  let isolated = $derived(app?.isolated ?? false);
+  const setIsolated = (on: boolean) =>
+    act(async () => {
+      isolated = on;
+      try {
+        await patch(`/v1/stores/${id}`, { isolated: on });
+      } catch (e) {
+        isolated = !on;
+        throw e;
+      }
+      await queryClient.invalidateQueries({ queryKey: ['stores'] });
+    });
 </script>
 
 <Screen title="App overview">
@@ -118,6 +133,13 @@
         </div>
       </div>
     </section>
+
+    {#if session.server && !deleted}
+      <section class="card" aria-label="Settings">
+        <div class="card-head"><h2 class="card-title">Settings</h2></div>
+        <IsolatedCheck id="app-isolated" checked={isolated} disabled={busy} onchange={setIsolated} />
+      </section>
+    {/if}
 
     <div class="row">
       <section class="card wide" aria-label="API keys">

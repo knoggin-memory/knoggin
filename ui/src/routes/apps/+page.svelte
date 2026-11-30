@@ -6,6 +6,7 @@
   import PageHeader from '$lib/components/PageHeader.svelte';
   import AppNameDialog from '$lib/components/AppNameDialog.svelte';
   import KeyCount from '$lib/components/KeyCount.svelte';
+  import IsolatedTag from '$lib/components/IsolatedTag.svelte';
   import LoadFailed from '$lib/components/LoadFailed.svelte';
   import Loading from '$lib/components/Loading.svelte';
   import { storesQuery } from '$lib/queries';
@@ -54,7 +55,7 @@
           {#each apps as a (a.id)}
             {@const deleted = a.status === 'deleted'}
             <div class="trow" class:dim={deleted} role="row">
-              <span role="cell" class="cell-main"><a class="cell-btn" href="/apps/{a.id}">{a.name}</a><span class="sub">{a.id}</span></span>
+              <span role="cell" class="cell-main"><span class="name-row"><a class="cell-btn" href="/apps/{a.id}">{a.name}</a><IsolatedTag app={a} /></span><span class="sub">{a.id}</span></span>
               <span role="cell" class="val num">{count(a.memoryCount)}</span>
               <span role="cell" class="val num"><KeyCount app={a} /></span>
               <span role="cell" class="val">{a.lastWriteAt ? ago(ms(a.lastWriteAt)) : 'Never'}</span>
@@ -75,3 +76,12 @@
 </Screen>
 
 <AppNameDialog bind:open={creating} />
+
+<style>
+  .name-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-width: 0;
+  }
+</style>

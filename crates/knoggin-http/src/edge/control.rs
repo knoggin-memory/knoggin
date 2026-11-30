@@ -15,7 +15,7 @@ use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::new_api_key;
 use knoggin_state::record::{
-    ApiKey, DeletedBy, LeaseState, Permission, Slot, StoreKind, StoreRecord, User,
+    ApiKey, DeletedBy, LeaseState, ParkReason, Permission, Slot, StoreKind, StoreRecord, User,
 };
 use knoggin_state::removal::{self, request_deleted_park, serving_slots};
 use knoggin_state::users::LOCAL_IDENTITY;
@@ -25,9 +25,9 @@ use uuid::Uuid;
 
 use super::check::{Caller, Credential, SessionSeen, state_error};
 use super::shapes::{
-    AccountDeleted, ContainerView, CreateKey, CreatedKey, DeleteAccount, Health, KeyView, NameBody,
-    Provider, Ready, RotateKey, SessionApp, SessionCredential, SessionUser, SessionView, StoreView,
-    UserView, delete_after,
+    AccountDeleted, ContainerView, CreateKey, CreateStore, CreatedKey, DeleteAccount, Health,
+    KeyView, Provider, Ready, RotateKey, SessionApp, SessionCredential, SessionUser, SessionView,
+    StoreView, UpdateStore, UserView, delete_after,
 };
 use super::{Arrival, EdgeState, Role};
 use crate::error::{ApiError, Code};
@@ -46,7 +46,7 @@ pub(crate) fn routes(edge: EdgeState) -> Router {
         .route("/v1/stores", get(list_stores).post(create_store))
         .route(
             "/v1/stores/{id}",
-            get(get_store).patch(rename_store).delete(delete_store),
+            get(get_store).patch(update_store).delete(delete_store),
         )
         .route("/v1/stores/{id}/undelete", post(undelete_store))
         .route("/v1/stores/{id}/keys", get(list_keys).post(create_key))
@@ -473,34 +473,50 @@ pub(crate) async fn list_stores(
     ok(&Items { items })
 }
 
-#[utoipa::path(post, path = "/v1/stores", tag = "stores", request_body = NameBody,
+#[utoipa::path(post, path = "/v1/stores", tag = "stores", request_body = CreateStore,
     responses((status = 201, body = StoreView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
 pub(crate) async fn create_store(
     State(edge): Edge,
     Extension(c): Extension<Caller>,
     q: QueryMap,
-    JsonBody(body): JsonBody<NameBody>,
+    JsonBody(body): JsonBody<CreateStore>,
 ) -> Answer {
     q.finish()?;
     let name = checked_name("name", &body.name)?;
+    let isolated = body.isolated.unwrap_or(false);
+    if isolated {
+        edge.may_isolate()?;
+    }
     let store = NewStore {
         id: StoreId::from_uuid(Uuid::now_v7()),
         name: Sensitive::new(name),
     };
-    match edge
+    let user = c.user.value.id;
+    let made = match edge
         .inner()
         .stores
-        .create_app(c.user.value.id, store, edge.now())
+        .create_app(user, store, edge.now())
         .await
     {
-        Ok(r) => json(StatusCode::CREATED, &edge.store_view(&r.value)),
-        Err(StateError::AlreadyExists) => Err(ApiError::new(Code::AlreadyExists, ALREADY_EXISTS)),
-        Err(StateError::LimitReached) => Err(ApiError::new(
-            Code::Conflict,
-            "A user has at most 1,000 apps",
-        )),
-        Err(e) => Err(state_error(e)),
-    }
+        Ok(r) => r,
+        Err(StateError::AlreadyExists) => {
+            return Err(ApiError::new(Code::AlreadyExists, ALREADY_EXISTS));
+        }
+        Err(StateError::LimitReached) => {
+            return Err(ApiError::new(
+                Code::Conflict,
+                "A user has at most 1,000 apps",
+            ));
+        }
+        Err(e) => return Err(state_error(e)),
+    };
+    // A new app has no key yet, so nothing can have opened it in between.
+    let made = if isolated {
+        edge.set_isolated(user, made.value.id, true).await?
+    } else {
+        made
+    };
+    json(StatusCode::CREATED, &edge.store_view(&made.value))
 }
 
 #[utoipa::path(get, path = "/v1/stores/{id}", tag = "stores",
@@ -516,28 +532,116 @@ pub(crate) async fn get_store(
     ok(&edge.store_view(&store.value))
 }
 
-#[utoipa::path(patch, path = "/v1/stores/{id}", tag = "stores", request_body = NameBody,
+#[utoipa::path(patch, path = "/v1/stores/{id}", tag = "stores", request_body = UpdateStore,
     responses((status = 200, body = StoreView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
-pub(crate) async fn rename_store(
+pub(crate) async fn update_store(
     State(edge): Edge,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
     q: QueryMap,
-    JsonBody(body): JsonBody<NameBody>,
+    JsonBody(body): JsonBody<UpdateStore>,
 ) -> Answer {
     q.finish()?;
-    let store = edge.own_store(c.user.value.id, &id).await?;
-    let name = checked_name("name", &body.name)?;
-    match edge
-        .inner()
-        .stores
-        .rename(c.user.value.id, store.value.id, Sensitive::new(name))
-        .await
-    {
-        Ok(r) => ok(&edge.store_view(&r.value)),
-        Err(StateError::NotFound) => Err(not_found_store()),
-        Err(StateError::AlreadyExists) => Err(ApiError::new(Code::AlreadyExists, ALREADY_EXISTS)),
-        Err(e) => Err(state_error(e)),
+    // Only the owner's own stores: another user's is `not_found`.
+    let mut store = edge.own_store(c.user.value.id, &id).await?;
+    let name = body
+        .name
+        .as_deref()
+        .map(|n| checked_name("name", n))
+        .transpose()?;
+    if let Some(isolated) = body.isolated {
+        isolation_change(&store.value)?;
+        if isolated {
+            edge.may_isolate()?;
+        }
+    }
+    if let Some(name) = name {
+        store = match edge
+            .inner()
+            .stores
+            .rename(c.user.value.id, store.value.id, Sensitive::new(name))
+            .await
+        {
+            Ok(r) => r,
+            Err(StateError::NotFound) => return Err(not_found_store()),
+            Err(StateError::AlreadyExists) => {
+                return Err(ApiError::new(Code::AlreadyExists, ALREADY_EXISTS));
+            }
+            Err(e) => return Err(state_error(e)),
+        };
+    }
+    if let Some(isolated) = body.isolated {
+        store = edge
+            .set_isolated(c.user.value.id, store.value.id, isolated)
+            .await?;
+    }
+    ok(&edge.store_view(&store.value))
+}
+
+/// Whether a store's `isolated` setting may change at all: never for the personal store,
+/// never for a shared app.
+fn isolation_change(r: &StoreRecord) -> Result<(), ApiError> {
+    if r.kind == StoreKind::Personal {
+        return Err(ApiError::invalid_argument(
+            "isolated",
+            "The personal store cannot be isolated",
+        ));
+    }
+    if r.shared {
+        return Err(ApiError::new(
+            Code::Conflict,
+            "A shared app always has its own container.",
+        ));
+    }
+    Ok(())
+}
+
+impl EdgeState {
+    /// An app can be isolated on a server only.
+    fn may_isolate(&self) -> Result<(), ApiError> {
+        if self.inner().config.role == Role::Local {
+            return Err(ApiError::invalid_argument(
+                "isolated",
+                "Isolated apps need a Knoggin server. On this machine, run the agent under \
+                 another OS account (see Apps and keys).",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Writes `isolated`. When that moves the store to another slot, then, best effort, the
+    /// container that last opened it is asked to park (`moved`) if its lease is not parked
+    /// and still has the holder's generation; the holder rule keeps the move correct even
+    /// if that request is lost. The request is sent at once, not left to the reconcile
+    /// loop, so that the store's next open from its new slot does not wait for a pass.
+    async fn set_isolated(
+        &self,
+        user: UserId,
+        store: StoreId,
+        isolated: bool,
+    ) -> Result<Versioned<StoreRecord>, ApiError> {
+        let inner = self.inner();
+        let (changed, after) = inner
+            .stores
+            .update(user, store, |s| {
+                isolation_change(s).map_err(Refused)?;
+                let changed = s.isolated != isolated;
+                s.isolated = isolated;
+                Ok::<_, Refused>(changed)
+            })
+            .await
+            .map_err(|r| r.0)?;
+        if changed
+            && let Some(holder) = after.value.holder
+            && holder.slot != after.value.slot()
+            && let Ok(Some(lease)) = inner.leases.get(holder.slot).await
+            && lease.value.state != LeaseState::Parked
+            && lease.value.generation == holder.generation
+            && let Some(ask) = inner.ask_park.get()
+        {
+            ask(holder.slot, ParkReason::Moved).await;
+        }
+        Ok(after)
     }
 }
 

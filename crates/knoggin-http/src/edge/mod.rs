@@ -42,8 +42,8 @@ mod signin;
 pub(crate) mod ui;
 
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -229,7 +229,21 @@ pub(crate) struct Inner {
     pub(crate) per_user: Option<Buckets<UserId>>,
     pub(crate) caps: Caps,
     pub(crate) ready: AtomicBool,
+    /// How a container is asked to park at once; the router sets it.
+    pub(crate) ask_park: OnceLock<AskPark>,
 }
+
+/// Asks a slot's container to park: records the request on its lease and sends `park` at
+/// once (the router's fleet). A request only recorded reaches the container at the
+/// reconcile loop's next pass.
+pub type AskPark = Arc<
+    dyn Fn(
+            knoggin_state::record::Slot,
+            knoggin_state::record::ParkReason,
+        ) -> futures_util::future::BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
 
 impl std::fmt::Debug for EdgeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -325,6 +339,7 @@ impl EdgeState {
             per_user: config.per_user.map(Buckets::new),
             caps: Caps::default(),
             ready: AtomicBool::new(true),
+            ask_park: OnceLock::new(),
             config,
         })))
     }
@@ -389,6 +404,12 @@ impl EdgeState {
 
     pub(crate) fn inner(&self) -> &Inner {
         &self.0
+    }
+
+    /// Sets how a container is asked to park at once, the first time only: the router
+    /// sets it once its fleet exists.
+    pub fn set_ask_park(&self, ask: AskPark) {
+        let _ = self.0.ask_park.set(ask);
     }
 }
 
