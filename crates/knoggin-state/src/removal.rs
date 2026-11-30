@@ -54,6 +54,9 @@ pub async fn hand_over_shared_apps(
 /// time. When the hand-over fails, the person is still marked and signed out, but no store
 /// is marked, and the hand-over's error is returned last: a store marked deleted is erased
 /// on its own schedule, so a shared app marked now and handed on by a retry would be lost.
+/// When marking a store fails, the person is still signed out and their containers asked
+/// to park, and that error is returned last. A removal that failed part-way is finished by
+/// calling this again; on a removal that is complete it writes nothing.
 pub async fn remove_user(
     state: &Removal,
     user: UserId,
@@ -62,46 +65,69 @@ pub async fn remove_user(
     now: i64,
 ) -> Result<i64, StateError> {
     let handed = hand_over_shared_apps(state, user).await;
-    let (at, _) = state
+    let at = match state
         .users
         .update(user, |u: &mut User| {
-            let at = *u.deleted_at_ms.get_or_insert(now);
-            if by == DeletedBy::Admin || u.deleted_by.is_none() {
-                u.deleted_by = Some(by);
+            match u.deleted_at_ms {
+                // Marked already as this removal would mark them: nothing to write.
+                Some(at) if u.deleted_by == Some(by) || u.deleted_by == Some(DeletedBy::Admin) => {
+                    Err(Mark::Already(at))
+                }
+                _ => {
+                    let at = *u.deleted_at_ms.get_or_insert(now);
+                    if by == DeletedBy::Admin || u.deleted_by.is_none() {
+                        u.deleted_by = Some(by);
+                    }
+                    Ok(at)
+                }
             }
-            Ok::<_, StateError>(at)
         })
-        .await?;
+        .await
+    {
+        Ok((at, _)) | Err(Mark::Already(at)) => at,
+        Err(Mark::Failed(e)) => return Err(e),
+    };
     // The user's own container parks, and every container that serves or still holds a
     // store marked with this deletion, also one marked by an earlier try that failed
     // part-way (a park request is kept once recorded, so asking again is harmless).
     // Nothing else: a shared app of someone else's that the user only used keeps its
     // container.
     let mut park = vec![Slot::User(user)];
-    let handed = match handed {
-        Ok(stores) => {
-            for store in stores {
-                let mut record = store.value;
-                if record.deleted_at_ms.is_none() {
-                    record = state.stores.mark_deleted(user, record.id, at).await?.value;
-                }
-                if record.deleted_at_ms == Some(at) {
-                    for slot in serving_slots(&state.leases, &record).await? {
-                        if !park.contains(&slot) {
-                            park.push(slot);
-                        }
+    let marked = async {
+        for store in handed? {
+            let mut record = store.value;
+            if record.deleted_at_ms.is_none() {
+                record = state.stores.mark_deleted(user, record.id, at).await?.value;
+            }
+            if record.deleted_at_ms == Some(at) {
+                for slot in serving_slots(&state.leases, &record).await? {
+                    if !park.contains(&slot) {
+                        park.push(slot);
                     }
                 }
             }
-            Ok(at)
         }
-        Err(e) => Err(e),
-    };
+        Ok::<_, StateError>(at)
+    }
+    .await;
     state.sessions.delete_all(user, keep).await?;
     for slot in park {
         request_deleted_park(&state.leases, slot, now).await?;
     }
-    handed
+    marked
+}
+
+/// Why the user's mark was not written.
+enum Mark {
+    /// It is there already, with this time.
+    Already(i64),
+    Failed(StateError),
+}
+
+impl From<StateError> for Mark {
+    fn from(e: StateError) -> Self {
+        Self::Failed(e)
+    }
 }
 
 /// The slots whose containers may hold a store's key: its own container if it has one,
