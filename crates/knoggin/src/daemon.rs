@@ -318,17 +318,20 @@ pub(crate) async fn open_install(
         .ok_or_else(|| anyhow!("this system has no keychain that Knoggin can use"))?;
     let sequence = *db.sequence().borrow();
     let a = anchor.clone();
-    let seen = tokio::task::spawn_blocking(move || {
-        if created {
-            a.write(sequence).map(|()| Some(sequence))
-        } else {
-            a.read()
-        }
-    })
-    .await
-    .map_err(|_| anyhow!("internal error"))?;
+    let mut seen = tokio::task::spawn_blocking(move || a.read())
+        .await
+        .map_err(|_| anyhow!("internal error"))?;
+    if created && matches!(seen, Ok(None)) {
+        // A new state file and no anchor: the first run. An anchor that is there already
+        // stays, so a start on an emptied data folder cannot lower it.
+        let a = anchor.clone();
+        tokio::task::spawn_blocking(move || a.write(sequence))
+            .await
+            .map_err(|_| anyhow!("internal error"))?
+            .context("writing the state anchor")?;
+        seen = Ok(Some(sequence));
+    }
     let seen = match seen {
-        Err(e) if created => return Err(e).context("writing the state anchor"),
         Err(e) => {
             tracing::warn!(kind = "anchor_unreadable", error = %e, "the state anchor cannot be read");
             return Ok(Err(LockReason::MasterKeyMissing));

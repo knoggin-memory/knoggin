@@ -172,11 +172,13 @@ fn an_interrupted_first_run_carries_on() {
     let mut d = home.daemon();
     let kek = std::fs::read(home.data().join("key-source.json")).unwrap();
     d.stop();
-    // The key and its record exist, but no state file and no snapshot.
+    // The key and its record exist, but no state file, no snapshot and no anchor: the
+    // anchor is written only after the first state file.
     for f in state_files(&home) {
         std::fs::remove_file(f).unwrap();
     }
     assert!(snapshot_files(&home).is_empty());
+    std::fs::remove_file(anchor_file(&home.root())).unwrap();
     let mut d = home.daemon();
     assert_eq!(
         std::fs::read(home.data().join("key-source.json")).unwrap(),
@@ -185,6 +187,7 @@ fn an_interrupted_first_run_carries_on() {
     let stores = home.sock("GET", "/v1/stores", &[], None);
     assert_eq!(stores.status, 200, "{}", stores.text());
     d.stop();
+    assert_eq!(anchor(&home), newest_sequence(&home));
 }
 
 #[test]
@@ -821,6 +824,76 @@ fn an_older_copy_of_the_data_folder_locks_the_daemon() {
         before,
         "the locked daemon wrote into the data folder"
     );
+}
+
+#[test]
+fn a_start_on_an_emptied_data_folder_locks_and_keeps_the_anchor() {
+    let (home, bearer) = rolled_back_home();
+    let seen = anchor(&home);
+    let older = home.dir.path().join("data-older");
+    copy_dir(&home.data(), &older);
+    // Only the key's record is left: a new state file is made, but it is older than
+    // what this machine has seen.
+    std::fs::remove_dir_all(home.data().join("state")).unwrap();
+    std::fs::remove_dir_all(home.data().join("stores")).unwrap();
+    let mut d = home.daemon();
+    assert_locked(&home, "state_rolled_back");
+    assert_eq!(d.stop(), 0);
+    assert_eq!(anchor(&home), seen);
+    // So the older copy put back afterwards still locks.
+    std::fs::remove_dir_all(home.data()).unwrap();
+    std::fs::rename(&older, home.data()).unwrap();
+    let mut d = home.daemon();
+    let r = home.tcp("GET", "/v1/memories", &[("Authorization", &bearer)], None);
+    assert_eq!(r.json()["error"]["code"], "store_locked", "{}", r.text());
+    assert_eq!(r.json()["error"]["reason"], "state_rolled_back");
+    assert_eq!(d.stop(), 0);
+    assert_eq!(anchor(&home), seen);
+    // Starting afresh on purpose takes one `accept-restore`.
+    std::fs::remove_dir_all(home.data().join("state")).unwrap();
+    std::fs::remove_dir_all(home.data().join("stores")).unwrap();
+    let mut d = home.daemon();
+    assert_locked(&home, "state_rolled_back");
+    assert_eq!(d.stop(), 0);
+    let v = home.json(&["state", "accept-restore", "--yes"]);
+    assert_eq!(v["accepted"], true, "{v}");
+    assert_eq!(anchor(&home), newest_sequence(&home));
+    let mut d = home.daemon();
+    assert_eq!(home.sock("GET", "/v1/memories", &[], None).status, 200);
+    assert_eq!(d.stop(), 0);
+}
+
+#[test]
+fn an_unreadable_anchor_locks_as_master_key_missing_and_writes_nothing() {
+    let home = used_home();
+    let path = anchor_file(&home.root());
+    let text = std::fs::read(&path).unwrap();
+    let locks_and_writes_nothing = || {
+        let anchor_bytes = std::fs::read(&path).unwrap();
+        let before = tree(&home.data());
+        let mut d = home.daemon();
+        assert_locked(&home, "master_key_missing");
+        assert_eq!(d.stop(), 0);
+        assert!(d.stderr().contains("anchor_unreadable"), "{}", d.stderr());
+        assert_eq!(
+            tree(&home.data()),
+            before,
+            "the locked daemon wrote into the data folder"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), anchor_bytes);
+    };
+    // Others may read it.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    locks_and_writes_nothing();
+    // It holds no number.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&path, b"x\n").unwrap();
+    locks_and_writes_nothing();
+    // The anchor as it was opens the install again.
+    std::fs::write(&path, &text).unwrap();
+    let mut d = home.daemon();
+    assert_eq!(home.sock("GET", "/v1/memories", &[], None).status, 200);
+    assert_eq!(d.stop(), 0);
 }
 
 #[test]
