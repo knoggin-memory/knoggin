@@ -1168,6 +1168,56 @@ async fn a_rollout_where_only_the_launch_spec_changes_moves_claims_to_the_new_sp
 }
 
 #[tokio::test]
+async fn a_container_of_the_old_launch_spec_is_never_claimed_after_a_switch() {
+    let w = World::new().await;
+    let meta = Meta::new(w.db.clone());
+    let spec = |s: &str| BuildSpec {
+        build: BUILD.into(),
+        spec: s.into(),
+    };
+    let spec_of = |id: Uuid| {
+        let containers = w.containers();
+        async move { containers.get(id).await.unwrap().unwrap().value.spec }
+    };
+    knoggin_server::rollout::at_start(&meta, &spec("mem:2048"), false)
+        .await
+        .unwrap();
+    let f = w.fleet(BUILD, false, |c| c.spec = "mem:2048".into());
+    // A start of the old spec that never ends does not make claims wait for it.
+    let stuck = knoggin_state::record::Container::starting(
+        Uuid::now_v7(),
+        BUILD.into(),
+        "mem:1536".into(),
+        w.clock.now(),
+        i64::MAX,
+    );
+    w.containers()
+        .put(&stuck, knoggin_state::Cond::Absent)
+        .await
+        .unwrap();
+    assert_eq!(spec_of(warm(&f, user()).await).await, "mem:2048");
+    // A launch of the old spec, begun before the switch, becomes ready after it.
+    assert!(f.launch(spec("mem:1536")).await.unwrap());
+    wait_ready(&w, 1).await;
+    let old = w
+        .containers()
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.value.state == ContainerState::Ready)
+        .unwrap()
+        .value;
+    assert_eq!(old.spec, "mem:1536");
+    assert_eq!(spec_of(warm(&f, user()).await).await, "mem:2048");
+    assert_eq!(
+        w.state(old.id).await,
+        ContainerState::Ready,
+        "never claimed"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_launch_of_the_desired_build_sets_the_stalled_metric() {
     let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
         .install_recorder()
