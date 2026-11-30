@@ -3489,11 +3489,16 @@
           "prefix",
           "permissions",
           "createdAt",
+          "createdBy",
           "expiresAt"
         ],
         "properties": {
           "createdAt": {
             "$ref": "#/components/schemas/Timestamp"
+          },
+          "createdBy": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The person who made the key, or last rotated it."
           },
           "expiresAt": {
             "$ref": "#/components/schemas/Timestamp"
@@ -3555,11 +3560,16 @@
                 "prefix",
                 "permissions",
                 "createdAt",
+                "createdBy",
                 "expiresAt"
               ],
               "properties": {
                 "createdAt": {
                   "$ref": "#/components/schemas/Timestamp"
+                },
+                "createdBy": {
+                  "$ref": "#/components/schemas/UserId",
+                  "description": "The person who made the key, or last rotated it."
                 },
                 "expiresAt": {
                   "$ref": "#/components/schemas/Timestamp"
