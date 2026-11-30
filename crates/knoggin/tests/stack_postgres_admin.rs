@@ -566,7 +566,8 @@ async fn a_prepared_run_that_stopped_is_finished_after_another_prepare() {
 /// A rotation marker forged with a state key that a rotation replaced names nothing: the
 /// record planted with that key stops the next rotation, and once it is gone the rotation
 /// finishes. A marker that names a state key the file no longer holds refuses with a
-/// message that says to put the file back; with it back, the rotation finishes.
+/// message that says to put the file back, and so does a file without the key the schema
+/// record is under; with it back, the rotation finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs docker"]
 async fn a_forged_rotation_marker_is_ignored_and_a_missing_key_refuses() {
@@ -621,7 +622,20 @@ async fn a_forged_rotation_marker_is_ignored_and_a_missing_key_refuses() {
     put(&before);
     s.read_only(true);
     let o = s.admin(&["rotate-master-key", "--prepared"]);
-    assert_refused(&o, "put back the state key set that run used");
+    assert_refused(
+        &o,
+        "missing from the state key file (state.postgres_doc_key_file): put the state keys \
+         that run used back in it",
+    );
+    s.read_only(false);
+    put(MasterKeySet::generate().unwrap().to_json().as_bytes());
+    s.read_only(true);
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_refused(
+        &o,
+        "the schema record opens under no state key in the state key file \
+         (state.postgres_doc_key_file): put the state keys the database is under in it",
+    );
     s.read_only(false);
     put(&after);
     s.read_only(true);

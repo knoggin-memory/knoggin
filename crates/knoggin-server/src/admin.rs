@@ -353,7 +353,8 @@ pub trait ItemKey: Send + Sync {
     /// The database. In re-seal mode reads try the current item key and those the database
     /// vouches for (the one its schema record opens under, and those a stopped rotation's
     /// marker names), and writes use the current one; otherwise only the current one opens
-    /// anything. Re-seal mode refuses a database that holds items but no schema record.
+    /// anything. Re-seal mode refuses a database that holds items but no schema record, and
+    /// keys that lack the one its schema record opens under.
     async fn open(
         &self,
         keys: &dyn KeyProvider,

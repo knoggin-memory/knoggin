@@ -169,13 +169,14 @@ fn schema_key<'k>(
 ///
 /// Without a schema record nothing says which key the database is under: one that
 /// `holds_items` is refused, an empty one gets the current key alone. A schema record that
-/// opens under none of `keys` gives the current key alone, and the walk stops at it. A
-/// marker that names a key `keys` lacks is refused.
+/// opens under none of `keys`, and a marker that names a key `keys` lacks, are refused
+/// with `place`, where the backend keeps its state keys.
 pub(crate) fn reseal_keys(
     keys: Vec<DataKey>,
     schema: Option<&[u8]>,
     marker: Option<&[u8]>,
     holds_items: bool,
+    place: &'static str,
 ) -> Result<Vec<DataKey>, StateError> {
     let Some(current) = keys.first().cloned() else {
         return Ok(Vec::new());
@@ -187,15 +188,14 @@ pub(crate) fn reseal_keys(
             Ok(vec![current])
         };
     };
-    let Some((under, targets)) = schema_key(&keys, schema, marker) else {
-        return Ok(vec![current]);
-    };
+    let (under, targets) =
+        schema_key(&keys, schema, marker).ok_or(StateError::SchemaKeyMissing(place))?;
     let mut out = vec![current, under.clone()];
     for target in targets {
         let key = keys
             .iter()
             .find(|k| item_key_id(k) == target)
-            .ok_or(StateError::RotationKeyMissing)?;
+            .ok_or(StateError::RotationKeyMissing(place))?;
         out.push(key.clone());
     }
     let mut seen = std::collections::HashSet::new();
@@ -401,8 +401,11 @@ mod tests {
 
     fn chosen(keys: &[u8], schema: Option<&[u8]>, marker: Option<&[u8]>) -> Vec<u8> {
         let keys = keys.iter().map(|&b| k(b)).collect();
-        bytes(&reseal_keys(keys, schema, marker, true).unwrap())
+        bytes(&reseal_keys(keys, schema, marker, true, PLACE).unwrap())
     }
+
+    /// Where the tests' state keys are.
+    const PLACE: &str = "the key file";
 
     /// Re-seal mode reads with the current key and the one the schema record still opens
     /// under: never with a key an earlier rotation replaced.
@@ -415,12 +418,32 @@ mod tests {
         assert!(opens_schema(&k(2), Some(&s)) && !opens_schema(&k(3), Some(&s)));
         // Sealed again under the current key: that one alone.
         assert_eq!(chosen(&[3, 2, 1], Some(&schema(3)), None), [3]);
-        // Opens under none: the current key alone, and the walk stops at the record.
-        assert_eq!(chosen(&[3, 2], Some(&schema(4)), None), [3]);
         assert!(!opens_schema(&k(3), None));
         // Moved from another item, it opens under nothing.
         let moved = seal_item(&k(3), "meta", "rollout", None, &serde_json::json!({})).unwrap();
         assert!(!opens_schema(&k(3), Some(&moved)));
+    }
+
+    /// A schema record that opens under no key of the set: the set is not the one the
+    /// database is under, and re-seal mode refuses with where the keys are and what to put
+    /// there, never reading with the current key alone.
+    #[test]
+    fn a_schema_record_under_no_key_of_the_set_is_refused() {
+        let moved = seal_item(&k(3), "meta", "rollout", None, &serde_json::json!({})).unwrap();
+        for schema in [schema(4), moved] {
+            for holds_items in [true, false] {
+                let r = reseal_keys(vec![k(3), k(2)], Some(&schema), None, holds_items, PLACE);
+                assert!(
+                    matches!(r, Err(StateError::SchemaKeyMissing(PLACE))),
+                    "{holds_items}"
+                );
+            }
+        }
+        assert_eq!(
+            StateError::SchemaKeyMissing(PLACE).to_string(),
+            "the schema record opens under no state key in the key file: put the state keys \
+             the database is under in it, then run \"knoggin admin rotate-master-key\" again"
+        );
     }
 
     /// Without the schema record nothing says which key the database is under: a database
@@ -430,11 +453,11 @@ mod tests {
     fn without_the_schema_record_reseal_mode_refuses_a_database_that_holds_items() {
         let keys = || vec![k(3), k(2), k(1)];
         assert!(matches!(
-            reseal_keys(keys(), None, Some(&marker(1, &[1])), true),
+            reseal_keys(keys(), None, Some(&marker(1, &[1])), true, PLACE),
             Err(StateError::SchemaMissing)
         ));
         assert_eq!(
-            bytes(&reseal_keys(keys(), None, Some(&marker(1, &[1])), false).unwrap()),
+            bytes(&reseal_keys(keys(), None, Some(&marker(1, &[1])), false, PLACE).unwrap()),
             [3]
         );
         assert!(
@@ -470,12 +493,22 @@ mod tests {
         // Naming the current key or the schema record's: nothing more.
         assert_eq!(chosen(&[3, 1], Some(&s), Some(&marker(1, &[3, 1]))), [3, 1]);
         // Naming a key the set does not hold.
-        let missing = reseal_keys(vec![k(3), k(1)], Some(&s), Some(&marker(1, &[2])), true);
-        assert!(matches!(missing, Err(StateError::RotationKeyMissing)));
-        assert!(
-            StateError::RotationKeyMissing
-                .to_string()
-                .contains("put back the state key set that run used")
+        let missing = reseal_keys(
+            vec![k(3), k(1)],
+            Some(&s),
+            Some(&marker(1, &[2])),
+            true,
+            PLACE,
+        );
+        assert!(matches!(
+            missing,
+            Err(StateError::RotationKeyMissing(PLACE))
+        ));
+        assert_eq!(
+            StateError::RotationKeyMissing(PLACE).to_string(),
+            "a key rotation that did not finish sealed records under a state key that is \
+             missing from the key file: put the state keys that run used back in it, then run \
+             \"knoggin admin rotate-master-key\" again"
         );
         assert_eq!(item_key_id(&k(1)).len(), 32);
         assert_ne!(item_key_id(&k(1)), item_key_id(&k(2)));

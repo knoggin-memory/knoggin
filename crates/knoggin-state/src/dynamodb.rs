@@ -59,6 +59,8 @@ const KEY_ONLY: &str = "pk = :pk";
 const KEY_AND_PREFIX: &str = "pk = :pk AND begins_with(sk, :prefix)";
 /// The partition of the state key record, the one unsealed item.
 const STATE_KEY: &str = "state-key";
+/// Where the state keys are, as a key rotation's refusals name it.
+const STATE_KEYS: &str = "the table's state-key item";
 /// Writing the state key record: only where none exists.
 /// `wrapped` is one of DynamoDB's reserved words, so it is named through `#wrapped`.
 const SET_STATE_KEY: &str = "SET #wrapped = :wrapped, kek_id = :kek";
@@ -75,7 +77,10 @@ pub struct DynamoDb {
     client: Client,
     table: String,
     clock: Clock,
-    /// The current item key first; in re-seal mode the previous one after it.
+    /// The current item key first, which seals every write. In re-seal mode the previous
+    /// one follows when the table vouches for it (`seal::reseal_keys`): the schema record
+    /// opens under it, or the rotation marker names it. `mark_rotation` writes through a
+    /// copy that holds only the key the schema record opens under.
     item_keys: Vec<DataKey>,
 }
 
@@ -115,7 +120,8 @@ impl DynamoDb {
     /// previous one if the record holds one and the table vouches for it
     /// (`seal::reseal_keys`): the schema record still opens under it, or the rotation
     /// marker names it. Writes use the state key. Never makes a key. A table that holds
-    /// data but no live schema record is refused.
+    /// data but no live schema record is refused, and so is a record that lacks the key the
+    /// schema record opens under or one the marker names.
     pub async fn open_resealing(
         conf: aws_sdk_dynamodb::config::Builder,
         table: impl Into<String>,
@@ -136,7 +142,13 @@ impl DynamoDb {
         let schema = stored_meta(&client, &table, keys::SCHEMA, now).await?;
         let marker = stored_meta(&client, &table, keys::ROTATION, now).await?;
         let holds_items = schema.is_none() && has_data(&client, &table).await?;
-        let item_keys = reseal_keys(item_keys, schema.as_deref(), marker.as_deref(), holds_items)?;
+        let item_keys = reseal_keys(
+            item_keys,
+            schema.as_deref(),
+            marker.as_deref(),
+            holds_items,
+            STATE_KEYS,
+        )?;
         Ok(Self {
             client,
             table,
@@ -1702,10 +1714,10 @@ mod tests {
 
     /// Re-seal mode reads only with the keys the table vouches for. Without a live schema
     /// record, a table that holds data is refused whatever the state key record holds, and
-    /// an empty one reads with the state key alone. The rotation marker adds a key only when
-    /// it opens under the schema record's key; one that names a key the record lacks is
-    /// refused. `mark_rotation` adds the state key to it, sealed under the schema record's
-    /// key.
+    /// an empty one reads with the state key alone. A schema record that opens under neither
+    /// key of the record is refused. The rotation marker adds a key only when it opens under
+    /// the schema record's key; one that names a key the record lacks is refused.
+    /// `mark_rotation` adds the state key to it, sealed under the schema record's key.
     #[tokio::test]
     async fn reseal_mode_reads_only_with_the_keys_the_table_vouches_for() {
         let provider = test_provider();
@@ -1792,7 +1804,17 @@ mod tests {
         .await;
         assert!(matches!(
             resealing(&server).await,
-            Err(StateError::RotationKeyMissing)
+            Err(StateError::RotationKeyMissing(STATE_KEYS))
+        ));
+        // The schema record opens under neither key of the record: refused, naming it.
+        let server = table(Some(schema(&other, None)), None, true).await;
+        let r = resealing(&server).await;
+        assert!(
+            matches!(r, Err(StateError::SchemaKeyMissing(STATE_KEYS))),
+            "{r:?}"
+        );
+        assert!(r.unwrap_err().to_string().starts_with(
+            "the schema record opens under no state key in the table's state-key item: "
         ));
         // Forged under another key: ignored, and `mark_rotation` replaces it.
         let server = table(

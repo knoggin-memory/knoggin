@@ -21,6 +21,8 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use crate::db::{Clock, Cond, Item, StateDb, StateError, Write, validate};
 use crate::keys;
 use crate::seal::{ITEM_KEY_INFO, next_marker, open_item_any, reseal_keys, seal_item};
+/// Where the state keys are, as a key rotation's refusals name it.
+const STATE_KEYS: &str = "the state key file (state.postgres_doc_key_file)";
 /// At most this many connections per router.
 const MAX_CONNECTIONS: u32 = 10;
 /// How long a call waits for a free or new connection.
@@ -85,7 +87,8 @@ impl PostgresDb {
     /// current key of `state_keys`, then those of the keys of the set that the database
     /// vouches for (`seal::reseal_keys`): the one the schema record opens under and those
     /// the rotation marker names. Writes use the current one. Any other key in the set
-    /// opens nothing. A table that holds rows but no live schema record is refused.
+    /// opens nothing. A table that holds rows but no live schema record is refused, and so
+    /// is a set that lacks the key the schema record opens under or one the marker names.
     pub async fn connect_resealing(
         url: &str,
         state_keys: &MasterKeySet,
@@ -100,6 +103,7 @@ impl PostgresDb {
             schema.as_deref(),
             marker.as_deref(),
             holds_items,
+            STATE_KEYS,
         )?;
         Ok(db)
     }

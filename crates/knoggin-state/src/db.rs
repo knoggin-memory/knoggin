@@ -193,13 +193,22 @@ pub enum StateError {
     #[error("the schema record is missing: restore it from a backup before rotating")]
     SchemaMissing,
     /// The rotation marker names a state key that a stopped rotation sealed records under,
-    /// and the rotation was not given that key.
+    /// and the rotation was not given that key. Names where the backend keeps its state
+    /// keys.
     #[error(
         "a key rotation that did not finish sealed records under a state key that is missing \
-         here: put back the state key set that run used, then run \"knoggin admin \
+         from {0}: put the state keys that run used back in it, then run \"knoggin admin \
          rotate-master-key\" again"
     )]
-    RotationKeyMissing,
+    RotationKeyMissing(&'static str),
+    /// The schema record opens under none of the state keys a key rotation was given, so
+    /// they are not the ones the database is under. Names where the backend keeps its state
+    /// keys.
+    #[error(
+        "the schema record opens under no state key in {0}: put the state keys the database \
+         is under in it, then run \"knoggin admin rotate-master-key\" again"
+    )]
+    SchemaKeyMissing(&'static str),
     /// The table holds data but not the record of the key that seals it.
     #[error(
         "the state key record is missing; restore it from a backup of the table, or the data cannot be read"
