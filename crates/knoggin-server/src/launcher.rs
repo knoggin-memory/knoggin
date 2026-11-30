@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The `Launcher` interface and its small types: how a router starts, finds and stops user
-//! containers. `EcsLauncher` (ECS tasks on AWS) and `DockerLauncher` (a client of the
-//! launcher service) implement it, and
+//! containers. `EcsLauncher` (ECS tasks on AWS), `KubernetesLauncher` (one pod per
+//! container) and `DockerLauncher` (a client of the launcher service) implement it, and
 //! the fleet tests' fake launcher runs `serve` in the test process. The router never sends
 //! an image, a command or a mount: only the container ID, the build's spec and the five
 //! environment values.
@@ -20,9 +20,11 @@ use crate::link::{CertPin, LaunchSecret};
 
 pub mod docker;
 pub mod ecs;
+pub mod kubernetes;
 
 pub use docker::DockerLauncher;
 pub use ecs::EcsLauncher;
+pub use kubernetes::KubernetesLauncher;
 
 /// Starts, describes, lists and stops user containers.
 #[async_trait]
@@ -56,14 +58,16 @@ pub enum LaunchError {
 pub struct ContainerSpec {
     /// The Knoggin container ID, a UUID the router made.
     pub container_id: Uuid,
-    /// What the launcher needs to start the build: the ECS task definition revision;
-    /// empty on one host, where the launcher always uses its own image.
+    /// What the launcher needs to start the build: the ECS task definition revision, or
+    /// the Kubernetes launch spec (JSON); empty on one host, where the launcher always uses
+    /// its own image.
     pub spec: String,
     /// The five environment values.
     pub env: ContainerEnv,
 }
 
-/// The launcher's own name for a container: a task ARN or a Docker container ID.
+/// The launcher's own name for a container: a task ARN, a pod name or a Docker container
+/// ID.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct LaunchHandle(pub String);
@@ -130,7 +134,8 @@ pub struct ContainerInfo {
     pub state: RunState,
     /// Its address, an IPv4 address and port such as `10.201.0.3:8443`, once it has one.
     pub address: Option<SocketAddrV4>,
-    /// The host it runs on (the ECS container instance); `None` on one host.
+    /// The host it runs on (the ECS container instance or the Kubernetes node); `None` on
+    /// one host.
     pub host: Option<String>,
     /// Whether that host is draining.
     pub draining: bool,
@@ -147,8 +152,9 @@ pub struct ContainerEnv {
     pub container_id: Uuid,
     /// `KNOGGIN_LAUNCH_SECRET`, hex of the 32 bytes.
     pub launch_secret: LaunchSecret,
-    /// `KNOGGIN_ROUTER_URL`: `internal.router_url` on AWS; on one host the launcher service
-    /// sets the router's address on the container's own network itself.
+    /// `KNOGGIN_ROUTER_URL`: `internal.router_url` on AWS, the router's IPv4 address on
+    /// Kubernetes; on one host the launcher service sets the router's address on the
+    /// container's own network itself.
     pub router_url: String,
     /// `KNOGGIN_ROUTER_CERT_SHA256`: the pin of the routers' internal certificate.
     pub router_cert_sha256: CertPin,

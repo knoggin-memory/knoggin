@@ -1,9 +1,10 @@
 [registry]
 global-min-publish-age = "7 days"
 
-# No test may reach AWS. Every process cargo starts, tests
-# included, gets no shared config or credentials file and no instance metadata, so that no
-# AWS SDK default chain can pick up an account's real ones; the moto stack tests set their
+# No test may reach AWS or a Kubernetes cluster. Every process cargo starts, tests
+# included, gets no shared config or credentials file, no instance metadata and no
+# kubeconfig, so that no AWS SDK default chain can pick up an account's real ones and no
+# tool reaches the machine's cluster; the moto stack tests set their
 # own dummy keys and moto's address explicitly. The dummy keys below are defaults only
 # (no `force`): a deliberate run against a deployed stack (`KNOGGIN_STACK_URL`) can
 # bring test credentials in the environment.
@@ -11,6 +12,7 @@ global-min-publish-age = "7 days"
 AWS_CONFIG_FILE = { value = "/dev/null", force = true }
 AWS_SHARED_CREDENTIALS_FILE = { value = "/dev/null", force = true }
 AWS_EC2_METADATA_DISABLED = { value = "true", force = true }
+KUBECONFIG = { value = "/dev/null", force = true }
 AWS_ACCESS_KEY_ID = "testing"
 AWS_SECRET_ACCESS_KEY = "testing"
 AWS_SESSION_TOKEN = "testing"
