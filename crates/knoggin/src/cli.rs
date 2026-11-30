@@ -284,7 +284,8 @@ enum AdminCommand {
         cancel: bool,
     },
     /// Replace the master key, the state key and the field key, and seal every record again
-    /// (routers and the lifecycle task stopped). Everyone signs in again.
+    /// (routers and the lifecycle task stopped). Everyone signs in again. Refuses while the
+    /// database's schema record is missing: restore it from a backup first.
     RotateMasterKey {
         /// Where the key files are a read-only mount: add the new keys to the files, where
         /// they can be written. Touches no database and removes no key: the state key file
@@ -292,7 +293,8 @@ enum AdminCommand {
         /// then be removed by hand.
         #[arg(long, conflicts_with = "prepared")]
         prepare: bool,
-        /// Rotate with the key files as they are, after `--prepare`.
+        /// Rotate with the key files as they are, after `--prepare`. A run that stopped is
+        /// finished by running `--prepared` again, also after another `--prepare`.
         #[arg(long)]
         prepared: bool,
     },
