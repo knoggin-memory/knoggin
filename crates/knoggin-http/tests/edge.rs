@@ -2630,6 +2630,71 @@ async fn only_the_owner_changes_isolated() {
     assert_eq!(after.slot(), knoggin_state::record::Slot::User(bob));
 }
 
+/// An app made isolated, and a rename that changes the setting, are each one write: no
+/// failure part way leaves an app with its name but without the setting asked for.
+#[tokio::test]
+async fn a_name_and_the_isolated_setting_are_written_together() {
+    use knoggin_state::record::{ParkReason, Slot};
+    let env = server_env().await;
+    let asked = record_asks(&env);
+    let stores = &env.stores;
+    let version = move |store| async move { stores.get(store).await.unwrap().unwrap().version };
+    let plain = env.app("Plain").await;
+    let r = env
+        .local(
+            Method::POST,
+            "/v1/stores",
+            Some(json!({ "name": "Untrusted", "isolated": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let x = StoreId::from_uuid(uuid(&r.json["id"]));
+    assert_eq!(version(x).await, version(plain).await, "made in one write");
+    assert!(record(&env, x).await.isolated);
+
+    warm_lease(&env, Slot::User(env.user)).await;
+    set_holder(&env, plain, Slot::User(env.user), 1).await;
+    let before = version(plain).await;
+    let r = patch(&env, plain, json!({ "name": "Renamed", "isolated": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let after = record(&env, plain).await;
+    assert_eq!(
+        (after.name.expose().as_str(), after.isolated),
+        ("Renamed", true)
+    );
+    assert_eq!(version(plain).await, before + 1, "renamed in one write");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(Slot::User(env.user), ParkReason::Moved)]
+    );
+
+    // A change refused inside the write renames nothing.
+    let r = env
+        .stores
+        .rename_with(
+            env.user,
+            plain,
+            knoggin_core::Sensitive::new("Refused".into()),
+            |_| Err::<(), _>(knoggin_state::StateError::Invalid("refused")),
+        )
+        .await;
+    assert!(r.is_err());
+    assert_eq!(record(&env, plain).await.name.expose(), "Renamed");
+    // A name that another app has, with the setting: neither changes.
+    let r = patch(
+        &env,
+        plain,
+        json!({ "name": "untrusted", "isolated": false }),
+    )
+    .await;
+    assert_eq!(r.error(), Code::AlreadyExists, "{}", r.json);
+    let after = record(&env, plain).await;
+    assert_eq!(
+        (after.name.expose().as_str(), after.isolated),
+        ("Renamed", true)
+    );
+}
+
 /// What the router's fleet is asked to park, by slot and reason.
 type Asked = Arc<
     std::sync::Mutex<

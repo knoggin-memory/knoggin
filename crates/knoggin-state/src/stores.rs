@@ -68,6 +68,17 @@ impl Stores {
         new: NewStore,
         now: i64,
     ) -> Result<Versioned<StoreRecord>, StateError> {
+        self.create_app_isolated(user, new, false, now).await
+    }
+
+    /// [`Self::create_app`], with the app's `isolated` setting in the same write.
+    pub async fn create_app_isolated(
+        &self,
+        user: UserId,
+        new: NewStore,
+        isolated: bool,
+        now: i64,
+    ) -> Result<Versioned<StoreRecord>, StateError> {
         // ponytail: two creates at the same moment can both pass the count and end one
         // over the bound; the bound only keeps the partition small, so that is accepted.
         let apps = self
@@ -79,7 +90,8 @@ impl Stores {
         if apps >= MAX_APPS {
             return Err(StateError::LimitReached);
         }
-        let record = StoreRecord::new(new.id, user, StoreKind::App, new.name.into_inner(), now);
+        let mut record = StoreRecord::new(new.id, user, StoreKind::App, new.name.into_inner(), now);
+        record.isolated = isolated;
         let writes = store_writes(&self.keys, &record)?;
         let after = after_put(record, &writes[0], None);
         match self.db.write(writes).await {
@@ -143,12 +155,30 @@ impl Stores {
         id: StoreId,
         name: Sensitive<String>,
     ) -> Result<Versioned<StoreRecord>, StateError> {
+        self.rename_with(user, id, name, |_| Ok::<_, StateError>(()))
+            .await
+            .map(|(_, after)| after)
+    }
+
+    /// [`Self::rename`], with `decide` changing the record in the same write, as in
+    /// [`Self::update`]; it runs again on every retry.
+    pub async fn rename_with<R, E: From<StateError>>(
+        &self,
+        user: UserId,
+        id: StoreId,
+        name: Sensitive<String>,
+        mut decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
+    ) -> Result<(R, Versioned<StoreRecord>), E> {
         let names = keys::user_store_names(user);
         for _ in 0..RETRIES {
             let current = self.get_of(user, id).await?.ok_or(StateError::NotFound)?;
             let old_hash = keys::name_hash(&self.keys, current.value.name.expose());
             let new_hash = keys::name_hash(&self.keys, name.expose());
             let mut value = current.value.clone();
+            let decided = decide(&mut value)?;
+            if (value.id, value.user_id, value.kind) != (id, user, current.value.kind) {
+                return Err(StateError::Invalid("a store's identity changed in a rename").into());
+            }
             value.name = name.clone();
             let w = put(
                 Some(&self.keys),
@@ -174,18 +204,16 @@ impl Stores {
                 )?);
             }
             match self.db.write(writes).await {
-                Ok(()) => return Ok(after),
+                Ok(()) => return Ok((decided, after)),
                 Err(StateError::Conflict) => {
                     if old_hash != new_hash && self.db.get(&names, &new_hash).await?.is_some() {
-                        return Err(StateError::AlreadyExists);
+                        return Err(StateError::AlreadyExists.into());
                     }
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
-        Err(StateError::Unavailable(
-            "the store record kept changing".into(),
-        ))
+        Err(StateError::Unavailable("the store record kept changing".into()).into())
     }
 }
 
