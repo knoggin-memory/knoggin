@@ -869,16 +869,16 @@ pub(crate) async fn serve(config: &Config, env: &Env) -> anyhow::Result<u8> {
     };
     // The start checks run on Kubernetes only; the memory limit is read everywhere.
     let read = |path: &str| std::fs::read_to_string(path).ok();
-    let checks = match std::env::var("KUBERNETES_SERVICE_HOST") {
-        Ok(host) if !host.is_empty() => StartChecks::kubernetes(
-            &host,
-            std::env::var("KUBERNETES_SERVICE_PORT").ok().as_deref(),
+    let checks = match &env.kubernetes_host {
+        Some(host) => StartChecks::kubernetes(
+            host,
+            env.kubernetes_port.as_deref(),
             swap_enabled(
                 read("/sys/fs/cgroup/memory.swap.max").as_deref(),
                 read("/proc/meminfo").as_deref(),
             ),
         ),
-        _ => StartChecks::default(),
+        None => StartChecks::default(),
     };
     let (stop, _watching) = stop_signal()?;
     let end = serve(
