@@ -129,6 +129,8 @@ What stays true afterwards:
 - API keys keep working: they are not sealed with the field key.
 - A rotation cannot take back what a leaked key already read.
 
+**The state keys it replaced.** At the end, the rotation removes the state keys it replaced from the state key file (one host). Where it cannot write the file, it lists the keys left in it as `removableStateKeys` (the ID `local:<id>` is the entry `<id>` of the file's `keys`). Once the rotation has finished, remove them from the file. This is required when you rotate because a key leaked: a replaced key left in the file can be accepted again during a later rotation by whoever can write the database and puts back old copies of the records that say which state key it is under. On AWS the `state-key` item keeps no replaced key. Keep the old keys of the master key file: snapshots written before the rotation name them.
+
 **If it stops part-way,** the router, the lifecycle task and the other admin commands refuse to start, with a message that names the command. Run it again: it finishes the rotation with the keys the stopped run made, and nothing is lost. It then reports the state key and the field key as `replaced by an earlier run`; if no rotation was started before, run it once more to replace them. A local install's state file changes only once, at the end, so a stopped `knoggin key rotate` leaves it as it was.
 
 **If the schema record is missing,** the rotation refuses: `the schema record is missing: restore it from a backup before rotating`. The record says which state key the database is under, so without it no key can be trusted to open the other records. Restore it from a backup of the database, then rotate.
@@ -137,10 +139,11 @@ What stays true afterwards:
 
 1. Where the key files can be written, run `knoggin admin rotate-master-key --prepare` with the same `keys.master_key_file` and `state.postgres_doc_key_file`. It touches no database and removes no key: it adds a new current key to each file. Running it again before `--prepared` only adds another key. Keep a copy of the files from before.
 2. Put the new files in place, stop the routers and the lifecycle task, and run `knoggin admin rotate-master-key --prepared`. It uses the files as they are, and refuses unless each holds its new key (a master key that wraps nothing yet, a state key the database does not open under yet) or a rotation is unfinished. On AWS, where the state key is in the table, it replaces that one itself.
+3. Once it has finished, remove the state keys it lists as `removableStateKeys` from the state key file, where it can be written, and put the file in place again. This is required when you rotate because a key leaked (above).
 
-An interrupted `--prepared` is finished by running `--prepared` again, also after another `--prepare` in between: the database records which state keys the stopped run sealed records under, and the next run reads with them. Do not remove a state key from the file while a rotation is unfinished: the command then refuses and asks for the file that run used.
+An interrupted `--prepared` is finished by running `--prepared` again, also after another `--prepare` in between: the database records which state keys the stopped run sealed records under, and the next run reads with them. Do not remove a state key from the file while a rotation is unfinished: the command then refuses, names the state key file and asks for the keys the database is under or that run used.
 
-The state key file then still holds the old state keys beside the new one. They open nothing: the routers read only the new one, and a later rotation reads only with the new one, the one the database is still under and those a stopped run of it sealed records under. Once the rotation has finished, they may be removed from the file by hand. Keep the old keys of the master key file: snapshots written before the rotation name them.
+Until step 3, the state key file holds the old state keys beside the new one; the routers read only the new one. `--prepare` never removes a key.
 
 **API keys:** users rotate their own in the web UI ([Apps and API keys](apps-and-keys.md)).
 
