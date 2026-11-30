@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 #
 # The stack tests' config (compose.test.yaml mounts it at /etc/knoggin/config.toml).
-# Like config.example.toml, with the stack's test issuer, a short idle time and a small
-# cap. server.public_url and server.trusted_proxies come from compose.test.yaml.
+# Like config.example.toml, with the stack's test issuer, a short idle time and small
+# caps. server.public_url and server.trusted_proxies come from compose.test.yaml.
 
 [auth]
 mode = "oauth"
@@ -51,6 +51,9 @@ max = 6
 # Parking within seconds, so that the tests can wait for it in real time.
 idle_seconds = 5
 claim_wait_ms = 60000
+# A user's own container and one isolated or shared app at a time, so that a test can
+# reach the bound.
+max_per_user = 2
 
 [internal]
 secret_file = "/run/secrets/internal_secret"

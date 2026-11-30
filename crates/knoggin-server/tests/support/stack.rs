@@ -552,11 +552,17 @@ impl Stack {
 
     /// The running container that was claimed for `user`, found by its `claimed` log line.
     pub fn container_of(&self, user: &User) -> Option<UserContainer> {
+        self.container_claimed_for(&user.id)
+    }
+
+    /// The running container whose `claimed` log line names `slot` (a user's ID, or
+    /// `store:<id>` for an app's own container).
+    pub fn container_claimed_for(&self, slot: &str) -> Option<UserContainer> {
         self.user_containers().into_iter().find(|c| {
             c.running && {
                 let log = text(&docker(&["logs", &c.docker_id]));
                 log.lines()
-                    .any(|l| l.contains("\"claimed\"") && l.contains(&user.id))
+                    .any(|l| l.contains("\"claimed\"") && l.contains(slot))
             }
         })
     }

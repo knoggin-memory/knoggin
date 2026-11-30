@@ -336,12 +336,12 @@ async fn isolation_on_the_one_host_stack() {
     assert!(r.json()["result"]["isError"].is_null(), "{}", r.body);
     // Network isolation and parking. The user containers' logs are read now, before they
     // park.
-    let user_logs = if let Some(c) = &deployed {
+    let (user_logs, isolated_markers) = if let Some(c) = &deployed {
         // On AWS: from a probe task in the user network, only the router's internal
         // port answers, and an upload to another account's bucket is refused.
         deployed::network_probe(c).await;
         drop(alive);
-        String::new()
+        (String::new(), Vec::new())
     } else {
         local_containers(&s, &a, &b, &ax, alive).await
     };
@@ -376,6 +376,7 @@ async fn isolation_on_the_one_host_stack() {
         mcp_text,
     ]);
     markers.extend(key_names);
+    markers.extend(isolated_markers);
     let mut secrets = s.secrets.clone();
     secrets.extend(keys.iter().map(|(_, k)| match k {
         Cred::Bearer(t) => t.clone(),
@@ -589,22 +590,24 @@ async fn memories(s: &Stack, cred: &Cred) -> Answer {
 }
 
 /// Network isolation and parking on the local stack, through Docker: the probes from inside A's
-/// container and from the services, the container's description, a second stack beside
-/// this one, and A's park once `alive` stops. Returns the user containers' logs, read
-/// before they park.
+/// container and from the services, isolated apps at the broker, the container's description,
+/// a second stack beside this one, and A's park once `alive` stops. Returns the user
+/// containers' logs, read before they park, and the names, texts and key secrets the
+/// isolated apps were given, which must show nowhere.
 async fn local_containers(
     s: &Stack,
     a: &stack::User,
     b: &stack::User,
     a_app: &str,
     alive: stack::KeepAlive,
-) -> String {
+) -> (String, Vec<String>) {
     // From inside A's container, only the router's internal port answers.
     let ca = s.container_of(a).expect("A's container");
     let cb = s.container_of(b).expect("B's container");
     assert_ne!(ca.docker_id, cb.docker_id, "one container per user");
     network_probes(s, &ca, &cb);
     broker_probes(s, &ca, a, b, a_app).await;
+    let isolated_markers = isolated_app_probes(s, &ca, &cb, a, b, a_app).await;
     container_description(s, &ca);
     service_probes(s);
     bucket_probes(s);
@@ -626,7 +629,7 @@ async fn local_containers(
         .await,
         "A's container or network is still there after the park"
     );
-    user_logs
+    (user_logs, isolated_markers)
 }
 
 /// Reads the merged Compose file and checks what it must fix: capabilities,
@@ -919,6 +922,141 @@ async fn broker_probes(
         let status = broker_open_from(s, ca, slot, store).await;
         assert_eq!(status, expected, "{what}");
     }
+}
+
+/// Isolated apps at the broker. A and B each make one through the API and use it. From
+/// inside the app's own container, with that container's own launch secret, the app opens
+/// and nothing else of its owner's does, and its owner's slot cannot be named; neither its
+/// owner's container, another user's container nor another isolated app's container can
+/// open it. Its container counts toward its owner's limit (2 on this stack, the owner's own
+/// container included): while it runs, a second isolated app of A's is refused, and A's
+/// personal store is still served. Returns what the apps were given that must show
+/// nowhere: their names, a memory's text and the key secrets.
+///
+/// Under another runtime (gVisor) every broker call is refused with 409 (see
+/// [`broker_probes`]).
+async fn isolated_app_probes(
+    s: &Stack,
+    ca: &stack::UserContainer,
+    cb: &stack::UserContainer,
+    a: &stack::User,
+    b: &stack::User,
+    a_app: &str,
+) -> Vec<String> {
+    let sfx = suffix();
+    let isolated = |user: &stack::User, name: String| {
+        let user = user.clone();
+        async move {
+            let r = s
+                .call(
+                    Method::POST,
+                    "/v1/stores",
+                    &user.session,
+                    &[],
+                    Some(json!({ "name": name, "isolated": true })),
+                )
+                .await;
+            assert_eq!(r.status, 201, "{}", r.body);
+            assert_eq!(r.json()["isolated"], true, "{}", r.body);
+            r.json()["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let names = [
+        format!("isox{sfx}"),
+        format!("isob{sfx}"),
+        format!("isoy{sfx}"),
+        format!("keyix{sfx}"),
+        format!("keyib{sfx}"),
+        format!("keyiy{sfx}"),
+    ];
+    let x = isolated(a, names[0].clone()).await;
+    let bx = isolated(b, names[1].clone()).await;
+    let (_, x_key) = s.key(a, &x, &names[3]).await;
+    let (_, bx_key) = s.key(b, &bx, &names[4]).await;
+    let text = format!("a-isolated-{sfx}");
+    assert_eq!(s.save(&x_key, None, &text).await.status, 201);
+    assert_eq!(s.save(&bx_key, None, "b-isolated").await.status, 201);
+    let alive = s.keep_alive(vec![x_key.clone(), bx_key.clone()]);
+    let cx = s
+        .container_claimed_for(&format!("store:{x}"))
+        .expect("X's own container");
+    let cbx = s
+        .container_claimed_for(&format!("store:{bx}"))
+        .expect("B's isolated app's own container");
+    let ids = BTreeSet::from([&ca.docker_id, &cb.docker_id, &cx.docker_id, &cbx.docker_id]);
+    assert_eq!(ids.len(), 4, "each isolated app has a container of its own");
+
+    let (x_slot, bx_slot) = (format!("store:{x}"), format!("store:{bx}"));
+    let (a_slot, b_slot) = (format!("user:{}", a.id), format!("user:{}", b.id));
+    for (what, c, slot, store, expected) in [
+        ("X's container, X", &cx, x_slot.as_str(), x.as_str(), 200),
+        (
+            "X's container, A's personal store",
+            &cx,
+            x_slot.as_str(),
+            a.personal.as_str(),
+            404,
+        ),
+        (
+            "X's container, A's normal app",
+            &cx,
+            x_slot.as_str(),
+            a_app,
+            404,
+        ),
+        (
+            "X's container naming A's slot",
+            &cx,
+            a_slot.as_str(),
+            a.personal.as_str(),
+            409,
+        ),
+        ("A's own container, X", ca, a_slot.as_str(), x.as_str(), 404),
+        ("B's own container, X", cb, b_slot.as_str(), x.as_str(), 404),
+        (
+            "B's isolated app's container, X",
+            &cbx,
+            bx_slot.as_str(),
+            x.as_str(),
+            404,
+        ),
+    ] {
+        let expected = if stack::test_runtime().is_some() {
+            409
+        } else {
+            expected
+        };
+        assert_eq!(
+            broker_open_from(s, c, slot, store).await,
+            expected,
+            "{what}"
+        );
+    }
+    // Each app's memories still reach its own key only.
+    assert_eq!(s.summaries(&x_key, None).await.1, vec![text.clone()]);
+
+    // The per-user limit counts X's container.
+    let y = isolated(a, names[2].clone()).await;
+    let (_, y_key) = s.key(a, &y, &names[5]).await;
+    let r = s.call(Method::GET, "/v1/memories", &y_key, &[], None).await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert_eq!(r.code(), "rate_limited");
+    assert_eq!(r.json()["error"]["reason"], "containers_per_user");
+    assert_eq!(r.headers["retry-after"], "30");
+    assert_eq!(
+        s.summaries(&a.token, None).await.0,
+        200,
+        "A's own container still serves A"
+    );
+    drop(alive);
+    let mut markers = names.to_vec();
+    markers.push(text);
+    for key in [x_key, bx_key, y_key] {
+        if let Cred::Bearer(t) = key {
+            markers.push(t);
+        }
+    }
+    markers
 }
 
 /// One broker `open` from inside `c`'s network namespace, with `c`'s own launch secret,
