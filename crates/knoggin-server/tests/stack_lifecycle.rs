@@ -4,7 +4,8 @@
 //! its snapshot loses nothing, one that crashes before it loses that write and the store
 //! still loads; an admin restore brings back an older snapshot; a forget outlives a kill
 //! right after its answer; the bucket self-test
-//! passes against SeaweedFS; and the lifecycle task runs.
+//! passes against SeaweedFS through the bucket gate, its no-delete check included; and the
+//! lifecycle task runs.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -43,10 +44,20 @@ async fn claim_serve_park_crash_and_restore() {
     let u = s.sign_in("lena").await;
     let limit = Duration::from_secs(90);
 
-    // The bucket self-test passes on SeaweedFS (the router ran it at start too).
+    // The bucket self-test passes on SeaweedFS through the gate (the router ran it at
+    // start too), with the no-delete check: the router's key cannot delete there.
     let selftest = s.knoggin(&["admin", "selftest"]);
     println!("admin selftest:\n{}", text(&selftest));
     assert!(selftest.status.success(), "{}", text(&selftest));
+    for (what, out) in [
+        ("admin selftest", text(&selftest)),
+        ("the router's log", s.logs("router")),
+    ] {
+        assert!(
+            !out.contains("storage.router_may_delete"),
+            "{what}: the no-delete check was skipped"
+        );
+    }
 
     // Claim and serve.
     let saved = s.save(&u.token, None, "first memory").await;

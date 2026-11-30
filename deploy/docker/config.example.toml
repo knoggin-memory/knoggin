@@ -44,9 +44,10 @@ postgres_url_file = "/run/secrets/postgres_url"
 postgres_doc_key_file = "/run/secrets/state_key"
 
 [storage]
-# The bundled SeaweedFS (profile local-s3). For your own S3-compatible bucket, change
-# these, drop local-s3 from COMPOSE_PROFILES, and remove KNOGGIN_STORAGE__ROUTER_MAY_DELETE
-# from the router in compose.yaml.
+# The bundled SeaweedFS (profile local-s3), as the lifecycle task reaches it. The router
+# reaches it only through the gate s3-gate, which KNOGGIN_STORAGE__ENDPOINT_URL in
+# compose.yaml names. For your own S3-compatible bucket, change these, drop local-s3 from
+# COMPOSE_PROFILES, and remove that line from the router in compose.yaml.
 bucket = "knoggin"
 region = "us-east-1"
 endpoint_url = "http://s3:8333"

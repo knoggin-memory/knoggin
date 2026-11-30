@@ -46,16 +46,20 @@ own runtime.
 ## The bundled bucket
 
 The `local-s3` profile runs SeaweedFS for trials. Its S3 interface needs the keys from
-`./secrets`, but its other interfaces (master, volume, filer) have no sign-in, so any
-service on the `store` network could change objects past the S3 identities. Its write
-permission includes delete, so the router's key can delete snapshots here. For real use,
-point `[storage]` at your own S3-compatible bucket, give the router a key that cannot
-delete and the lifecycle task (`s3_credentials_lifecycle`) its own, and drop `local-s3`
-from `COMPOSE_PROFILES`.
+`./secrets`, but its other interfaces (master, volume, filer) have no sign-in, so it sits
+on the `bucket` network, which only the lifecycle task and `s3-gate` join. The router
+reaches the bundled bucket only through that gate (`s3-gate.Caddyfile`), which passes
+reads and create-only uploads and refuses deletes and overwrites. Only the lifecycle task
+deletes snapshots, and the bucket keeps no old versions, so its deletes are final. For
+real use, point `[storage]` at your own S3-compatible bucket, remove
+`KNOGGIN_STORAGE__ENDPOINT_URL` from the router in `compose.yaml`, give the router a key
+that cannot delete and the lifecycle task (`s3_credentials_lifecycle`) its own, and drop
+`local-s3` from `COMPOSE_PROFILES`. A bucket-side undelete is optional; it adds its days
+to how long a forgotten memory stays in the bucket.
 
 ## Networks and metrics
 
-The five networks take their ranges from `KNOGGIN_NET_PREFIX` (default `10.200`); a
+The six networks take their ranges from `KNOGGIN_NET_PREFIX` (default `10.200`); a
 second stack on the same host needs another prefix. Only the proxy, at `<prefix>.0.2`,
 is a trusted proxy. Nothing else can reach the router's metrics (port 9091). To scrape
 them, give the scraper a fixed address in the lower half of `edge` and add it to

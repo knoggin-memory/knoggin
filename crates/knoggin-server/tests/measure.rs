@@ -404,7 +404,7 @@ key_file = "/run/secrets/internal_key.pem"
 /// Brings up the measurement stack whose state lives in `own`.
 /// With `publish_s3`, SeaweedFS also joins `edge` so that its S3 port can be published,
 /// and advertises the name `s3` (else it would advertise its `edge` address, which
-/// `s3-init` on `store` cannot reach).
+/// `s3-init` on `bucket` cannot reach).
 async fn measure_stack(e: &Env, own: &Path, project: &str, publish_s3: bool) -> (Stack, u16) {
     ensure_image(&e.image);
     for d in ["db", "s3"] {
@@ -436,7 +436,7 @@ async fn measure_stack(e: &Env, own: &Path, project: &str, publish_s3: bool) -> 
         s3 = own.join("s3").display(),
         publish = if publish_s3 {
             format!(
-                "    networks: [store, edge]\n    ports:\n      - \"127.0.0.1:{s3_port}:8333\"\n    command:\n      - |\n        until [ -s /config/s3.json ]; do sleep 1; done\n        exec weed server -dir=/data -ip=s3 -ip.bind=0.0.0.0 -master.telemetry=false -s3 -s3.port=8333 -s3.config=/config/s3.json\n"
+                "    networks: [bucket, edge]\n    ports:\n      - \"127.0.0.1:{s3_port}:8333\"\n    command:\n      - |\n        until [ -s /config/s3.json ]; do sleep 1; done\n        exec weed server -dir=/data -ip=s3 -ip.bind=0.0.0.0 -master.telemetry=false -s3 -s3.port=8333 -s3.port.iceberg=0 -s3.port.lance=0 -s3.config=/config/s3.json\n"
             )
         } else {
             String::new()

@@ -384,7 +384,7 @@ async fn isolation_on_the_one_host_stack() {
     if deployed.is_none() {
         at_rest_checks(&s, &markers, &secrets);
         let mut logs = user_logs;
-        for service in ["router", "launcher", "lifecycle"] {
+        for service in ["router", "launcher", "lifecycle", "s3-gate"] {
             logs.push_str(&s.logs(service));
         }
         for m in markers.iter().chain(&secrets) {
@@ -607,6 +607,7 @@ async fn local_containers(
     broker_probes(s, &ca, a, b, a_app).await;
     container_description(s, &ca);
     service_probes(s);
+    bucket_probes(s);
     second_stack_leaves_this_one_alone(s, &[&ca, &cb]).await;
     let mut user_logs = String::new();
     for c in s.user_containers() {
@@ -629,7 +630,8 @@ async fn local_containers(
 }
 
 /// Reads the merged Compose file and checks what it must fix: capabilities,
-/// networks and each service's secret files; and the Caddyfile's two log settings.
+/// networks, each service's secret files and the router's road to the bucket; and the
+/// Caddyfile's two log settings.
 fn compose_file_checks(s: &Stack) {
     let v: Value =
         serde_json::from_str(&s.compose_ok(&["--profile", "tls", "config", "--format", "json"]))
@@ -687,6 +689,7 @@ fn compose_file_checks(s: &Stack) {
         ),
         ("proxy", &[][..]),
         ("s3", &[][..]),
+        ("s3-gate", &[][..]),
         ("test-issuer", &[][..]),
     ]);
     assert_eq!(
@@ -724,6 +727,30 @@ fn compose_file_checks(s: &Stack) {
     assert!(
         networks("db").is_disjoint(&networks("s3")),
         "db and s3 share a network"
+    );
+    // Only the gate and the lifecycle task share a network with s3; the router reaches
+    // the bucket through the gate, and the no-delete check of its self-test runs.
+    let set = |names: &[&str]| {
+        names
+            .iter()
+            .map(|n| (*n).to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    for name in services.keys() {
+        if !["s3", "s3-init", "s3-gate", "lifecycle"].contains(&name.as_str()) {
+            assert!(
+                networks(name).is_disjoint(&networks("s3")),
+                "{name} shares a network with s3"
+            );
+        }
+    }
+    assert_eq!(networks("s3"), set(&["bucket"]));
+    assert_eq!(networks("s3-gate"), set(&["store", "bucket"]));
+    let env = &services["router"]["environment"];
+    assert_eq!(env["KNOGGIN_STORAGE__ENDPOINT_URL"], "http://s3-gate:8333");
+    assert!(
+        env.get("KNOGGIN_STORAGE__ROUTER_MAY_DELETE").is_none(),
+        "the router may delete"
     );
 
     let caddy = std::fs::read_to_string(format!("{ROOT}/deploy/docker/Caddyfile")).unwrap();
@@ -771,6 +798,7 @@ fn network_probes(s: &Stack, a: &stack::UserContainer, b: &stack::UserContainer)
         ("db".into(), ip("db"), "5432".into()),
         ("launcher".into(), ip("launcher"), "7070".into()),
         ("s3".into(), ip("s3"), "8333".into()),
+        ("s3-gate".into(), ip("s3-gate"), "8333".into()),
         ("metadata".into(), "169.254.169.254".into(), "80".into()),
         ("outside".into(), "1.1.1.1".into(), "443".into()),
         ("gateway".into(), gateway, "80".into()),
@@ -829,7 +857,12 @@ fn network_probes(s: &Stack, a: &stack::UserContainer, b: &stack::UserContainer)
     // From the host, the networks that give it no address cannot be reached (Linux only:
     // elsewhere Docker runs in a VM whose own routing decides).
     if cfg!(target_os = "linux") {
-        for (service, port) in [("db", 5432), ("s3", 8333), ("launcher", 7070)] {
+        for (service, port) in [
+            ("db", 5432),
+            ("s3", 8333),
+            ("s3-gate", 8333),
+            ("launcher", 7070),
+        ] {
             let addr: std::net::SocketAddr = format!("{}:{port}", ip(service)).parse().unwrap();
             assert!(
                 std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_err(),
@@ -1023,12 +1056,12 @@ fn container_description(s: &Stack, c: &stack::UserContainer) {
     }
 }
 
-/// Network isolation: from the network namespace of db, s3 and launcher, and from a place on the
-/// edge network in place of the proxy, the router's internal port cannot be opened (it
-/// closes the connection without a byte).
+/// Network isolation: from the network namespace of db, s3, s3-gate and launcher, and from a
+/// place on the edge network in place of the proxy, the router's internal port cannot be
+/// opened (it closes the connection without a byte).
 fn service_probes(s: &Stack) {
     let script = "n=$(printf 'x\\r\\n' | nc -w 3 router 8443 2>/dev/null | wc -c); echo \"internal: $n bytes\"";
-    for service in ["db", "s3", "launcher"] {
+    for service in ["db", "s3", "s3-gate", "launcher"] {
         let out = s.probe(&format!("container:{}", s.service_id(service)), script);
         assert!(
             out.contains("internal: 0 bytes"),
@@ -1040,6 +1073,54 @@ fn service_probes(s: &Stack) {
         out.contains("internal: 0 bytes"),
         "the edge network reached the internal port: {out}"
     );
+}
+
+/// The bucket gate, from a place on `store` beside the router: every request shape that
+/// could delete, overwrite or change the bucket gets the gate's 403, and none of
+/// SeaweedFS's ports can be reached, its S3 port included.
+fn bucket_probes(s: &Stack) {
+    let s3 = addresses(&s.service_id("s3"))[&s.network("bucket")].clone();
+    let put = "PUT /knoggin/x?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=00";
+    let new = "If-None-Match: *\\r\\n";
+    let refused = [
+        ("DELETE", "DELETE /knoggin/x", String::new()),
+        ("POST ?delete", "POST /knoggin?delete", String::new()),
+        ("PUT without If-None-Match", put, String::new()),
+        (
+            "PUT with x-amz-copy-source",
+            put,
+            format!("{new}x-amz-copy-source: /knoggin/y\\r\\n"),
+        ),
+        ("PUT ?versioning", "PUT /knoggin?versioning", new.to_owned()),
+        ("PUT ?tagging", "PUT /knoggin/x?tagging", new.to_owned()),
+    ];
+    let mut script = String::new();
+    for (label, line, headers) in &refused {
+        script.push_str(&format!(
+            "a=$(printf '{line} HTTP/1.1\\r\\nHost: s3-gate:8333\\r\\n{headers}Content-Length: 0\\r\\nConnection: close\\r\\n\\r\\n' | nc -w 5 s3-gate 8333); \
+             if echo \"$a\" | head -n 1 | grep -q ' 403 ' && echo \"$a\" | grep -qF '{GATE_REFUSAL}'; then echo '{label}: refused'; else echo '{label}: passed'; fi\n"
+        ));
+    }
+    let ports = ["8333", "8888", "9333", "18333", "8181"];
+    for port in ports {
+        script.push_str(&format!(
+            "if nc -z -w 2 {s3} {port} 2>/dev/null; then echo 's3 {port}: open'; else echo 's3 {port}: closed'; fi\n"
+        ));
+    }
+    let out = s.probe(&s.network("store"), &script);
+    println!("probe on store:\n{out}");
+    for (label, _, _) in &refused {
+        assert!(
+            out.contains(&format!("{label}: refused")),
+            "{label}:\n{out}"
+        );
+    }
+    for port in ports {
+        assert!(
+            out.contains(&format!("s3 {port}: closed")),
+            "s3 {port}:\n{out}"
+        );
+    }
 }
 
 /// Network isolation: a second stack on the same Docker host, under another project name and
@@ -1213,6 +1294,250 @@ async fn the_caddyfile_logs_no_request_address() {
         !logs.contains(&marker),
         "Caddy logged the request address:\n{logs}"
     );
+}
+
+/// The body of every refusal of the bucket gate (`deploy/docker/s3-gate.Caddyfile`).
+const GATE_REFUSAL: &str =
+    "<Error><Code>AccessDenied</Code><Message>refused by the bucket gate</Message></Error>";
+
+/// The bucket gate in front of SeaweedFS, set up as on the one-host stack: the router's
+/// bucket self-test passes through it, its no-delete check included, while the same key
+/// straight at SeaweedFS may delete; every request that could delete, overwrite or change
+/// the bucket gets the gate's AccessDenied; and the gate logs no signed link.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs docker"]
+async fn the_bucket_gate_passes_reads_and_new_objects_only() {
+    use aws_config::Region;
+    use aws_sdk_s3::config::{
+        BehaviorVersion, Credentials, RequestChecksumCalculation, ResponseChecksumValidation,
+    };
+    use knoggin_server::admin::{BucketStep, bucket_selftest};
+    use knoggin_server::storage::{ObjectStorage, S3Storage};
+
+    if deployed::target_from_env() != Target::Local {
+        println!("skipped: the bucket gate test checks a file of this repository through Docker");
+        return;
+    }
+    struct Gone(Vec<String>, String);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            for c in &self.0 {
+                let _ = docker(&["rm", "-f", "-v", c]);
+            }
+            let _ = docker(&["network", "rm", &self.1]);
+        }
+    }
+    let sfx = suffix();
+    let free = || {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let (s3_port, gate_port) = (free(), free());
+    let gone = Gone(
+        vec![format!("kntest-gate-{sfx}"), format!("kntest-s3-{sfx}")],
+        format!("kntest-bucket-{sfx}"),
+    );
+    docker_ok(&["network", "create", &gone.1]);
+    // The router's identity has the actions s3-init gives it.
+    let identities = r#"{"identities":[{"name":"admin","credentials":[{"accessKey":"gate-admin","secretKey":"gate-admin-secret"}],"actions":["Admin","Read","Write","List"]},{"name":"router","credentials":[{"accessKey":"gate-router","secretKey":"gate-router-secret"}],"actions":["Read","Write","List"]}]}"#;
+    docker_ok(&[
+        "run",
+        "-d",
+        "--name",
+        &gone.0[1],
+        "--network",
+        &gone.1,
+        "--network-alias",
+        "s3",
+        "-p",
+        &format!("127.0.0.1:{s3_port}:8333"),
+        "-e",
+        &format!("IDENTITIES={identities}"),
+        "--entrypoint",
+        "sh",
+        &pinned_image("seaweedfs"),
+        "-c",
+        "printf '%s' \"$IDENTITIES\" > /tmp/s3.json && exec weed server -dir=/data -ip.bind=0.0.0.0 \
+         -master.telemetry=false -s3 -s3.port=8333 -s3.port.iceberg=0 -s3.port.lance=0 \
+         -s3.config=/tmp/s3.json",
+    ]);
+    docker_ok(&[
+        "run",
+        "-d",
+        "--name",
+        &gone.0[0],
+        "--network",
+        &gone.1,
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "-p",
+        &format!("127.0.0.1:{gate_port}:8333"),
+        "-v",
+        &format!("{ROOT}/deploy/docker/s3-gate.Caddyfile:/etc/caddy/Caddyfile:ro"),
+        &pinned_image("caddy"),
+    ]);
+    let conf = |port: u16, key: &str| {
+        aws_sdk_s3::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new(
+                format!("gate-{key}"),
+                format!("gate-{key}-secret"),
+                None,
+                None,
+                "test",
+            ))
+            .endpoint_url(format!("http://127.0.0.1:{port}"))
+            .force_path_style(true)
+            .request_checksum_calculation(RequestChecksumCalculation::WhenRequired)
+            .response_checksum_validation(ResponseChecksumValidation::WhenRequired)
+            .build()
+    };
+    let admin = aws_sdk_s3::Client::from_conf(conf(s3_port, "admin"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        match admin.create_bucket().bucket("knoggin").send().await {
+            Ok(_) => break,
+            Err(e) if std::time::Instant::now() < deadline => {
+                eprintln!("waiting for SeaweedFS: {e}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(e) => panic!("SeaweedFS did not start: {e:?}"),
+        }
+    }
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let now = || {
+        knoggin_core::Timestamp::from_millis(
+            i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap(),
+        )
+    };
+
+    let gate = S3Storage::from_conf(conf(gate_port, "router"), "knoggin".to_owned());
+    if let Err(e) = bucket_selftest(&gate, &http, now(), false).await {
+        panic!("the self-test through the gate: {e}");
+    }
+    let direct = S3Storage::from_conf(conf(s3_port, "router"), "knoggin".to_owned());
+    let failure = bucket_selftest(&direct, &http, now(), false)
+        .await
+        .expect_err("the router's key straight at SeaweedFS may delete");
+    assert_eq!(failure.step, BucketStep::NoDelete, "{failure}");
+
+    const SIGNED: &str = "/knoggin/x?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=00";
+    let base = format!("http://127.0.0.1:{gate_port}");
+    let ask = |method: &str, path: &str, headers: &[(&str, &str)]| {
+        let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap();
+        let mut req = http
+            .request(method, format!("{base}{path}"))
+            .header("content-length", "0");
+        for (n, v) in headers {
+            req = req.header(*n, *v);
+        }
+        async move {
+            let answer = req.send().await.unwrap();
+            let status = answer.status().as_u16();
+            (status, answer.text().await.unwrap())
+        }
+    };
+    let new = [("if-none-match", "*")];
+    for (what, method, path, headers) in [
+        ("DELETE", "DELETE", "/knoggin/selftest/x", &[][..]),
+        ("POST ?delete", "POST", "/knoggin?delete", &[][..]),
+        ("POST ?uploads", "POST", "/knoggin/x?uploads", &[][..]),
+        ("PUT without If-None-Match", "PUT", SIGNED, &[][..]),
+        (
+            "PUT with another If-None-Match",
+            "PUT",
+            SIGNED,
+            &[("if-none-match", "\"0123\"")][..],
+        ),
+        (
+            "PUT with two If-None-Match",
+            "PUT",
+            SIGNED,
+            &[("if-none-match", "\"0123\""), new[0]][..],
+        ),
+        (
+            "PUT with x-amz-copy-source",
+            "PUT",
+            SIGNED,
+            &[new[0], ("x-amz-copy-source", "/knoggin/y")][..],
+        ),
+        ("PUT ?versioning", "PUT", "/knoggin?versioning", &new[..]),
+        ("PUT ?tagging", "PUT", "/knoggin/x?tagging", &new[..]),
+        (
+            "PUT ?versioning with a query the parser drops",
+            "PUT",
+            "/knoggin?versioning&x=%zz",
+            &new[..],
+        ),
+    ] {
+        let (status, body) = ask(method, path, headers).await;
+        assert_eq!((status, body.as_str()), (403, GATE_REFUSAL), "{what}");
+    }
+    // An unsigned read and a create-only upload with a bad signature reach SeaweedFS, which
+    // refuses them itself.
+    for (what, method, path, headers) in [
+        ("GET", "GET", "/knoggin/", &[][..]),
+        ("a create-only PUT", "PUT", SIGNED, &new[..]),
+    ] {
+        let (_, body) = ask(method, path, headers).await;
+        assert!(
+            !body.contains("refused by the bucket gate"),
+            "{what}: {body}"
+        );
+    }
+    // A signed download that the client leaves partway, as the router's blob route does
+    // when its container goes away during a load. The client runs beside the gate, as the
+    // router does, so that no port forwarding holds the rest of the object.
+    admin
+        .put_object()
+        .bucket("knoggin")
+        .key("big")
+        .body(vec![0u8; 64 << 20].into())
+        .send()
+        .await
+        .unwrap();
+    let beside = S3Storage::from_conf(
+        conf(gate_port, "router")
+            .to_builder()
+            .endpoint_url(format!("http://{}:8333", gone.0[0]))
+            .build(),
+        "knoggin".to_owned(),
+    );
+    let link = beside
+        .presign_get("big", Duration::from_secs(300), now())
+        .await
+        .unwrap();
+    let got = docker_ok(&[
+        "exec",
+        &gone.0[1],
+        "sh",
+        "-c",
+        &format!("wget -q -O- '{}' | head -c 100 | wc -c", link.url),
+    ]);
+    assert_eq!(got.trim(), "100", "the download through the gate began");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let logs = text(&docker(&["logs", &gone.0[0]]));
+    assert!(
+        !logs.contains("X-Amz-Signature"),
+        "the gate logged a signed link:\n{logs}"
+    );
+    drop(gone);
 }
 
 /// Which stack the run targets, from the two variables (no Docker, no network).

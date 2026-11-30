@@ -55,9 +55,9 @@ services:
     environment:
       KNOGGIN_SERVER__PUBLIC_URL: https://${KNOGGIN_DOMAIN:-}
       KNOGGIN_SERVER__TRUSTED_PROXIES: ${KNOGGIN_NET_PREFIX:-10.200}.0.2/32
-      # The bundled SeaweedFS cannot give the router a key without delete rights. With your
-      # own bucket and a router key that cannot delete, remove this line.
-      KNOGGIN_STORAGE__ROUTER_MAY_DELETE: "true"
+      # The bundled bucket, through the gate that refuses deletes and overwrites. With your
+      # own bucket, remove this line: config.toml's [storage] then applies.
+      KNOGGIN_STORAGE__ENDPOINT_URL: http://s3-gate:8333
     networks: [edge, back, store, ctl]
     secrets:
       - postgres_url
@@ -79,6 +79,7 @@ services:
       db: { condition: service_healthy }
       launcher: { condition: service_started }
       s3-init: { condition: service_completed_successfully, required: false }
+      s3-gate: { condition: service_started, required: false }
 
   launcher:
     <<: *knoggin
@@ -101,7 +102,7 @@ services:
     environment:
       KNOGGIN_STATE__POSTGRES_URL_FILE: /run/secrets/postgres_url_lifecycle
       KNOGGIN_STORAGE__CREDENTIALS_FILE: /run/secrets/s3_credentials_lifecycle
-    networks: [back, store, out]
+    networks: [back, bucket, out]
     secrets: [postgres_url_lifecycle, s3_credentials_lifecycle, state_key]
     depends_on:
       db: { condition: service_healthy }
@@ -162,7 +163,8 @@ services:
     profiles: [local-s3]
     # The image's own user, which owns /data.
     user: "1000:1000"
-    networks: [store]
+    # Only the gate and the lifecycle task reach it: its other interfaces have no sign-in.
+    networks: [bucket]
     volumes:
       - s3-data:/data
       - s3-config:/config:ro
@@ -171,7 +173,7 @@ services:
     command:
       - |
         until [ -s /config/s3.json ]; do sleep 1; done
-        exec weed server -dir=/data -ip.bind=0.0.0.0 -master.telemetry=false -s3 -s3.port=8333 -s3.config=/config/s3.json
+        exec weed server -dir=/data -ip.bind=0.0.0.0 -master.telemetry=false -s3 -s3.port=8333 -s3.port.iceberg=0 -s3.port.lance=0 -s3.config=/config/s3.json
     healthcheck:
       test: [CMD-SHELL, "wget -q -O /dev/null http://127.0.0.1:9333/cluster/status"]
       interval: 5s
@@ -187,7 +189,7 @@ services:
     cap_add: [CHOWN]
     security_opt: [no-new-privileges:true]
     restart: "no"
-    networks: [store]
+    networks: [bucket]
     volumes:
       - s3-config:/config
     secrets: [s3_credentials, s3_credentials_lifecycle]
@@ -221,6 +223,17 @@ services:
         fi
         echo "s3.bucket.list" | timeout 60 weed shell -master=s3:9333 | grep -qw knoggin
 
+  # The router's road to s3: reads and create-only uploads pass, anything else gets 403
+  # (s3-gate.Caddyfile).
+  s3-gate:
+    <<: *hardened
+    image: caddy:2.11.9@sha256:4851e54a46b206517c574821bb5cc67f170d2156041e9fbc4c9193b45e84a75b
+    profiles: [local-s3]
+    read_only: true
+    networks: [store, bucket]
+    volumes:
+      - ./s3-gate.Caddyfile:/etc/caddy/Caddyfile:ro
+
 networks:
   edge:
     ipam:
@@ -253,6 +266,13 @@ networks:
     ipam:
       config:
         - subnet: ${KNOGGIN_NET_PREFIX:-10.200}.4.0/24
+  bucket:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: ${KNOGGIN_NET_PREFIX:-10.200}.5.0/24
 
 volumes:
   db-data:
