@@ -5,7 +5,8 @@
 //! `expires_ms`, and a row changed without the key does not open. The item key is
 //! HKDF-SHA-256 (empty salt, info `knoggin-state-item-v1`) of the `current` key of the key
 //! set file that `state.postgres_doc_key_file` names. In a key rotation's re-seal mode,
-//! reads also try the other key of the set that the schema record still opens under.
+//! reads also try the other keys of the set that the database vouches for: the one the
+//! schema record still opens under, and those the rotation marker names.
 
 use std::fmt;
 use std::future::Future;
@@ -19,7 +20,7 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 
 use crate::db::{Clock, Cond, Item, StateDb, StateError, Write, validate};
 use crate::keys;
-use crate::seal::{ITEM_KEY_INFO, open_item_any, reseal_keys, seal_item};
+use crate::seal::{ITEM_KEY_INFO, next_marker, open_item_any, reseal_keys, seal_item};
 /// At most this many connections per router.
 const MAX_CONNECTIONS: u32 = 10;
 /// How long a call waits for a free or new connection.
@@ -49,6 +50,7 @@ const PUT_VERSION: &str = "UPDATE knoggin_state SET version = version + 1, expir
 const DELETE_ANY: &str = "DELETE FROM knoggin_state WHERE pk = $1 AND sk = $2";
 const DELETE_VERSION: &str = "DELETE FROM knoggin_state WHERE pk = $1 AND sk = $2 AND version = $3";
 const CHECK: &str = "SELECT version FROM knoggin_state WHERE pk = $1 AND sk = $2 FOR UPDATE";
+const HOLDS_ITEMS: &str = "SELECT EXISTS (SELECT 1 FROM knoggin_state)";
 const SCAN: &str = "SELECT pk, sk, version, expires_ms, doc FROM knoggin_state \
      WHERE ($1::text IS NULL OR (pk, sk) > ($1, $2)) AND (expires_ms IS NULL OR expires_ms > $3) \
      ORDER BY pk, sk LIMIT $4";
@@ -80,31 +82,53 @@ impl PostgresDb {
     }
 
     /// As `connect`, in a key rotation's re-seal mode: reads try the item key of the
-    /// current key of `state_keys`, then that of the other key of the set that the schema
-    /// record still opens under, if any; writes use the current one. Any other key in the
-    /// set opens nothing.
+    /// current key of `state_keys`, then those of the keys of the set that the database
+    /// vouches for (`seal::reseal_keys`): the one the schema record opens under and those
+    /// the rotation marker names. Writes use the current one. Any other key in the set
+    /// opens nothing. A table that holds rows but no live schema record is refused.
     pub async fn connect_resealing(
         url: &str,
         state_keys: &MasterKeySet,
         clock: Clock,
     ) -> Result<Self, StateError> {
         let mut db = Self::open(url, state_keys.derive_each(ITEM_KEY_INFO)?, clock).await?;
-        let now = (db.clock)();
-        let schema: Option<(i64, Option<i64>, Vec<u8>)> = timed(async {
+        let schema = db.stored(keys::SCHEMA).await?;
+        let marker = db.stored(keys::ROTATION).await?;
+        let holds_items = schema.is_none() && db.holds_items().await?;
+        db.item_keys = reseal_keys(
+            std::mem::take(&mut db.item_keys),
+            schema.as_deref(),
+            marker.as_deref(),
+            holds_items,
+        )?;
+        Ok(db)
+    }
+
+    /// The sealed document of the live record `meta`/`sk`, without opening it.
+    async fn stored(&self, sk: &str) -> Result<Option<Vec<u8>>, StateError> {
+        let now = (self.clock)();
+        let row: Option<(i64, Option<i64>, Vec<u8>)> = timed(async {
             sqlx::query_as(GET)
                 .bind(keys::META)
-                .bind(keys::SCHEMA)
+                .bind(sk)
                 .bind(now)
-                .fetch_optional(&db.pool)
+                .fetch_optional(&self.pool)
                 .await
                 .map_err(db_err)
         })
         .await?;
-        db.item_keys = reseal_keys(
-            std::mem::take(&mut db.item_keys),
-            schema.as_ref().map(|(_, _, doc)| doc.as_slice()),
-        );
-        Ok(db)
+        Ok(row.map(|(_, _, doc)| doc))
+    }
+
+    /// Whether the table holds any row at all, expired ones included.
+    async fn holds_items(&self) -> Result<bool, StateError> {
+        timed(async {
+            sqlx::query_scalar(HOLDS_ITEMS)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)
+        })
+        .await
     }
 
     async fn open(url: &str, item_keys: Vec<DataKey>, clock: Clock) -> Result<Self, StateError> {
@@ -273,6 +297,26 @@ impl StateDb for PostgresDb {
         rows.into_iter()
             .map(|(pk, sk, v, e, doc)| self.item(pk, sk, v, e, doc))
             .collect()
+    }
+
+    async fn mark_rotation(&self) -> Result<(), StateError> {
+        let schema = self.stored(keys::SCHEMA).await?;
+        let marker = self.stored(keys::ROTATION).await?;
+        let Some((key, doc)) = next_marker(&self.item_keys, schema.as_deref(), marker.as_deref())
+        else {
+            return Ok(());
+        };
+        let under = Self {
+            pool: self.pool.clone(),
+            item_keys: vec![key],
+            clock: self.clock.clone(),
+        };
+        under
+            .write(vec![Write::put(
+                Item::new(keys::META, keys::ROTATION, doc),
+                Cond::Any,
+            )])
+            .await
     }
 }
 

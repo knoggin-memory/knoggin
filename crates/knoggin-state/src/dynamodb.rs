@@ -33,7 +33,9 @@ use knoggin_crypto::{DataKey, KeyProvider, KeyScope, WrappedKey};
 
 use crate::db::{Clock, Cond, Item, StateDb, StateError, Write, validate};
 use crate::keys;
-use crate::seal::{ITEM_KEY_INFO, open_item_any, opens_schema, reseal_keys, seal_item};
+use crate::seal::{
+    ITEM_KEY_INFO, next_marker, open_item_any, opens_schema, reseal_keys, seal_item,
+};
 
 /// Connecting to DynamoDB.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -110,8 +112,10 @@ impl DynamoDb {
     }
 
     /// Opens the table in a key rotation's re-seal mode: reads try the state key, then the
-    /// previous one if the record holds one and the schema record still opens under it;
-    /// writes use the state key. Never makes a key.
+    /// previous one if the record holds one and the table vouches for it
+    /// (`seal::reseal_keys`): the schema record still opens under it, or the rotation
+    /// marker names it. Writes use the state key. Never makes a key. A table that holds
+    /// data but no live schema record is refused.
     pub async fn open_resealing(
         conf: aws_sdk_dynamodb::config::Builder,
         table: impl Into<String>,
@@ -128,12 +132,16 @@ impl DynamoDb {
             let key = keys.unwrap(KeyScope::ITEMS, wrapped).await?;
             item_keys.push(key.derive(ITEM_KEY_INFO));
         }
-        let schema = sealed_schema(&client, &table).await?;
+        let now = clock();
+        let schema = stored_meta(&client, &table, keys::SCHEMA, now).await?;
+        let marker = stored_meta(&client, &table, keys::ROTATION, now).await?;
+        let holds_items = schema.is_none() && has_data(&client, &table).await?;
+        let item_keys = reseal_keys(item_keys, schema.as_deref(), marker.as_deref(), holds_items)?;
         Ok(Self {
             client,
             table,
             clock,
-            item_keys: reseal_keys(item_keys, schema.as_deref()),
+            item_keys,
         })
     }
 
@@ -148,7 +156,8 @@ impl DynamoDb {
             .ok_or(StateError::StateKeyMissing)?;
         if record.previous.is_some() {
             let current = keys.unwrap(KeyScope::ITEMS, &record.current).await?;
-            let schema = sealed_schema(&self.client, &self.table).await?;
+            let now = (self.clock)();
+            let schema = stored_meta(&self.client, &self.table, keys::SCHEMA, now).await?;
             if !opens_schema(&current.derive(ITEM_KEY_INFO), schema.as_deref()) {
                 return Ok(());
             }
@@ -385,6 +394,28 @@ impl StateDb for DynamoDb {
         }
         out.truncate(limit);
         Ok(out)
+    }
+
+    async fn mark_rotation(&self) -> Result<(), StateError> {
+        let now = (self.clock)();
+        let schema = stored_meta(&self.client, &self.table, keys::SCHEMA, now).await?;
+        let marker = stored_meta(&self.client, &self.table, keys::ROTATION, now).await?;
+        let Some((key, doc)) = next_marker(&self.item_keys, schema.as_deref(), marker.as_deref())
+        else {
+            return Ok(());
+        };
+        let under = Self {
+            client: self.client.clone(),
+            table: self.table.clone(),
+            clock: self.clock.clone(),
+            item_keys: vec![key],
+        };
+        under
+            .write(vec![Write::put(
+                Item::new(keys::META, keys::ROTATION, doc),
+                Cond::Any,
+            )])
+            .await
     }
 }
 
@@ -635,18 +666,31 @@ async fn state_key(
     ))
 }
 
-/// The schema record's sealed document as the table holds it, without opening it.
-async fn sealed_schema(client: &Client, table: &str) -> Result<Option<Vec<u8>>, StateError> {
+/// The sealed document of the live record `meta`/`sk` as the table holds it, without
+/// opening it. One whose `expires_ms` has passed is missing, as for every read; one without
+/// a binary document opens under no key.
+async fn stored_meta(
+    client: &Client,
+    table: &str,
+    sk: &str,
+    now: i64,
+) -> Result<Option<Vec<u8>>, StateError> {
     let answer = client
         .get_item()
         .table_name(table)
-        .set_key(Some(DynamoDb::key(keys::META, keys::SCHEMA)))
+        .set_key(Some(DynamoDb::key(keys::META, sk)))
         .consistent_read(true)
         .send()
         .await
         .map_err(|e| sdk_err(&e))?;
-    // A record without a binary document opens under no key.
-    Ok(answer.item().map(|i| match i.get("doc") {
+    let Some(item) = answer.item() else {
+        return Ok(None);
+    };
+    let expired = match item.get("expires_ms") {
+        Some(AttributeValue::N(ms)) => ms.parse::<i64>().map_or(true, |ms| ms <= now),
+        _ => false,
+    };
+    Ok((!expired).then(|| match item.get("doc") {
         Some(AttributeValue::B(doc)) => doc.as_ref().to_vec(),
         _ => Vec::new(),
     }))
@@ -760,7 +804,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
-    use crate::seal::open_item;
+    use crate::seal::{item_key_id, open_item};
 
     const NOW: i64 = 1_800_000_000_000;
 
@@ -1653,6 +1697,135 @@ mod tests {
         assert_eq!(db.item_keys.len(), 2);
         assert_eq!(db.item_keys[1].expose(), old.derive(ITEM_KEY_INFO).expose());
         db.replace_state_key(&provider).await.unwrap();
+        assert!(!targets(&sent(&server).await).contains(&"DynamoDB_20120810.UpdateItem"));
+    }
+
+    /// Re-seal mode reads only with the keys the table vouches for. Without a live schema
+    /// record, a table that holds data is refused whatever the state key record holds, and
+    /// an empty one reads with the state key alone. The rotation marker adds a key only when
+    /// it opens under the schema record's key; one that names a key the record lacks is
+    /// refused. `mark_rotation` adds the state key to it, sealed under the schema record's
+    /// key.
+    #[tokio::test]
+    async fn reseal_mode_reads_only_with_the_keys_the_table_vouches_for() {
+        let provider = test_provider();
+        let (old, old_wrapped) = provider.generate(KeyScope::ITEMS).await.unwrap();
+        let (key, wrapped) = provider.generate(KeyScope::ITEMS).await.unwrap();
+        let (other, _) = provider.generate(KeyScope::ITEMS).await.unwrap();
+        let item = |k: &DataKey| k.derive(ITEM_KEY_INFO);
+        let record = json!({
+            "pk": { "S": STATE_KEY }, "sk": { "S": "-" },
+            "wrapped": { "B": STANDARD.encode(&wrapped.blob) },
+            "kek_id": { "S": &wrapped.kek_id },
+            "wrapped_prev": { "B": STANDARD.encode(&old_wrapped.blob) },
+            "kek_id_prev": { "S": &old_wrapped.kek_id },
+        });
+        let meta = |under: &DataKey, sk: &str, doc: Value, exp: Option<i64>| {
+            let mut i = json!({
+                "pk": { "S": "meta" }, "sk": { "S": sk }, "version": { "N": "1" },
+                "doc": { "B": STANDARD.encode(seal_item(&item(under), "meta", sk, None, &doc).unwrap()) },
+            });
+            if let Some(ms) = exp {
+                i["expires_ms"] = json!({ "N": ms.to_string() });
+            }
+            i
+        };
+        let schema = |under: &DataKey, exp| meta(under, "schema", json!({ "version": 1 }), exp);
+        let marker = |under: &DataKey, names: &[&DataKey]| {
+            let targets: Vec<String> = names.iter().map(|k| item_key_id(&item(k))).collect();
+            meta(under, "rotation", json!({ "targets": targets }), None)
+        };
+        // Answers the record, `meta`/`schema` and `meta`/`rotation`, and whether `meta`
+        // holds anything.
+        let table = |schema: Option<Value>, marker: Option<Value>, data: bool| {
+            let record = record.clone();
+            async move {
+                let server = MockServer::start().await;
+                get_answers(&server, STATE_KEY, Some(record), None).await;
+                for (sk, i) in [("schema", schema), ("rotation", marker)] {
+                    Mock::given(header("x-amz-target", "DynamoDB_20120810.GetItem"))
+                        .and(body_partial_json(
+                            json!({ "Key": { "pk": { "S": "meta" }, "sk": { "S": sk } } }),
+                        ))
+                        .respond_with(answer(200, i.map_or(json!({}), |i| json!({ "Item": i }))))
+                        .mount(&server)
+                        .await;
+                }
+                let found = json!([{ "pk": { "S": "meta" }, "sk": { "S": "field-key" } }]);
+                partition_answers(&server, "meta", if data { found } else { json!([]) }).await;
+                partition_answers(&server, "users", json!([])).await;
+                Mock::given(header("x-amz-target", "DynamoDB_20120810.UpdateItem"))
+                    .respond_with(answer(200, json!({})))
+                    .mount(&server)
+                    .await;
+                server
+            }
+        };
+        let resealing = |server: &MockServer| {
+            DynamoDb::open_resealing(
+                stub_conf(server),
+                "knoggin-state",
+                Arc::new(|| NOW),
+                &provider,
+            )
+        };
+        let ids = |db: &DynamoDb| db.item_keys.iter().map(item_key_id).collect::<Vec<_>>();
+        let id = |k: &DataKey| item_key_id(&item(k));
+
+        // Missing, or expired, over data: refused, never read with the previous key.
+        for hidden in [None, Some(schema(&old, Some(NOW)))] {
+            let server = table(hidden, Some(marker(&old, &[&key])), true).await;
+            assert!(matches!(
+                resealing(&server).await,
+                Err(StateError::SchemaMissing)
+            ));
+        }
+        // Missing over an empty table: the state key alone.
+        let server = table(None, None, false).await;
+        assert_eq!(ids(&resealing(&server).await.unwrap()), [id(&key)]);
+        // A marker under the schema record's key names a key the record lacks: refused.
+        let server = table(
+            Some(schema(&old, None)),
+            Some(marker(&old, &[&other])),
+            true,
+        )
+        .await;
+        assert!(matches!(
+            resealing(&server).await,
+            Err(StateError::RotationKeyMissing)
+        ));
+        // Forged under another key: ignored, and `mark_rotation` replaces it.
+        let server = table(
+            Some(schema(&old, None)),
+            Some(marker(&other, &[&other])),
+            true,
+        )
+        .await;
+        let db = resealing(&server).await.unwrap();
+        assert_eq!(ids(&db), [id(&key), id(&old)]);
+        db.mark_rotation().await.unwrap();
+        let calls = sent(&server).await;
+        let (_, put) = calls
+            .iter()
+            .find(|(t, _)| t == "DynamoDB_20120810.UpdateItem")
+            .unwrap();
+        assert_eq!(put["Key"]["sk"]["S"], "rotation");
+        let doc = STANDARD
+            .decode(
+                put["ExpressionAttributeValues"][":doc"]["B"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            open_item(&item(&old), "meta", "rotation", None, &doc).unwrap(),
+            json!({ "targets": [id(&key)] })
+        );
+        // Naming the state key already: nothing to write.
+        let server = table(Some(schema(&old, None)), Some(marker(&old, &[&key])), true).await;
+        let db = resealing(&server).await.unwrap();
+        assert_eq!(ids(&db), [id(&key), id(&old)]);
+        db.mark_rotation().await.unwrap();
         assert!(!targets(&sent(&server).await).contains(&"DynamoDB_20120810.UpdateItem"));
     }
 

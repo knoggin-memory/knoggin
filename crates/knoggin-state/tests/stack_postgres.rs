@@ -315,6 +315,8 @@ fn last(pk: &str, sk: &str) -> bool {
 async fn the_walk_on_postgres() {
     let clock = TestClock::new();
     let (container, url, fill) = postgres(&clock).await;
+    // Re-seal mode chooses its keys by the schema record: write it first.
+    Meta::new(fill.clone()).check_schema().await.unwrap();
     let keys = plus_one(&test_key_set());
     let walk = PostgresDb::connect_resealing(&url, &keys, clock.clock())
         .await
@@ -341,6 +343,7 @@ async fn rotate(url: &str, to: &MasterKeySet, clock: &TestClock) -> Result<(), S
     let db: Arc<dyn StateDb> =
         Arc::new(PostgresDb::connect_resealing(url, to, clock.clock()).await?);
     let meta = Meta::new(db.clone());
+    db.mark_rotation().await?;
     let field = meta.replace_field_key(&test_provider()).await?;
     reseal::run(&*db, &field.old, &field.new).await?;
     meta.reseal_schema().await?;
@@ -431,5 +434,78 @@ async fn a_router_refuses_to_start_on_an_unfinished_rotation() {
     ));
     meta.end_field_key_rotation().await.unwrap();
     router(only_current(&keys)).await.unwrap();
+    container.rm().await.unwrap();
+}
+
+/// Re-seal mode never reads with every key of the set. On an empty table it reads with the
+/// current key alone; on a table that holds rows but no live schema record (deleted, or
+/// given an expiry that has passed) it refuses, so a record planted with a key that a
+/// rotation replaced cannot be passed off as one to seal again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn reseal_mode_refuses_a_table_without_its_schema_record() {
+    let clock = TestClock::new();
+    let (container, url, old) = postgres(&clock).await;
+    let first = plus_one(&test_key_set());
+    let empty = PostgresDb::connect_resealing(&url, &first, clock.clock())
+        .await
+        .unwrap();
+    old.write(vec![Write::put(
+        Item::new("users", "early", json!({})),
+        Cond::Any,
+    )])
+    .await
+    .unwrap();
+    assert!(matches!(
+        empty.get("users", "early").await,
+        Err(StateError::Corrupt(_))
+    ));
+    old.write(vec![Write::delete("users", "early", Cond::Any)])
+        .await
+        .unwrap();
+
+    let meta = Meta::new(old.clone());
+    meta.check_schema().await.unwrap();
+    meta.field_keys(&test_provider()).await.unwrap();
+    rotate(&url, &first, &clock).await.unwrap();
+    // Whoever kept the replaced key plants a record with it, and hides the schema record.
+    old.write(vec![
+        Write::put(Item::new("users", "planted", json!({})), Cond::Any),
+        Write::delete("meta", "schema", Cond::Any),
+    ])
+    .await
+    .unwrap();
+    let untrimmed = plus_one(&plus_one(&first));
+    let refused = |r: Result<PostgresDb, StateError>| {
+        assert!(matches!(r, Err(StateError::SchemaMissing)), "{r:?}");
+    };
+    refused(PostgresDb::connect_resealing(&url, &untrimmed, clock.clock()).await);
+    let router = PostgresDb::connect(&url, &only_current(&first), clock.clock())
+        .await
+        .unwrap();
+    router
+        .write(vec![Write::put(
+            Item::new("meta", "schema", json!({ "version": 1 })).expiring(Some(clock.now())),
+            Cond::Any,
+        )])
+        .await
+        .unwrap();
+    refused(PostgresDb::connect_resealing(&url, &untrimmed, clock.clock()).await);
+    // Put back from a backup: re-seal mode reads again, never with the replaced key.
+    router
+        .write(vec![Write::put(
+            Item::new("meta", "schema", json!({ "version": 1 })),
+            Cond::Any,
+        )])
+        .await
+        .unwrap();
+    let walk = PostgresDb::connect_resealing(&url, &untrimmed, clock.clock())
+        .await
+        .unwrap();
+    assert!(walk.get("meta", "schema").await.unwrap().is_some());
+    assert!(matches!(
+        walk.get("users", "planted").await,
+        Err(StateError::Corrupt(_))
+    ));
     container.rm().await.unwrap();
 }

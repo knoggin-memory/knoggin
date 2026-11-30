@@ -758,11 +758,73 @@ async fn an_interrupted_rotation_keeps_the_routers_out_until_it_is_run_again() {
         d.reads_everything().await;
         writes += 1;
     }
-    // A clean rotation took `writes` writes: the new field key, the walk, the schema
-    // record, the end of the field key rotation, the retirement.
-    assert!(writes > 5, "{writes}");
+    // A clean rotation took `writes` writes: the rotation marker, the new field key, the
+    // walk, the schema record, the end of the field key rotation, the retirement. A run that
+    // stopped at the marker made no field key, so the next run is a rotation of its own.
+    assert!(writes > 6, "{writes}");
     assert_eq!(started, [writes - 1]);
-    assert_eq!(finished_earlier, (1..writes - 1).collect::<Vec<_>>());
+    assert_eq!(finished_earlier, (2..writes - 1).collect::<Vec<_>>());
+}
+
+/// A database that holds records but no schema record does not say which state key it is
+/// under: a rotation, plain or `--prepared`, refuses before it changes any key file or
+/// record, and runs once the record is put back.
+#[tokio::test]
+async fn a_rotation_refuses_while_the_schema_record_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = Deployment::new(dir.path()).await;
+    let key = d.item_key();
+    let schema = d.db.get("meta", "schema").await.unwrap().unwrap();
+    d.db.write(vec![knoggin_state::Write::delete(
+        "meta",
+        "schema",
+        knoggin_state::Cond::Any,
+    )])
+    .await
+    .unwrap();
+    let files = || {
+        (
+            std::fs::read(&d.master).unwrap(),
+            std::fs::read(&d.state).unwrap(),
+        )
+    };
+    let items = || async {
+        d.db.scan(None, 1000)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| (i.pk, i.sk, i.version))
+            .collect::<Vec<_>>()
+    };
+    let refused = |r: Result<Rotated, AdminError>| match r {
+        Err(e @ AdminError::State(StateError::SchemaMissing)) => assert_eq!(
+            e.to_string(),
+            "the state database: the schema record is missing: restore it from a backup \
+             before rotating"
+        ),
+        other => panic!("{other:?}"),
+    };
+    let (before, records) = (files(), items().await);
+    refused(d.rotate(&key, false).await);
+    assert_eq!(files(), before);
+    prepare_rotation(Some(&d.master), Some(&d.state))
+        .await
+        .unwrap();
+    let prepared = files();
+    refused(d.rotate(&key, true).await);
+    assert_eq!(files(), prepared);
+    assert_eq!(items().await, records);
+
+    d.db.write(vec![knoggin_state::Write::put(
+        Item::new("meta", "schema", schema.doc),
+        knoggin_state::Cond::Absent,
+    )])
+    .await
+    .unwrap();
+    let r = d.rotate(&key, true).await.unwrap();
+    assert!(!r.finished_earlier);
+    assert!(key.a_router_starts().await);
+    d.reads_everything().await;
 }
 
 /// Where the key files are a read-only mount: the rotation refuses and names both flags,

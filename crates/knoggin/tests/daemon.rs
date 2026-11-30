@@ -1113,6 +1113,43 @@ fn a_leaked_master_key_opens_nothing_written_after_rotation() {
     }
 }
 
+/// A state file that holds records but not the schema record does not say which keys it
+/// is under: `key rotate` refuses, and the state files stay as they were.
+#[test]
+fn key_rotate_refuses_a_state_file_without_its_schema_record() {
+    let home = used_home();
+    let keys = exported_keys(&home, "keys.json");
+    let state = home.data().join("state");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use knoggin_state::StateDb as _;
+            let db = knoggin_state::LocalFileDb::open(&state, &keys, knoggin_state::system_clock())
+                .await
+                .unwrap()
+                .unwrap();
+            db.write(vec![knoggin_state::Write::delete(
+                "meta",
+                "schema",
+                knoggin_state::Cond::Any,
+            )])
+            .await
+            .unwrap();
+        });
+    let before = tree(&state);
+    let o = home.run(&["key", "rotate"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stderr
+            .contains("the schema record is missing: restore it from a backup before rotating"),
+        "{}",
+        o.stderr
+    );
+    assert_eq!(tree(&state), before);
+}
+
 #[test]
 fn a_failed_anchor_write_does_not_fail_the_revoke() {
     let home = Home::new();

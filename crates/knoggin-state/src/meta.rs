@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::{Cond, StateDb, StateError};
 use crate::keys;
-use crate::record::{FieldKeyRecord, Leader, Record, Rollout, Schema, Versioned, WrappedFieldKey};
+use crate::record::{
+    FieldKeyRecord, Leader, Record, Rollout, RotationMarker, Schema, Versioned, WrappedFieldKey,
+};
 use crate::seal::FieldKeys;
 use crate::typed::{put, read};
 
@@ -184,23 +186,44 @@ impl Meta {
         })
     }
 
-    /// Near the end of a key rotation: writes the schema record again, so that it opens
-    /// under the current state key only. Until then a database whose state key was
-    /// replaced does not open for the routers.
+    /// Near the end of a key rotation: writes the schema record and the field key record
+    /// again and empties the rotation marker, in one write, so that the three open under
+    /// the current state key only. Until then a database whose state key was replaced does
+    /// not open for the routers. The field key record is written too because a run that
+    /// finished an earlier one may have found it under a key that only the marker named.
     pub async fn reseal_schema(&self) -> Result<(), StateError> {
         let schema = read::<Schema>(&*self.db, None, keys::META, keys::SCHEMA)
             .await?
-            .ok_or(StateError::Corrupt("the schema record is missing"))?;
-        let w = put(
-            None,
-            keys::META.into(),
-            keys::SCHEMA.into(),
-            &schema.value,
-            None,
-            schema.cond(),
-            None,
-        )?;
-        self.db.write(vec![w]).await
+            .ok_or(StateError::SchemaMissing)?;
+        let field = self
+            .field_key_record()
+            .await?
+            .ok_or(StateError::FieldKeyMissing)?;
+        let marker = read::<RotationMarker>(&*self.db, None, keys::META, keys::ROTATION).await?;
+        let mut writes = vec![
+            put(
+                None,
+                keys::META.into(),
+                keys::SCHEMA.into(),
+                &schema.value,
+                None,
+                schema.cond(),
+                None,
+            )?,
+            field_write(&field.value, field.cond())?,
+        ];
+        if let Some(marker) = marker {
+            writes.push(put(
+                None,
+                keys::META.into(),
+                keys::ROTATION.into(),
+                &RotationMarker::default(),
+                None,
+                marker.cond(),
+                None,
+            )?);
+        }
+        self.db.write(writes).await
     }
 
     /// The last step of a key rotation: the field key record forgets the key before.

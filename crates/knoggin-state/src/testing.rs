@@ -1961,11 +1961,26 @@ async fn field_key_rotation(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>) {
         "old key"
     );
 
-    // The end: the schema record is written again, then the old field key is forgotten.
+    // The end: the schema record and the field key record are written again and the
+    // rotation marker is emptied, then the old field key is forgotten.
+    db.write(vec![Write::put(
+        Item::new("meta", "rotation", json!({ "targets": ["a"] })),
+        Cond::Any,
+    )])
+    .await
+    .unwrap();
     let schema = version(&**db, "meta", "schema").await.unwrap();
+    let field = version(&**db, "meta", "field-key").await.unwrap();
+    let rec = raw(&**db, "meta", "field-key").await;
     meta.reseal_schema().await.unwrap();
     assert_eq!(version(&**db, "meta", "schema").await, Some(schema + 1));
     assert_eq!(raw(&**db, "meta", "schema").await, json!({ "version": 1 }));
+    assert_eq!(version(&**db, "meta", "field-key").await, Some(field + 1));
+    assert_eq!(raw(&**db, "meta", "field-key").await, rec);
+    assert_eq!(
+        raw(&**db, "meta", "rotation").await,
+        json!({ "targets": [] })
+    );
     meta.end_field_key_rotation().await.unwrap();
     let ended = version(&**db, "meta", "field-key").await;
     meta.end_field_key_rotation().await.unwrap();
@@ -2004,9 +2019,11 @@ const WALK_SESSION: [u8; 32] = [7; 32];
 
 /// The walk of a key rotation, on every backend. `fill` writes the fixture; `walk` is the
 /// same database in re-seal mode (a backend without an item key passes the same one
-/// twice). Both start empty. The fixture is walked from `numbered_field_keys(1)` to `(2)`,
-/// then once more for each point where a walk can stop. Returns the number of the field
-/// keys it ends with: what a backend's own check of its item keys opens the fields with.
+/// twice), opened once `fill` has written the schema record, which re-seal mode chooses its
+/// keys by; nothing else is there yet. The fixture is walked from `numbered_field_keys(1)`
+/// to `(2)`, then once more for each point where a walk can stop. Returns the number of the
+/// field keys it ends with: what a backend's own check of its item keys opens the fields
+/// with.
 pub async fn walk_conformance(
     fill: Arc<dyn StateDb>,
     walk: Arc<dyn StateDb>,
@@ -2016,6 +2033,7 @@ pub async fn walk_conformance(
     meta.check_schema().await.unwrap();
     meta.field_keys(&test_provider()).await.unwrap();
     let fixture = fill_every_kind(&fill, clock).await;
+    the_walk_refuses_a_database_without_its_schema_record(&fill, &walk).await;
     an_unknown_partition_stops_the_walk_before_any_write(&walk).await;
     an_item_that_opens_under_no_key_stops_the_walk_before_any_write(&walk).await;
     let report = reseal::run(&*walk, &numbered_field_keys(1), &numbered_field_keys(2))
@@ -2189,6 +2207,33 @@ async fn everything(db: &Arc<dyn StateDb>) -> Vec<(String, String, u64)> {
             return out;
         }
     }
+}
+
+/// A database that holds items but no schema record: the check a rotation runs first and
+/// the walk refuse it, with nothing written. The record is then put back as it was.
+async fn the_walk_refuses_a_database_without_its_schema_record(
+    fill: &Arc<dyn StateDb>,
+    walk: &Arc<dyn StateDb>,
+) {
+    let schema = walk.get(keys::META, keys::SCHEMA).await.unwrap().unwrap();
+    walk.write(vec![Write::delete(keys::META, keys::SCHEMA, Cond::Any)])
+        .await
+        .unwrap();
+    let before = everything(walk).await;
+    assert!(matches!(
+        reseal::check_schema(&**walk).await,
+        Err(StateError::SchemaMissing)
+    ));
+    let r = reseal::run(&**walk, &numbered_field_keys(1), &numbered_field_keys(9)).await;
+    assert!(matches!(r, Err(StateError::SchemaMissing)), "{r:?}");
+    assert_eq!(everything(walk).await, before);
+    fill.write(vec![Write::put(
+        Item::new(keys::META, keys::SCHEMA, schema.doc),
+        Cond::Absent,
+    )])
+    .await
+    .unwrap();
+    reseal::check_schema(&**walk).await.unwrap();
 }
 
 async fn an_unknown_partition_stops_the_walk_before_any_write(db: &Arc<dyn StateDb>) {
@@ -2414,13 +2459,7 @@ impl StateDb for StopsAfter {
     }
 
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
-        if self
-            .left
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_err()
-        {
-            return Err(StateError::Unavailable("the walk stops here".into()));
-        }
+        self.one_more()?;
         self.inner.write(writes).await
     }
 
@@ -2430,5 +2469,20 @@ impl StateDb for StopsAfter {
         limit: usize,
     ) -> Result<Vec<Item>, StateError> {
         self.inner.scan(after, limit).await
+    }
+
+    /// Counts as a write, as it is one where there are item keys.
+    async fn mark_rotation(&self) -> Result<(), StateError> {
+        self.one_more()?;
+        self.inner.mark_rotation().await
+    }
+}
+
+impl StopsAfter {
+    fn one_more(&self) -> Result<(), StateError> {
+        self.left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .map(drop)
+            .map_err(|_| StateError::Unavailable("the walk stops here".into()))
     }
 }

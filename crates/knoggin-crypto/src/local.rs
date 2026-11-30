@@ -162,8 +162,10 @@ impl MasterKeySet {
         Ok(DataKey::from_bytes(self.current_key()?.0).derive(info))
     }
 
-    /// The same derivation from every key of the set, the current key's first: a key
-    /// rotation reads Postgres documents with each of them.
+    /// The same derivation from every key of the set, the current key's first. A key
+    /// rotation reads Postgres documents only with the current one and those of the others
+    /// that the database vouches for: the key its schema record opens under, and those a
+    /// stopped rotation's marker names. Any other key of the set opens nothing.
     pub fn derive_each(&self, info: &[u8]) -> Result<Vec<DataKey>, KeyError> {
         let mut out = vec![self.derive_current(info)?];
         out.extend(

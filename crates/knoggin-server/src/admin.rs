@@ -350,8 +350,10 @@ pub async fn snapshot_list(
 /// the state key set file, on AWS the state key record. The binary has one for each.
 #[async_trait]
 pub trait ItemKey: Send + Sync {
-    /// The database. In re-seal mode reads try every item key there is and writes use the
-    /// current one; otherwise only the current one opens anything.
+    /// The database. In re-seal mode reads try the current item key and those the database
+    /// vouches for (the one its schema record opens under, and those a stopped rotation's
+    /// marker names), and writes use the current one; otherwise only the current one opens
+    /// anything. Re-seal mode refuses a database that holds items but no schema record.
     async fn open(
         &self,
         keys: &dyn KeyProvider,
@@ -440,16 +442,21 @@ fn read_set(path: &Path) -> Result<MasterKeySet, AdminError> {
 /// the master key (file providers), the key that seals the state database's items and the
 /// field key, then seals every record again and ends every session.
 ///
-/// 1. Refuses while a lease is active.
+/// 1. Refuses while a lease is active, and when the database holds items but no schema
+///    record: nothing then says which item key it is under.
 /// 2. A rotation that did not finish (the field key record holds the key before) goes on
 ///    at step 6 with the keys it made.
 /// 3. A key set file gets a new current master key, saved before anything else; the old
 ///    ones stay, because old snapshot headers name them.
 /// 4. A new item key becomes current.
-/// 5. A new field key, wrapped under the current master key, with the old one beside it.
+/// 5. The rotation marker gets the current item key, under the key the database is still
+///    under, so that a run again after a stop (also with another current item key, after
+///    another `--prepare`) still reads what this one wrote. Then a new field key, wrapped
+///    under the current master key, with the old one beside it.
 /// 6. The walk.
-/// 7. The schema record is written again, the old item key is dropped, and last the field
-///    key record forgets the old field key. Until then the routers refuse to start.
+/// 7. The schema record and the field key record are written again and the marker is
+///    emptied, the old item key is dropped, and last the field key record forgets the old
+///    field key. Until then the routers refuse to start.
 /// 8. Every container is retired.
 ///
 /// With `prepared` the key files are used as they are (after `prepare_rotation`): the
@@ -482,6 +489,7 @@ pub async fn rotate_master_key(
     {
         return Err(AdminError::Refused(CONTAINERS_RUN.into()));
     }
+    reseal::check_schema(&*db).await?;
     let unfinished = Meta::new(db.clone()).rotation_unfinished().await?;
     if !unfinished {
         if prepared {
@@ -504,6 +512,7 @@ pub async fn rotate_master_key(
         }
     }
     let meta = Meta::new(db.clone());
+    db.mark_rotation().await?;
     let field = meta.replace_field_key(&*keys).await?;
     let walk = reseal::run(&*db, &field.old, &field.new).await?;
     // The schema record first: while the field key record still holds the old key, the
@@ -566,9 +575,11 @@ pub struct Prepared {
 /// `admin rotate-master-key --prepare`, where the key files can be written. It touches no
 /// database and removes no key: the master key set gets a new current key first, then the
 /// state key set. A key set keeps the keys before, which open nothing: a rotation reads
-/// only with the current state key and the one the database is still under, so running
-/// this twice before `--prepared` is safe. A master key file that cannot be written leaves
-/// the state key file as it was. `--prepared` then rotates with the files as they are.
+/// only with the current state key, the one the database is still under and those a
+/// stopped run of it sealed records under, so running this twice before `--prepared`, or
+/// again after a `--prepared` that stopped, is safe. A master key file that cannot be
+/// written leaves the state key file as it was. `--prepared` then rotates with the files
+/// as they are.
 pub async fn prepare_rotation(
     master_key_file: Option<&Path>,
     state_key_file: Option<&Path>,

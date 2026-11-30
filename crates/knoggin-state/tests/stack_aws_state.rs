@@ -425,6 +425,8 @@ async fn the_walk_on_dynamodb() {
     let moto = Moto::start().await;
     let clock = TestClock::new();
     let fill: Arc<dyn StateDb> = Arc::new(moto.open(&clock, true).await.unwrap());
+    // Re-seal mode chooses its keys by the schema record: write it first.
+    Meta::new(fill.clone()).check_schema().await.unwrap();
     // The rotation's new state key: the record keeps the one before. A second call, as a
     // run that stopped after this step makes, changes nothing.
     moto.resealing(&clock)
@@ -519,5 +521,74 @@ async fn a_router_refuses_to_start_on_an_unfinished_rotation() {
         .unwrap();
     let r = reseal::run(&*walk, &field.old, &field.new).await;
     assert!(matches!(r, Err(StateError::Corrupt(_))), "{r:?}");
+    moto.stop().await;
+}
+
+/// Re-seal mode never reads with every key the state key record holds. On a table with
+/// nothing but that record it reads with the state key alone; on one that holds data but no
+/// live schema record (deleted, or given an expiry that has passed) it refuses, so a record
+/// planted with the previous key cannot be passed off as one to seal again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs docker"]
+async fn reseal_mode_refuses_a_table_without_its_schema_record() {
+    let moto = Moto::start().await;
+    let clock = TestClock::new();
+    let old: Arc<dyn StateDb> = Arc::new(moto.open(&clock, true).await.unwrap());
+    // The state key record alone: the state key alone, also after a new one replaced it.
+    moto.resealing(&clock)
+        .await
+        .replace_state_key(&test_provider())
+        .await
+        .unwrap();
+    let empty = moto.resealing(&clock).await;
+    old.write(vec![Write::put(
+        Item::new("users", "early", json!({})),
+        Cond::Any,
+    )])
+    .await
+    .unwrap();
+    assert!(matches!(
+        empty.get("users", "early").await,
+        Err(StateError::Corrupt(_))
+    ));
+    old.write(vec![Write::delete("users", "early", Cond::Any)])
+        .await
+        .unwrap();
+    // The schema record under the previous key, a record planted with it, and the schema
+    // record hidden: refused, whether it is gone or expired.
+    let meta = Meta::new(old.clone());
+    meta.check_schema().await.unwrap();
+    meta.field_keys(&test_provider()).await.unwrap();
+    old.write(vec![Write::put(
+        Item::new("users", "planted", json!({})),
+        Cond::Any,
+    )])
+    .await
+    .unwrap();
+    let schema = raw_item(&moto.raw, "meta", "schema").await.unwrap();
+    moto.raw
+        .delete_item()
+        .table_name(TABLE)
+        .key("pk", AttributeValue::S("meta".into()))
+        .key("sk", AttributeValue::S("schema".into()))
+        .send()
+        .await
+        .unwrap();
+    let provider = test_provider();
+    let open =
+        || DynamoDb::open_resealing(moto_config(&moto.endpoint), TABLE, clock.clock(), &provider);
+    assert!(matches!(open().await, Err(StateError::SchemaMissing)));
+    let mut expired = schema.clone();
+    expired.insert(
+        "expires_ms".into(),
+        AttributeValue::N(clock.now().to_string()),
+    );
+    moto.raw_put(expired).await;
+    assert!(matches!(open().await, Err(StateError::SchemaMissing)));
+    // Put back as it was: both keys read again, as the schema record is under the previous
+    // one, the one the table is still under.
+    moto.raw_put(schema).await;
+    let walk = open().await.unwrap();
+    assert!(walk.get("users", "planted").await.unwrap().is_some());
     moto.stop().await;
 }

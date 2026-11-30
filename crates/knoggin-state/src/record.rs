@@ -769,6 +769,17 @@ pub(crate) struct Schema {
 
 impl Record for Schema {}
 
+/// `meta` / `rotation`: the state keys that a key rotation which has not finished seals
+/// records under, by `seal::item_key_id`. Sealed under the key the database was under when
+/// the rotation started, and emptied when the rotation seals the schema record again.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RotationMarker {
+    #[serde(default)]
+    pub(crate) targets: Vec<String>,
+}
+
+impl Record for RotationMarker {}
+
 /// `{ "user_id" }`: the sign-in index and the store ID index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct UserRef {

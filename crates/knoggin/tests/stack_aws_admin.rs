@@ -563,6 +563,7 @@ async fn an_interrupted_rotation_on_dynamodb_is_finished_by_running_the_command_
     // Stopped after the new state key and the new field key.
     resealing().await.replace_state_key(&kms).await.unwrap();
     let walk: Arc<dyn StateDb> = Arc::new(resealing().await);
+    walk.mark_rotation().await.unwrap();
     Meta::new(walk).replace_field_key(&kms).await.unwrap();
     let o = admin(&["selftest"]);
     assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
@@ -580,6 +581,7 @@ async fn an_interrupted_rotation_on_dynamodb_is_finished_by_running_the_command_
     // old field key.
     resealing().await.replace_state_key(&kms).await.unwrap();
     let walk: Arc<dyn StateDb> = Arc::new(resealing().await);
+    walk.mark_rotation().await.unwrap();
     let meta = Meta::new(walk.clone());
     let field = meta.replace_field_key(&kms).await.unwrap();
     reseal::run(&*walk, &field.old, &field.new).await.unwrap();

@@ -139,9 +139,9 @@ impl Server {
         std::fs::set_permissions(&self.keys, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// The database as a router opens it with the state key file, migrated, with the schema
-    /// record, the field key, one person and their session.
-    async fn fill(&self) -> UserId {
+    /// The database as a router's first start leaves it: migrated, with the schema record
+    /// and the field key, and nobody in it.
+    async fn start(&self) -> Arc<dyn StateDb> {
         let deadline = Instant::now() + Duration::from_secs(60);
         // The server restarts once after its init scripts; wait until it takes connections.
         let db = loop {
@@ -160,8 +160,18 @@ impl Server {
         let db: Arc<dyn StateDb> = Arc::new(db);
         let meta = Meta::new(db.clone());
         meta.check_schema().await.unwrap();
+        meta.field_keys(&LocalKeyProvider::new(self.master_set()))
+            .await
+            .unwrap();
+        db
+    }
+
+    /// The database as a router opens it with the state key file, with the schema record,
+    /// the field key, one person and their session.
+    async fn fill(&self) -> UserId {
+        let db = self.start().await;
         let provider = LocalKeyProvider::new(self.master_set());
-        let fields = Arc::new(meta.field_keys(&provider).await.unwrap());
+        let fields = Arc::new(Meta::new(db.clone()).field_keys(&provider).await.unwrap());
         let id = UserId::from_uuid(uuid::Uuid::now_v7());
         let now = knoggin_state::system_clock()();
         Users::new(db.clone(), fields.clone())
@@ -225,17 +235,52 @@ impl Server {
         let mut set = self.state_set();
         set.rotate().unwrap();
         replace_key_set(&self.state, &set).unwrap();
+        self.stopped_run().await
+    }
+
+    /// The steps a run makes with the key files as they are, up to the new field key: the
+    /// database in re-seal mode, the rotation marker, the new field key beside the old one.
+    /// Returns the database and the two field keys.
+    async fn stopped_run(&self) -> (Arc<dyn StateDb>, knoggin_state::FieldKeyRotation) {
         let db: Arc<dyn StateDb> = Arc::new(
-            PostgresDb::connect_resealing(&self.url, &set, knoggin_state::system_clock())
-                .await
-                .unwrap(),
+            PostgresDb::connect_resealing(
+                &self.url,
+                &self.state_set(),
+                knoggin_state::system_clock(),
+            )
+            .await
+            .unwrap(),
         );
+        db.mark_rotation().await.unwrap();
         let provider = LocalKeyProvider::new(self.master_set());
         let field = Meta::new(db.clone())
             .replace_field_key(&provider)
             .await
             .unwrap();
         (db, field)
+    }
+
+    /// Connected as a router is with the state key file as it is now, and stays so when the
+    /// file changes.
+    async fn router(&self) -> PostgresDb {
+        PostgresDb::connect(&self.url, &self.state_set(), knoggin_state::system_clock())
+            .await
+            .unwrap()
+    }
+
+    /// `--prepare` where the key files can be written, then the mount read-only again.
+    fn prepare(&self) {
+        self.read_only(false);
+        let o = self.admin(&["rotate-master-key", "--prepare"]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        self.read_only(true);
+    }
+
+    /// `--prepared` on the read-only mount, which finishes.
+    fn prepared(&self) -> serde_json::Value {
+        let o = self.admin(&["rotate-master-key", "--prepared"]);
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        o.json()
     }
 }
 
@@ -247,6 +292,9 @@ fn assert_refused(o: &Out, text: &str) {
 fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
+
+const SCHEMA_MISSING: &str =
+    "the schema record is missing: restore it from a backup before rotating";
 
 const STATE_KEY_WRONG: &str = "does not open with the current state key; if a key rotation was \
      interrupted, run \"knoggin admin rotate-master-key\" again";
@@ -415,6 +463,171 @@ async fn preparing_twice_still_rotates_and_the_old_state_keys_open_nothing() {
     s.read_only(true);
     let o = s.admin(&["rotate-master-key", "--prepared"]);
     assert_refused(&o, "an item does not open");
+    s.read_only(false);
+    container.rm().await.unwrap();
+}
+
+/// A database as a router's first start leaves it rotates. Then whoever kept a state key
+/// that a two-step rotation replaced (the read-only mount keeps it in the file) plants a
+/// record with it and hides the schema record: `--prepared` and a plain rotation both refuse
+/// and seal nothing again. With the schema record put back, the planted record still opens
+/// under no key the rotation reads with; without it, the rotation finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn a_rotation_refuses_while_the_schema_record_is_missing() {
+    let (container, url) = postgres().await;
+    let s = Server::new(&url);
+    s.start().await;
+    let o = s.admin(&["rotate-master-key"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json()["itemsResealed"], 0);
+    let id = s.fill().await;
+    let kept = s.router().await;
+    s.prepare();
+    s.prepared();
+    s.read_only(false);
+    let router = s.router().await;
+    kept.write(vec![
+        Write::put(
+            Item::new("users", "planted", serde_json::json!({})),
+            Cond::Any,
+        ),
+        Write::delete("meta", "schema", Cond::Any),
+    ])
+    .await
+    .unwrap();
+    let person = format!("user#{id}");
+    let versions = || async {
+        let mut v = Vec::new();
+        for (pk, sk) in [("meta", "field-key"), (person.as_str(), "-")] {
+            v.push(router.get(pk, sk).await.unwrap().unwrap().version);
+        }
+        v
+    };
+    let before = versions().await;
+    s.prepare();
+    let sets = (s.master_set().len(), s.state_set().len());
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_refused(&o, SCHEMA_MISSING);
+    s.read_only(false);
+    let o = s.admin(&["rotate-master-key"]);
+    assert_refused(&o, SCHEMA_MISSING);
+    assert_eq!((s.master_set().len(), s.state_set().len()), sets);
+    assert_eq!(versions().await, before);
+
+    router
+        .write(vec![Write::put(
+            Item::new("meta", "schema", serde_json::json!({ "version": 1 })),
+            Cond::Any,
+        )])
+        .await
+        .unwrap();
+    s.read_only(true);
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_refused(&o, "an item does not open");
+    router
+        .write(vec![Write::delete("users", "planted", Cond::Any)])
+        .await
+        .unwrap();
+    let r = s.prepared();
+    assert_eq!(r["fieldKey"], "replaced by an earlier run");
+    s.opens(id).await;
+    s.read_only(false);
+    container.rm().await.unwrap();
+}
+
+/// `--prepare`, a `--prepared` that stopped after its walk and before it sealed the schema
+/// record again, `--prepare` once more, then `--prepared`: the last run reads what the
+/// stopped one sealed under the key it made, finishes, and everything opens under the
+/// newest key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn a_prepared_run_that_stopped_is_finished_after_another_prepare() {
+    let (container, url) = postgres().await;
+    let s = Server::new(&url);
+    let id = s.fill().await;
+    s.prepare();
+    s.read_only(false);
+    let (db, field) = s.stopped_run().await;
+    let walk = reseal::run(&*db, &field.old, &field.new).await.unwrap();
+    assert_eq!(walk.sessions_ended, 1);
+    let o = s.admin(&["retire-before", "now"]);
+    assert_refused(&o, STATE_KEY_WRONG);
+    s.prepare();
+    assert_eq!(s.state_set().len(), 3);
+    let r = s.prepared();
+    assert_eq!(r["fieldKey"], "replaced by an earlier run");
+    assert_eq!(r["kekId"], field.kek_id.as_str());
+    s.opens(id).await;
+    s.read_only(false);
+    container.rm().await.unwrap();
+}
+
+/// A rotation marker forged with a state key that a rotation replaced names nothing: the
+/// record planted with that key stops the next rotation, and once it is gone the rotation
+/// finishes. A marker that names a state key the file no longer holds refuses with a
+/// message that says to put the file back; with it back, the rotation finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn a_forged_rotation_marker_is_ignored_and_a_missing_key_refuses() {
+    use knoggin_state::seal::{ITEM_KEY_INFO, item_key_id};
+
+    let (container, url) = postgres().await;
+    let s = Server::new(&url);
+    let id = s.fill().await;
+    let leaked = s.state_set();
+    let kept = s.router().await;
+    s.prepare();
+    s.prepared();
+    let leaked_id = item_key_id(&leaked.derive_current(ITEM_KEY_INFO).unwrap());
+    kept.write(vec![
+        Write::put(
+            Item::new("users", "planted", serde_json::json!({})),
+            Cond::Any,
+        ),
+        Write::put(
+            Item::new(
+                "meta",
+                "rotation",
+                serde_json::json!({ "targets": [leaked_id] }),
+            ),
+            Cond::Any,
+        ),
+    ])
+    .await
+    .unwrap();
+    s.prepare();
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_refused(&o, "an item does not open");
+    kept.write(vec![Write::delete("users", "planted", Cond::Any)])
+        .await
+        .unwrap();
+    let r = s.prepared();
+    assert_eq!(r["fieldKey"], "replaced by an earlier run");
+    s.opens(id).await;
+
+    // A run that stopped after it sealed the new field key under the key it made, then the
+    // state key file from before that key.
+    s.read_only(false);
+    let before = std::fs::read(&s.state).unwrap();
+    s.prepare();
+    s.read_only(false);
+    let after = std::fs::read(&s.state).unwrap();
+    s.stopped_run().await;
+    let put = |bytes: &[u8]| {
+        std::fs::remove_file(&s.state).unwrap();
+        std::fs::write(&s.state, bytes).unwrap();
+    };
+    put(&before);
+    s.read_only(true);
+    let o = s.admin(&["rotate-master-key", "--prepared"]);
+    assert_refused(&o, "put back the state key set that run used");
+    s.read_only(false);
+    put(&after);
+    s.read_only(true);
+    let r = s.prepared();
+    assert_eq!(r["fieldKey"], "replaced by an earlier run");
+    s.opens(id).await;
     s.read_only(false);
     container.rm().await.unwrap();
 }

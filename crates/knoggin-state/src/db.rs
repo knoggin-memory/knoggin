@@ -188,6 +188,18 @@ pub enum StateError {
     /// A key rotation did not finish: the field key record still holds the key before.
     #[error("a key rotation did not finish")]
     RotationUnfinished,
+    /// A key rotation's database holds records but no schema record, so nothing says which
+    /// state key it is under.
+    #[error("the schema record is missing: restore it from a backup before rotating")]
+    SchemaMissing,
+    /// The rotation marker names a state key that a stopped rotation sealed records under,
+    /// and the rotation was not given that key.
+    #[error(
+        "a key rotation that did not finish sealed records under a state key that is missing \
+         here: put back the state key set that run used, then run \"knoggin admin \
+         rotate-master-key\" again"
+    )]
+    RotationKeyMissing,
     /// The table holds data but not the record of the key that seals it.
     #[error(
         "the state key record is missing; restore it from a backup of the table, or the data cannot be read"
@@ -234,6 +246,13 @@ pub trait StateDb: Send + Sync + fmt::Debug {
     ) -> Result<Vec<Item>, StateError> {
         let _ = (after, limit);
         Err(StateError::Invalid("this database cannot be scanned"))
+    }
+    /// In a key rotation's re-seal mode, before anything is sealed under the current item
+    /// key: adds that key to the rotation marker, which is sealed under the key the
+    /// database is still under. A run that stops and is run again with another current key
+    /// then still reads what this one wrote. A database without item keys records nothing.
+    async fn mark_rotation(&self) -> Result<(), StateError> {
+        Ok(())
     }
 }
 

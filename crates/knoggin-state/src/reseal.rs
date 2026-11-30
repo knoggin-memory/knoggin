@@ -3,8 +3,9 @@
 //! under the current item key; every sealed field is sealed again under the new field key;
 //! the index items whose names are HMACs under the field key move to their new names; and
 //! every session ends. A dry pass reads everything and plans every write before the first
-//! one is sent, so an item of a kind the walk does not know, or one that opens under no
-//! key, stops it with nothing written. A walk that stopped part-way is run again.
+//! one is sent, so an item of a kind the walk does not know, one that opens under no key,
+//! or a database without its schema record stops it with nothing written. A walk that
+//! stopped part-way is run again.
 
 use std::collections::HashSet;
 
@@ -101,6 +102,7 @@ const TABLE: &[Row] = &[
     meta(keys::PROVIDER_EVENTS, "ProviderCursor", Action::Rewrite),
     meta(keys::FIELD_KEY, "FieldKeyRecord", Action::Last),
     meta(keys::SCHEMA, "Schema", Action::Last),
+    meta(keys::ROTATION, "RotationMarker", Action::Last),
 ];
 
 fn row_of(item: &Item) -> Option<&'static Row> {
@@ -121,9 +123,10 @@ pub(crate) fn sealed_fields(item: &Item) -> Option<&'static [&'static str]> {
 }
 
 /// Rewrites every item under the current item key and every sealed field under `new`,
-/// except the schema and field key records, which the rotation writes last. `db` is open
-/// in re-seal mode, so items sealed under the item key before still open. Safe to run
-/// again after it stopped part-way.
+/// except the schema record, the field key record and the rotation marker, which the
+/// rotation writes last. `db` is open in re-seal mode, so items sealed under the item keys
+/// the database vouches for still open. A database without its schema record is refused.
+/// Safe to run again after it stopped part-way.
 pub async fn run(db: &dyn StateDb, old: &FieldKeys, new: &FieldKeys) -> Result<Report, StateError> {
     // ponytail: the walk holds the whole state database in memory; page it if a deployment
     // ever holds more than a few hundred thousand items.
@@ -133,6 +136,16 @@ pub async fn run(db: &dyn StateDb, old: &FieldKeys, new: &FieldKeys) -> Result<R
         db.write(w).await?;
     }
     Ok(report)
+}
+
+/// Refuses (`SchemaMissing`) a database that holds items but no live schema record:
+/// nothing says which state key it is under, so a key rotation cannot tell which keys to
+/// read with. A rotation checks this before it changes anything; the walk checks it again.
+pub async fn check_schema(db: &dyn StateDb) -> Result<(), StateError> {
+    if db.get(keys::META, keys::SCHEMA).await?.is_none() && !db.scan(None, 1).await?.is_empty() {
+        return Err(StateError::SchemaMissing);
+    }
+    Ok(())
 }
 
 async fn scan_all(db: &dyn StateDb) -> Result<Vec<Item>, StateError> {
@@ -157,6 +170,13 @@ fn plan(
     old: &FieldKeys,
     new: &FieldKeys,
 ) -> Result<(Vec<Vec<Write>>, Report), StateError> {
+    if !items.is_empty()
+        && !items
+            .iter()
+            .any(|i| i.pk == keys::META && i.sk == keys::SCHEMA)
+    {
+        return Err(StateError::SchemaMissing);
+    }
     let mut writes = Vec::new();
     let mut report = Report::default();
     // Index items that a record names, by either key: they are moved, not left over.
@@ -279,6 +299,8 @@ fn open_either(
 
 #[cfg(test)]
 mod tests {
+    use knoggin_crypto::DataKey;
+
     use super::*;
 
     /// Each record type that `impl Record for` names in the record sources has a row.
@@ -302,6 +324,26 @@ mod tests {
         assert!(found >= 15, "found {found}");
     }
 
+    /// An empty database walks; one that holds anything but not its schema record does
+    /// not, whatever it holds.
+    #[test]
+    fn the_walk_refuses_a_database_without_its_schema_record() {
+        let (old, new) = (
+            FieldKeys::new(&DataKey::from_bytes([1; 32])),
+            FieldKeys::new(&DataKey::from_bytes([2; 32])),
+        );
+        let (writes, report) = plan(&[], &old, &new).unwrap();
+        assert!(writes.is_empty());
+        assert_eq!(report, Report::default());
+        let users = Item::new("users", "1", json!({}));
+        assert!(matches!(
+            plan(std::slice::from_ref(&users), &old, &new),
+            Err(StateError::SchemaMissing)
+        ));
+        let schema = Item::new("meta", "schema", json!({ "version": 1 }));
+        assert!(plan(&[schema, users], &old, &new).is_ok());
+    }
+
     #[test]
     fn each_item_finds_its_row_by_partition_and_sort_key() {
         let at = |pk: &str, sk: &str| row_of(&Item::new(pk, sk, json!({}))).map(|r| r.holds);
@@ -313,6 +355,7 @@ mod tests {
         assert_eq!(at("leader", "reconcile"), Some("Leader"));
         assert_eq!(at("meta", "schema"), Some("Schema"));
         assert_eq!(at("meta", "provider-events"), Some("ProviderCursor"));
+        assert_eq!(at("meta", "rotation"), Some("RotationMarker"));
         assert_eq!(at("meta", "other"), None);
         assert_eq!(at("unknown#1", "-"), None);
         assert_eq!(at("userx", "-"), None);
