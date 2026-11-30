@@ -204,6 +204,8 @@ pub enum LauncherSettings {
     Ecs(EcsSettings),
     /// One host: `DockerLauncher`, a client of the launcher service. Sets `one_host`.
     Docker(DockerSettings),
+    /// Kubernetes: `KubernetesLauncher`, one bare pod per user container.
+    Kubernetes(KubernetesSettings),
 }
 
 /// `launcher.ecs.*`.
@@ -220,6 +222,182 @@ pub struct EcsSettings {
     pub security_groups: Vec<String>,
     /// The capacity provider.
     pub capacity_provider: String,
+}
+
+/// `launcher.kubernetes.*`. The pod's size and runtime come from `containers.*`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesSettings {
+    /// Where user pods run.
+    pub namespace: String,
+    /// The `app.kubernetes.io/instance` label (`knoggin`), so two installs can share a
+    /// namespace.
+    #[serde(default = "default_instance")]
+    pub instance: String,
+    /// The user image, `<repository>@sha256:<64 hex digits>`.
+    pub image: String,
+    /// The service account of user pods (`knoggin-user`); it has no bindings.
+    #[serde(default = "default_user_account")]
+    pub service_account: String,
+    /// The CPU a user pod reserves, in thousandths (100).
+    #[serde(default = "default_cpu_request")]
+    pub cpu_request_millis: u32,
+    /// The CPU a user pod may use, in thousandths (1,000).
+    #[serde(default = "default_cpu_limit")]
+    pub cpu_limit_millis: u32,
+    /// The pods' priority class, if any.
+    #[serde(default)]
+    pub priority_class: Option<String>,
+    /// `key=value` node labels the pods must land on.
+    #[serde(default)]
+    pub node_selector: Vec<NodeLabel>,
+    /// Taints the pods tolerate.
+    #[serde(default)]
+    pub tolerations: Vec<Toleration>,
+    /// Secret names in the users namespace for pulling the image.
+    #[serde(default)]
+    pub image_pull_secrets: Vec<String>,
+    /// `false` runs each pod in its own user namespace (`hostUsers: false`).
+    #[serde(default = "default_true")]
+    pub host_users: bool,
+    /// Reads the pods' nodes to see a drain coming; needs a cluster-wide right.
+    #[serde(default)]
+    pub read_nodes: bool,
+}
+
+fn default_instance() -> String {
+    "knoggin".into()
+}
+
+fn default_user_account() -> String {
+    "knoggin-user".into()
+}
+
+fn default_cpu_request() -> u32 {
+    100
+}
+
+fn default_cpu_limit() -> u32 {
+    1000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The range of both CPU settings, in thousandths of a CPU.
+pub const CPU_MILLIS: std::ops::RangeInclusive<u32> = 10..=16_000;
+
+impl KubernetesSettings {
+    /// The checks of the settings beyond their form, with the texts a person sees.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.namespace.is_empty() {
+            return Err("launcher.kubernetes.namespace must be set".into());
+        }
+        if crate::launcher::kubernetes::image_repository(&self.image).is_none() {
+            return Err(
+                "launcher.kubernetes.image must be <repository>@sha256:<64 hex digits>".into(),
+            );
+        }
+        for (name, v) in [
+            ("cpu_request_millis", self.cpu_request_millis),
+            ("cpu_limit_millis", self.cpu_limit_millis),
+        ] {
+            if !CPU_MILLIS.contains(&v) {
+                return Err(format!(
+                    "launcher.kubernetes.{name} must be between 10 and 16000"
+                ));
+            }
+        }
+        if self.cpu_limit_millis < self.cpu_request_millis {
+            return Err(
+                "launcher.kubernetes.cpu_limit_millis must be at least cpu_request_millis".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// One `key=value` item of `launcher.kubernetes.node_selector`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeLabel {
+    /// The label's key.
+    pub key: String,
+    /// Its value; may be empty.
+    pub value: String,
+}
+
+impl FromStr for NodeLabel {
+    type Err = String;
+
+    fn from_str(item: &str) -> Result<Self, String> {
+        match item.split_once('=') {
+            Some((key, value)) if !key.is_empty() && !value.contains('=') => Ok(Self {
+                key: key.to_owned(),
+                value: value.to_owned(),
+            }),
+            _ => Err(format!(
+                "launcher.kubernetes.node_selector: {item:?} is not key=value"
+            )),
+        }
+    }
+}
+
+/// One item of `launcher.kubernetes.tolerations`: `key=value:Effect` (operator `Equal`) or
+/// `key:Effect` (operator `Exists`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Toleration {
+    /// The taint's key.
+    pub key: String,
+    /// The value for `Equal` (may be empty); `None` for `Exists`.
+    pub value: Option<String>,
+    /// `NoSchedule`, `NoExecute` or `PreferNoSchedule`.
+    pub effect: String,
+}
+
+impl FromStr for Toleration {
+    type Err = String;
+
+    fn from_str(item: &str) -> Result<Self, String> {
+        let bad = || {
+            format!(
+                "launcher.kubernetes.tolerations: {item:?} is not key=value:Effect or key:Effect"
+            )
+        };
+        let (rest, effect) = item.rsplit_once(':').ok_or_else(bad)?;
+        if !matches!(effect, "NoSchedule" | "NoExecute" | "PreferNoSchedule") {
+            return Err(bad());
+        }
+        let (key, value) = match rest.split_once('=') {
+            Some((k, v)) if !v.contains('=') => (k, Some(v.to_owned())),
+            Some(_) => return Err(bad()),
+            None => (rest, None),
+        };
+        if key.is_empty() || key.contains(':') {
+            return Err(bad());
+        }
+        Ok(Self {
+            key: key.to_owned(),
+            value,
+            effect: effect.to_owned(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeLabel {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+impl<'de> Deserialize<'de> for Toleration {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// `launcher.docker.*`.
