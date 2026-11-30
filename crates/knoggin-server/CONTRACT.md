@@ -147,6 +147,7 @@ let router = broker::broker_router(BrokerConfig {
     link_ttl: Duration::from_secs(s.storage.link_ttl_seconds),
     memory_limit_bytes: s.containers.memory_limit_bytes(),
     upload_bytes_per_hour: s.upload_bytes_per_hour(),
+    retention_days: s.retention.days, // a restore that waited longer is dropped at open
     one_host,                 // bool: links are blob-route paths each container sends to its router
     peers: peers.clone(),
     on_parked,                // Arc<dyn Fn(ContainerCaller) -> BoxFuture<Result<(), BrokerError>>>
@@ -165,6 +166,30 @@ serve_tls(listener, tls, router, move |peer| {
 - `PeerLimits::clear(ip)` when a new container is recorded at an address.
 - The broker's bodies are `broker::api` (`OpenAnswer`, `UploadLink`, `CommitRequest`, ...);
   errors are `{"error":{"code","message","reason"?}}` with `BrokerCode` (`lease_lost` = 409).
+- Every commit carries `forgetEpoch`: `StoreRecord::note_forget` schedules the purge of older
+  snapshots, and a commit with `restored` runs `StoreRecord::restore_committed`. A
+  `forgetEpoch` more than 1,000,000,000 above the record's is `invalid_argument`. A `restored`
+  that is not the record's waiting restore is 409 `conflict`, reason `restore_changed`, which
+  `RouterBackend` answers by dropping the store unsaved; so is a restore commit whose target is
+  below the floor by then (`StoreRecord::restore_expired`), which also drops the restore as
+  `expired`, and one after which a forget was committed (`StoreRecord::forgot_meanwhile`),
+  dropped as `forgot_meanwhile`. `open` drops a restore that may not happen (log kind
+  `restore_dropped`, reason `expired`, or `forgot_meanwhile` with or without
+  `undo_forgets`) and answers the record's `forgetEpoch`. Every open calls
+  `StoreRecord::note_open(first new name, loads restore)`: the open that loads a restore notes
+  where its uploads begin (`Restore.opened_after`), and a restore cleared without its commit
+  (`StoreRecord::abandon_restore`: at that drop, at `--cancel`, at that refused commit) becomes
+  an `AbandonedRange` that the store's next open closes at its own first name. `open` never
+  loads a name in one (`StoreRecord::abandoned`); thinning removes them when the forgets their
+  target held fall due (`StoreRecord::abandoned_names`), and `admin snapshots` and `admin
+  restore` count them as that target (`counts_as`, `holds_forgotten`, `remove_at`). Past 8
+  ranges the oldest is evicted: thinning removes its names at once, `admin restore` refuses
+  them (`StoreRecord::evicted`), a waiting restore of one is dropped as `expired`, and the
+  first open whose listing shows none of them, more than the upload-link lifetime and a minute
+  after the eviction by the router's clock (an upload signed before it may land until then),
+  drops it (`StoreRecord::drop_evicted`), after it has set apart the uploads of a restore it
+  drops, so they count as that restore's target. An eviction at `--cancel` carries no time
+  from the operator's machine: the next open stamps it (`AbandonedRange::evicted_ms`).
 
 ## Router and container modules
 
@@ -182,8 +207,8 @@ serve_tls(listener, tls, router, move |peer| {
 
 | Module | Offers |
 | --- | --- |
-| `lifecycle` | `Lifecycle { db, postgres, storage, retention }::run_once(now) -> LifecycleReport` (thinning with `snapshot::thin`, `knoggin_state::erase`, old `selftest/` objects, `PostgresDb::delete_expired`); `run(lifecycle, every, clock, stop)`. The only caller of `ObjectStorage::delete` besides the bucket self-test's one call that proves the router cannot; a unit test scans `src/` for any other |
-| `admin` | `Admin::new(db, fields, storage, clock)` with `restore(store, name, wait) -> RestoreOutcome::{Parked, Waiting}`, `cancel_restore`, `retire_before(RetireBefore::{Now, At, Clear}) -> active leases`, `snapshots(store, retention_days)`; `parse_snapshot` (pads), `snapshot_list` (the admin route's body, shared with `router::status`), `rotate_master_key(item_key: &dyn ItemKey, master: MasterKey::{File(path), Service(provider)}, prepared, clock, retention_days) -> Rotated { kek_id, walk, removable_state_keys, finished_earlier, older_snapshots_readable_until }` (refuses with `CONTAINERS_RUN` while a lease is active, with `NOT_PREPARED` when `prepared` finds a key file without its new key), `ItemKey { open(keys, reseal), replace(keys), finish(keys) -> IDs of the keys still there besides the current one, in_file() }` (the binary has one for the Postgres state key set file and one for the DynamoDB state key record), `prepare_rotation(master_key_file, state_key_file) -> Prepared { master_kek_id, state_key_id }` (no database; adds a current key, removes none), `cannot_write(path, error)` (names `--prepare` and `--prepared`), `replace_key_set(path, set)` (0444), `finish_key_set(path, set) -> removable IDs` (keeps only the current key where the file can be written), `bucket_selftest(storage, http, now, router_may_delete) -> Result<(), BucketFailure { step: BucketStep, reason }>` (step 6, `no_delete`, fails when the router's key can delete), `selftest(db, keys, storage, http, now, router_may_delete) -> SelftestReport` |
+| `lifecycle` | `Lifecycle { db, postgres, storage, retention }::run_once(now) -> LifecycleReport` (thinning with `snapshot::thin` by `ThinRules` built from each store's record, read again with `ThinTarget::read_again` right before its delete; `knoggin_state::erase`, old `selftest/` objects, `PostgresDb::delete_expired`); `run(lifecycle, every, clock, stop)`. The only caller of `ObjectStorage::delete` besides the bucket self-test's one call that proves the router cannot; a unit test scans `src/` for any other |
+| `admin` | `Admin::new(db, fields, storage, clock)` with `restore(store, name, RestoreFlags { undo_forgets, below_floor }, wait) -> RestoreOutcome::{Parked, Waiting}` (the checks of `restore_checks`, which is `StoreRecord::ask_restore`, in the record update that writes it), `cancel_restore` (parks, leaves purges), `retire_before(RetireBefore::{Now, At, Clear}) -> active leases`, `snapshots(store, retention_days)`; `parse_snapshot` (pads), `snapshot_list` (the admin route's body, shared with `router::status`), `rotate_master_key(item_key: &dyn ItemKey, master: MasterKey::{File(path), Service(provider)}, prepared, clock, retention_days) -> Rotated { kek_id, walk, removable_state_keys, finished_earlier, older_snapshots_readable_until }` (refuses with `CONTAINERS_RUN` while a lease is active, with `NOT_PREPARED` when `prepared` finds a key file without its new key), `ItemKey { open(keys, reseal), replace(keys), finish(keys) -> IDs of the keys still there besides the current one, in_file() }` (the binary has one for the Postgres state key set file and one for the DynamoDB state key record), `prepare_rotation(master_key_file, state_key_file) -> Prepared { master_kek_id, state_key_id }` (no database; adds a current key, removes none), `cannot_write(path, error)` (names `--prepare` and `--prepared`), `replace_key_set(path, set)` (0444), `finish_key_set(path, set) -> removable IDs` (keeps only the current key where the file can be written), `bucket_selftest(storage, http, now, router_may_delete) -> Result<(), BucketFailure { step: BucketStep, reason }>` (step 6, `no_delete`, fails when the router's key can delete), `selftest(db, keys, storage, http, now, router_may_delete) -> SelftestReport` |
 | `launcher::docker` | `DockerLauncher::new(url, token)` implements `Launcher`; `attach()` outside the trait |
 | `launcher_service` | `LauncherService::start(docker, own_container, ServiceConfig)`, `router()`, `tidy(now)`; `run(LauncherServiceSettings, test_mode, docker, own, stop)` |
 | `launcher::kubernetes` | `KubernetesLauncher::new(ApiServer, KubernetesSettings, memory_mib, runtime, test_mode, clock)` implements `Launcher` (one bare pod per container, its launch Secret created after it and owned by it; `list` deletes ended pods 10 minutes after they finish, at most every 30 s, in a task of its own); `own_spec()` is the router's build spec (`LaunchSpec`, canonical JSON; `LaunchSpec::parse(text, repository, runtime_class)` refuses another image, size or runtime); `dry_run(env)` creates the router's pod with `dryRun=All` -> `DryRunError::{Unavailable, Refused(text)}`; `ApiServer::in_cluster(host, port)`, or a URL, CA and token file for a stub |

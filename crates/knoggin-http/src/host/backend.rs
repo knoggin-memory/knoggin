@@ -49,6 +49,9 @@ pub struct OpenedStore {
     pub next_sequence: u64,
     /// The snapshot is one an admin chose to restore: no fall-back on a failed read.
     pub restore: bool,
+    /// The store record's forget counter. The host raises the loaded store's counter to it
+    /// (one more on a restore), so the counter never goes back.
+    pub forget_epoch: u64,
     /// The snapshot to load, or none for a new store.
     pub snapshot: Option<SnapshotSource>,
 }
@@ -59,6 +62,7 @@ impl fmt::Debug for OpenedStore {
             .field("generation", &self.generation)
             .field("next_sequence", &self.next_sequence)
             .field("restore", &self.restore)
+            .field("forget_epoch", &self.forget_epoch)
             .field("snapshot", &self.snapshot.as_ref().map(|s| s.name))
             .finish_non_exhaustive()
     }

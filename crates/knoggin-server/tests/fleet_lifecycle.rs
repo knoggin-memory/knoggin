@@ -20,14 +20,17 @@ use std::time::{Duration, Instant};
 
 use fleet_support::{Deployment, eventually, json, local_user, peer, save, summaries};
 use futures_util::StreamExt;
-use knoggin_core::UserId;
+use knoggin_core::{StoreId, UserId};
+use knoggin_server::admin::{Admin, RestoreFlags, RestoreOutcome};
 use knoggin_server::lease::{Caller, Marked};
 use knoggin_server::reconcile::Reconciler;
 use knoggin_server::router::run_router;
-use knoggin_server::storage::Fault;
+use knoggin_server::storage::{Fault, ObjectStorage, names};
 use knoggin_server::testing::{StubControl, serve_runner, stub_runner};
 use knoggin_state::Meta;
-use knoggin_state::record::{BuildSpec, ContainerState, LeaseState, ParkReason, Slot, StopReason};
+use knoggin_state::record::{
+    BuildSpec, ContainerState, LeaseState, Newest, ParkReason, Slot, StopReason, StoreRecord,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -200,6 +203,180 @@ async fn a_forget_the_bucket_does_not_take_answers_not_saved() {
     let first = d.lease(user).await.container_id.unwrap();
     d.launcher
         .kill(&d.launcher.handle_of(first).unwrap(), false);
+    assert_eq!(summaries(&r, None).await, (200, Vec::new()));
+}
+
+/// The store's record.
+async fn record_of(d: &Deployment, user: UserId, store: StoreId) -> StoreRecord {
+    d.stores()
+        .await
+        .get_of(user, store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+}
+
+/// Whether the bucket lists a snapshot of the store above `name`.
+async fn listed_above(d: &Deployment, store: StoreId, name: Newest) -> bool {
+    let prefix = names::snapshot_prefix(store);
+    d.storage
+        .list(&prefix)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|o| names::name_in(&prefix, &o.key))
+        .any(|n| Newest::from(n) > name)
+}
+
+#[tokio::test]
+async fn a_container_killed_between_upload_and_commit_leaves_the_purge_to_its_successor() {
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (user, store) = local_user(&d).await;
+    assert_eq!(save(&r, None, "kept").await.0, 201);
+    let (status, saved) = save(&r, None, "forgotten").await;
+    assert_eq!(status, 201);
+    assert!(
+        eventually(LIMIT, || async {
+            record_of(&d, user, store).await.memory_count == 2
+        })
+        .await
+    );
+    let committed = record_of(&d, user, store).await.newest.unwrap();
+    // From here no store record can be written: the forget's snapshot is uploaded, and
+    // its commit fails until the container dies.
+    *d.flaky.fail.lock().unwrap() = Some("user-stores#");
+    let id = saved["id"].as_str().unwrap();
+    let pending = tokio::spawn(
+        r.req(reqwest::Method::DELETE, &format!("/v1/memories/{id}"))
+            .header("idempotency-key", "forget-once")
+            .send(),
+    );
+    assert!(
+        eventually(LIMIT, || listed_above(&d, store, committed)).await,
+        "the forget's snapshot was never uploaded"
+    );
+    let first = d.lease(user).await.container_id.unwrap();
+    d.launcher
+        .kill(&d.launcher.handle_of(first).unwrap(), false);
+    pending.abort();
+    *d.flaky.fail.lock().unwrap() = None;
+    let record = record_of(&d, user, store).await;
+    assert_eq!(record.newest, Some(committed));
+    assert!(record.pending_purges.is_empty());
+    // The successor loads the uploaded snapshot, which holds the forget.
+    assert_eq!(summaries(&r, None).await, (200, vec!["kept".to_owned()]));
+    let second = d.lease(user).await;
+    assert_ne!(second.container_id, Some(first));
+    // Its first commit carries the higher counter: the purge is scheduled then.
+    assert_eq!(save(&r, None, "after").await.0, 201);
+    assert!(
+        eventually(LIMIT, || async {
+            let r = record_of(&d, user, store).await;
+            r.forget_epoch == 1
+                && r.pending_purges.len() == 1
+                && r.pending_purges[0].first.generation == second.generation
+        })
+        .await,
+        "{:?}",
+        record_of(&d, user, store).await
+    );
+}
+
+#[tokio::test]
+async fn a_forget_after_an_undo_through_the_operators_restore_has_its_own_purge() {
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (user, store) = local_user(&d).await;
+    let (status, saved) = save(&r, None, "the marker").await;
+    assert_eq!(status, 201);
+    assert!(
+        eventually(LIMIT, || async {
+            record_of(&d, user, store).await.memory_count == 1
+        })
+        .await
+    );
+    let before = record_of(&d, user, store).await.newest.unwrap();
+    let id = saved["id"].as_str().unwrap();
+    let (status, _, body) = forget(&r, id).await;
+    assert_eq!((status, &body["deleted"]), (200, &Value::Bool(true)));
+    assert_eq!(record_of(&d, user, store).await.pending_purges.len(), 1);
+
+    // The operator undoes the forget; the reconcile loop parks the user's container.
+    let fields = Meta::new(d.db.clone()).field_keys(&*d.keys).await.unwrap();
+    let admin = Admin::new(
+        d.db.clone(),
+        Arc::new(fields),
+        Arc::new(d.storage.without_delete()),
+        d.clock.clone(),
+    );
+    let undo = RestoreFlags {
+        undo_forgets: true,
+        below_floor: false,
+    };
+    let outcome = admin
+        .restore(
+            store,
+            before.name().unwrap(),
+            undo,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, RestoreOutcome::Waiting);
+    let fleet = d
+        .fleet("0.1.0", true, &format!("https://{}", r.internal))
+        .await;
+    let mut pass = Reconciler::default();
+    d.lead(&fleet).await;
+    fleet.pass(&mut pass).await.unwrap();
+    assert!(
+        eventually(LIMIT, || async {
+            d.lease(user).await.state == LeaseState::Parked
+        })
+        .await
+    );
+    // The next container opens the snapshot from before the forget and commits it.
+    assert!(
+        eventually(LIMIT, || async {
+            summaries(&r, None).await == (200, vec!["the marker".to_owned()])
+                && record_of(&d, user, store).await.restore.is_none()
+        })
+        .await
+    );
+    assert!(
+        record_of(&d, user, store).await.pending_purges.is_empty(),
+        "the undone forget has no purge"
+    );
+
+    // Forgotten again, once the restore's commit lets writes through.
+    let again = || async {
+        let answer = r
+            .req(reqwest::Method::DELETE, &format!("/v1/memories/{id}"))
+            .header("idempotency-key", "forget-again")
+            .send()
+            .await
+            .unwrap();
+        answer.status() == 200
+    };
+    assert!(eventually(LIMIT, again).await);
+    let record = record_of(&d, user, store).await;
+    let newest = record.newest.unwrap();
+    assert_eq!(
+        record.pending_purges.len(),
+        1,
+        "{:?}",
+        record.pending_purges
+    );
+    assert_eq!(
+        (
+            record.pending_purges[0].first,
+            record.pending_purges[0].below
+        ),
+        (newest, newest),
+        "the purge is the second forget's"
+    );
     assert_eq!(summaries(&r, None).await, (200, Vec::new()));
 }
 

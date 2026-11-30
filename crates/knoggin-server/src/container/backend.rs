@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use crate::broker::api::{
     BrokerCode, CommitRequest, ErrorBody, ErrorEnvelope, NameParts, OpenAnswer, OpenRequest,
-    SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
+    RESTORE_CHANGED, SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
 };
 use crate::link::{
     LaunchSecret, MAX_ANSWER_BYTES, RouterClient, TRANSFER_IDLE, write_container_call,
@@ -66,8 +66,8 @@ impl std::fmt::Debug for Link {
 
 /// What a refused broker call means, by the broker's own error code in the body; never by
 /// the bare status, which a bucket's answer could carry. Only `lease_lost`,
-/// `store_deleting` and `not_found` end the lease or drop a store; anything unknown is an
-/// outage.
+/// `store_deleting`, `not_found` and a commit of a restore that changed (`conflict`,
+/// `restore_changed`) end the lease or drop a store; anything unknown is an outage.
 fn refusal(link: &Link, error: Option<ErrorBody>) -> BackendError {
     let Some(error) = error else {
         return BackendError::Unavailable;
@@ -79,6 +79,9 @@ fn refusal(link: &Link, error: Option<ErrorBody>) -> BackendError {
             BackendError::LeaseLost
         }
         c if c == Code::StoreDeleting.as_str() || c == Code::NotFound.as_str() => {
+            BackendError::Deleted
+        }
+        c if c == Code::Conflict.as_str() && reason == Some(RESTORE_CHANGED) => {
             BackendError::Deleted
         }
         c if c == Code::StoreLocked.as_str() => BackendError::Locked(
@@ -463,6 +466,7 @@ impl StoreBackend for RouterBackend {
             generation: answer.generation,
             next_sequence: answer.next_sequence,
             restore: answer.restore,
+            forget_epoch: answer.forget_epoch,
             snapshot,
         })
     }

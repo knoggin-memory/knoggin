@@ -10,12 +10,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use knoggin_core::snapshot::{SnapshotName, SnapshotObject, thin};
+use knoggin_core::snapshot::{SnapshotName, SnapshotObject, ThinRules, thin};
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
-use knoggin_state::record::{LeaseState, ParkReason, Slot, StoreRecord};
+use knoggin_state::record::{LeaseState, Newest, ParkReason, RestoreRefused, Slot, StoreRecord};
 use knoggin_state::{Clock, FieldKeys, Leases, Meta, StateDb, StateError, Stores, reseal};
 use serde_json::{Value, json};
 
@@ -23,6 +23,30 @@ use crate::storage::{ObjectStorage, SignedRequest, StorageError, names};
 
 /// How long `restore` waits for the owner's lease to be parked.
 pub const RESTORE_WAIT: Duration = Duration::from_secs(150);
+
+/// The refusal of a second restore.
+pub const RESTORE_WAITING: &str =
+    "A restore is already waiting for this store. Cancel it first with --cancel.";
+/// The refusal of a target below the floor.
+pub const RESTORE_BELOW_FLOOR: &str =
+    "This snapshot is older than a forget made more than a day ago and is being removed.";
+/// The refusal of a target from before a forget, without `--undo-forgets`.
+pub const RESTORE_UNDOES_FORGETS: &str = "This snapshot is from before a forget. Restoring it \
+     brings the forgotten memories back. Add --undo-forgets to go ahead.";
+/// The refusal of a cancelled restore's copy that a ninth one pushed out, whatever the flags.
+pub const RESTORE_EVICTED: &str = "This snapshot is a copy left by a cancelled restore and is \
+     being removed. It holds what the snapshot that restore named holds: restore that one \
+     instead, with --undo-forgets if it is from before a forget, within a day of that forget.";
+
+/// What a person confirmed for a restore.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoreFlags {
+    /// Forgotten memories may come back (`--undo-forgets`).
+    pub undo_forgets: bool,
+    /// Lower the floor to a snapshot brought back from bucket versions (`--below-floor`,
+    /// only together with `undo_forgets`).
+    pub below_floor: bool,
+}
 
 /// Why an admin command failed.
 #[derive(Debug, thiserror::Error)]
@@ -140,12 +164,14 @@ impl Admin {
     }
 
     /// `admin restore --store <id> --snapshot <name>`, the operator's part of a restore:
-    /// checks the object exists, writes `restore_from`, asks the owner's
-    /// container to park, and waits up to `wait` for the lease to be parked.
+    /// checks the object exists, writes the restore after the checks of [`restore_checks`]
+    /// in the same record update, asks the container that serves the store to park, and
+    /// waits up to `wait` for the lease to be parked.
     pub async fn restore(
         &self,
         store: StoreId,
         snapshot: SnapshotName,
+        flags: RestoreFlags,
         wait: Duration,
     ) -> Result<RestoreOutcome, AdminError> {
         let key = names::snapshot_key(store, snapshot);
@@ -161,46 +187,14 @@ impl Admin {
                 "the store {store} has no snapshot {snapshot}"
             )));
         }
-        let user = record.user_id;
-        // Only the container that serves the store parks, and, in the middle of a slot
-        // change, the one that still holds it. The holder's is done once its lease is
-        // parked or has moved on to another generation.
-        let leases = Leases::new(self.db.clone());
-        let mut targets: Vec<(Slot, Option<u64>)> = vec![(record.slot(), None)];
-        if let Some(holder) = record.holder
-            && holder.slot != record.slot()
-            && let Some(lease) = leases.get(holder.slot).await?
-            && lease.value.state != LeaseState::Parked
-            && lease.value.generation == holder.generation
-        {
-            targets.push((holder.slot, Some(holder.generation)));
-        }
-        let name = snapshot.to_string();
+        let now = self.now();
         self.stores
-            .update(user, store, |r| {
-                r.restore_from = Some(name.clone());
-                Ok::<_, StateError>(())
+            .update(record.user_id, store, |r| {
+                restore_checks(r, Newest::from(snapshot), flags, now)
             })
             .await?;
-        for &(slot, _) in &targets {
-            for _ in 0..5 {
-                let Some(read) = leases.get(slot).await? else {
-                    break;
-                };
-                if read.value.state == LeaseState::Parked {
-                    break;
-                }
-                let mut next = read.value.clone();
-                if !next.request_park(ParkReason::Restore, self.now()) {
-                    break;
-                }
-                match leases.put(slot, &next, read.cond()).await {
-                    Ok(()) => break,
-                    Err(StateError::Conflict) => {}
-                    Err(e) => return Err(e.into()),
-                }
-            }
-        }
+        let targets = self.park_for_restore(&record).await?;
+        let leases = Leases::new(self.db.clone());
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let mut parked = true;
@@ -221,15 +215,58 @@ impl Admin {
         }
     }
 
-    /// `admin restore --store <id> --cancel`: clears `restore_from`.
+    /// Asks the container that serves the store to park for a restore, and, in the middle
+    /// of a slot change, the one that still holds it. Returns those slots, each with the
+    /// holder's generation where its park is done once the lease has moved on.
+    async fn park_for_restore(
+        &self,
+        record: &StoreRecord,
+    ) -> Result<Vec<(Slot, Option<u64>)>, AdminError> {
+        let leases = Leases::new(self.db.clone());
+        let mut targets: Vec<(Slot, Option<u64>)> = vec![(record.slot(), None)];
+        if let Some(holder) = record.holder
+            && holder.slot != record.slot()
+            && let Some(lease) = leases.get(holder.slot).await?
+            && lease.value.state != LeaseState::Parked
+            && lease.value.generation == holder.generation
+        {
+            targets.push((holder.slot, Some(holder.generation)));
+        }
+        for &(slot, _) in &targets {
+            for _ in 0..5 {
+                let Some(read) = leases.get(slot).await? else {
+                    break;
+                };
+                if read.value.state == LeaseState::Parked {
+                    break;
+                }
+                let mut next = read.value.clone();
+                if !next.request_park(ParkReason::Restore, self.now()) {
+                    break;
+                }
+                match leases.put(slot, &next, read.cond()).await {
+                    Ok(()) => break,
+                    Err(StateError::Conflict) => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    /// `admin restore --store <id> --cancel`: clears the restore and asks the container
+    /// that serves the store to park, so a restore it already loaded is not committed, and
+    /// what it uploaded for it is never loaded. Every scheduled purge stays. A range this
+    /// pushes out gets its time from the router's next open, not from this machine's clock.
     pub async fn cancel_restore(&self, store: StoreId) -> Result<(), AdminError> {
         let record = self.record(store).await?;
         self.stores
             .update(record.user_id, store, |r| {
-                r.restore_from = None;
+                r.abandon_restore(None);
                 Ok::<_, StateError>(())
             })
             .await?;
+        self.park_for_restore(&record).await?;
         Ok(())
     }
 
@@ -295,8 +332,36 @@ async fn set_retire_before(meta: &Meta, value: Option<i64>) -> Result<bool, Admi
     Err(StateError::Unavailable("the rollout record kept changing".into()).into())
 }
 
-/// A store's snapshots, newest first, each with the label `thin` gives it: the body of
-/// `GET /v1/admin/stores/{id}/snapshots` and of `knoggin admin snapshots`.
+/// The checks of an operator's restore, run inside the record update that writes it
+/// (`StoreRecord::ask_restore`): a restore already waits, the target is a copy a ninth
+/// cancelled restore pushed out, the target is below the floor (except with `below_floor`
+/// and `undo_forgets` together, which lower the floor to it), or it brings forgotten
+/// memories back without `undo_forgets`: refused. Else the restore is written.
+pub fn restore_checks(
+    r: &mut StoreRecord,
+    target: Newest,
+    flags: RestoreFlags,
+    now_ms: i64,
+) -> Result<(), AdminError> {
+    r.ask_restore(target, flags.undo_forgets, flags.below_floor, now_ms)
+        .map_err(|why| {
+            AdminError::Refused(
+                match why {
+                    RestoreRefused::Waiting => RESTORE_WAITING,
+                    RestoreRefused::BelowFloor => RESTORE_BELOW_FLOOR,
+                    RestoreRefused::Evicted => RESTORE_EVICTED,
+                    RestoreRefused::UndoesForgets => RESTORE_UNDOES_FORGETS,
+                }
+                .to_owned(),
+            )
+        })
+}
+
+/// A store's snapshots, newest first, each with the label `thin` gives it
+/// (`retainedBecause`), when it will be removed and why (`removeAt`, `removeBecause`), and
+/// whether it is from before the newest forget (`holdsForgotten`): the body of
+/// `GET /v1/admin/stores/{id}/snapshots` and of `knoggin admin snapshots`. Worked out from
+/// the record and one listing.
 pub async fn snapshot_list(
     storage: &dyn ObjectStorage,
     record: &StoreRecord,
@@ -320,26 +385,44 @@ pub async fn snapshot_list(
         })
         .collect();
     objects.sort_by_key(|o| std::cmp::Reverse(o.0.name));
-    let restore_from = record
-        .restore_from
-        .as_deref()
-        .and_then(|t| t.parse::<SnapshotName>().ok());
-    let newest = record
-        .newest
-        .and_then(|n| SnapshotName::new(n.generation, n.sequence).ok());
+    let now_ms = now.millis();
+    let pending = record.not_due_firsts(now_ms);
     let plain: Vec<SnapshotObject> = objects.iter().map(|(o, _)| *o).collect();
-    let labels = thin(&plain, restore_from, newest, retention_days, now);
+    let names: Vec<SnapshotName> = plain.iter().map(|o| o.name).collect();
+    let abandoned = record.abandoned_names(&names, now_ms);
+    let rules = ThinRules {
+        newest: record.newest.and_then(Newest::name),
+        restore: record.restore.and_then(|r| r.target.name()),
+        floor: record.floor_at(now_ms).and_then(Newest::name),
+        pending: &pending,
+        abandoned: &abandoned,
+        retention_days,
+        ..ThinRules::default()
+    };
+    let labels = thin(&plain, &rules, now);
     let items: Vec<Value> = objects
         .iter()
         .zip(labels)
-        .map(|((o, size), kept)| {
+        .map(|((o, size), retained)| {
+            let name = Newest::from(o.name);
+            // Below a due floor it goes at the next lifecycle pass; below a forget that is
+            // not due, when that purge falls due. The highest name never goes. An upload of
+            // an abandoned restore counts as that restore's target.
+            let remove_at = if retained == Some(knoggin_core::snapshot::RetainedBecause::Newest) {
+                None
+            } else {
+                record.remove_at(name, now_ms)
+            };
             json!({
                 "name": o.name.to_string(),
                 "generation": o.name.generation(),
                 "sequence": o.name.sequence(),
                 "sizeBytes": size,
                 "lastModified": o.last_modified.to_rfc3339(),
-                "keptBecause": kept,
+                "retainedBecause": retained,
+                "removeAt": remove_at.and_then(|t| Timestamp::from_millis(t).to_rfc3339()),
+                "removeBecause": remove_at.map(|_| "forget"),
+                "holdsForgotten": record.holds_forgotten(name),
             })
         })
         .collect();

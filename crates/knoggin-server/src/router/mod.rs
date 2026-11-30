@@ -202,6 +202,7 @@ pub fn broker(
         link_ttl: Duration::from_secs(settings.storage.link_ttl_seconds),
         memory_limit_bytes: settings.containers.memory_limit_bytes(),
         upload_bytes_per_hour: settings.upload_bytes_per_hour(),
+        retention_days: settings.retention.days,
         one_host,
         peers: fleet.limits().clone(),
         on_parked,

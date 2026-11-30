@@ -10,6 +10,8 @@ Day-to-day work on a Knoggin server: health, metrics, logs, admin commands, upgr
 
 The web UI's **Server status** page, for admins, shows the build, the containers, the snapshot list of any store, and the rollout.
 
+Alert when the lifecycle task has not logged `a lifecycle pass ended` for an hour. It runs every 10 minutes, and it is the only thing that removes snapshots: while it is down, older snapshots keep forgotten memories past their day.
+
 ## Metrics
 
 `GET /metrics` serves Prometheus text on `metrics.bind` (`0.0.0.0:9091` on a server; off on a local install). It needs no credential, so never publish that port. On one host only trusted proxy addresses reach it ([Deploy on one host](deploy-one-host.md)).
@@ -58,8 +60,8 @@ Admin commands run where the router runs, with its config, and act on the state 
 | Command | What it does |
 | --- | --- |
 | `admin selftest` | Checks the database, the key and the bucket |
-| `admin snapshots --store <id>` | Lists a store's snapshots, with why each is kept |
-| `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot. `--cancel` takes a restore back |
+| `admin snapshots --store <id>` | Lists a store's snapshots, with why each is retained (`retainedBecause`), when it is removed (`removeAt`, `removeBecause`) and whether it is from before a forget (`holdsForgotten`) |
+| `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot. `--undo-forgets` confirms that forgotten memories come back. `--cancel` takes a restore back |
 | `admin retire-before now` | Parks the containers started before now, a few at a time. Also an RFC 3339 time, or `clear` |
 | `admin rotate-master-key` | Replaces the master key, the state key and the field key, and seals every record again; everyone signs in again (below). `--prepare` and `--prepared` split it in two where the key files are read-only |
 | `admin internal-cert --out-dir <dir>` | Makes the routers' shared internal certificate and key |
@@ -96,13 +98,19 @@ Do not skip a release whose notes say it changes the internal protocol.
 
 When a forget answers, it has been saved: a snapshot without the memory has been written (on a server, uploaded and recorded as the store's newest), so a crash cannot bring the memory back. This holds for forgetting one memory, a batch forget, and deleting a namespace with its memories. If saving fails, the forget answers `unavailable` with reason `not_saved` and a `Retry-After`; send it again with the same idempotency key. The memory stays removed meanwhile, and the store keeps trying to save. While a store's hourly upload budget is used up, forgets answer `rate_limited`, like every other write.
 
+The older snapshots that still hold the memory stay for a day, so a forget can be undone by restoring one of them, and then go: every snapshot below the forget's own is removed 24 to 25 hours after the forget was saved, kept ones included, at the lifecycle task's next pass. Forgets of the same hour share one removal time. The store's newest saved snapshot is never removed. The day is counted from the forget's commit: if a container stops between its upload and its commit, the next container's first save starts the day, and nothing older goes before that store is saved again. Deleting an app is not a forget (it has its own undo period), and neither is a memory that fades away.
+
 ## Restoring a store
 
 1. Find the store's ID, and pick a snapshot from `admin snapshots --store <id>` or the Server status page. Names look like `0000000003-0000000007`.
-2. `admin restore --store <id> --snapshot <name>`. The user's container is asked to park; the command waits up to 150 seconds. If it times out, the restore happens at the container's next park.
+2. `admin restore --store <id> --snapshot <name>`. The container that serves the store is asked to park; the command waits up to 150 seconds. If it times out, the restore happens at the container's next park.
 3. At the next open the store loads that snapshot and saves it again as the newest. Until then, writes to it answer `unavailable`.
 
-Nothing is deleted, so you can undo a restore by restoring the snapshot that was newest before. If the chosen snapshot cannot be read, the store is locked; run `admin restore --store <id> --cancel` and pick another.
+A restore takes effect when the store is next opened. Only one waits at a time; `--cancel` takes it back and leaves every scheduled removal in place. A waiting restore is dropped, and the store opens from its newest snapshot, when its snapshot was removed first, when it waited longer than `retention.days`, or when a forget was accepted after it was asked for, even with `--undo-forgets`; ask for it again then. A restore that is cancelled or dropped after a container has already loaded it never takes effect, and neither does one whose first save lands only after the snapshot it restores has fallen behind a forget's day: that container's save of the restored copy is refused, and the store opens again from its newest saved snapshot, never from that copy. The copy is kept apart and counts as the snapshot it was restored from: `admin snapshots` shows it as holding forgotten memories when that snapshot does, restoring it needs `--undo-forgets` within the day, and it is removed together with that snapshot, at the next lifecycle pass if that day is already over. A copy whose container stopped before its save landed is set apart when the store is next opened. A store keeps the copies of at most eight such restores apart: when a ninth is set apart, the oldest copy is removed at the lifecycle task's next pass, and `admin restore` refuses it from then on, with or without `--undo-forgets`. It holds what the snapshot its restore named holds, so restore that snapshot instead.
+
+**Undoing a forget.** A snapshot from before a forget (`holdsForgotten`) brings the forgotten memories back, so the command refuses it without `--undo-forgets`. Within the day that is the undo: the removal of the snapshots that forget scheduled is called off. An undo covers the forgets accepted before it was asked for. If a forget is accepted after that, the undo is dropped before it takes effect and nothing comes back; ask for it again, and the new restore undoes that forget too. After the day the snapshot is gone, and the command refuses it either way. Going back and forth cannot keep a forgotten memory: a later restore to a snapshot from the time the memory was forgotten counts as a new forget, and every snapshot made while the memory was back is removed a day later, kept ones included. Only a person can undo a forget: an API key or an access token never can.
+
+A restore itself deletes nothing, so you can undo it by restoring the snapshot that was newest before, unless that brings a forget back into force. If the chosen snapshot cannot be read, the store is locked; run `admin restore --store <id> --cancel` and pick another.
 
 ## Bring a deleted snapshot back from bucket versions
 
@@ -110,7 +118,7 @@ Only on AWS with `undelete_days` above 0 ([Deploy on AWS](deploy-aws.md#restore)
 
 1. **Find the delete marker** of the snapshot: `aws s3api list-object-versions --bucket <bucket> --prefix stores/<store id>/snap/`. The snapshot's key has a `DeleteMarkers` entry with `IsLatest: true`.
 2. **Remove the marker:** `aws s3api delete-object --bucket <bucket> --key <key> --version-id <the marker's VersionId>`. The snapshot is the current object again.
-3. **Restore the store** from it, as in [Restoring a store](#restoring-a-store). The lifecycle task keeps a snapshot that a restore waits on, so do this right away. For a store that was erased, there is no store to restore: read the snapshot as in [Recovering a store from the bucket](#recovering-a-store-from-the-bucket).
+3. **Restore the store** from it, as in [Restoring a store](#restoring-a-store). The lifecycle task keeps a snapshot that a restore waits on, so do this right away. If the snapshot was removed because it was older than a forget, add both flags: `admin restore --store <id> --snapshot <name> --below-floor --undo-forgets`. They move the store's removal line down to that snapshot, so the lifecycle task keeps it, and the forgotten memories come back with it. The old line comes back a day later either way: the restored store keeps the memories, and if the restore is cancelled or dropped instead, that snapshot is removed again then. For a store that was erased, there is no store to restore: read the snapshot as in [Recovering a store from the bucket](#recovering-a-store-from-the-bucket).
 
 ## Rotating keys
 

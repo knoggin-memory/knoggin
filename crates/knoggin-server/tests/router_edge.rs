@@ -452,7 +452,7 @@ async fn the_snapshot_list_labels_with_thin() {
     let items = v["items"].as_array().unwrap();
     assert_eq!(items.len(), 3);
     assert_eq!(items[0]["name"], "0000000005-0000000003");
-    assert_eq!(items[0]["keptBecause"], "newest");
+    assert_eq!(items[0]["retainedBecause"], "newest");
     assert_eq!(items[0]["sizeBytes"], 10);
     let r = call(
         &a,

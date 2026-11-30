@@ -18,6 +18,12 @@
 //! Every `open` makes a new data key, so a key taken from one container opens nothing
 //! that the next one writes. The key that reads a snapshot comes from that snapshot's own
 //! header; the store record holds no key.
+//!
+//! Every commit carries the store's forget counter. A commit whose counter is above the
+//! record's schedules the purge of every older snapshot 24 to 25 hours later
+//! (`StoreRecord::note_forget`); a commit that completes a restore applies the undo rule
+//! (`StoreRecord::restore_committed`). `open` answers the record's counter, so the store's
+//! counter never goes back.
 
 pub mod api;
 mod blob;
@@ -39,6 +45,7 @@ use axum::routing::{any, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use knoggin_core::snapshot::SnapshotName;
+use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, container};
 use knoggin_http::error::{Code, LockReason};
@@ -51,8 +58,8 @@ use uuid::Uuid;
 pub use limits::{PeerGuard, PeerLimits};
 
 use self::api::{
-    BrokerCode, CommitRequest, KeyText, OpenAnswer, OpenRequest, SnapshotLink, SnapshotsRequest,
-    UPLOAD_BUDGET, UploadLink, paths,
+    BrokerCode, CommitRequest, KeyText, OpenAnswer, OpenRequest, RESTORE_CHANGED, SnapshotLink,
+    SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
 };
 use self::limits::{CallLimits, CallSlot, HourlyBytes};
 use crate::json;
@@ -108,6 +115,8 @@ pub struct BrokerConfig {
     pub memory_limit_bytes: u64,
     /// `limits.upload_bytes_per_hour` (`RouterSettings::upload_bytes_per_hour`).
     pub upload_bytes_per_hour: u64,
+    /// `retention.days`: a restore that waited longer is dropped at open.
+    pub retention_days: u32,
     /// One host: links are paths of the blob route, which each container sends to the
     /// router address it was started with, and the route is on.
     pub one_host: bool,
@@ -469,14 +478,51 @@ async fn open(
         }
         return Err(unreadable());
     }
-    let restore_from = record
-        .value
-        .restore_from
-        .as_deref()
-        .map(|t| t.parse::<SnapshotName>().map_err(|_| unreadable()))
-        .transpose()?;
+    let now_ms = (broker.config.clock)();
+    let (restore_target, dropped) =
+        match restore_check(&record.value, &listed, now_ms, broker.config.retention_days) {
+            Ok(target) => (target, None),
+            Err(reason) => {
+                tracing::warn!(
+                    store_id = %record.value.id,
+                    kind = "restore_dropped",
+                    reason,
+                    "a waiting restore was dropped; the store opens from its newest"
+                );
+                (None, Some(reason))
+            }
+        };
+    let next_sequence = record.value.first_sequence(
+        generation,
+        listed
+            .iter()
+            .filter(|(n, _)| n.generation() == generation)
+            .map(|(n, _)| n.sequence())
+            .max(),
+    );
+    // The record this open writes: the caller becomes the holder, a dropped restore is
+    // cleared without its commit (first, so its uploads count as its target while every
+    // abandoned range still exists), an evicted abandoned range whose names thinning
+    // removed is dropped once no upload whose link was signed before its eviction can still
+    // land, what this open writes is its own (never part of an abandoned range), and a
+    // restore this open loads notes where its uploads begin.
+    let mut next = record.value.clone();
+    next.holder = Some(me);
+    if dropped.is_some() {
+        next.abandon_restore(Some(now_ms));
+    }
+    let names: Vec<SnapshotName> = listed.iter().map(|(n, _)| *n).collect();
+    let link_ttl_ms = i64::try_from(broker.config.link_ttl.as_millis()).unwrap_or(i64::MAX);
+    next.drop_evicted(&names, now_ms, link_ttl_ms);
+    next.note_open(
+        Newest {
+            generation,
+            sequence: next_sequence,
+        },
+        restore_target.is_some(),
+    );
     let floor = record.value.newest.and_then(name_of);
-    let chosen = match restore_from {
+    let chosen = match restore_target {
         Some(name) => {
             if after.is_some() {
                 return Err(unreadable());
@@ -494,6 +540,8 @@ async fn open(
                 .iter()
                 .rev()
                 .filter(|(n, _)| floor.is_none_or(|f| *n >= f))
+                // Never what a container uploaded for a restore cleared without its commit.
+                .filter(|(n, _)| !next.abandoned(Newest::from(*n)))
                 .find(|(n, _)| after.is_none_or(|a| *n < a))
                 .copied();
             if found.is_none() && (floor.is_some() || after.is_some()) {
@@ -519,15 +567,10 @@ async fn open(
         .generate(scope)
         .await
         .map_err(key_failed)?;
-    let next_sequence = listed
-        .iter()
-        .filter(|(n, _)| n.generation() == generation)
-        .map(|(n, _)| n.sequence())
-        .max()
-        .map_or(1, |s| s + 1);
-    // One conditional record update: the caller becomes the holder. A record that changed
-    // since it was read (another container took it, or it changed slot) is a conflict.
-    if record.value.holder != Some(me) {
+    // One conditional record update writes `next`. A record that changed since it was read
+    // (another container took it, it changed slot, or the restore was cancelled) is a
+    // conflict.
+    if next != record.value {
         let read = record.value.clone();
         broker
             .config
@@ -536,7 +579,7 @@ async fn open(
                 if *r != read {
                     return Err(OpenError::Changed);
                 }
-                r.holder = Some(me);
+                *r = next.clone();
                 Ok(())
             })
             .await
@@ -572,9 +615,37 @@ async fn open(
         wrapped_key: URL_SAFE_NO_PAD.encode(&wrapped.blob),
         kek_id: wrapped.kek_id,
         read_key: read_key.map(|k| KeyText(k.to_base64url())),
-        restore: restore_from.is_some(),
+        restore: restore_target.is_some(),
+        forget_epoch: record.value.forget_epoch,
         snapshot,
     }))
+}
+
+/// The restore checks of `open`: the target of a restore that waits, `None` when none
+/// waits, or why the restore is dropped. It is dropped as `expired` when its target is not
+/// listed, lies below the floor or in an evicted abandoned range (`restore_expired`), or it
+/// waited longer than `retention.days`; as
+/// `forgot_meanwhile` when a forget was committed after it was asked for
+/// (`StoreRecord::forgot_meanwhile`), even when a person confirmed that forgotten memories
+/// may come back.
+fn restore_check(
+    record: &StoreRecord,
+    listed: &[(SnapshotName, u64)],
+    now_ms: i64,
+    retention_days: u32,
+) -> Result<Option<SnapshotName>, &'static str> {
+    let Some(restore) = record.restore else {
+        return Ok(None);
+    };
+    let target = restore.target.name().ok_or("expired")?;
+    let too_old = now_ms - restore.requested_ms > i64::from(retention_days) * MILLIS_PER_DAY;
+    if !listed.iter().any(|(n, _)| *n == target) || record.restore_expired(now_ms) || too_old {
+        return Err("expired");
+    }
+    if record.forgot_meanwhile() {
+        return Err("forgot_meanwhile");
+    }
+    Ok(Some(target))
 }
 
 /// A key error in `open`: a master key the key set lacks locks the store; anything else is
@@ -747,8 +818,11 @@ async fn commit(
     let request: CommitRequest = body(request_body).await?;
     let name = SnapshotName::new(checked.lease.value.generation, sequence)
         .map_err(|_| BrokerError::invalid())?;
+    // The forget counter only ever rises, one per forget that removed a memory (plus one
+    // at a restore): a counter far past the record's would stop every later purge for good.
     if request.memory_count > MAX_COUNT
         || request.namespace_count > MAX_COUNT
+        || request.forget_epoch > record.value.forget_epoch.saturating_add(MAX_COUNT)
         || request
             .last_write_client
             .as_ref()
@@ -764,7 +838,15 @@ async fn commit(
         ),
         None => None,
     };
-    broker
+    let restored = match &request.restored {
+        Some(text) => Some(Newest::from(
+            text.parse::<SnapshotName>()
+                .map_err(|_| BrokerError::invalid())?,
+        )),
+        None => None,
+    };
+    let now_ms = (broker.config.clock)();
+    let (outcome, _) = broker
         .config
         .stores
         .update(record.value.user_id, record.value.id, |r| {
@@ -774,14 +856,41 @@ async fn commit(
             if r.holder != Some(me) {
                 return Err(CommitError::NotHolder);
             }
+            // What a restore cleared without its commit uploaded is never the store's, even
+            // for a later restore of the same target.
+            if r.abandoned(Newest::from(name)) {
+                return Err(CommitError::RestoreChanged);
+            }
+            match restored {
+                // The restore was cancelled or replaced since this open.
+                Some(target) if r.restore.map(|x| x.target) != Some(target) => {
+                    return Err(CommitError::RestoreChanged);
+                }
+                // Its target fell below the floor after the open (its first save retried
+                // through an outage past the purge): the day is over. The restore is
+                // dropped as expired, and what was uploaded for it is abandoned.
+                Some(_) if r.restore_expired(now_ms) => {
+                    r.abandon_restore(Some(now_ms));
+                    return Ok(Committed::Dropped("expired"));
+                }
+                // A forget was committed after the restore was asked for: dropped like at
+                // open, with or without a person's yes, so that forget is never undone.
+                Some(_) if r.forgot_meanwhile() => {
+                    r.abandon_restore(Some(now_ms));
+                    return Ok(Committed::Dropped("forgot_meanwhile"));
+                }
+                Some(_) => {}
+                // Even when the name is not above `newest`: a late commit still holds the
+                // forget it carries.
+                None => r.note_forget(Newest::from(name), request.forget_epoch, now_ms),
+            }
             // Only ever raise `newest`; a lower name is answered as done.
             if r.newest.and_then(name_of).is_some_and(|n| n >= name) {
-                return Ok(());
+                return Ok(Committed::Done(false));
             }
-            r.newest = Some(Newest {
-                generation: name.generation(),
-                sequence: name.sequence(),
-            });
+            r.newest = Some(Newest::from(name));
+            // Abandoned ranges now below `newest` may no longer matter.
+            r.fold_due(now_ms);
             r.memory_count = request.memory_count;
             r.namespace_count = request.namespace_count;
             if let Some(ms) = last_write_ms {
@@ -791,24 +900,62 @@ async fn commit(
                     .clone()
                     .map(knoggin_core::Sensitive::new);
             }
-            if request.restored.is_some() && request.restored == r.restore_from {
-                r.restore_from = None;
-            }
-            Ok(())
+            Ok(Committed::Done(restored.is_some_and(|target| {
+                r.restore_committed(target, Newest::from(name), request.forget_epoch, now_ms)
+            })))
         })
         .await
         .map_err(|e| match e {
             CommitError::Deleted => BrokerError::api(Code::StoreDeleting),
             CommitError::NotHolder => BrokerError::api(Code::NotFound),
+            CommitError::RestoreChanged => restore_changed(),
             CommitError::State(e) => state_failed(e),
         })?;
+    let undid = match outcome {
+        Committed::Done(undid) => undid,
+        Committed::Dropped(reason) => {
+            tracing::warn!(
+                store_id = %record.value.id,
+                kind = "restore_dropped",
+                reason,
+                "a restore was dropped at its commit; the store opens from its newest"
+            );
+            return Err(restore_changed());
+        }
+    };
+    if undid {
+        tracing::info!(
+            store_id = %record.value.id,
+            snapshot = %name,
+            kind = "forget_undone",
+            "a restore brought forgotten memories back"
+        );
+    }
     Ok(StatusCode::OK.into_response())
 }
 
 enum CommitError {
     Deleted,
     NotHolder,
+    RestoreChanged,
     State(StateError),
+}
+
+/// What a commit's record update did.
+enum Committed {
+    /// Done; `true` when it completed a restore that undid a forget.
+    Done(bool),
+    /// A restore commit dropped (`expired`, `forgot_meanwhile`): written, and answered
+    /// `restore_changed`.
+    Dropped(&'static str),
+}
+
+/// 409 `conflict`, reason `restore_changed`: the container drops the store unsaved.
+fn restore_changed() -> BrokerError {
+    BrokerError {
+        code: BrokerCode::Api(Code::Conflict),
+        reason: Some(RESTORE_CHANGED),
+    }
 }
 
 impl From<StateError> for CommitError {

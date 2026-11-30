@@ -5,7 +5,8 @@
 //! still loads; an admin restore brings back an older snapshot; a forget outlives a kill
 //! right after its answer; the bucket self-test
 //! passes against SeaweedFS through the bucket gate, its no-delete check included; and the
-//! lifecycle task runs.
+//! lifecycle task runs, keeping a forget's undo point for a day beside what routine
+//! thinning keeps, as the bucket's own listing shows.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,12 +25,16 @@ use reqwest::Method;
 use serde_json::Value;
 use stack::{Stack, docker, docker_ok, eventually, text};
 
-/// The store's snapshot names, newest first, from `knoggin admin snapshots`.
-fn snapshots(s: &Stack, store: &str) -> Vec<String> {
+/// `knoggin admin snapshots --json` for the store.
+fn listing(s: &Stack, store: &str) -> Value {
     let out = s.knoggin(&["admin", "snapshots", "--store", store, "--json"]);
     assert!(out.status.success(), "admin snapshots: {}", text(&out));
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    v["items"]
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+/// The store's snapshot names, newest first, from `knoggin admin snapshots`.
+fn snapshots(s: &Stack, store: &str) -> Vec<String> {
+    listing(s, store)["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -124,8 +129,55 @@ async fn claim_serve_park_crash_and_restore() {
         )
     );
 
-    // Restore the first snapshot: the command parks the container and waits for it.
+    // A forget on this store, saved in a snapshot first, with no crash: three crashes of
+    // one slot within 10 minutes pause it.
+    let before = snapshots(&s, &u.personal).len();
+    let alive = s.keep_alive(vec![u.token.clone()]);
+    let doomed = s.save(&u.token, None, "forgotten first").await;
+    assert_eq!(doomed.status, 201, "{}", doomed.body);
+    assert!(
+        eventually(limit, || async {
+            snapshots(&s, &u.personal).len() > before
+        })
+        .await,
+        "the write was never saved"
+    );
+    let id = doomed.json()["id"].as_str().unwrap().to_owned();
+    let forgot = s
+        .call(
+            Method::DELETE,
+            &format!("/v1/memories/{id}"),
+            &u.token,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(forgot.status, 200, "{}", forgot.body);
+    drop(alive);
+    assert_eq!(
+        s.summaries(&u.token, None).await,
+        (
+            200,
+            vec!["second memory".to_owned(), "first memory".to_owned()]
+        )
+    );
+
+    // Restore the first snapshot, from before the forget, so it needs a person's yes: the
+    // command parks the container and waits for it.
     let oldest = snapshots(&s, &u.personal).last().unwrap().clone();
+    let refused = s.knoggin(&[
+        "admin",
+        "restore",
+        "--store",
+        &u.personal,
+        "--snapshot",
+        &oldest,
+    ]);
+    assert!(
+        !refused.status.success() && text(&refused).contains("--undo-forgets"),
+        "admin restore: {}",
+        text(&refused)
+    );
     let restore = s.knoggin(&[
         "admin",
         "restore",
@@ -133,6 +185,7 @@ async fn claim_serve_park_crash_and_restore() {
         &u.personal,
         "--snapshot",
         &oldest,
+        "--undo-forgets",
     ]);
     assert!(
         restore.status.success(),
@@ -189,6 +242,33 @@ async fn claim_serve_park_crash_and_restore() {
         "the router's health check never passed"
     );
 
+    // One more forget, saved in a snapshot first.
+    let before = snapshots(&s, &u.personal).len();
+    let alive = s.keep_alive(vec![u.token.clone()]);
+    let doomed = s.save(&u.token, None, "forgotten later").await;
+    assert_eq!(doomed.status, 201, "{}", doomed.body);
+    assert!(
+        eventually(limit, || async {
+            snapshots(&s, &u.personal).len() > before
+        })
+        .await,
+        "the write was never saved"
+    );
+    let older = snapshots(&s, &u.personal);
+    let id = doomed.json()["id"].as_str().unwrap().to_owned();
+    let forgot = s
+        .call(
+            Method::DELETE,
+            &format!("/v1/memories/{id}"),
+            &u.token,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(forgot.status, 200, "{}", forgot.body);
+    drop(alive);
+    let listed = listing(&s, &u.personal);
+
     // The lifecycle task runs once, exits 0 and says so in its own log.
     let name = format!("{}-lifecycle-once", s.project);
     let run = s.compose(&[
@@ -208,6 +288,73 @@ async fn claim_serve_park_crash_and_restore() {
         "lifecycle: {}{log}",
         text(&run)
     );
+    // A forget holds back no routine thinning: of the snapshots from before it, the pass
+    // keeps its undo point (the highest of them) and what the windows keep, which for
+    // snapshots of the last hour is the highest name of each 10-minute window they were
+    // written in. The forget undone by the restore keeps nothing. Exactly those are left,
+    // each from before the forget removed about a day from now, and the bucket's own
+    // listing agrees.
+    let mut windows = std::collections::BTreeMap::new();
+    for i in listed["items"].as_array().unwrap() {
+        let name: knoggin_core::snapshot::SnapshotName =
+            i["name"].as_str().unwrap().parse().unwrap();
+        let at = knoggin_core::Timestamp::parse_rfc3339(i["lastModified"].as_str().unwrap())
+            .unwrap()
+            .millis();
+        let top = windows.entry(at.div_euclid(600_000)).or_insert(name);
+        *top = (*top).max(name);
+    }
+    let undo = older[0].clone();
+    let mut expected: Vec<String> = windows.into_values().map(|n| n.to_string()).collect();
+    expected.push(undo.clone());
+    expected.sort();
+    expected.dedup();
+    let v = listing(&s, &u.personal);
+    let items = v["items"].as_array().unwrap();
+    let mut names: Vec<String> = items
+        .iter()
+        .map(|i| i["name"].as_str().unwrap().to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, expected, "before the pass: {listed}\nafter it: {v}");
+    let now = knoggin_state::system_clock()();
+    for item in items
+        .iter()
+        .filter(|i| older.iter().any(|n| i["name"] == n.as_str()))
+    {
+        if item["name"] == undo.as_str() {
+            assert_eq!(item["retainedBecause"], "undo", "{item}");
+        }
+        assert_eq!(item["holdsForgotten"], true, "{item}");
+        let at = knoggin_core::Timestamp::parse_rfc3339(item["removeAt"].as_str().unwrap())
+            .unwrap()
+            .millis();
+        let hours = (at - now) / 3_600_000;
+        assert!((23..=25).contains(&hours), "{item}");
+        assert_eq!(item["removeBecause"], "forget", "{item}");
+    }
+    assert_eq!(bucket_snapshots(&s, &u.personal), names);
+}
+
+/// The store's snapshot names, sorted, from the bucket itself: the bundled bucket's own
+/// directory listing, read from a probe on the bucket's network.
+fn bucket_snapshots(s: &Stack, store: &str) -> Vec<String> {
+    let out = s.probe(
+        &s.network("bucket"),
+        &format!(
+            "wget -q -O- --header 'Accept: application/json' \
+             'http://s3:8888/buckets/knoggin/stores/{store}/snap/?limit=10000'"
+        ),
+    );
+    let mut names: Vec<String> = out
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '.'))
+        .filter_map(|word| knoggin_core::snapshot::SnapshotName::from_file_name(word).ok())
+        .map(|n| n.to_string())
+        .collect();
+    names.sort();
+    names.dedup();
+    assert!(!names.is_empty(), "the bucket lists no snapshot: {out}");
+    names
 }
 
 /// With sign-in on, no allow-list and open sign-up not chosen, a router started on the stack's

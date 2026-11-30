@@ -19,6 +19,8 @@ Everything lives under `~/.knoggin/`, or under `KNOGGIN_HOME` when that is set.
 
 The daemon refuses to start if another account can write to the home folder, the `run` or `data` folders, or the key file's folder.
 
+**Snapshots after a forget.** A forget answers once a snapshot without the memory is written, and that save records it at once. The older snapshot files, which still hold the memory, stay for a day and are then removed: 24 to 26 hours after the forget (the daemon looks once an hour, and at every save of that store), or at its next start if it was stopped then. If the newest file is damaged after a forget, the store is locked rather than opened from an older file that still holds the memory.
+
 **How agents reach it.** Your own programs talk to the daemon over the Unix socket `run/daemon.sock`, which only your account can open. That is the credential: `knoggin mcp`, the command line and the Python SDK need no key, and on this machine no address is needed. By default the daemon opens no TCP port for agents. For agents that can only connect by address, set `server.bind`; there every request needs an API key (see [Apps and API keys](apps-and-keys.md)). While Knoggin is stopped, another account on this machine can take that port and receive the keys sent to it, so use `knoggin mcp` where you can; the daemon logs a warning at start while the port is on. An agent that runs as another account on this machine, and a tunnel, use the key-only socket below. The web UI runs on a loopback port of its own that changes on every start.
 
 **Settings** go in `~/.knoggin/config.toml` or in environment variables (`KNOGGIN_` plus the key path, with `__` between levels, such as `KNOGGIN_SERVER__BIND`). `knoggin config check` prints the effective settings. The ones most people touch:
@@ -29,7 +31,7 @@ The daemon refuses to start if another account can write to the home folder, the
 | `server.key_socket` | not set: off | The absolute path of the key-only socket (below) |
 | `local.master_key` | `auto` | `auto`, `keychain` or `key_file`. Read on the first run only |
 | `local.master_key_file` | `~/.config/knoggin/master.key` (with `KNOGGIN_HOME`: `<home>/master.key`) | The key file, when that source is used |
-| `retention.days` | 7 | Days of daily snapshots kept |
+| `retention.days` | 7 | Days of daily snapshots kept. Snapshot files from before a forget go about a day after it, whatever this says |
 | `retention.soft_delete_days` | 7 | Days in which a deleted app or account can be undone |
 | `log.level` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
 

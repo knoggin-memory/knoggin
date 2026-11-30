@@ -92,9 +92,14 @@ of the request types: set them before calling (`req.id = ...`).
 
 ## Local install (for `local`)
 
-`LocalBackend::new(data_dir, key_provider, Stores, retention_days)`. Snapshot files live in
-`<data_dir>/stores/<store id>/`. Call `flush_records()` once a minute and at shutdown: it
-writes each store's last save (newest name, counts, last write) into its record.
+`LocalBackend::new(data_dir, key_provider, Stores, retention_days, clock)`. Snapshot files live
+in `<data_dir>/stores/<store id>/`. Call `flush_records()` once a minute and at shutdown: it
+writes each store's last save (newest name, counts, last write, forget counter) into its
+record; a save that holds a new forget writes it at once. Call `thin_all(now_ms)` at start
+and with every erase step: it thins every store folder by its record's forget rules, so a
+purge that fell due while nobody opened the store still happens. `OpenedStore::forget_epoch`
+is the record's forget counter; the host raises the loaded store's counter to it at every open
+(one more on a restore).
 
 ## The MCP endpoint (for `edge` and the binary)
 

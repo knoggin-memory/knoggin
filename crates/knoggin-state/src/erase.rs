@@ -6,6 +6,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use knoggin_core::snapshot::{AbandonedName, SnapshotName};
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, UserId};
 use serde::Deserialize;
@@ -14,7 +15,7 @@ use serde::de::DeserializeOwned;
 use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::lease_deletes;
-use crate::record::{Newest, Slot};
+use crate::record::{AbandonedRange, ForgetFields, Newest, PendingPurge, Restore, Slot};
 use crate::sessions::delete_session_pairs;
 use crate::typed::{PAGE, read_all};
 use crate::users::LOCAL_IDENTITY;
@@ -64,11 +65,64 @@ pub struct ThinTarget {
     /// The store.
     #[serde(rename = "id")]
     pub store: StoreId,
+    /// Its owner, in whose partition the record lives.
+    #[serde(rename = "user_id")]
+    pub user: UserId,
     /// The newest committed snapshot the record names.
     pub newest: Option<Newest>,
-    /// The snapshot an admin chose to restore, `<generation>-<sequence>`.
-    pub restore_from: Option<String>,
+    /// A restore that waits.
+    #[serde(default)]
+    pub restore: Option<Restore>,
+    #[serde(default)]
+    purge_below: Option<Newest>,
+    #[serde(default)]
+    pending_purges: Vec<PendingPurge>,
+    #[serde(default)]
+    floor_again: Option<PendingPurge>,
+    #[serde(default)]
+    abandoned: Vec<AbandonedRange>,
     deleted_at_ms: Option<i64>,
+}
+
+impl ThinTarget {
+    fn fields(&self) -> ForgetFields<'_> {
+        ForgetFields {
+            newest: self.newest,
+            restore: self.restore,
+            purge_below: self.purge_below,
+            pending: &self.pending_purges,
+            floor_again: self.floor_again,
+            abandoned: &self.abandoned,
+        }
+    }
+
+    /// `StoreRecord::floor_at`.
+    pub fn floor_at(&self, now_ms: i64) -> Option<Newest> {
+        self.fields().floor_at(now_ms)
+    }
+
+    /// `StoreRecord::not_due_firsts`.
+    pub fn not_due_firsts(&self, now_ms: i64) -> Vec<SnapshotName> {
+        self.fields().not_due_firsts(now_ms)
+    }
+
+    /// `StoreRecord::abandoned_names`.
+    pub fn abandoned_names(&self, names: &[SnapshotName], now_ms: i64) -> Vec<AbandonedName> {
+        self.fields().abandoned_names(names, now_ms)
+    }
+
+    /// The same store's record read again, for a decision right before a delete: `None`
+    /// once it is gone or marked deleted.
+    pub async fn read_again(&self, db: &dyn StateDb) -> Result<Option<Self>, StateError> {
+        let item = db
+            .get(&keys::user_stores(self.user), &self.store.to_string())
+            .await?;
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        let target: Self = marks(&item)?;
+        Ok(target.deleted_at_ms.is_none().then_some(target))
+    }
 }
 
 /// Every store whose own record carries no deletion mark, for the lifecycle task's

@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use knoggin_core::Timestamp;
-use knoggin_core::snapshot::{SnapshotName, SnapshotObject, thin};
+use knoggin_core::snapshot::{SnapshotName, SnapshotObject, ThinRules, thin};
 use knoggin_core::time::MILLIS_PER_DAY;
+use knoggin_state::record::Newest;
 use knoggin_state::{PostgresDb, StateDb, StateError, erase, thin_targets};
 use tokio::sync::watch;
 
@@ -104,14 +105,16 @@ impl Lifecycle {
     }
 
     /// Thinning: for every store that is not deleted, deletes the snapshots `thin` gives
-    /// no label. Objects under the folder that are not snapshot names are left alone.
+    /// no label, by the store's record read again right before the delete (the list of
+    /// stores is read at the start of a pass, which can take minutes). Objects under the
+    /// folder that are not snapshot names are left alone.
     async fn thin_all(
         &self,
         now: Timestamp,
         report: &mut LifecycleReport,
     ) -> Result<(), LifecycleError> {
-        for target in thin_targets(&*self.db).await? {
-            let prefix = names::snapshot_prefix(target.store);
+        for listed in thin_targets(&*self.db).await? {
+            let prefix = names::snapshot_prefix(listed.store);
             let (keys, objects): (Vec<String>, Vec<SnapshotObject>) = self
                 .storage
                 .list(&prefix)
@@ -128,14 +131,23 @@ impl Lifecycle {
                     ))
                 })
                 .unzip();
-            let newest = target
-                .newest
-                .and_then(|n| SnapshotName::new(n.generation, n.sequence).ok());
-            let restore_from = target
-                .restore_from
-                .as_deref()
-                .and_then(|r| r.parse::<SnapshotName>().ok());
-            let labels = thin(&objects, restore_from, newest, self.retention.days, now);
+            let Some(target) = listed.read_again(&*self.db).await? else {
+                continue;
+            };
+            let now_ms = now.millis();
+            let pending = target.not_due_firsts(now_ms);
+            let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
+            let abandoned = target.abandoned_names(&names, now_ms);
+            let rules = ThinRules {
+                newest: target.newest.and_then(Newest::name),
+                restore: target.restore.and_then(|r| r.target.name()),
+                floor: target.floor_at(now_ms).and_then(Newest::name),
+                pending: &pending,
+                abandoned: &abandoned,
+                retention_days: self.retention.days,
+                ..ThinRules::default()
+            };
+            let labels = thin(&objects, &rules, now);
             let doomed: Vec<String> = keys
                 .into_iter()
                 .zip(labels)

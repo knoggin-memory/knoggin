@@ -413,16 +413,33 @@ mod thinning {
         newest: Option<u64>,
         days: u32,
     ) -> Vec<Option<&'static str>> {
-        thin(
-            objects,
-            restore.map(name),
-            newest.map(name),
-            days,
-            Timestamp::from_millis(NOW),
-        )
-        .into_iter()
-        .map(|l| l.map(KeptBecause::as_str))
-        .collect()
+        let rules = ThinRules {
+            newest: newest.map(name),
+            restore: restore.map(name),
+            retention_days: days,
+            ..ThinRules::default()
+        };
+        with_rules(objects, &rules, NOW)
+    }
+
+    fn with_rules(
+        objects: &[SnapshotObject],
+        rules: &ThinRules<'_>,
+        now: i64,
+    ) -> Vec<Option<&'static str>> {
+        thin(objects, rules, Timestamp::from_millis(now))
+            .into_iter()
+            .map(|l| l.map(RetainedBecause::as_str))
+            .collect()
+    }
+
+    fn mark(seq: u64, kind: MarkKind) -> Mark {
+        Mark {
+            name: name(seq),
+            kind,
+            keep_until_ms: None,
+            delete_at_ms: None,
+        }
     }
 
     #[test]
@@ -539,5 +556,251 @@ mod thinning {
             labels(&objects, None, None, 7),
             [Some("last_hour"), Some("newest")]
         );
+    }
+
+    /// Six snapshots of one store, an hour apart, the newest now.
+    fn hourly_six() -> Vec<SnapshotObject> {
+        (1..=6)
+            .map(|s| obj(s, NOW - (6 - s as i64) * HOUR))
+            .collect()
+    }
+
+    #[test]
+    fn nothing_below_the_floor_is_retained() {
+        let objects = hourly_six();
+        let rules = ThinRules {
+            floor: Some(name(4)),
+            restore: Some(name(2)),
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        // Below the floor: removed, the restore target too. At and above it: as before.
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [
+                None,
+                None,
+                None,
+                Some("hourly"),
+                Some("hourly"),
+                Some("newest")
+            ]
+        );
+        // A pinned snapshot below the floor is removed as well.
+        let marks = [mark(3, MarkKind::Pinned)];
+        let pinned = ThinRules {
+            marks: &marks,
+            ..rules
+        };
+        assert_eq!(with_rules(&objects, &pinned, NOW)[2], None);
+        assert_eq!(
+            with_rules(
+                &objects,
+                &ThinRules {
+                    floor: None,
+                    ..pinned
+                },
+                NOW
+            )[2],
+            Some("pinned")
+        );
+    }
+
+    #[test]
+    fn the_highest_name_survives_a_floor_above_everything() {
+        let objects = hourly_six();
+        let rules = ThinRules {
+            floor: Some(SnapshotName::new(9, 1).unwrap()),
+            newest: Some(name(5)),
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [None, None, None, None, Some("newest"), Some("newest")]
+        );
+    }
+
+    #[test]
+    fn a_purge_that_is_not_due_deletes_nothing_and_keeps_the_undo_point() {
+        // Two forgets not due yet, first at 4 and at 6: the highest names below them, 3 and
+        // 5, are undo points even where no window keeps them.
+        let objects: Vec<SnapshotObject> = (1..=6).map(|s| obj(s, NOW - 30 * DAY)).collect();
+        let pending = [name(4), name(6)];
+        let rules = ThinRules {
+            pending: &pending,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [None, None, Some("undo"), None, Some("undo"), Some("newest")]
+        );
+        // A first below every name gives no undo point.
+        let low = [name(1)];
+        let rules = ThinRules {
+            pending: &low,
+            ..rules
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [None, None, None, None, None, Some("newest")]
+        );
+    }
+
+    #[test]
+    fn an_abandoned_upload_is_never_newest_nor_an_undo_point_and_goes_at_its_time() {
+        // 5 and 6 were uploaded by a restore cleared without its commit, 6 the highest name.
+        let objects: Vec<SnapshotObject> = (1..=6).map(|s| obj(s, NOW - 30 * DAY)).collect();
+        let abandoned = [
+            AbandonedName {
+                name: name(5),
+                remove_at_ms: Some(NOW + HOUR),
+            },
+            AbandonedName {
+                name: name(6),
+                remove_at_ms: Some(NOW + HOUR),
+            },
+        ];
+        // Forgets not due yet whose first names lie above each of them.
+        let pending = [name(6), name(7)];
+        let rules = ThinRules {
+            newest: Some(name(3)),
+            pending: &pending,
+            abandoned: &abandoned,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        // 4 is the highest name that is not abandoned, and the undo point of both forgets;
+        // the uploads go, as no window keeps them.
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [None, None, Some("newest"), Some("newest"), None, None]
+        );
+        // Kept as the restore target until its time; then removed, even as the target.
+        let restore = ThinRules {
+            restore: Some(name(6)),
+            ..rules
+        };
+        assert_eq!(with_rules(&objects, &restore, NOW)[5], Some("restore"));
+        assert_eq!(with_rules(&objects, &restore, NOW + HOUR)[5], None);
+        // One that holds no forgotten memory is not removed for it.
+        let none = [AbandonedName {
+            name: name(6),
+            remove_at_ms: None,
+        }];
+        let rules = ThinRules {
+            abandoned: &none,
+            restore: Some(name(6)),
+            ..rules
+        };
+        assert_eq!(with_rules(&objects, &rules, NOW + DAY)[5], Some("restore"));
+    }
+
+    #[test]
+    fn a_deleted_snapshot_waits_for_its_time_even_where_a_window_keeps_it() {
+        let objects = hourly_six();
+        let mut marks = [mark(4, MarkKind::Manual)];
+        marks[0].delete_at_ms = Some(NOW + HOUR);
+        marks[0].keep_until_ms = Some(NOW + DAY);
+        let rules = ThinRules {
+            marks: &marks,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(with_rules(&objects, &rules, NOW)[3], Some("deleted"));
+        assert_eq!(with_rules(&objects, &rules, NOW + HOUR)[3], None);
+        // A manual mark inside its time keeps a snapshot no window keeps; after, it goes.
+        let old: Vec<SnapshotObject> = (1..=3).map(|s| obj(s, NOW - 30 * DAY)).collect();
+        let mut manual = [mark(1, MarkKind::Manual), mark(2, MarkKind::BeforeRestore)];
+        manual[0].keep_until_ms = Some(NOW + 1);
+        manual[1].keep_until_ms = Some(NOW + 1);
+        let rules = ThinRules {
+            marks: &manual,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&old, &rules, NOW),
+            [Some("manual"), Some("before_restore"), Some("newest")]
+        );
+        assert_eq!(
+            with_rules(&old, &rules, NOW + 1),
+            [None, None, Some("newest")]
+        );
+    }
+
+    /// The thinning rule as it was before floors, purges and marks: with none of them, the
+    /// labels must not change.
+    fn before_rules(
+        objects: &[SnapshotObject],
+        restore: Option<SnapshotName>,
+        newest: Option<SnapshotName>,
+        days: u32,
+        now: i64,
+    ) -> Vec<Option<RetainedBecause>> {
+        let today = now.div_euclid(DAY);
+        let windows = |t: i64| {
+            let t = t.min(now);
+            let age = now.saturating_sub(t);
+            let day = t.div_euclid(DAY);
+            [
+                (age < HOUR).then(|| (RetainedBecause::LastHour, t.div_euclid(10 * MIN))),
+                (age < 24 * HOUR).then(|| (RetainedBecause::Hourly, t.div_euclid(HOUR))),
+                (today.saturating_sub(day) < i64::from(days))
+                    .then_some((RetainedBecause::Daily, day)),
+            ]
+        };
+        let mut best = std::collections::BTreeMap::new();
+        for o in objects {
+            for key in windows(o.last_modified.millis()).into_iter().flatten() {
+                let top = best.entry(key).or_insert(o.name);
+                *top = (*top).max(o.name);
+            }
+        }
+        let highest = objects.iter().map(|o| o.name).max();
+        objects
+            .iter()
+            .map(|o| {
+                if Some(o.name) == highest || Some(o.name) == newest {
+                    return Some(RetainedBecause::Newest);
+                }
+                if Some(o.name) == restore {
+                    return Some(RetainedBecause::Restore);
+                }
+                windows(o.last_modified.millis())
+                    .into_iter()
+                    .flatten()
+                    .find(|key| best.get(key) == Some(&o.name))
+                    .map(|(why, _)| why)
+            })
+            .collect()
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn with_empty_rules_the_labels_are_unchanged(
+            objects in proptest::collection::vec((1u64..40, -10 * DAY..DAY), 0..30),
+            restore in proptest::option::of(1u64..40),
+            newest in proptest::option::of(1u64..40),
+            days in 0u32..10,
+        ) {
+            let mut seen = std::collections::BTreeSet::new();
+            let objects: Vec<SnapshotObject> = objects
+                .into_iter()
+                .filter(|(s, _)| seen.insert(*s))
+                .map(|(s, at)| obj(s, NOW + at))
+                .collect();
+            let rules = ThinRules {
+                newest: newest.map(name),
+                restore: restore.map(name),
+                retention_days: days,
+                ..ThinRules::default()
+            };
+            proptest::prop_assert_eq!(
+                thin(&objects, &rules, Timestamp::from_millis(NOW)),
+                before_rules(&objects, restore.map(name), newest.map(name), days, NOW)
+            );
+        }
     }
 }
