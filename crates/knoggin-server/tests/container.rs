@@ -1218,3 +1218,61 @@ async fn a_container_claimed_after_a_long_wait_in_the_pool_serves_before_it_idle
     // With nothing more to do it parks by itself, idle seconds after its last request.
     assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
 }
+
+/// A request that reaches a container just after its app moved to another slot (the
+/// app was turned isolated, or back) is told to try again, not that the app is being
+/// deleted: the store is live, and the client's next try reaches its new container.
+#[tokio::test]
+async fn a_store_that_just_moved_away_is_unavailable_not_deleting() {
+    use knoggin_state::record::Slot;
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let x = rig.app(a.user, "moving").await;
+    let g = rig.generation();
+    let c = rig.container(quick()).await;
+    rig.lease(a.slot(), &c, g).await;
+    assert_eq!(
+        c.claim(a.slot(), g, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    rig.set_slot_flags(x, true, false).await;
+    let (status, headers, body) = c
+        .forward(a.user, x, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "unavailable", "{v}");
+    assert_eq!(headers[http::header::RETRY_AFTER], "2");
+    // The container keeps serving the rest of its slot.
+    assert_eq!(c.save(a, "mine").await, StatusCode::CREATED);
+
+    // The other way: an app's own container, after the app was turned back.
+    let s = rig.container(quick()).await;
+    rig.lease(Slot::Store(x), &s, g).await;
+    assert_eq!(
+        s.claim(Slot::Store(x), g, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    rig.set_slot_flags(x, false, false).await;
+    let (status, _, body) = s
+        .forward(a.user, x, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "unavailable", "{v}");
+    // A store marked deleted is still answered as being deleted.
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, x, |r| {
+            r.deleted_at_ms = Some(now);
+            Ok::<(), knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, _, body) = c
+        .forward(a.user, x, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::GONE);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "store_deleting");
+}
