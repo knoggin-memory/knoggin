@@ -14,7 +14,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
-use support::Home;
+use support::{Home, refused};
 
 fn state_files(home: &Home) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(home.data().join("state"))
@@ -312,36 +312,6 @@ fn a_clean_stop_leaves_a_readable_snapshot_and_no_lock() {
         snaps.last().unwrap().to_str().unwrap(),
     ]);
     assert_eq!(i["containerFormat"], 1);
-}
-
-/// Runs `knoggin daemon`, which must refuse to start: exit code 1 within 20 seconds.
-fn refused(home: &Home) -> String {
-    let err = home.dir.path().join("refused.err");
-    let mut child = home
-        .cmd(&["daemon"])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::fs::File::create(&err).unwrap())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            break s;
-        }
-        if std::time::Instant::now() > deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!(
-                "the daemon started: {}",
-                std::fs::read_to_string(&err).unwrap()
-            );
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    };
-    let stderr = std::fs::read_to_string(&err).unwrap();
-    assert_eq!(status.code(), Some(1), "{stderr}");
-    stderr
 }
 
 fn chmod(path: &Path, mode: u32) {

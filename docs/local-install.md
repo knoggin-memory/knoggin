@@ -47,7 +47,7 @@ sudo install -d -o "$USER" -m 755 "/var/lib/knoggin/$USER"
 
 Then set `server.key_socket = "/Library/Application Support/Knoggin/<you>/key.sock"` (on Linux `/var/lib/knoggin/<you>/key.sock`) and restart Knoggin. At start the daemon refuses the path unless every folder from `/` down to the socket's own belongs to root or to you and no other account can write to it (a sticky folder that everyone can write, such as `/tmp`, is refused too), the socket's folder is yours, and the path lies outside `run/`. It replaces an old socket of yours that nothing answers on, refuses anything else in the way, and gives the socket mode 0666.
 
-The other account runs `knoggin mcp --socket <path>` with the key in `KNOGGIN_API_KEY`, or the Python SDK with `socket_path=` ([Python SDK](python-sdk.md)). Neither needs a config file or a data folder in that account. Before sending anything each checks every folder on the path the same way, that the file is a socket owned by the owner of its folder, and that the process behind it runs as that owner.
+The other account runs `knoggin mcp --socket <path>` with the key in `KNOGGIN_API_KEY`, or the Python SDK with `socket_path=` ([Python SDK](python-sdk.md)). Neither needs a config file or a data folder in that account. Before sending anything each checks every folder on the path the same way, that the file is a socket owned by the owner of its folder, and that the process behind it runs as that owner. The whole recipe, with the agent's account: [Keeping an agent away from your other memories](apps-and-keys.md#keeping-an-agent-away-from-your-other-memories).
 
 A `.knoggin.toml` file with one line, `namespace = "<name>"`, in a project folder or above it, makes `knoggin mcp` use that namespace by default for agents started there.
 
