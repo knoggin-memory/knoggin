@@ -1826,6 +1826,7 @@ async fn restore_uploaded_not_committed(
     let mut c1 = claimed(rig, a).await;
     saved(&c1, a, "kept").await;
     let marker = saved(&c1, a, "the marker").await;
+    embedded(&c1, a).await;
     parked(&mut c1, ParkReason::Drain).await;
     let before = recorded(rig, a).await;
     let mut c2 = claimed(rig, a).await;
@@ -1866,6 +1867,25 @@ async fn restore_uploaded_not_committed(
     );
     assert_eq!(record.value.newest, Some(forget), "nothing committed");
     (c3, forget, generation)
+}
+
+/// Waits until `c` has embedded every memory of the store. A container that parks before
+/// then leaves the embeddings to the next one, which saves them on its own timer or park:
+/// a commit the test did not make.
+async fn embedded(c: &support::Container, a: support::Account) {
+    let done = || async {
+        let (status, _, body) = c
+            .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+            .await;
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        status == StatusCode::OK
+            && v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|m| m["embedding"] == "ready")
+    };
+    assert!(eventually(Duration::from_secs(15), done).await);
 }
 
 /// A container for the account's slot under a fresh generation that cuts off the one
@@ -2137,6 +2157,7 @@ async fn an_undo_restore_asked_before_a_forget_is_dropped_and_can_be_asked_again
     saved(&c1, a, "kept").await;
     let marker = saved(&c1, a, "the marker").await;
     let later = saved(&c1, a, "forgotten after the request").await;
+    embedded(&c1, a).await;
     parked(&mut c1, ParkReason::Drain).await;
     let before = recorded(&rig, a).await;
     let mut c2 = claimed(&rig, a).await;
