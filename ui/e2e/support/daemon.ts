@@ -12,8 +12,8 @@ import { join } from 'node:path';
 export interface DaemonInfo {
   bin: string;
   home: string;
-  /** Settings beyond test mode's defaults, as `KNOGGIN_` variables. */
-  extra?: Record<string, string>;
+  /** Settings beyond test mode's defaults, as `KNOGGIN_` variables; `undefined` leaves one out. */
+  extra?: Record<string, string | undefined>;
 }
 
 export function env(d: DaemonInfo): NodeJS.ProcessEnv {
@@ -41,7 +41,8 @@ export async function start(d: DaemonInfo) {
   for (let i = 0; i < 240; i++) {
     if (existsSync(lock)) {
       try {
-        if (JSON.parse(readFileSync(lock, 'utf8')).address) return;
+        // The address is null when the daemon has no TCP listener; the PID is always there.
+        if (JSON.parse(readFileSync(lock, 'utf8')).pid) return;
       } catch {
         /* written as we read it */
       }

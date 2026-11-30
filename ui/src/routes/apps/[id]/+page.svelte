@@ -21,6 +21,7 @@
   import { queryClient } from '$lib/query';
   import { ago, count, days, daysUntil, ms } from '$lib/format';
   import { KEYS_ELSEWHERE } from '$lib/sentences';
+  import { appConnect } from '$lib/setup';
 
   const id = $derived(page.params.id ?? '');
   const stores = storesQuery();
@@ -35,12 +36,8 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
 
-  const env = $derived(
-    session.server || session.remoteLocal ? `KNOGGIN_BASE_URL=${session.value?.publicUrl}\nKNOGGIN_API_KEY=<key>` : 'KNOGGIN_API_KEY=<key>',
-  );
-  const connectText = $derived(
-    'Agents reach this app with one of its keys. A key reaches this store and nothing else.' +
-      (session.server ? '' : session.remoteLocal ? ` MCP address: ${session.value?.mcpUrl}` : ' On this machine no address is needed.'),
+  const connect = $derived(
+    appConnect({ server: !!session.server, remoteLocal: session.remoteLocal, publicUrl: session.value?.publicUrl ?? null, mcpUrl: session.value?.mcpUrl ?? null }),
   );
 
   function openIn(path: string) {
@@ -149,8 +146,8 @@
         <section class="card narrow" aria-label="Connect an agent">
           <div class="card-head"><h2 class="card-title">Connect an agent</h2></div>
           <div class="stack">
-            <p class="caption">{connectText}</p>
-            <CopyField value={env} stacked />
+            <p class="caption">{connect.text}</p>
+            <CopyField value={connect.env} stacked />
             <button type="button" class="link small start" onclick={() => openIn('/setup')}>Setup steps for each agent</button>
           </div>
         </section>

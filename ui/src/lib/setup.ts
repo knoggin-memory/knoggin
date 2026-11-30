@@ -32,8 +32,9 @@ export interface SetupInput {
   /** The address form: a server, or a cookie session at a local install's public address. */
   addressForm: boolean;
   signInOn: boolean;
-  publicUrl: string;
-  mcpUrl: string;
+  /** Null on a local install without a TCP listener: agents there need no address. */
+  publicUrl: string | null;
+  mcpUrl: string | null;
   version: string;
   keysElsewhere: boolean;
 }
@@ -43,8 +44,21 @@ const localEntry = '{\n  "mcpServers": {\n    "knoggin": {\n      "command": "kn
 // integrations/connectors/cursor/server.json, with the address filled in.
 const cursorServer = (url: string) => `{\n  "mcpServers": {\n    "knoggin": {\n      "url": "${url}"\n    }\n  }\n}`;
 
+/** What the app page shows for connecting an agent: the SDK's variables, and the sentence
+ *  about the address. Without an address only the key is needed, on this machine. */
+export function appConnect(i: { server: boolean; remoteLocal: boolean; publicUrl: string | null; mcpUrl: string | null }): { env: string; text: string } {
+  const lead = 'Agents reach this app with one of its keys. A key reaches this store and nothing else.';
+  const addressed = (i.server || i.remoteLocal) && i.publicUrl !== null;
+  return {
+    env: addressed ? `KNOGGIN_BASE_URL=${i.publicUrl}\nKNOGGIN_API_KEY=<key>` : 'KNOGGIN_API_KEY=<key>',
+    text: lead + (i.server ? '' : addressed && i.mcpUrl !== null ? ` MCP address: ${i.mcpUrl}` : ' On this machine no address is needed.'),
+  };
+}
+
 export function setupSteps(i: SetupInput): Step[] {
-  const sv = i.addressForm, on = i.signInOn, M = i.mcpUrl, B = i.publicUrl;
+  // Without an address (a local install whose TCP listener is off) only the local forms apply.
+  const M = i.mcpUrl ?? '', B = i.publicUrl ?? '';
+  const sv = i.addressForm && i.mcpUrl !== null && i.publicUrl !== null, on = i.signInOn;
   const out: Step[] = [];
   const s = (text: string, code?: string, note?: string) => out.push({ text, code, note });
   // claude.ai and ChatGPT connect from the internet and sign in with OAuth.
