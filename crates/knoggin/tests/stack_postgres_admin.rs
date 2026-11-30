@@ -25,6 +25,7 @@ use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::source::{FileRule, create_key_file, read_key_file};
 use knoggin_crypto::{LocalKeyProvider, MasterKeySet};
 use knoggin_server::admin::replace_key_set;
+use knoggin_state::record::BuildSpec;
 use knoggin_state::{
     Cond, Item, Meta, NewStore, NewUser, PostgresDb, Sessions, StateDb, StateError, Users, Write,
     reseal,
@@ -139,8 +140,8 @@ impl Server {
         std::fs::set_permissions(&self.keys, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    /// The database as a router's first start leaves it: migrated, with the schema record
-    /// and the field key, and nobody in it.
+    /// The database as a router's first start leaves it: migrated, with the schema record,
+    /// the field key and the rollout record, and nobody in it.
     async fn start(&self) -> Arc<dyn StateDb> {
         let deadline = Instant::now() + Duration::from_secs(60);
         // The server restarts once after its init scripts; wait until it takes connections.
@@ -161,6 +162,13 @@ impl Server {
         let meta = Meta::new(db.clone());
         meta.check_schema().await.unwrap();
         meta.field_keys(&LocalKeyProvider::new(self.master_set()))
+            .await
+            .unwrap();
+        let own = BuildSpec {
+            build: env!("CARGO_PKG_VERSION").into(),
+            spec: String::new(),
+        };
+        knoggin_server::rollout::at_start(&meta, &own, false)
             .await
             .unwrap();
         db
@@ -483,7 +491,8 @@ async fn a_rotation_refuses_while_the_schema_record_is_missing() {
     s.start().await;
     let o = s.admin(&["rotate-master-key"]);
     assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
-    assert_eq!(o.json()["itemsResealed"], 0);
+    // The rollout record.
+    assert_eq!(o.json()["itemsResealed"], 1);
     let id = s.fill().await;
     let kept = s.router().await;
     s.prepare();
