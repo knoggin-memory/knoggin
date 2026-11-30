@@ -723,6 +723,7 @@ pub(crate) async fn create_key(
         .inner()
         .api_keys
         .create(
+            store.value.user_id,
             c.user.value.id,
             store.value.id,
             new,
@@ -780,7 +781,14 @@ pub(crate) async fn rotate_key(
     let key = match edge
         .inner()
         .api_keys
-        .rotate(c.user.value.id, store.value.id, key_id, new, now)
+        .rotate(
+            store.value.user_id,
+            c.user.value.id,
+            store.value.id,
+            key_id,
+            new,
+            now,
+        )
         .await
     {
         // Revoked in between.
@@ -1057,6 +1065,7 @@ mod tests {
             id: Uuid::now_v7(),
             store_id: StoreId::from_uuid(Uuid::now_v7()),
             user_id: UserId::from_uuid(Uuid::now_v7()),
+            created_by: UserId::from_uuid(Uuid::now_v7()),
             name: Sensitive::new("k".into()),
             prefix: "abcdefgh".into(),
             permissions: vec![Permission::Read],

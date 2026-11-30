@@ -161,6 +161,7 @@ async fn api_key_lifecycle() {
     assert_eq!(random.len(), 43);
     assert_eq!(key["prefix"], &random[..8]);
     assert_eq!(key["lastUsedOn"], Value::Null);
+    assert_eq!(key["createdBy"], env.user.to_string());
     let id = uuid(&key["id"]);
     // Listed without its secret.
     let list = env
@@ -236,6 +237,7 @@ async fn api_key_lifecycle() {
     assert_eq!(rotated.status, StatusCode::CREATED, "{}", rotated.json);
     let new_secret = rotated.json["secret"].as_str().unwrap().to_owned();
     assert_eq!(rotated.json["key"]["name"], "laptop");
+    assert_eq!(rotated.json["key"]["createdBy"], env.user.to_string());
     let created =
         knoggin_core::Timestamp::parse_rfc3339(rotated.json["key"]["createdAt"].as_str().unwrap())
             .unwrap();
@@ -1040,6 +1042,7 @@ async fn admin_removal_of_another_user() {
     let (secret, hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
     knoggin_state::ApiKeys::new(env.db.clone(), env.fields.clone())
         .create(
+            bob,
             bob,
             bob_store,
             knoggin_state::NewApiKey {
@@ -2079,10 +2082,13 @@ async fn a_key_whose_copies_disagree_stops_working() {
     let app = env.app("notes").await;
     // Each change is made to the `key#` copy alone, as a forged or older copy would be.
     type Change = fn(&mut Value, StoreId);
-    let changes: [(&str, Change); 5] = [
+    let changes: [(&str, Change); 6] = [
         ("store", |d, app| d["store_id"] = json!(app.to_string())),
         ("owner", |d, _| {
             d["user_id"] = json!(Uuid::now_v7().to_string())
+        }),
+        ("maker", |d, _| {
+            d["created_by"] = json!(Uuid::now_v7().to_string())
         }),
         ("permissions", |d, _| {
             d["permissions"] = json!(["memory:read", "memory:write"]);

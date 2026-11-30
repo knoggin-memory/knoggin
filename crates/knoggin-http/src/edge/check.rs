@@ -1391,6 +1391,7 @@ mod tests {
             let key = api_keys
                 .create(
                     user,
+                    user,
                     personal,
                     new,
                     Sensitive::new("k".into()),

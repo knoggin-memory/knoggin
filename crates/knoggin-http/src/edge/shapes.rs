@@ -93,6 +93,8 @@ pub(crate) struct KeyView {
     #[schema(value_type = Vec<String>, example = json!(["memory:read", "memory:write"]))]
     pub(crate) permissions: Vec<&'static str>,
     pub(crate) created_at: Timestamp,
+    /// The person who made the key, or last rotated it.
+    pub(crate) created_by: UserId,
     pub(crate) expires_at: Timestamp,
     /// `YYYY-MM-DD`, or `null`.
     pub(crate) last_used_on: Option<String>,
@@ -114,6 +116,7 @@ impl KeyView {
                 })
                 .collect(),
             created_at: Timestamp::from_millis(k.created_ms),
+            created_by: k.created_by,
             expires_at: Timestamp::from_millis(k.key_expires_ms),
             last_used_on: k.last_used_day.clone(),
             revoked_at: k.revoked_ms.map(Timestamp::from_millis),

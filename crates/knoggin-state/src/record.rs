@@ -337,8 +337,11 @@ pub struct ApiKey {
     pub id: Uuid,
     /// The one store it reaches.
     pub store_id: StoreId,
-    /// The store's owner.
+    /// The user the store sat under when the key was made: a hint for a one-read lookup,
+    /// not trusted. The store names its user.
     pub user_id: UserId,
+    /// The person who made the key, or last rotated it.
+    pub created_by: UserId,
     /// Sealed.
     pub name: Sensitive<String>,
     /// The first 8 characters of the random part.

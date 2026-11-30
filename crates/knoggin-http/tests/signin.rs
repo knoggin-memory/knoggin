@@ -1632,6 +1632,7 @@ async fn keys_made_while_sign_in_was_off_stop_when_it_is_on() {
     knoggin_state::ApiKeys::new(s.e.db.clone(), s.e.fields.clone())
         .create(
             local.id,
+            local.id,
             local.personal_store_id,
             knoggin_state::NewApiKey {
                 id: uuid::Uuid::now_v7(),

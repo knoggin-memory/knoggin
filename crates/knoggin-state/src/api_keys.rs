@@ -64,10 +64,13 @@ impl ApiKeys {
     }
 
     /// Creates a key: both copies, with a check that the store record is as just read and
-    /// not deleted. A store with 1,000 key records is `LimitReached`.
+    /// not deleted. `user` is the user the store sits under; `created_by` is the person
+    /// making the key. A store with 1,000 key records is `LimitReached`.
+    #[expect(clippy::too_many_arguments, reason = "one new key and who makes it")]
     pub async fn create(
         &self,
         user: UserId,
+        created_by: UserId,
         store: StoreId,
         new: NewApiKey,
         name: Sensitive<String>,
@@ -75,7 +78,7 @@ impl ApiKeys {
         now: i64,
     ) -> Result<ApiKey, StateError> {
         self.check_bound(store).await?;
-        let key = new_key(user, store, &new, name, permissions, now);
+        let key = new_key(user, created_by, store, &new, name, permissions, now);
         let hash = keys::secret_hash(&new.hash);
         for _ in 0..RETRIES {
             let mut writes = self.key_writes(&hash, &key, None, None)?;
@@ -92,10 +95,12 @@ impl ApiKeys {
     }
 
     /// Makes a new key with the old one's name and permissions and revokes the old one, in
-    /// one write that also checks the store record. A revoked or unknown old key is `NotFound`.
+    /// one write that also checks the store record. The new key's `created_by` is the person
+    /// rotating. A revoked or unknown old key is `NotFound`.
     pub async fn rotate(
         &self,
         user: UserId,
+        created_by: UserId,
         store: StoreId,
         old_id: Uuid,
         new: NewApiKey,
@@ -110,6 +115,7 @@ impl ApiKeys {
             }
             let key = new_key(
                 user,
+                created_by,
                 store,
                 &new,
                 old_key.value.name.clone(),
@@ -193,7 +199,7 @@ impl ApiKeys {
     }
 
     /// Whether `twin`, the listing copy, agrees with `key`, the copy the credential check
-    /// read for the key string whose SHA-256 is `hash`: the same hash, store, owner,
+    /// read for the key string whose SHA-256 is `hash`: the same hash, store, owner, maker,
     /// permissions, expiry and revocation. A record changed or put back without the other
     /// copy makes them disagree.
     pub fn copies_agree(key: &ApiKey, hash: &[u8; 32], twin: Option<&StoreKey>) -> bool {
@@ -202,6 +208,7 @@ impl ApiKeys {
                 && t.key.id == key.id
                 && t.key.store_id == key.store_id
                 && t.key.user_id == key.user_id
+                && t.key.created_by == key.created_by
                 && t.key.permissions == key.permissions
                 && t.key.key_expires_ms == key.key_expires_ms
                 && t.key.revoked_ms == key.revoked_ms
@@ -329,6 +336,7 @@ impl ApiKeys {
 
 fn new_key(
     user: UserId,
+    created_by: UserId,
     store: StoreId,
     new: &NewApiKey,
     name: Sensitive<String>,
@@ -339,6 +347,7 @@ fn new_key(
         id: new.id,
         store_id: store,
         user_id: user,
+        created_by,
         name,
         prefix: new.prefix.clone(),
         permissions,
