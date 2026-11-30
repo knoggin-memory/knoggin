@@ -103,6 +103,10 @@ pub struct OpenAnswer {
     pub read_key: Option<KeyText>,
     /// The snapshot is the one an admin chose to restore.
     pub restore: bool,
+    /// The record's forget counter: the store's counter is raised to it at open (one more
+    /// on a restore), so it never goes back.
+    #[serde(default)]
+    pub forget_epoch: u64,
     /// The snapshot to load; `None` for a new store.
     pub snapshot: Option<SnapshotLink>,
 }
@@ -225,6 +229,10 @@ impl BrokerCode {
 /// The reason of a 429 when the hourly upload budget is used up.
 pub const UPLOAD_BUDGET: &str = "upload_budget";
 
+/// The reason of a 409 `conflict` on a commit that completes a restore the record no
+/// longer waits for (cancelled or replaced): the container drops that store unsaved.
+pub const RESTORE_CHANGED: &str = "restore_changed";
+
 /// The error body of a broker answer, as the container reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ErrorEnvelope {
@@ -256,6 +264,7 @@ mod tests {
             kek_id: "local:1".into(),
             read_key: Some(KeyText(Zeroizing::new("r".into()))),
             restore: false,
+            forget_epoch: 4,
             snapshot: Some(SnapshotLink {
                 generation: 2,
                 sequence: 5,
@@ -270,6 +279,7 @@ mod tests {
         assert_eq!(json["wrappedKey"], "w");
         assert_eq!(json["kekId"], "local:1");
         assert_eq!(json["readKey"], "r");
+        assert_eq!(json["forgetEpoch"], 4);
         assert_eq!(json["snapshot"]["sizeBytes"], 10);
         assert_eq!(serde_json::from_value::<OpenAnswer>(json).unwrap(), answer);
         assert!(!format!("{answer:?}").contains("https://x"));

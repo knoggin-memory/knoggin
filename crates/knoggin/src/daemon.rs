@@ -577,6 +577,7 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
         keys.clone(),
         stores,
         config.retention.days,
+        system_clock(),
     ));
     let embedder = Embedder::new(
         model.state.clone(),
@@ -656,6 +657,9 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
                     tracing::warn!(kind = "erase_failed", error = %e, "the erase step failed")
                 }
             }
+            // At start (the first tick is at once) and then with every erase step: purges
+            // that fell due, also while the daemon was stopped, and stores nobody opens.
+            b.thin_all(now_ms()).await;
         }
     }));
     let (b, run) = (backend.clone(), w.home.run());

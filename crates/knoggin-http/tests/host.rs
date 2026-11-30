@@ -624,6 +624,7 @@ async fn a_data_key_no_master_key_unwraps_locks_the_store() {
         other,
         env.t.stores.clone(),
         7,
+        knoggin_state::system_clock(),
     ));
     let (_tx, rx) = tokio::sync::watch::channel(knoggin_http::testing::fake_model_state(
         knoggin_core::ops::ModelStatus::Loading,
@@ -1093,4 +1094,181 @@ async fn a_forget_sent_again_without_a_key_answers_once_the_first_is_saved() {
     assert!(matches!(again, knoggin_http::host::Reply::Fresh(f) if !f.deleted));
     assert_eq!(env.counting.count(), saves + 1);
     assert!(after_a_crash(&env).await.is_empty());
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+/// The names of the store's snapshot files, lowest first.
+fn snapshot_files(env: &Env) -> Vec<knoggin_core::snapshot::SnapshotName> {
+    let dir = env.t.backend.store_dir(env.t.store);
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name();
+            knoggin_core::snapshot::SnapshotName::from_file_name(name.to_str()?).ok()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+/// Whether the snapshot file `name` holds a memory with `summary`, opened with its own key.
+fn file_holds(env: &Env, name: knoggin_core::snapshot::SnapshotName, summary: &str) -> bool {
+    let path = env.t.backend.store_dir(env.t.store).join(name.file_name());
+    let bytes = std::fs::read(path).unwrap();
+    let (header, content) = knoggin_crypto::testing::open_snapshot(&bytes).unwrap();
+    let store = knoggin_core::Store::decode(header.content_format, &content).unwrap();
+    store.memories().any(|m| m.summary == summary)
+}
+
+/// A store with an older file, then a marked memory saved in a file of its own, then
+/// forgotten (the forget's own snapshot), then `saves_after` more saves. Returns the file
+/// before the forget, the undo point. With 3 saves after, the 3-newest rule alone no longer
+/// keeps it; with none, that rule would keep it for ever.
+async fn forgotten_marker(
+    env: &Env,
+    ctx: &RequestContext,
+    saves_after: usize,
+) -> knoggin_core::snapshot::SnapshotName {
+    save(env, ctx, "kept").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let marker = save(env, ctx, "the marker").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let undo = *snapshot_files(env).last().unwrap();
+    assert!(file_holds(env, undo, "the marker"));
+    env.t
+        .host
+        .forget_memory(ctx, forget_req(marker), None)
+        .await
+        .unwrap();
+    for i in 0..saves_after {
+        save(env, ctx, &format!("after {i}")).await;
+        assert!(env.t.host.save_all().await.is_empty());
+    }
+    undo
+}
+
+#[tokio::test]
+async fn a_forget_keeps_older_snapshot_files_for_a_day() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let undo = forgotten_marker(&env, &ctx, 3).await;
+    let files = snapshot_files(&env);
+    // The file from before the forget is the undo point; the file older than it goes now.
+    assert_eq!(files[0], undo, "{files:?}");
+    assert!(files.len() >= 4, "past the 3 newest: {files:?}");
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(record.pending_purges.len(), 1);
+    // Almost a day later, at the next pass, it is still there.
+    env.t.clock.advance(24 * HOUR_MS - 1);
+    env.t.backend.thin_all(env.t.clock.now()).await;
+    assert_eq!(snapshot_files(&env), files);
+}
+
+#[tokio::test]
+async fn a_forget_removes_older_snapshot_files_after_a_day() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let undo = forgotten_marker(&env, &ctx, 0).await;
+    env.t.clock.advance(25 * HOUR_MS);
+    // The next save thins by the record: nothing from before the forget is left.
+    save(&env, &ctx, "a day later").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    let files = snapshot_files(&env);
+    assert!(!files.contains(&undo), "{files:?}");
+    assert!(!files.is_empty());
+    for name in files {
+        assert!(!file_holds(&env, name, "the marker"), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_due_purge_reaches_a_store_nobody_opens() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let undo = forgotten_marker(&env, &ctx, 0).await;
+    env.t.host.close(env.t.store).await.unwrap();
+    env.t.host.shutdown();
+    env.t.clock.advance(25 * HOUR_MS);
+    env.t.backend.thin_all(env.t.clock.now()).await;
+    let files = snapshot_files(&env);
+    assert!(!files.contains(&undo), "{files:?}");
+    for name in files {
+        assert!(!file_holds(&env, name, "the marker"), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_purge_finishes_at_the_next_pass() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let undo = forgotten_marker(&env, &ctx, 0).await;
+    env.t.host.close(env.t.store).await.unwrap();
+    env.t.clock.advance(25 * HOUR_MS);
+    // A folder that refuses removals stops the pass.
+    let dir = env.t.backend.store_dir(env.t.store);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Someone who may remove anything anyway (root) cannot see the interruption.
+    let enforced = std::fs::write(dir.join("probe"), b"").is_err();
+    env.t.backend.thin_all(env.t.clock.now()).await;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _ = std::fs::remove_file(dir.join("probe"));
+    if enforced {
+        assert!(snapshot_files(&env).contains(&undo), "the pass was stopped");
+    }
+    env.t.backend.thin_all(env.t.clock.now()).await;
+    assert!(!snapshot_files(&env).contains(&undo));
+}
+
+#[tokio::test]
+async fn an_unreadable_newest_file_after_a_forget_locks_the_store() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "kept").await;
+    let marker = save(&env, &ctx, "the marker").await;
+    assert!(env.t.host.save_all().await.is_empty());
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(marker), None)
+        .await
+        .unwrap();
+    // No flush of the records: the forget's save wrote its record by itself.
+    let newest = *snapshot_files(&env).last().unwrap();
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(record.newest.and_then(|n| n.name()), Some(newest));
+    env.t.host.shutdown();
+    let path = env
+        .t
+        .backend
+        .store_dir(env.t.store)
+        .join(newest.file_name());
+    std::fs::write(path, b"not a snapshot").unwrap();
+    let (host, _) = second_host(&env, fake_config());
+    let e = host.list_namespaces(&ctx).await.unwrap_err();
+    assert_eq!(
+        (e.code, e.reason),
+        (Code::StoreLocked, Some("snapshot_unreadable")),
+        "never the older file that still holds the memory"
+    );
+}
+
+#[tokio::test]
+async fn the_local_open_answers_the_records_forget_counter() {
+    // The host raises the loaded store's counter to it at every open.
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let gone = save(&env, &ctx, "to forget").await;
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap();
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(record.forget_epoch, 1);
+    env.t.host.shutdown();
+    let opened = knoggin_http::host::StoreBackend::open(&*env.t.backend, env.t.store, None)
+        .await
+        .unwrap();
+    assert_eq!((opened.forget_epoch, opened.restore), (1, false));
 }

@@ -271,6 +271,22 @@ fn the_other_roles_refuse_what_they_miss_and_wrong_usage_exits_2() {
         2,
         "cannot be used with",
     );
+    // Lowering the floor is only for a restore that also undoes forgets.
+    refused(
+        &home,
+        "",
+        &[
+            "admin",
+            "restore",
+            "--store",
+            "x",
+            "--snapshot",
+            "1-1",
+            "--below-floor",
+        ],
+        2,
+        "--undo-forgets",
+    );
     refused(&home, "", &["admin", "retire-before"], 2, "<WHEN>");
     refused(
         &home,

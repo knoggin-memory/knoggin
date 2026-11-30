@@ -2701,6 +2701,7 @@ dependencies = [
  "knoggin-crypto",
  "metrics",
  "postcard",
+ "proptest",
  "serde",
  "serde_json",
  "sqlx",

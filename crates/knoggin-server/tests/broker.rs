@@ -26,7 +26,7 @@ use knoggin_crypto::{DataKey, KeyScope, WrappedKey};
 use knoggin_server::broker::api::{OpenAnswer, UploadLink, paths};
 use knoggin_server::link::write_container_call;
 use knoggin_server::storage::names;
-use knoggin_state::record::{Lease, LeaseState, ParkReason, Slot};
+use knoggin_state::record::{AbandonedRange, Lease, LeaseState, Newest, ParkReason, Restore, Slot};
 use knoggin_state::{Cond, StateError};
 use support::{Account, Options, Rig};
 use uuid::Uuid;
@@ -85,6 +85,20 @@ fn wrapped_of(answer: &OpenAnswer) -> WrappedKey {
         blob: base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(&answer.wrapped_key)
             .unwrap(),
+    }
+}
+
+/// A restore of `(g, s)` asked for at `now`, with no forget since and no yes to undo one.
+fn restore_of(g: u64, s: u64, now: i64) -> Restore {
+    Restore {
+        target: Newest {
+            generation: g,
+            sequence: s,
+        },
+        forget_epoch: 0,
+        undo_forgets: false,
+        requested_ms: now,
+        opened_after: None,
     }
 }
 
@@ -331,11 +345,10 @@ async fn open_picks_the_snapshot_the_rules_name() {
     assert_eq!(code(&body).1.as_deref(), Some("snapshot_unreadable"));
 
     // A restore below the recorded newest opens, with `restore`.
-    let restore = SnapshotName::new(g, 1).unwrap().to_string();
-    let chosen = restore.clone();
+    let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore_from = Some(chosen.clone());
+            r.restore = Some(restore_of(g, 1, now));
             Ok::<(), StateError>(())
         })
         .await
@@ -346,7 +359,7 @@ async fn open_picks_the_snapshot_the_rules_name() {
     assert_eq!(answer.snapshot.unwrap().sequence, 1);
     rig.stores
         .update(a.user, a.store, |r| {
-            r.restore_from = None;
+            r.restore = None;
             Ok::<(), StateError>(())
         })
         .await
@@ -677,10 +690,10 @@ async fn uploads_are_create_only_commits_only_raise_newest_and_the_budget_holds(
 
     // Commits.
     let restore = SnapshotName::new(g - 1, 1).unwrap().to_string();
-    let chosen = restore.clone();
+    let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore_from = Some(chosen.clone());
+            r.restore = Some(restore_of(g - 1, 1, now));
             Ok::<(), StateError>(())
         })
         .await
@@ -715,7 +728,7 @@ async fn uploads_are_create_only_commits_only_raise_newest_and_the_budget_holds(
     );
     assert_eq!((record.memory_count, record.namespace_count), (7, 2));
     assert_eq!(record.last_write_client.unwrap().expose(), "claude");
-    assert_eq!(record.restore_from, None);
+    assert_eq!(record.restore, None);
     // A lower name is answered as done and changes nothing.
     let lower = r#"{"memoryCount":1,"namespaceCount":1,"sizeBytes":5}"#.to_owned();
     assert_eq!(commit(1, lower).await.0, StatusCode::OK);
@@ -1550,4 +1563,578 @@ async fn a_new_claim_of_the_same_slot_takes_over_from_its_older_generation() {
             generation: g + 1
         })
     );
+}
+
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+
+/// A commit of `sequence` (under the lease's generation) carrying forget counter `epoch`,
+/// and the `restored` snapshot when given.
+async fn commit_epoch(
+    rig: &Rig,
+    id: Uuid,
+    a: Account,
+    name: (u64, u64),
+    epoch: u64,
+    restored: Option<(u64, u64)>,
+) -> (StatusCode, Bytes) {
+    let mut body = serde_json::json!({
+        "memoryCount": 1, "namespaceCount": 1, "sizeBytes": 5, "forgetEpoch": epoch,
+    });
+    if let Some((g, s)) = restored {
+        body["restored"] = SnapshotName::new(g, s).unwrap().to_string().into();
+    }
+    put(rig, a.store, name.0, name.1, b"saved");
+    let (status, _, bytes) = rig
+        .broker_call(
+            id,
+            a.slot(),
+            Method::POST,
+            &paths::commit(a.store, name.1),
+            body.to_string(),
+        )
+        .await;
+    (status, bytes)
+}
+
+async fn record_of(rig: &Rig, a: Account) -> knoggin_state::record::StoreRecord {
+    rig.stores
+        .get_of(a.user, a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+}
+
+fn at(g: u64, s: u64) -> Newest {
+    Newest {
+        generation: g,
+        sequence: s,
+    }
+}
+
+#[tokio::test]
+async fn a_commit_with_a_higher_forget_counter_schedules_a_purge() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    let now = rig.clock.now();
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 1), 0, None).await.0,
+        StatusCode::OK
+    );
+    assert!(record_of(&rig, a).await.pending_purges.is_empty());
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 2), 1, None).await.0,
+        StatusCode::OK
+    );
+    let record = record_of(&rig, a).await;
+    assert_eq!(record.forget_epoch, 1);
+    let purge = record.pending_purges[0];
+    assert_eq!((purge.first, purge.below), (at(g, 2), at(g, 2)));
+    assert!(purge.due_ms > now + DAY_MS && purge.due_ms <= now + DAY_MS + HOUR_MS);
+    // A lower or equal counter does not.
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 3), 1, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(record_of(&rig, a).await.pending_purges, [purge]);
+    // A late commit of a lower name with a higher counter still holds a forget.
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 1), 2, None).await.0,
+        StatusCode::OK
+    );
+    let record = record_of(&rig, a).await;
+    assert_eq!(record.newest, Some(at(g, 3)), "newest only rises");
+    assert_eq!(record.forget_epoch, 2);
+    assert_eq!(record.pending_purges.len(), 1, "the same hour");
+    assert_eq!(record.pending_purges[0].first, at(g, 1));
+    // The open answer carries the record's counter.
+    let (_, body) = open(&rig, id, a, "").await;
+    assert_eq!(opened(&body).forget_epoch, 2);
+}
+
+#[tokio::test]
+async fn a_forget_counter_far_past_the_records_is_refused() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    commit_epoch(&rig, id, a, (g, 1), 3, None).await;
+    let before = record_of(&rig, a).await;
+    // Pushed to the top, the counter would stop every later purge of the store.
+    for epoch in [u64::MAX, 3 + 1_000_000_001] {
+        let (status, body) = commit_epoch(&rig, id, a, (g, 2), epoch, None).await;
+        assert_eq!(
+            (status, code(&body).0),
+            (StatusCode::BAD_REQUEST, "invalid_argument".to_owned())
+        );
+        assert_eq!(record_of(&rig, a).await, before);
+    }
+    // A billion forgets since the last commit is the most a commit may carry.
+    let (status, _) = commit_epoch(&rig, id, a, (g, 2), 3 + 1_000_000_000, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record_of(&rig, a).await.forget_epoch, 3 + 1_000_000_000);
+}
+
+#[tokio::test]
+async fn a_restore_commit_from_below_a_forget_removes_its_purge_and_a_changed_one_is_refused() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    commit_epoch(&rig, id, a, (g, 1), 0, None).await;
+    commit_epoch(&rig, id, a, (g, 2), 1, None).await;
+    assert_eq!(record_of(&rig, a).await.pending_purges.len(), 1);
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            r.restore = Some(Restore {
+                forget_epoch: 1,
+                undo_forgets: true,
+                ..restore_of(g, 1, now)
+            });
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    // A commit naming another restore than the one that waits: refused, nothing changes.
+    let before = record_of(&rig, a).await;
+    let (status, body) = commit_epoch(&rig, id, a, (g, 3), 2, Some((g, 2))).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::CONFLICT,
+            ("conflict".into(), Some("restore_changed".into()))
+        )
+    );
+    assert_eq!(record_of(&rig, a).await, before);
+    // The restore's own commit: the forget it undid has no purge any more, and the names
+    // it jumped over are remembered.
+    let (status, _) = commit_epoch(&rig, id, a, (g, 3), 2, Some((g, 1))).await;
+    assert_eq!(status, StatusCode::OK);
+    let record = record_of(&rig, a).await;
+    assert!(record.pending_purges.is_empty());
+    assert_eq!(record.restore, None);
+    assert_eq!(record.forget_epoch, 2);
+    assert_eq!(record.newest, Some(at(g, 3)));
+    assert_eq!(
+        record.left_behind,
+        [knoggin_state::record::NameRange {
+            from: at(g, 1),
+            to: at(g, 3)
+        }]
+    );
+    // Once it is done, a commit that still names it is refused.
+    let (status, _) = commit_epoch(&rig, id, a, (g, 4), 2, Some((g, 1))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_waiting_restore_is_dropped_at_open_when_it_may_not_happen() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    for s in 1..=3 {
+        put_sealed(&rig, a.store, g - 1, s, b"content".to_vec()).await;
+    }
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let now = rig.clock.now();
+    let set = |restore: Restore, forget_epoch: u64, purge_below: Option<Newest>| {
+        let rig = &rig;
+        async move {
+            rig.stores
+                .update(a.user, a.store, move |r| {
+                    r.restore = Some(restore);
+                    r.forget_epoch = forget_epoch;
+                    r.purge_below = purge_below;
+                    r.newest = Some(at(g - 1, 3));
+                    Ok::<(), StateError>(())
+                })
+                .await
+                .unwrap();
+        }
+    };
+    let opens_from = |seq: u64, restore: bool| {
+        let rig = &rig;
+        async move {
+            let (status, body) = open(rig, id, a, "").await;
+            assert_eq!(status, StatusCode::OK);
+            let answer = opened(&body);
+            assert_eq!(
+                (answer.snapshot.unwrap().sequence, answer.restore),
+                (seq, restore)
+            );
+        }
+    };
+    // Below a floor that is due: dropped, and the store opens from its newest.
+    set(restore_of(g - 1, 1, now), 0, Some(at(g - 1, 2))).await;
+    opens_from(3, false).await;
+    assert_eq!(record_of(&rig, a).await.restore, None, "cleared at open");
+    // The target is not listed.
+    set(restore_of(g - 1, 9, now), 0, None).await;
+    opens_from(3, false).await;
+    // Asked for longer ago than `retention.days` (7).
+    set(restore_of(g - 1, 1, now - 8 * DAY_MS), 0, None).await;
+    opens_from(3, false).await;
+    // A forget was committed after it was asked for: dropped, even when a person said
+    // forgotten memories may come back.
+    for undo_forgets in [false, true] {
+        let asked = Restore {
+            undo_forgets,
+            ..restore_of(g - 1, 1, now)
+        };
+        set(asked, 1, None).await;
+        opens_from(3, false).await;
+        assert_eq!(record_of(&rig, a).await.restore, None, "{undo_forgets}");
+    }
+    // With no forget since, a confirmed restore is loaded.
+    let confirmed = Restore {
+        undo_forgets: true,
+        forget_epoch: 1,
+        ..restore_of(g - 1, 1, now)
+    };
+    set(confirmed, 1, None).await;
+    opens_from(1, true).await;
+    assert!(
+        record_of(&rig, a).await.restore.is_some(),
+        "kept until its commit"
+    );
+}
+
+/// A restore cleared without its commit: the open that loaded it notes where its uploads
+/// begin, even when that container already held the store; once the restore is dropped,
+/// its upload is never loaded and never committed, not even for a later restore of the
+/// same target. What the store's next open writes is its own again, under the same
+/// generation too, and a later generation's upload is still loaded.
+#[tokio::test]
+async fn an_upload_for_a_restore_cleared_without_its_commit_is_never_loaded() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    for s in 1..=2 {
+        put_sealed(&rig, a.store, g - 1, s, b"content".to_vec()).await;
+    }
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            r.newest = Some(at(g - 1, 2));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            r.restore = Some(restore_of(g - 1, 1, now));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let (_, body) = open(&rig, id, a, "").await;
+    assert!(opened(&body).restore);
+    assert_eq!(
+        record_of(&rig, a).await.restore.unwrap().opened_after,
+        Some(at(g, 0)),
+        "written though the holder stayed the same"
+    );
+    // The restored copy is uploaded; then a forget lands before its commit, so the next
+    // open drops the restore.
+    put_sealed(&rig, a.store, g, 1, b"restored".to_vec()).await;
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.forget_epoch = 1;
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, body) = open(&rig, id, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let answer = opened(&body);
+    assert!(!answer.restore);
+    let link = answer.snapshot.unwrap();
+    assert_eq!(
+        (link.generation, link.sequence),
+        (g - 1, 2),
+        "the newest commit, not the upload"
+    );
+    assert_eq!(answer.next_sequence, 2, "new names go above the upload");
+    let record = record_of(&rig, a).await;
+    assert_eq!(record.restore, None);
+    assert_eq!(
+        record.abandoned,
+        [AbandonedRange {
+            from: at(g, 0),
+            to: Some(at(g, 2)),
+            target: at(g - 1, 1),
+            evicted: false,
+            evicted_ms: None,
+        }]
+    );
+    // The restore's own commit is refused, and changes nothing; so is the same commit
+    // once a new restore of the same target waits.
+    let (status, body) = commit_epoch(&rig, id, a, (g, 1), 1, Some((g - 1, 1))).await;
+    assert_eq!(
+        (status, code(&body).1.as_deref()),
+        (StatusCode::CONFLICT, Some("restore_changed"))
+    );
+    assert_eq!(record_of(&rig, a).await, record);
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            r.restore = Some(Restore {
+                forget_epoch: 1,
+                ..restore_of(g - 1, 1, now)
+            });
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let before = record_of(&rig, a).await;
+    let (status, body) = commit_epoch(&rig, id, a, (g, 1), 2, Some((g - 1, 1))).await;
+    assert_eq!(
+        (status, code(&body).1.as_deref()),
+        (StatusCode::CONFLICT, Some("restore_changed"))
+    );
+    assert_eq!(record_of(&rig, a).await, before);
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.restore = None;
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    // The same container's own next upload, never committed: the next open loads it.
+    put_sealed(&rig, a.store, g, 2, b"its own".to_vec()).await;
+    let (_, body) = open(&rig, id, a, "").await;
+    let link = opened(&body).snapshot.unwrap();
+    assert_eq!((link.generation, link.sequence), (g, 2));
+    // A container that died between its upload and its commit, under a later generation:
+    // its upload is still what the next open loads.
+    let later = warm_lease(&rig, a.slot(), g + 1).await;
+    put_sealed(&rig, a.store, g + 1, 1, b"later".to_vec()).await;
+    let (_, body) = open(&rig, later, a, "").await;
+    let link = opened(&body).snapshot.unwrap();
+    assert_eq!((link.generation, link.sequence), (g + 1, 1));
+    // The range holds no forgotten memory: a commit that raises `newest` past it ends it.
+    assert_eq!(
+        commit_epoch(&rig, later, a, (g + 1, 2), 1, None).await.0,
+        StatusCode::OK
+    );
+    let record = record_of(&rig, a).await;
+    assert_eq!(record.newest, Some(at(g + 1, 2)));
+    assert!(record.abandoned.is_empty());
+}
+
+/// A restore loaded inside the day whose first save is committed only after its target
+/// fell below the floor: refused as `restore_changed` and dropped, its upload abandoned,
+/// and the store opens again from its newest commit.
+#[tokio::test]
+async fn a_restore_commit_after_its_target_fell_below_the_floor_is_refused() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    commit_epoch(&rig, id, a, (g, 1), 0, None).await;
+    commit_epoch(&rig, id, a, (g, 2), 1, None).await;
+    let due = record_of(&rig, a).await.pending_purges[0].due_ms;
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            r.restore = Some(Restore {
+                forget_epoch: 1,
+                undo_forgets: true,
+                ..restore_of(g, 1, now)
+            });
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let (_, body) = open(&rig, id, a, "").await;
+    assert!(opened(&body).restore, "loaded inside the day");
+    rig.clock.advance(due - now);
+    let (status, body) = commit_epoch(&rig, id, a, (g, 3), 2, Some((g, 1))).await;
+    assert_eq!(
+        (status, code(&body).1.as_deref()),
+        (StatusCode::CONFLICT, Some("restore_changed"))
+    );
+    let record = record_of(&rig, a).await;
+    assert_eq!(record.restore, None, "dropped");
+    assert_eq!(record.newest, Some(at(g, 2)), "nothing committed");
+    assert_eq!(record.forget_epoch, 1);
+    assert_eq!(
+        record.abandoned,
+        [AbandonedRange {
+            from: at(g, 2),
+            to: None,
+            target: at(g, 1),
+            evicted: false,
+            evicted_ms: None,
+        }]
+    );
+    let (_, body) = open(&rig, id, a, "").await;
+    let answer = opened(&body);
+    assert!(!answer.restore);
+    let link = answer.snapshot.unwrap();
+    assert_eq!((link.generation, link.sequence), (g, 2));
+    assert_eq!(answer.next_sequence, 4);
+}
+
+/// A loaded restore whose commit comes after a forget was committed: refused as
+/// `restore_changed` and dropped, though a person confirmed it, so that forget is never
+/// undone; what it uploaded is abandoned.
+#[tokio::test]
+async fn a_restore_commit_after_a_later_forget_is_refused() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    commit_epoch(&rig, id, a, (g, 1), 0, None).await;
+    commit_epoch(&rig, id, a, (g, 2), 1, None).await;
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            r.restore = Some(Restore {
+                forget_epoch: 1,
+                undo_forgets: true,
+                ..restore_of(g, 1, now)
+            });
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let (_, body) = open(&rig, id, a, "").await;
+    assert!(opened(&body).restore, "loaded");
+    // A forget committed since the request.
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.forget_epoch = 2;
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, body) = commit_epoch(&rig, id, a, (g, 3), 3, Some((g, 1))).await;
+    assert_eq!(
+        (status, code(&body).1.as_deref()),
+        (StatusCode::CONFLICT, Some("restore_changed"))
+    );
+    let record = record_of(&rig, a).await;
+    assert_eq!(record.restore, None, "dropped");
+    assert_eq!(record.newest, Some(at(g, 2)), "nothing committed");
+    assert_eq!(record.forget_epoch, 2);
+    assert_eq!(
+        record
+            .abandoned
+            .iter()
+            .map(|r| r.target)
+            .collect::<Vec<_>>(),
+        [at(g, 1)]
+    );
+}
+
+/// A record an older build wrote, with a waiting restore and neither where its uploads
+/// begin nor an abandoned range: it opens, and the open notes where they begin.
+#[tokio::test]
+async fn a_record_without_the_abandoned_restore_fields_still_opens() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    put_sealed(&rig, a.store, g - 1, 1, b"content".to_vec()).await;
+    put_sealed(&rig, a.store, g - 1, 2, b"content".to_vec()).await;
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            r.newest = Some(at(g - 1, 2));
+            r.restore = Some(restore_of(g - 1, 1, now));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let (pk, sk) = (format!("user-stores#{}", a.user), a.store.to_string());
+    let mut item = rig.db.get(&pk, &sk).await.unwrap().unwrap();
+    let version = item.version;
+    let doc = item.doc.as_object_mut().unwrap();
+    assert!(doc.remove("abandoned").is_some());
+    let restore = doc.get_mut("restore").unwrap().as_object_mut().unwrap();
+    assert!(restore.remove("opened_after").is_some());
+    rig.db
+        .write(vec![knoggin_state::Write::put(
+            item,
+            Cond::Version(version),
+        )])
+        .await
+        .unwrap();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let (status, body) = open(&rig, id, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let answer = opened(&body);
+    assert!(answer.restore);
+    assert_eq!(answer.snapshot.unwrap().sequence, 1);
+    let record = record_of(&rig, a).await;
+    assert_eq!(record.restore.unwrap().opened_after, Some(at(g, 0)));
+    assert!(record.abandoned.is_empty());
+}
+
+/// A range a ninth abandoned one pushed out, whose names thinning removed: every open keeps
+/// it until the upload-link lifetime (the rig's 5 minutes) and a minute have passed since
+/// the eviction, so an upload whose link was signed before the eviction and that lands three
+/// minutes after it is never loaded. The first open past that, whose listing shows none of
+/// its names, drops it.
+#[tokio::test]
+async fn a_pushed_out_range_stays_while_an_upload_signed_before_it_may_land() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    commit_epoch(&rig, id, a, (g, 1), 0, None).await;
+    let pushed_out = rig.clock.now();
+    let range = AbandonedRange {
+        from: at(g, 1),
+        to: Some(at(g, 3)),
+        target: at(g, 1),
+        evicted: true,
+        evicted_ms: Some(pushed_out),
+    };
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            r.abandoned = vec![range];
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    // Three minutes on: past the minute, inside the link lifetime. Kept, though none of its
+    // names is listed.
+    rig.clock.advance(3 * 60_000);
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    assert_eq!(record_of(&rig, a).await.abandoned, [range]);
+    // The late upload lands in it: never loaded.
+    put_sealed(&rig, a.store, g, 2, b"late".to_vec()).await;
+    let (status, body) = open(&rig, id, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let link = opened(&body).snapshot.unwrap();
+    assert_eq!(
+        (link.generation, link.sequence),
+        (g, 1),
+        "the newest commit"
+    );
+    assert_eq!(record_of(&rig, a).await.abandoned, [range]);
+    // Thinning removes it at once. Kept up to the link lifetime and a minute after the
+    // eviction, dropped by the first open after that.
+    rig.storage.remove(&names::snapshot_key(
+        a.store,
+        SnapshotName::new(g, 2).unwrap(),
+    ));
+    rig.clock.advance(pushed_out + 6 * 60_000 - rig.clock.now());
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    assert_eq!(record_of(&rig, a).await.abandoned, [range]);
+    rig.clock.advance(1);
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    assert!(record_of(&rig, a).await.abandoned.is_empty());
 }

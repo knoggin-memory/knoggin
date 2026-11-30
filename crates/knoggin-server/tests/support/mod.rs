@@ -177,6 +177,7 @@ impl Rig {
             link_ttl: Duration::from_secs(300),
             memory_limit_bytes: options.memory_limit_bytes,
             upload_bytes_per_hour: options.upload_bytes_per_hour,
+            retention_days: 7,
             one_host: options.one_host,
             peers: peers.clone(),
             on_parked,

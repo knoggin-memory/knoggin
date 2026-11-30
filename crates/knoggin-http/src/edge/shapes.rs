@@ -407,6 +407,14 @@ pub(crate) struct SnapshotView {
     pub(crate) sequence: u64,
     pub(crate) size_bytes: u64,
     pub(crate) last_modified: Timestamp,
-    /// `newest`, `restore`, `last_hour`, `hourly`, `daily`, or `null`.
-    pub(crate) kept_because: Option<String>,
+    /// Why it is retained: `newest`, `restore`, `pinned`, `manual`, `before_restore`,
+    /// `deleted`, `undo`, `chain`, `last_hour`, `hourly`, `daily`; `null` when the next
+    /// lifecycle pass removes it.
+    pub(crate) retained_because: Option<String>,
+    /// When it will be removed, or `null`.
+    pub(crate) remove_at: Option<Timestamp>,
+    /// `forget` when `removeAt` is set.
+    pub(crate) remove_because: Option<String>,
+    /// It is from before the newest forget, so it holds memories that were forgotten.
+    pub(crate) holds_forgotten: bool,
 }

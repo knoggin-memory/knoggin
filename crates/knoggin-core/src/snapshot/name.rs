@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Snapshot names (`<generation:010>-<sequence:010>`) and `thin`, the server's rule for
-//! which snapshots of a store are kept.
+//! Snapshot names (`<generation:010>-<sequence:010>`) and `thin`, the rule for which
+//! snapshots of a store are retained.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -112,14 +112,27 @@ pub struct SnapshotObject {
     pub last_modified: Timestamp,
 }
 
-/// Why `thin` keeps a snapshot. When several apply, the first in this order is given.
+/// Why `thin` retains a snapshot. When several apply, the first rule in `thin`'s order is
+/// given.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum KeptBecause {
+pub enum RetainedBecause {
     /// The highest name, or the one the store's record names as newest.
     Newest,
-    /// The snapshot an admin chose to restore.
+    /// The target of a restore that waits.
     Restore,
+    /// A person chose to keep it.
+    Pinned,
+    /// Taken on request, inside its keep-until time.
+    Manual,
+    /// The newest snapshot before a restore, inside its keep-until time.
+    BeforeRestore,
+    /// Deleted, and its 24 hours are not over yet.
+    Deleted,
+    /// The highest name below a forget that is not due yet: what restoring undoes it from.
+    Undo,
+    /// Another retained snapshot needs it. Only incremental snapshots give it.
+    Chain,
     /// The highest name of a 10-minute window within the last hour.
     LastHour,
     /// The highest name of an hour within the last 24 hours.
@@ -128,12 +141,18 @@ pub enum KeptBecause {
     Daily,
 }
 
-impl KeptBecause {
-    /// The label of the admin snapshot list (`keptBecause`).
+impl RetainedBecause {
+    /// The label of the snapshot lists (`retainedBecause`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Newest => "newest",
             Self::Restore => "restore",
+            Self::Pinned => "pinned",
+            Self::Manual => "manual",
+            Self::BeforeRestore => "before_restore",
+            Self::Deleted => "deleted",
+            Self::Undo => "undo",
+            Self::Chain => "chain",
             Self::LastHour => "last_hour",
             Self::Hourly => "hourly",
             Self::Daily => "daily",
@@ -142,25 +161,162 @@ impl KeptBecause {
 }
 
 const MINUTE_MS: i64 = 60_000;
-const HOUR_MS: i64 = 60 * MINUTE_MS;
+/// One hour in milliseconds.
+pub const HOUR_MS: i64 = 60 * MINUTE_MS;
+/// How long a forget or a snapshot delete can be undone: older snapshots are removed 24 to
+/// 25 hours after it. Not a setting.
+pub const UNDO_WINDOW_MS: i64 = 24 * HOUR_MS;
 
-/// The thinning rule of the server's lifecycle task: one label per object,
-/// in the order given, or `None` for an object the next run deletes.
+/// What kind of mark a snapshot carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkKind {
+    /// A person chose to keep it.
+    Pinned,
+    /// Taken on request.
+    Manual,
+    /// The newest snapshot before a restore.
+    BeforeRestore,
+}
+
+/// A mark a person or the system put on a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    /// The snapshot.
+    pub name: SnapshotName,
+    /// What kind.
+    pub kind: MarkKind,
+    /// For `Manual` and `BeforeRestore`: retained until then.
+    pub keep_until_ms: Option<i64>,
+    /// Set when the snapshot was deleted: removed from then on.
+    pub delete_at_ms: Option<i64>,
+}
+
+/// A listed snapshot that a restore cleared without its commit uploaded. Open never loads
+/// it, so it is never the store's newest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbandonedName {
+    /// The snapshot.
+    pub name: SnapshotName,
+    /// When the forgets its memories hold fall due: removed from then on, whatever else
+    /// would keep it. `None` when it holds no forgotten memory.
+    pub remove_at_ms: Option<i64>,
+}
+
+/// What `thin` needs besides the listing, built from the store's record at the caller's
+/// `now`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ThinRules<'a> {
+    /// The newest snapshot the record names.
+    pub newest: Option<SnapshotName>,
+    /// The target of a restore that waits.
+    pub restore: Option<SnapshotName>,
+    /// The floor (`StoreRecord::floor_at(now)`): nothing below it is retained.
+    pub floor: Option<SnapshotName>,
+    /// `first` of each purge that is not due yet.
+    pub pending: &'a [SnapshotName],
+    /// Marks on snapshots.
+    pub marks: &'a [Mark],
+    /// The listed snapshots that restores cleared without their commit uploaded.
+    pub abandoned: &'a [AbandonedName],
+    /// `retention.days`.
+    pub retention_days: u32,
+}
+
+impl ThinRules<'_> {
+    /// Rules 0 to 8 of [`thin`] for each of `names`: `Some(Some(label))` retained,
+    /// `Some(None)` removed, `None` where none of them decides. The local backend's own
+    /// thinning applies the same rules before its own.
+    pub fn decide(
+        &self,
+        names: &[SnapshotName],
+        now: Timestamp,
+    ) -> Vec<Option<Option<RetainedBecause>>> {
+        let now = now.millis();
+        let abandoned = |name: SnapshotName| self.abandoned.iter().find(|a| a.name == name);
+        // An abandoned upload is never the store's state: neither its newest nor an undo
+        // point.
+        let kept: Vec<SnapshotName> = names
+            .iter()
+            .copied()
+            .filter(|n| abandoned(*n).is_none())
+            .collect();
+        let highest = kept.iter().max().copied();
+        // The undo point of each pending purge: the highest name below its first forget.
+        let undo: Vec<SnapshotName> = self
+            .pending
+            .iter()
+            .filter_map(|first| kept.iter().filter(|n| *n < first).max().copied())
+            .collect();
+        names
+            .iter()
+            .map(|&name| {
+                let marks = || self.marks.iter().filter(move |m| m.name == name);
+                let deleted_at = marks().filter_map(|m| m.delete_at_ms).min();
+                if abandoned(name).is_some_and(|a| a.remove_at_ms.is_some_and(|t| t <= now)) {
+                    return Some(None);
+                }
+                if Some(name) == highest || Some(name) == self.newest {
+                    return Some(Some(RetainedBecause::Newest));
+                }
+                if self.floor.is_some_and(|f| name < f) {
+                    return Some(None);
+                }
+                if deleted_at.is_some_and(|t| t <= now) {
+                    return Some(None);
+                }
+                if Some(name) == self.restore {
+                    return Some(Some(RetainedBecause::Restore));
+                }
+                if marks().any(|m| m.kind == MarkKind::Pinned) {
+                    return Some(Some(RetainedBecause::Pinned));
+                }
+                if deleted_at.is_some() {
+                    return Some(Some(RetainedBecause::Deleted));
+                }
+                if undo.contains(&name) {
+                    return Some(Some(RetainedBecause::Undo));
+                }
+                marks()
+                    .filter(|m| m.keep_until_ms.is_some_and(|t| now < t))
+                    .find_map(|m| match m.kind {
+                        MarkKind::Manual => Some(Some(RetainedBecause::Manual)),
+                        MarkKind::BeforeRestore => Some(Some(RetainedBecause::BeforeRestore)),
+                        MarkKind::Pinned => None,
+                    })
+            })
+            .collect()
+    }
+}
+
+/// The thinning rule of the server's lifecycle task: one label per object, or `None` for
+/// an object the next run deletes. For each object the first rule that applies decides:
 ///
-/// Kept: the highest name and the recorded `newest` (even below unrecorded higher
-/// names); `restore_from`; of the last hour (`now - 60 min < t <= now`) the highest
-/// name of each 10-minute window; of the last 24 hours the highest of each hour; and
-/// the highest of each UTC day of today and the `retention_days - 1` days before.
-/// Windows follow the UTC clock. `last_modified` only places an object in a window;
-/// within a window the highest name wins, so a late upload never pushes out a higher
-/// name. A `last_modified` after `now` (a clock ahead) counts as `now`.
+/// 0. uploaded by a restore cleared without its commit, and the forgets its memories hold
+///    are due: removed;
+/// 1. the highest name that is not such an upload, or the recorded `newest`: `newest`
+///    (even below unrecorded higher names, and even when a floor lies above everything);
+/// 2. below the floor: removed, whatever else would keep it;
+/// 3. deleted, and its time has come: removed;
+/// 4. the restore target: `restore`;
+/// 5. pinned: `pinned`;
+/// 6. deleted, and its time has not come: `deleted`;
+/// 7. the highest name below the first forget of a purge that is not due, uploads of a
+///    restore cleared without its commit left out: `undo`;
+/// 8. manual or before-restore, inside its keep-until time: `manual`, `before_restore`;
+/// 9. the windows: of the last hour (`now - 60 min < t <= now`) the highest name of each
+///    10-minute window, of the last 24 hours the highest of each hour, and the highest of
+///    each UTC day of today and the `retention_days - 1` days before; else removed.
+///
+/// Windows follow the UTC clock. `last_modified` only places an object in a window; within
+/// a window the highest name wins, so a late upload never pushes out a higher name. A
+/// `last_modified` after `now` (a clock ahead) counts as `now`.
 pub fn thin(
     objects: &[SnapshotObject],
-    restore_from: Option<SnapshotName>,
-    newest: Option<SnapshotName>,
-    retention_days: u32,
+    rules: &ThinRules<'_>,
     now: Timestamp,
-) -> Vec<Option<KeptBecause>> {
+) -> Vec<Option<RetainedBecause>> {
+    let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
+    let decided = rules.decide(&names, now);
     let now = now.millis();
     let today = now.div_euclid(MILLIS_PER_DAY);
     let windows = |t: i64| {
@@ -168,34 +324,30 @@ pub fn thin(
         let age = now.saturating_sub(t);
         let day = t.div_euclid(MILLIS_PER_DAY);
         [
-            (age < HOUR_MS).then(|| (KeptBecause::LastHour, t.div_euclid(10 * MINUTE_MS))),
-            (age < 24 * HOUR_MS).then(|| (KeptBecause::Hourly, t.div_euclid(HOUR_MS))),
-            (today.saturating_sub(day) < i64::from(retention_days))
-                .then_some((KeptBecause::Daily, day)),
+            (age < HOUR_MS).then(|| (RetainedBecause::LastHour, t.div_euclid(10 * MINUTE_MS))),
+            (age < 24 * HOUR_MS).then(|| (RetainedBecause::Hourly, t.div_euclid(HOUR_MS))),
+            (today.saturating_sub(day) < i64::from(rules.retention_days))
+                .then_some((RetainedBecause::Daily, day)),
         ]
     };
-    let mut best: BTreeMap<(KeptBecause, i64), SnapshotName> = BTreeMap::new();
+    let mut best: BTreeMap<(RetainedBecause, i64), SnapshotName> = BTreeMap::new();
     for o in objects {
         for key in windows(o.last_modified.millis()).into_iter().flatten() {
             let top = best.entry(key).or_insert(o.name);
             *top = (*top).max(o.name);
         }
     }
-    let highest = objects.iter().map(|o| o.name).max();
     objects
         .iter()
-        .map(|o| {
-            if Some(o.name) == highest || Some(o.name) == newest {
-                return Some(KeptBecause::Newest);
-            }
-            if Some(o.name) == restore_from {
-                return Some(KeptBecause::Restore);
-            }
-            windows(o.last_modified.millis())
-                .into_iter()
-                .flatten()
-                .find(|key| best.get(key) == Some(&o.name))
-                .map(|(why, _)| why)
+        .zip(decided)
+        .map(|(o, decided)| {
+            decided.unwrap_or_else(|| {
+                windows(o.last_modified.millis())
+                    .into_iter()
+                    .flatten()
+                    .find(|key| best.get(key) == Some(&o.name))
+                    .map(|(why, _)| why)
+            })
         })
         .collect()
 }

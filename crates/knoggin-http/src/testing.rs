@@ -59,6 +59,9 @@ pub struct TestHost {
     pub model: watch::Sender<ModelState>,
     /// The cell of the providers; filled when the model is ready.
     pub providers: Arc<OnceCell<Providers>>,
+    /// The backend's clock, which times the forget rules: it starts at the real time and
+    /// moves only when a test moves it.
+    pub clock: knoggin_state::testing::TestClock,
 }
 
 impl std::fmt::Debug for TestHost {
@@ -110,11 +113,14 @@ impl TestHost {
             )
             .await
             .unwrap();
+        let clock = knoggin_state::testing::TestClock::new();
+        clock.advance(knoggin_state::system_clock()() - clock.now());
         let backend = Arc::new(LocalBackend::new(
             &dir.join("data"),
             keys.clone(),
             stores.clone(),
             7,
+            clock.clock(),
         ));
         let (model, rx) = watch::channel(fake_model_state(ModelStatus::Loading));
         let providers = Arc::new(OnceCell::new());
@@ -129,6 +135,7 @@ impl TestHost {
             store,
             model,
             providers,
+            clock,
         };
         if ready {
             t.make_ready();

@@ -47,7 +47,7 @@
     enabled: !!chosenStore,
   }));
 
-  const KEPT: Record<string, string> = { newest: 'Latest', last_hour: 'Last hour', hourly: 'Hourly', daily: 'Daily', restore: 'Restore point' };
+  const RETAINED: Record<string, string> = { newest: 'Latest', last_hour: 'Last hour', hourly: 'Hourly', daily: 'Daily', restore: 'Restore point', undo: 'Before a forget' };
   const s = $derived(status.data);
   const BACKENDS: Record<string, string> = {
     dynamodb: 'DynamoDB',
@@ -118,14 +118,14 @@
             <div class="table-scroll">
               <div class="table snaps-table flush" role="table" aria-label="Snapshots">
                 <div class="thead" role="row">
-                  <span role="columnheader">Snapshot</span><span role="columnheader">Restore ID</span><span role="columnheader">Taken</span><span role="columnheader">Kept as</span><span role="columnheader" class="num">Size</span>
+                  <span role="columnheader">Snapshot</span><span role="columnheader">Restore ID</span><span role="columnheader">Taken</span><span role="columnheader">Retained as</span><span role="columnheader" class="num">Size</span>
                 </div>
                 {#each snaps.data as sn (sn.name)}
                   <div class="trow" role="row">
                     <span role="cell" class="val">{sn.sequence}</span>
                     <span role="cell" class="val">{sn.name}</span>
                     <span role="cell" class="val">{ago(ms(sn.lastModified))}</span>
-                    <span role="cell">{sn.keptBecause ? KEPT[sn.keptBecause] : ''}</span>
+                    <span role="cell">{sn.retainedBecause ? RETAINED[sn.retainedBecause] : ''}</span>
                     <span role="cell" class="val num">{bytes(sn.sizeBytes)}</span>
                   </div>
                 {/each}

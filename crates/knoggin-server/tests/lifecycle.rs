@@ -17,7 +17,7 @@ use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
 use knoggin_server::lifecycle::Lifecycle;
 use knoggin_server::settings::RetentionSettings;
 use knoggin_server::storage::{MemoryStorage, ObjectStorage, names};
-use knoggin_state::record::Newest;
+use knoggin_state::record::{Newest, Restore};
 use knoggin_state::testing::TestClock;
 use knoggin_state::{LocalFileDb, NewStore, NewUser, StateDb, StateError, Stores, Users};
 use uuid::Uuid;
@@ -171,7 +171,16 @@ async fn thinning_keeps_the_windows_the_newest_and_the_restore() {
                 generation: g,
                 sequence: 3,
             });
-            s.restore_from = Some(SnapshotName::new(g, 1).unwrap().to_string());
+            s.restore = Some(Restore {
+                target: Newest {
+                    generation: g,
+                    sequence: 1,
+                },
+                forget_epoch: 0,
+                undo_forgets: false,
+                requested_ms: now,
+                opened_after: None,
+            });
             Ok::<_, StateError>(())
         })
         .await
@@ -311,4 +320,149 @@ async fn a_bucket_that_fails_erases_no_record() {
             .unwrap()
             .is_empty()
     );
+}
+
+const DAY: i64 = MILLIS_PER_DAY;
+
+fn at(generation: u64, sequence: u64) -> Newest {
+    Newest {
+        generation,
+        sequence,
+    }
+}
+
+/// A store with six snapshots: 2 a day old (a daily window keeps it), 1, 3, 4 and 5 a
+/// month old (no window keeps them), and 6, now, whose commit held a forget.
+async fn forgotten(w: &World) -> (UserId, StoreId, Vec<String>) {
+    let (user, store) = w.user().await;
+    let now = w.clock.now();
+    let keys: Vec<String> = (1..=6)
+        .map(|s| {
+            let t = match s {
+                2 => now - DAY - HOUR,
+                6 => now,
+                _ => now - 30 * DAY,
+            };
+            w.put(store, 1, s, t)
+        })
+        .collect();
+    w.stores
+        .update(user, store, |r| {
+            r.newest = Some(at(1, 6));
+            r.note_forget(at(1, 6), 1, now);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    (user, store, keys)
+}
+
+#[tokio::test]
+async fn after_a_forget_the_older_snapshots_stay_a_day_and_then_go() {
+    let w = world().await;
+    let (_, store, keys) = forgotten(&w).await;
+    // At once: the windows keep 2, the undo point 5 stays, 1, 3 and 4 go.
+    w.run().await;
+    let left = w.keys_of(store);
+    assert_eq!(
+        left,
+        [&keys[1], &keys[4], &keys[5]].map(String::clone),
+        "{left:?}"
+    );
+    // 25 hours later everything below the forget snapshot goes.
+    w.clock.advance(25 * HOUR);
+    w.run().await;
+    assert_eq!(w.keys_of(store), [keys[5].clone()]);
+}
+
+#[tokio::test]
+async fn the_highest_snapshot_survives_a_floor_above_everything() {
+    let w = world().await;
+    let (user, store, keys) = forgotten(&w).await;
+    w.stores
+        .update(user, store, |r| {
+            r.purge_below = Some(at(9, 9));
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    w.run().await;
+    assert_eq!(w.keys_of(store), [keys[5].clone()]);
+}
+
+/// The bucket, and a store record write while a pass lists the store's snapshots: what a
+/// restore asked for in the middle of a pass looks like to the lifecycle task.
+struct WritesDuringList {
+    inner: Arc<MemoryStorage>,
+    stores: Stores,
+    store: (UserId, StoreId),
+    target: Newest,
+}
+
+#[async_trait::async_trait]
+impl ObjectStorage for WritesDuringList {
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<knoggin_server::storage::ObjectInfo>, knoggin_server::storage::StorageError>
+    {
+        let target = self.target;
+        self.stores
+            .update(self.store.0, self.store.1, |r| {
+                r.restore = Some(Restore {
+                    target,
+                    forget_epoch: r.forget_epoch,
+                    undo_forgets: true,
+                    requested_ms: 0,
+                    opened_after: None,
+                });
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+        self.inner.list(prefix).await
+    }
+    async fn presign_get(
+        &self,
+        key: &str,
+        ttl: std::time::Duration,
+        now: Timestamp,
+    ) -> Result<knoggin_server::storage::SignedRequest, knoggin_server::storage::StorageError> {
+        self.inner.presign_get(key, ttl, now).await
+    }
+    async fn presign_put_new(
+        &self,
+        key: &str,
+        len: u64,
+        ttl: std::time::Duration,
+        now: Timestamp,
+    ) -> Result<knoggin_server::storage::SignedRequest, knoggin_server::storage::StorageError> {
+        self.inner.presign_put_new(key, len, ttl, now).await
+    }
+    async fn delete(&self, keys: &[String]) -> Result<(), knoggin_server::storage::StorageError> {
+        self.inner.delete(keys).await
+    }
+}
+
+#[tokio::test]
+async fn the_record_is_read_again_before_deleting() {
+    let w = world().await;
+    let (user, store, keys) = forgotten(&w).await;
+    let lifecycle = Lifecycle {
+        db: w.db.clone(),
+        postgres: None,
+        storage: Arc::new(WritesDuringList {
+            inner: w.storage.clone(),
+            stores: w.stores.clone(),
+            store: (user, store),
+            target: at(1, 3),
+        }),
+        retention: w.lifecycle.retention,
+    };
+    lifecycle
+        .run_once(Timestamp::from_millis(w.clock.now()))
+        .await
+        .unwrap();
+    // The restore written after the pass read its list of stores keeps its target.
+    assert!(w.keys_of(store).contains(&keys[2]));
 }

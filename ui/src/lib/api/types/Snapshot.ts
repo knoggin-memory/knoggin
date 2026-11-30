@@ -11,6 +11,20 @@ export type Snapshot = {
  */
 name: string, generation: number, sequence: number, sizeBytes: number, lastModified: string, 
 /**
- * `newest`, `restore`, `last_hour`, `hourly`, `daily`, or `null`.
+ * Why it is retained: `newest`, `restore`, `pinned`, `manual`, `before_restore`,
+ * `deleted`, `undo`, `chain`, `last_hour`, `hourly`, `daily`; `null` when the next
+ * lifecycle pass removes it.
  */
-keptBecause: string | null, };
+retainedBecause: string | null, 
+/**
+ * When it will be removed, or `null`.
+ */
+removeAt: string | null, 
+/**
+ * `forget` when `removeAt` is set.
+ */
+removeBecause: string | null, 
+/**
+ * It is from before the newest forget, so it holds memories that were forgotten.
+ */
+holdsForgotten: boolean, };

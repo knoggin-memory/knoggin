@@ -77,7 +77,7 @@ Set the new image digest in `.env` first. On stop the router parks every user, s
 
 ## Backups
 
-- **Snapshots** in the bucket are encrypted. The lifecycle task keeps the newest one, then one per 10 minutes for an hour, one per hour for a day, and one per day for `retention.days` (7) days.
+- **Snapshots** in the bucket are encrypted. The lifecycle task keeps the newest one, then one per 10 minutes for an hour, one per hour for a day, and one per day for `retention.days` (7) days. After a forget, every older snapshot goes 24 to 25 hours later, so a forgotten memory can be brought back by a restore for a day and then leaves the bucket.
 - **The database** is dumped every night to `./backups/knoggin-<weekday>.sql`. A dump shows only record keys (IDs and hashes), version numbers and expiry times; every document in it is sealed. Keep the folder private all the same, and copy it off the host.
 - **The keys:** keep copies of `secrets/master_key` and `secrets/state_key` away from the host. A dump without the state key, or a snapshot without the master key, is unreadable.
 

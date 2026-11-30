@@ -282,6 +282,12 @@ enum AdminCommand {
         snapshot: Option<String>,
         #[arg(long)]
         cancel: bool,
+        /// Confirm that memories forgotten after the snapshot come back.
+        #[arg(long, requires = "snapshot")]
+        undo_forgets: bool,
+        /// Restore a snapshot older than the floor, brought back from bucket versions.
+        #[arg(long, requires = "undo_forgets")]
+        below_floor: bool,
     },
     /// Replace the master key, the state key and the field key, and seal every record again
     /// (routers and the lifecycle task stopped). Everyone signs in again. Refuses while the
@@ -654,14 +660,23 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                     .into_iter()
                     .flatten()
                     .map(|i| {
+                        let removed = match i["removeAt"].as_str() {
+                            Some(at) => format!("  removed at {at}"),
+                            None => String::new(),
+                        };
                         format!(
-                            "{}  {} bytes  {}  {}",
+                            "{}  {} bytes  {}  {}{removed}{}",
                             i["name"].as_str().unwrap_or(""),
                             i["sizeBytes"],
                             i["lastModified"].as_str().unwrap_or(""),
-                            i["keptBecause"]
+                            i["retainedBecause"]
                                 .as_str()
-                                .unwrap_or("(goes at the next lifecycle run)")
+                                .unwrap_or("(goes at the next lifecycle run)"),
+                            if i["holdsForgotten"] == true {
+                                "  holds forgotten memories"
+                            } else {
+                                ""
+                            }
                         )
                     })
                     .collect::<Vec<_>>()
@@ -673,21 +688,36 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
             store,
             snapshot,
             cancel,
+            undo_forgets,
+            below_floor,
         } => {
             let store = store_id(&store)?;
             if cancel {
                 admin.cancel_restore(store).await?;
                 ctx.print(&json!({ "cancelled": true }), || {
-                    "The restore is cancelled.".into()
+                    "The restore is cancelled. Scheduled purges stay.".into()
                 });
                 return Ok(0);
             }
             let name = admin::parse_snapshot(snapshot.as_deref().unwrap_or_default())?;
-            match admin.restore(store, name, admin::RESTORE_WAIT).await? {
+            let flags = admin::RestoreFlags {
+                undo_forgets,
+                below_floor,
+            };
+            let caveat = "It will not happen if a purge removes the snapshot first.";
+            match admin
+                .restore(store, name, flags, admin::RESTORE_WAIT)
+                .await?
+            {
                 RestoreOutcome::Parked => {
                     ctx.print(
                         &json!({ "snapshot": name.to_string(), "parked": true }),
-                        || format!("The store opens from {name} on its next request."),
+                        || {
+                            format!(
+                                "The restore takes effect when the store is next opened: it \
+                                 opens from {name} on its next request. {caveat}"
+                            )
+                        },
                     );
                     Ok(0)
                 }
@@ -695,7 +725,8 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                     ctx.print(&json!({ "snapshot": name.to_string(), "parked": false }), || {
                         format!(
                             "The user's container did not park within 150 seconds; the restore of \
-                             {name} takes effect when it next parks."
+                             {name} takes effect when the store is next opened, after that \
+                             container parks. {caveat}"
                         )
                     });
                     Ok(1)

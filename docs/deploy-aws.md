@@ -154,7 +154,7 @@ Replace `["admin","selftest"]` with the command you need. The output is in the r
 
 ## Restore
 
-**One store from an older snapshot:** list its snapshots with `admin snapshots --store <id>` (or the web UI's Server status page), then run `admin restore --store <id> --snapshot <generation>-<sequence>`. The user's container parks, and the next open loads that snapshot. Nothing is deleted, so a restore can be undone by restoring the snapshot that was newest before.
+**One store from an older snapshot:** list its snapshots with `admin snapshots --store <id>` (or the web UI's Server status page), then run `admin restore --store <id> --snapshot <generation>-<sequence>`. The container that serves the store parks, and the next open loads that snapshot. A snapshot from before a forget needs `--undo-forgets`, and only for the day after the forget: then the older snapshots are removed. [Operations](operations.md#restoring-a-store) has the details.
 
 **The state database:** DynamoDB point-in-time recovery is on, so AWS can restore the table as of a past moment, into a new table. Putting that table in place of the module's is a manual step the module does not automate. A restored table brings back what was true then: API keys revoked since then work again, ended sessions and removed users return. Revoke those keys and remove those users again afterwards. The table holds one item `state-key`, the key that seals every other item, wrapped by the KMS key. Never delete it, and restore it together with the table: without it nothing in the table can be read, and the router, the lifecycle task and admin commands do not start.
 

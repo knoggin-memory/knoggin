@@ -688,8 +688,16 @@ impl StoreHost {
                 generation,
                 next_sequence,
                 restore,
+                forget_epoch,
                 snapshot,
             } = opened;
+            // The counter never goes back: a restored commit always carries one above the
+            // record's, so forgets made after it are seen as new.
+            let raise_to = if restore {
+                forget_epoch.saturating_add(1)
+            } else {
+                forget_epoch
+            };
             let name = snapshot.as_ref().map(|s| s.name);
             let model = self.config.model.clone();
             let max_len = self.config.memory_budget.unwrap_or(u64::MAX);
@@ -704,6 +712,8 @@ impl StoreHost {
                         (store, Some(len))
                     }
                 };
+                // Before `saved`: raising the counter alone is not a change to save.
+                store.raise_forgets(raise_to);
                 let saved = store.changes();
                 store.on_open(now);
                 if *store.model() != model {

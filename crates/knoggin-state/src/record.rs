@@ -5,6 +5,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use knoggin_core::snapshot::{AbandonedName, HOUR_MS, SnapshotName, UNDO_WINDOW_MS};
 use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use serde::de::DeserializeOwned;
@@ -186,13 +187,275 @@ pub enum StoreKind {
     App,
 }
 
-/// The newest committed snapshot of a store.
+/// A snapshot name in a record: the newest committed snapshot of a store, a forget
+/// snapshot, a restore target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Newest {
     /// Lease generation.
     pub generation: u64,
     /// Sequence within the generation.
     pub sequence: u64,
+}
+
+impl Newest {
+    /// The snapshot name; `None` for numbers no name can hold (a record changed outside
+    /// Knoggin).
+    pub fn name(self) -> Option<SnapshotName> {
+        SnapshotName::new(self.generation, self.sequence).ok()
+    }
+}
+
+impl From<SnapshotName> for Newest {
+    fn from(name: SnapshotName) -> Self {
+        Self {
+            generation: name.generation(),
+            sequence: name.sequence(),
+        }
+    }
+}
+
+/// A purge that is not due yet: at `due_ms`, everything below `below` goes. One entry per
+/// hour of forgets, so every forget gets at least 24 hours and at most 25.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingPurge {
+    /// The first forget snapshot of this hour. Anything below it is from before the forget.
+    pub first: Newest,
+    /// The last forget snapshot of this hour. Everything below it is deleted when due.
+    pub below: Newest,
+    /// When the purge takes effect, in milliseconds.
+    pub due_ms: i64,
+    /// The highest forget counter among its forgets. A restore asked for while the
+    /// record's counter was below it does not undo it: one of its forgets came after.
+    #[serde(default)]
+    pub last_epoch: u64,
+}
+
+/// Names strictly between `from` and `to`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NameRange {
+    /// The lower end, outside the range.
+    pub from: Newest,
+    /// The upper end, outside the range.
+    pub to: Newest,
+}
+
+impl NameRange {
+    /// Whether `name` lies strictly between the ends: a restore there goes back to where a
+    /// memory an undo brought back is forgotten.
+    fn holds(&self, name: Newest) -> bool {
+        self.from < name && name < self.to
+    }
+}
+
+/// A restore that waits for the store's next open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Restore {
+    /// The snapshot to load.
+    pub target: Newest,
+    /// The record's forget counter when the restore was asked for.
+    pub forget_epoch: u64,
+    /// A person confirmed that forgotten memories may come back.
+    pub undo_forgets: bool,
+    /// When it was asked for.
+    pub requested_ms: i64,
+    /// Set by each open that loads it: the last name of that open's generation before the
+    /// first one it may write, the lowest over every such open. What a container uploads
+    /// for the restore lies above it.
+    #[serde(default)]
+    pub opened_after: Option<Newest>,
+}
+
+/// The names a restore cleared without its commit may have uploaded: strictly between
+/// `from` and `to`, or above `from` while `to` is unset. They hold the memories of
+/// `target`. Open never loads them, and they go when `target` would.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AbandonedRange {
+    /// `Restore::opened_after` of the restore.
+    pub from: Newest,
+    /// The first name of the store's next open, set by that open.
+    pub to: Option<Newest>,
+    /// What the uploads hold: the restore's target, counted as its own target when that
+    /// was an abandoned upload too.
+    pub target: Newest,
+    /// Whether a ninth range pushed it out: its names go at once, whatever their target,
+    /// are never a restore target, and the range is dropped once an open's listing shows
+    /// none of them and an upload on its way then has landed (`drop_evicted`).
+    #[serde(default)]
+    pub evicted: bool,
+    /// When it was pushed out, in milliseconds of the router's clock. Unset when that
+    /// happened off the router (the operator's cancel), until the router's next open stamps
+    /// it (`drop_evicted`).
+    #[serde(default)]
+    pub evicted_ms: Option<i64>,
+}
+
+impl AbandonedRange {
+    /// Whether a ninth range pushed it out.
+    pub fn evicted(&self) -> bool {
+        self.evicted
+    }
+
+    /// Whether `name` lies in the range.
+    fn holds(&self, name: Newest) -> bool {
+        self.from < name && self.to.is_none_or(|to| name < to)
+    }
+}
+
+/// At most this many ranges in `StoreRecord::left_behind`; past it the two oldest merge.
+const MAX_LEFT_BEHIND: usize = 8;
+
+/// At most this many ranges in `StoreRecord::abandoned` whose names are kept. Past it the
+/// oldest is evicted (`evict_oldest`): its names go at once, as they are never loaded and
+/// never needed (their target can be restored itself). Merging two ranges instead would
+/// hide the names between them from open.
+const MAX_ABANDONED: usize = 8;
+
+/// How long an evicted abandoned range stays past the upload-link lifetime after it was
+/// pushed out, for an upload whose link was signed before then to land.
+// ponytail: an upload that started in time but outlasts its link by more than this lands
+// outside every range; key the wait to the upload's own end if slow uploads matter
+pub const EVICTED_UPLOAD_MARGIN_MS: i64 = 60_000;
+
+/// When a purge made at `now_ms` falls due: at the end of the hour that 24 hours from now
+/// falls in.
+fn due_after(now_ms: i64) -> i64 {
+    ((now_ms + UNDO_WINDOW_MS).div_euclid(HOUR_MS) + 1) * HOUR_MS
+}
+
+/// The fields of a store record that the forget rules read, from a `StoreRecord` or a
+/// `ThinTarget`.
+#[derive(Clone, Copy)]
+pub(crate) struct ForgetFields<'a> {
+    pub(crate) newest: Option<Newest>,
+    pub(crate) restore: Option<Restore>,
+    pub(crate) purge_below: Option<Newest>,
+    pub(crate) pending: &'a [PendingPurge],
+    pub(crate) floor_again: Option<PendingPurge>,
+    pub(crate) abandoned: &'a [AbandonedRange],
+}
+
+impl ForgetFields<'_> {
+    /// Every purge that is not folded yet: the pending ones and a lowered floor's return.
+    fn purges(&self) -> impl Iterator<Item = &PendingPurge> {
+        self.pending.iter().chain(self.floor_again.as_ref())
+    }
+
+    /// `StoreRecord::floor_at`.
+    pub(crate) fn floor_at(&self, now_ms: i64) -> Option<Newest> {
+        self.purges()
+            .filter(|p| p.due_ms <= now_ms)
+            .map(|p| p.below)
+            .chain(self.purge_below)
+            .max()
+    }
+
+    /// `StoreRecord::not_due_firsts`.
+    pub(crate) fn not_due_firsts(&self, now_ms: i64) -> Vec<SnapshotName> {
+        self.purges()
+            .filter(|p| p.due_ms > now_ms)
+            .filter_map(|p| p.first.name())
+            .collect()
+    }
+
+    /// `StoreRecord::newest_forget`.
+    fn newest_forget(&self) -> Option<Newest> {
+        self.purges().map(|p| p.below).chain(self.purge_below).max()
+    }
+
+    /// The abandoned range `name` lies in, else, for a name above `newest`, the uploads of
+    /// the waiting restore once an open loaded it.
+    fn range_of(&self, name: Newest) -> Option<AbandonedRange> {
+        if let Some(a) = self.abandoned.iter().find(|a| a.holds(name)) {
+            return Some(*a);
+        }
+        let r = self.restore?;
+        let from = r.opened_after?;
+        let uploads = AbandonedRange {
+            from,
+            to: None,
+            target: self.abandoned_target(r.target),
+            evicted: false,
+            evicted_ms: None,
+        };
+        (uploads.holds(name) && self.newest.is_none_or(|n| name > n)).then_some(uploads)
+    }
+
+    /// `target` counted through the abandoned ranges only.
+    fn abandoned_target(&self, target: Newest) -> Newest {
+        self.abandoned
+            .iter()
+            .find(|a| a.holds(target))
+            .map_or(target, |a| a.target)
+    }
+
+    /// `StoreRecord::counts_as`.
+    fn counts_as(&self, name: Newest) -> Newest {
+        self.range_of(name).map_or(name, |a| a.target)
+    }
+
+    /// `StoreRecord::evicted`.
+    fn evicted(&self, name: Newest) -> bool {
+        self.abandoned.iter().any(|a| a.evicted() && a.holds(name))
+    }
+
+    /// `StoreRecord::remove_at`.
+    fn remove_at(&self, name: Newest, now_ms: i64) -> Option<i64> {
+        if self.evicted(name) {
+            return Some(now_ms);
+        }
+        let held = self.counts_as(name);
+        if self.floor_at(now_ms).is_some_and(|f| held < f) {
+            return Some(now_ms);
+        }
+        self.purges()
+            .filter(|p| held < p.below && p.due_ms > now_ms)
+            .map(|p| p.due_ms)
+            .min()
+    }
+
+    /// `StoreRecord::restore_expired`.
+    fn restore_expired(&self, now_ms: i64) -> bool {
+        self.restore.is_some_and(|r| {
+            self.evicted(r.target)
+                || self
+                    .floor_at(now_ms)
+                    .is_some_and(|f| self.abandoned_target(r.target) < f)
+        })
+    }
+
+    /// `StoreRecord::abandoned_names`.
+    // ponytail: the uploads of a waiting restore whose day is over stay until its next
+    // commit or the store's next open drops it, as a broker clock behind the lifecycle's
+    // could still take that commit; remove them after a clock margin if stores that are
+    // never opened again matter
+    pub(crate) fn abandoned_names(
+        &self,
+        names: &[SnapshotName],
+        now_ms: i64,
+    ) -> Vec<AbandonedName> {
+        names
+            .iter()
+            .filter(|&&name| self.abandoned.iter().any(|a| a.holds(Newest::from(name))))
+            .map(|&name| AbandonedName {
+                name,
+                remove_at_ms: self.remove_at(Newest::from(name), now_ms),
+            })
+            .collect()
+    }
+}
+
+/// Why `StoreRecord::ask_restore` refuses a restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreRefused {
+    /// A restore already waits.
+    Waiting,
+    /// The target is below the floor.
+    BelowFloor,
+    /// The target is a copy whose abandoned range a ninth one pushed out: it is being
+    /// removed, and what it holds is its range's target, which can be restored instead.
+    Evicted,
+    /// The target brings forgotten memories back, and nobody confirmed that.
+    UndoesForgets,
 }
 
 /// What one container serves. Written `user:<uuid>` and `store:<uuid>` in keys, the link
@@ -274,8 +537,30 @@ pub struct StoreRecord {
     pub last_write_client: Option<Sensitive<String>>,
     /// The newest committed snapshot.
     pub newest: Option<Newest>,
-    /// A snapshot name an admin chose to restore.
-    pub restore_from: Option<String>,
+    /// A restore that waits for the store's next open.
+    #[serde(default)]
+    pub restore: Option<Restore>,
+    /// The highest forget counter committed. It never goes down.
+    #[serde(default)]
+    pub forget_epoch: u64,
+    /// The floor from purges that are already due.
+    #[serde(default)]
+    pub purge_below: Option<Newest>,
+    /// Purges that are not due yet. At most 26 entries.
+    #[serde(default)]
+    pub pending_purges: Vec<PendingPurge>,
+    /// A floor lowered for a restore from bucket versions (`lower_floor`), back when due.
+    /// No restore takes it back: it stands for forgets whose day was over.
+    #[serde(default)]
+    pub floor_again: Option<PendingPurge>,
+    /// Ranges of names the store jumped back over when a restore undid a forget. At most 8.
+    #[serde(default)]
+    pub left_behind: Vec<NameRange>,
+    /// What restores cleared without their commit (cancelled, dropped at open, refused at
+    /// commit) may have uploaded. At most 8 whose names are kept, plus evicted ones until
+    /// an open sees their names gone and an upload on its way at the eviction has landed.
+    #[serde(default)]
+    pub abandoned: Vec<AbandonedRange>,
     /// Served by a container of its own. Never true for the personal store.
     #[serde(default)]
     pub isolated: bool,
@@ -306,7 +591,13 @@ impl StoreRecord {
             last_write_ms: None,
             last_write_client: None,
             newest: None,
-            restore_from: None,
+            restore: None,
+            forget_epoch: 0,
+            purge_below: None,
+            pending_purges: Vec::new(),
+            floor_again: None,
+            left_behind: Vec::new(),
+            abandoned: Vec::new(),
             isolated: false,
             shared: false,
             holder: None,
@@ -321,6 +612,426 @@ impl StoreRecord {
         } else {
             Slot::User(self.user_id)
         }
+    }
+
+    // The forget rules. Only the broker at commit and the local backend at save write
+    // them; the lifecycle task reads them through `ThinTarget`.
+
+    /// A committed snapshot `name` carries forget counter `epoch`. A counter above every
+    /// one committed before means it holds a new forget: everything below it goes 24 to 25
+    /// hours from now. A lower or equal counter changes nothing.
+    pub fn note_forget(&mut self, name: Newest, epoch: u64, now_ms: i64) {
+        if epoch <= self.forget_epoch {
+            return;
+        }
+        self.forget_epoch = epoch;
+        self.schedule_purge(name, now_ms);
+    }
+
+    /// Everything below `name` goes 24 to 25 hours from now; `name` is a forget snapshot.
+    fn schedule_purge(&mut self, name: Newest, now_ms: i64) {
+        self.fold_due(now_ms);
+        let p = self.purge_entry(name, now_ms);
+        p.first = p.first.min(name);
+    }
+
+    /// The purge entry for a forget committed as `name` at `now_ms` under the record's
+    /// forget counter, with `below` raised to `name`: the entry due at the end of the hour
+    /// that 24 hours from now falls in, else, when the clock went back, the first one due
+    /// after that, else a new one. So there is never more than one entry per hour, even
+    /// with the clock going back. The caller sets `first`.
+    fn purge_entry(&mut self, name: Newest, now_ms: i64) -> &mut PendingPurge {
+        let due_ms = due_after(now_ms);
+        let found = self
+            .pending_purges
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.due_ms >= due_ms)
+            .min_by_key(|(_, p)| p.due_ms)
+            .map(|(i, _)| i);
+        let epoch = self.forget_epoch;
+        let i = found.unwrap_or_else(|| {
+            self.pending_purges.push(PendingPurge {
+                first: name,
+                below: name,
+                due_ms,
+                last_epoch: epoch,
+            });
+            self.pending_purges.len() - 1
+        });
+        let p = &mut self.pending_purges[i];
+        p.below = p.below.max(name);
+        p.last_epoch = p.last_epoch.max(epoch);
+        p
+    }
+
+    /// Folds the purges that are due at `now_ms` into `purge_below` and drops the abandoned
+    /// ranges that no longer matter (`drop_spent`), so the lists stay short. Returns the
+    /// floor. The floor in effect does not change, and no remembered left-behind range is
+    /// dropped: a lowered floor can reach any of them again.
+    pub fn fold_due(&mut self, now_ms: i64) -> Option<Newest> {
+        let floor = self.fold_purges(now_ms);
+        self.drop_spent(floor);
+        floor
+    }
+
+    /// Folds the purges that are due at `now_ms` into `purge_below`; returns the floor.
+    fn fold_purges(&mut self, now_ms: i64) -> Option<Newest> {
+        let floor = self.floor_at(now_ms);
+        self.purge_below = floor;
+        self.pending_purges.retain(|p| p.due_ms > now_ms);
+        self.floor_again = self.floor_again.filter(|p| p.due_ms > now_ms);
+        floor
+    }
+
+    /// Drops the abandoned ranges whose names all lie below `floor` (thinning removes them
+    /// and nothing restores them), and those whose names all lie below `newest` (open never
+    /// loads them) and hold no forgotten memory. A range stays while it holds the waiting
+    /// restore's target (its commit counts that target as the range's own), and while its
+    /// own target lies in a remembered left-behind range: a restore of its copy goes back
+    /// like one of that target, so it needs the range to count as one.
+    fn drop_spent(&mut self, floor: Option<Newest>) {
+        let newest = self.newest;
+        let newest_forget = self.newest_forget();
+        let target = self.restore.map(|r| r.target);
+        let left_behind = &self.left_behind;
+        self.abandoned.retain(|a| {
+            let Some(to) = a.to else {
+                return true;
+            };
+            if target.is_some_and(|t| a.holds(t)) || left_behind.iter().any(|r| r.holds(a.target)) {
+                return true;
+            }
+            let below_floor = floor.is_some_and(|f| to <= f);
+            let below_newest = newest.is_some_and(|n| to <= n);
+            let holds_forgotten = newest_forget.is_some_and(|f| a.target < f);
+            !below_floor && !(below_newest && !holds_forgotten)
+        });
+    }
+
+    /// The floor in effect at `now_ms`: nothing below it is kept. The highest `below` of
+    /// the purges that are due (a lowered floor's return included), and `purge_below`.
+    pub fn floor_at(&self, now_ms: i64) -> Option<Newest> {
+        self.fields().floor_at(now_ms)
+    }
+
+    /// `first` of every purge that is not due at `now_ms`, for thinning's undo points.
+    pub fn not_due_firsts(&self, now_ms: i64) -> Vec<SnapshotName> {
+        self.fields().not_due_firsts(now_ms)
+    }
+
+    /// The newest forget snapshot: the highest `below` of any purge, or `purge_below`.
+    /// Every snapshot below it holds forgotten memories, or held them until a purge.
+    pub fn newest_forget(&self) -> Option<Newest> {
+        self.fields().newest_forget()
+    }
+
+    /// The fields the forget rules read.
+    fn fields(&self) -> ForgetFields<'_> {
+        ForgetFields {
+            newest: self.newest,
+            restore: self.restore,
+            purge_below: self.purge_below,
+            pending: &self.pending_purges,
+            floor_again: self.floor_again,
+            abandoned: &self.abandoned,
+        }
+    }
+
+    /// Whether open must never load `name`: a restore cleared without its commit may have
+    /// uploaded it.
+    pub fn abandoned(&self, name: Newest) -> bool {
+        self.abandoned.iter().any(|a| a.holds(name))
+    }
+
+    /// What `name` holds for the forget rules: the target of the restore that may have
+    /// uploaded it (one cleared without its commit, or the waiting one once loaded), else
+    /// itself.
+    pub fn counts_as(&self, name: Newest) -> Newest {
+        self.fields().counts_as(name)
+    }
+
+    /// Whether snapshot `name` holds memories a forget removed: it counts as a name below
+    /// the newest forget snapshot.
+    pub fn holds_forgotten(&self, name: Newest) -> bool {
+        self.newest_forget()
+            .is_some_and(|f| self.counts_as(name) < f)
+    }
+
+    /// When the forget rules remove snapshot `name` (`removeAt`): at `now_ms` when it
+    /// counts as a name below the floor or lies in an evicted abandoned range, else when
+    /// the first purge that covers it falls due; `None` when no purge covers it.
+    /// Thinning's rule that keeps the highest name comes first, except for an abandoned
+    /// upload.
+    pub fn remove_at(&self, name: Newest, now_ms: i64) -> Option<i64> {
+        self.fields().remove_at(name, now_ms)
+    }
+
+    /// The listed `names` that restores cleared without their commit may have uploaded,
+    /// each with when it goes, for `ThinRules::abandoned`.
+    pub fn abandoned_names(&self, names: &[SnapshotName], now_ms: i64) -> Vec<AbandonedName> {
+        self.fields().abandoned_names(names, now_ms)
+    }
+
+    /// Whether `name` lies in an evicted abandoned range: it goes at once and is never a
+    /// restore target.
+    pub fn evicted(&self, name: Newest) -> bool {
+        self.fields().evicted(name)
+    }
+
+    /// Whether the waiting restore's target is below the floor at `now_ms` (an abandoned
+    /// upload counts as its own target), or lies in an evicted abandoned range: its day is
+    /// over, or it is being removed, so the restore is dropped as expired, at open and at
+    /// its commit. Open drops it before any evicted range, so what it uploaded still counts
+    /// as that range's target (`abandon_restore`).
+    pub fn restore_expired(&self, now_ms: i64) -> bool {
+        self.fields().restore_expired(now_ms)
+    }
+
+    /// Whether a forget was committed after the waiting restore was asked for (the record's
+    /// counter is above the one the restore noted). Such a restore is dropped as
+    /// `forgot_meanwhile`, at open and at its commit, with or without `undo_forgets`: a
+    /// forget that answered is never undone by a restore asked for before it. The person
+    /// asks again.
+    pub fn forgot_meanwhile(&self) -> bool {
+        self.restore
+            .is_some_and(|r| self.forget_epoch > r.forget_epoch)
+    }
+
+    /// The checks of a restore of `target` asked for at `now_ms`, in this order:
+    ///
+    /// 1. a restore already waits: refused;
+    /// 2. the target lies in an evicted abandoned range (`evicted`): refused, whatever the
+    ///    flags, as it is being removed; its range's target holds the same and can be
+    ///    restored instead;
+    /// 3. the target (an abandoned upload counts as its own target) is below the floor:
+    ///    refused, except with `below_floor` and `undo_forgets` together (a snapshot
+    ///    brought back from bucket versions), which lower the floor to it (`lower_floor`);
+    /// 4. it holds forgotten memories: refused without `undo_forgets`;
+    /// 5. else the restore is written, with the record's forget counter and the time.
+    pub fn ask_restore(
+        &mut self,
+        target: Newest,
+        undo_forgets: bool,
+        below_floor: bool,
+        now_ms: i64,
+    ) -> Result<(), RestoreRefused> {
+        if self.restore.is_some() {
+            return Err(RestoreRefused::Waiting);
+        }
+        if self.evicted(target) {
+            return Err(RestoreRefused::Evicted);
+        }
+        self.fold_due(now_ms);
+        let held = self.counts_as(target);
+        if self.floor_at(now_ms).is_some_and(|f| held < f) {
+            if !(below_floor && undo_forgets) {
+                return Err(RestoreRefused::BelowFloor);
+            }
+            self.lower_floor(held, now_ms);
+        }
+        if self.holds_forgotten(target) && !undo_forgets {
+            return Err(RestoreRefused::UndoesForgets);
+        }
+        self.restore = Some(Restore {
+            target,
+            forget_epoch: self.forget_epoch,
+            undo_forgets,
+            requested_ms: now_ms,
+            opened_after: None,
+        });
+        Ok(())
+    }
+
+    /// The first sequence an open under `generation` writes: above the highest one listed,
+    /// and above every name of that generation the record still names (`newest`, the
+    /// waiting restore's uploads, abandoned ranges). So a name thinning removed is never
+    /// written again where an abandoned range holds it.
+    pub fn first_sequence(&self, generation: u64, listed: Option<u64>) -> u64 {
+        let named = self
+            .abandoned
+            .iter()
+            .flat_map(|a| {
+                let last = a.to.map(|to| Newest {
+                    sequence: to.sequence.saturating_sub(1),
+                    ..to
+                });
+                [Some(a.from), last]
+            })
+            .chain([self.newest, self.restore.and_then(|r| r.opened_after)])
+            .flatten()
+            .filter(|x| x.generation == generation)
+            .map(|x| x.sequence);
+        listed.into_iter().chain(named).max().map_or(1, |s| s + 1)
+    }
+
+    /// An open whose own new names start at `first` (its generation, its next sequence).
+    /// The abandoned ranges that wait for the store's next open end at `first`: what comes
+    /// after is this open's own. When the open loads the waiting restore (`loads_restore`),
+    /// the restore notes the name below `first`.
+    pub fn note_open(&mut self, first: Newest, loads_restore: bool) {
+        for a in &mut self.abandoned {
+            a.to = a.to.or(Some(first));
+        }
+        if loads_restore && let Some(r) = self.restore.as_mut() {
+            let after = Newest {
+                generation: first.generation,
+                sequence: first.sequence.saturating_sub(1),
+            };
+            r.opened_after = Some(r.opened_after.map_or(after, |a| a.min(after)));
+        }
+    }
+
+    /// A restore from `target` was committed as `name` with forget counter `epoch`; the
+    /// restore is cleared. Returns whether it undid a forget. An abandoned upload as the
+    /// target counts as its own target.
+    ///
+    /// The purges of forgets made after `target` (`first` above it) and committed before
+    /// the restore was asked for (counter at most the restore's `forget_epoch`) are removed:
+    /// those memories are back. A purge that also holds a forget committed after the request
+    /// keeps its place, so that forget is not undone. When a forget was undone, the names
+    /// the store jumped back over are remembered. A restore into a remembered range puts the
+    /// store back where a memory is forgotten, so its commit counts as a new forget:
+    /// everything below it goes 24 to 25 hours later, with every copy made while the memory
+    /// was back.
+    ///
+    /// A purge that is already due stays: its day is over.
+    pub fn restore_committed(
+        &mut self,
+        target: Newest,
+        name: Newest,
+        epoch: u64,
+        now_ms: i64,
+    ) -> bool {
+        let target = self.counts_as(target);
+        let asked = self.restore.map_or(u64::MAX, |r| r.forget_epoch);
+        let undid = self.newest_forget().is_some_and(|f| target < f);
+        let back = self.left_behind.iter().any(|r| r.holds(target));
+        self.fold_due(now_ms);
+        self.pending_purges
+            .retain(|p| p.first <= target || p.last_epoch > asked);
+        self.forget_epoch = self.forget_epoch.max(epoch);
+        if undid {
+            self.remember_left_behind(target, name);
+        }
+        if back {
+            // The store is back where a memory is forgotten: this counts as a new forget.
+            self.schedule_purge(name, now_ms);
+        }
+        self.restore = None;
+        // Ranges whose forgets this undid may no longer matter.
+        self.fold_due(now_ms);
+        undid
+    }
+
+    /// Clears the waiting restore without its commit: cancelled, dropped at open, or refused
+    /// at its commit. If an open loaded it, the names that open's container may have
+    /// uploaded for it become an abandoned range, open-ended until the store's next open; a
+    /// ninth range evicts the oldest (`evict_oldest`) at `now_ms`, the router's clock, or
+    /// `None` off the router (the operator's cancel).
+    pub fn abandon_restore(&mut self, now_ms: Option<i64>) {
+        let Some(r) = self.restore.take() else {
+            return;
+        };
+        if let Some(from) = r.opened_after {
+            let target = self.counts_as(r.target);
+            self.abandoned.push(AbandonedRange {
+                from,
+                to: None,
+                target,
+                evicted: false,
+                evicted_ms: None,
+            });
+            self.evict_oldest(now_ms);
+        }
+    }
+
+    /// Past 8 abandoned ranges whose names are kept, evicts the oldest one an open has
+    /// closed, at `now_ms` (`AbandonedRange::evicted_ms`): thinning removes its names at once
+    /// (`remove_at`), open still never loads them, and `drop_evicted` drops it once they are
+    /// gone.
+    fn evict_oldest(&mut self, now_ms: Option<i64>) {
+        let kept = self.abandoned.iter().filter(|a| !a.evicted()).count();
+        if kept > MAX_ABANDONED
+            && let Some(a) = self
+                .abandoned
+                .iter_mut()
+                .find(|a| !a.evicted() && a.to.is_some())
+        {
+            a.evicted = true;
+            a.evicted_ms = now_ms;
+        }
+    }
+
+    /// Drops, at `now_ms` by the router's clock, the evicted abandoned ranges of which
+    /// `listed`, an open's listing, shows no name (thinning removed them), once more than
+    /// the upload-link lifetime `link_ttl_ms` and `EVICTED_UPLOAD_MARGIN_MS` have passed
+    /// since the eviction: until then an upload whose link was signed before it may still
+    /// land, and the range keeps open skipping it and thinning removing it at once. An
+    /// eviction made off the router has no time yet: it is stamped `now_ms` and kept, so
+    /// another machine's clock never shortens the wait. Only evicted ones, the oldest of
+    /// nine: a recent range may still receive an upload that was on its way when its
+    /// restore was cleared. An open calls it after it clears a restore it drops
+    /// (`abandon_restore`), so what that restore uploaded counts as its target while every
+    /// range still exists.
+    pub fn drop_evicted(&mut self, listed: &[SnapshotName], now_ms: i64, link_ttl_ms: i64) {
+        let wait = link_ttl_ms.saturating_add(EVICTED_UPLOAD_MARGIN_MS);
+        self.abandoned.retain_mut(|a| {
+            if !a.evicted {
+                return true;
+            }
+            let Some(evicted_ms) = a.evicted_ms else {
+                a.evicted_ms = Some(now_ms);
+                return true;
+            };
+            a.to.is_none()
+                || now_ms.saturating_sub(evicted_ms) <= wait
+                || listed.iter().any(|&name| a.holds(Newest::from(name)))
+        });
+    }
+
+    /// Remembers the names strictly between `from` and `to`. Past 8 ranges the two oldest
+    /// merge into one that covers both, which can only make more restores count as a
+    /// forget, never fewer.
+    fn remember_left_behind(&mut self, from: Newest, to: Newest) {
+        self.left_behind.push(NameRange { from, to });
+        if self.left_behind.len() > MAX_LEFT_BEHIND {
+            let second = self.left_behind.remove(1);
+            let first = &mut self.left_behind[0];
+            first.from = first.from.min(second.from);
+            first.to = first.to.max(second.to);
+        }
+    }
+
+    /// The operator's restore of a snapshot below the floor, brought back from bucket
+    /// versions: folds the purges that are due and lowers the floor to `target`. It never
+    /// raises the floor.
+    ///
+    /// The old floor comes back 24 to 25 hours from now (`floor_again`), like a new forget,
+    /// so the restore's commit sees that it undid forgets (and remembers the names it
+    /// jumped over), and a restore that is cancelled or dropped leaves the target to go
+    /// again a day later. It is kept apart from the purges of forgets: no restore takes it
+    /// back, as the forgets it stands for were past their day (a restore above `target`
+    /// does not bring back what lies below the old floor), and no forget's undo point
+    /// moves for it. Abandoned ranges are dropped against the lowered floor.
+    pub fn lower_floor(&mut self, target: Newest, now_ms: i64) {
+        let Some(floor) = self.fold_purges(now_ms) else {
+            return;
+        };
+        if target < floor {
+            self.purge_below = Some(target);
+            let due_ms = due_after(now_ms);
+            let again = self.floor_again.get_or_insert(PendingPurge {
+                first: floor,
+                below: floor,
+                due_ms,
+                last_epoch: self.forget_epoch,
+            });
+            again.below = again.below.max(floor);
+            again.first = again.below;
+            again.due_ms = again.due_ms.max(due_ms);
+        }
+        self.drop_spent(self.floor_at(now_ms));
     }
 }
 

@@ -32,7 +32,10 @@ use crate::search::vector::{VectorTable, is_valid_vector};
 use crate::store::{IdempotencyEntry, Store};
 use crate::time::Timestamp;
 
-pub use name::{KeptBecause, NameError, SnapshotName, SnapshotObject, thin};
+pub use name::{
+    AbandonedName, HOUR_MS, Mark, MarkKind, NameError, RetainedBecause, SnapshotName,
+    SnapshotObject, ThinRules, UNDO_WINDOW_MS, thin,
+};
 
 /// The content format this build writes.
 pub const WRITE_CONTENT_FORMAT: u32 = 1;

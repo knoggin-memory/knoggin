@@ -27,7 +27,7 @@ use knoggin_crypto::source::{FileRule, create_key_file, read_key_file};
 use knoggin_crypto::testing::test_provider;
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_server::admin::{
-    Admin, AdminError, BucketStep, CONTAINERS_RUN, ItemKey, MasterKey, NOT_PREPARED,
+    Admin, AdminError, BucketStep, CONTAINERS_RUN, ItemKey, MasterKey, NOT_PREPARED, RestoreFlags,
     RestoreOutcome, RetireBefore, Rotated, bucket_selftest, cannot_write, finish_key_set,
     prepare_rotation, replace_key_set, rotate_master_key, selftest,
 };
@@ -35,7 +35,7 @@ use knoggin_server::storage::{
     Fault, MemoryStorage, ObjectInfo, ObjectStorage, SignedRequest, StorageError, Weakness, names,
 };
 use knoggin_state::record::{
-    ApiKey, BuildSpec, LeaseState, ParkReason, Permission, StoreRecord, User,
+    AbandonedRange, ApiKey, BuildSpec, LeaseState, ParkReason, Permission, StoreRecord, User,
 };
 use knoggin_state::testing::{StopsAfter, TestClock};
 use knoggin_state::{
@@ -46,6 +46,15 @@ use support::{Options, Rig, eventually, quick, settings};
 
 const GIB: u64 = 1 << 30;
 const SECONDS: Duration = Duration::from_secs(10);
+const NO_FLAGS: RestoreFlags = RestoreFlags {
+    undo_forgets: false,
+    below_floor: false,
+};
+
+/// The target of the restore that waits, as a name.
+fn target_of(record: &knoggin_state::record::StoreRecord) -> Option<SnapshotName> {
+    record.restore.and_then(|r| r.target.name())
+}
 
 fn http() -> reqwest::Client {
     reqwest::Client::builder()
@@ -1060,6 +1069,10 @@ async fn prepared_replaces_a_state_key_kept_in_the_database() {
     d.reads_everything().await;
 }
 
+/// Restore end to end: the admin command writes the request, the old container's final
+/// snapshot does not cancel it, the next container opens the chosen snapshot, saves it
+/// at once (with no change), refuses writes until that commit has gone through, and the
+/// commit clears the restore. Nothing is deleted.
 #[tokio::test]
 async fn a_restore_opens_the_chosen_snapshot_and_saves_it_before_any_write() {
     let rig = Rig::start(Options::default()).await;
@@ -1094,35 +1107,49 @@ async fn a_restore_opens_the_chosen_snapshot_and_saves_it_before_any_write() {
     let missing = knoggin_server::admin::parse_snapshot(&format!("{g1}-9")).unwrap();
     assert!(
         admin
-            .restore(a.store, missing, Duration::from_millis(10))
+            .restore(a.store, missing, NO_FLAGS, Duration::from_millis(10))
             .await
             .is_err()
     );
     let parsed = knoggin_server::admin::parse_snapshot(&format!("{g1}-1")).unwrap();
     assert_eq!(parsed, chosen);
     let outcome = admin
-        .restore(a.store, parsed, Duration::from_millis(50))
+        .restore(a.store, parsed, NO_FLAGS, Duration::from_millis(50))
         .await
         .unwrap();
     assert_eq!(outcome, RestoreOutcome::Waiting);
     let lease = rig.lease_of(a.slot()).await;
     assert_eq!(lease.park_requested(), Some(ParkReason::Restore));
     let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
-    assert_eq!(record.value.restore_from, Some(chosen.to_string()));
+    assert_eq!(target_of(&record.value), Some(chosen));
 
     // The reconcile loop would send `park`: c2's final snapshot does not cancel it.
     assert_eq!(c2.park(ParkReason::Restore).await, StatusCode::ACCEPTED);
     c2.end(SECONDS).await;
     assert_eq!(rig.lease_of(a.slot()).await.state, LeaseState::Parked);
     let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
-    assert_eq!(record.value.restore_from, Some(chosen.to_string()));
+    assert_eq!(target_of(&record.value), Some(chosen));
     assert_eq!(
         record.value.newest.map(|n| (n.generation, n.sequence)),
         Some((g2, 1))
     );
-    // With the lease parked the command returns at once.
+    // A second restore while one waits is refused.
+    let refused = admin
+        .restore(a.store, chosen, NO_FLAGS, SECONDS)
+        .await
+        .unwrap_err();
     assert_eq!(
-        admin.restore(a.store, chosen, SECONDS).await.unwrap(),
+        refused.to_string(),
+        knoggin_server::admin::RESTORE_WAITING,
+        "{refused}"
+    );
+    // Cancelled and asked again, with the lease parked the command returns at once.
+    admin.cancel_restore(a.store).await.unwrap();
+    assert_eq!(
+        admin
+            .restore(a.store, chosen, NO_FLAGS, SECONDS)
+            .await
+            .unwrap(),
         RestoreOutcome::Parked
     );
 
@@ -1162,7 +1189,7 @@ async fn a_restore_opens_the_chosen_snapshot_and_saves_it_before_any_write() {
             .unwrap()
             .unwrap()
             .value
-            .restore_from
+            .restore
             .is_none()
     };
     assert!(eventually(Duration::from_secs(15), restored).await);
@@ -1173,7 +1200,7 @@ async fn a_restore_opens_the_chosen_snapshot_and_saves_it_before_any_write() {
         "the restored snapshot was saved under the new generation"
     );
     assert_eq!(rig.fail_commits.load(Ordering::SeqCst), 0);
-    // The broker clears `restore_from` before the container has its answer (and after a
+    // The broker clears the restore before the container has its answer (and after a
     // retried commit the container saves once more under the next sequence), so the
     // container's own block lifts a little later: until then a write is still refused.
     let accepted = || async {
@@ -1201,10 +1228,13 @@ async fn a_restore_opens_the_chosen_snapshot_and_saves_it_before_any_write() {
     }
 
     // A cancel clears a request.
-    admin.restore(a.store, chosen, SECONDS).await.unwrap();
+    admin
+        .restore(a.store, chosen, NO_FLAGS, SECONDS)
+        .await
+        .unwrap();
     admin.cancel_restore(a.store).await.unwrap();
     let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
-    assert_eq!(record.value.restore_from, None);
+    assert_eq!(record.value.restore, None);
     // An unknown store is refused.
     assert!(
         admin
@@ -1231,9 +1261,14 @@ async fn the_admin_snapshot_list_labels_every_object() {
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["sequence"], 2, "newest first");
-    assert_eq!(items[0]["keptBecause"], "newest");
+    assert_eq!(items[0]["retainedBecause"], "newest");
     assert_eq!(items[0]["sizeBytes"], 9);
-    assert_eq!(items[1]["keptBecause"], serde_json::Value::Null);
+    assert_eq!(items[1]["retainedBecause"], serde_json::Value::Null);
+    for item in items {
+        assert_eq!(item["removeAt"], serde_json::Value::Null);
+        assert_eq!(item["removeBecause"], serde_json::Value::Null);
+        assert_eq!(item["holdsForgotten"], false);
+    }
 }
 
 /// A warm lease of `slot` naming a container that is not there, as a claim would leave it.
@@ -1269,7 +1304,7 @@ async fn a_restore_parks_only_that_slot() {
     let name = SnapshotName::new(g, 1).unwrap();
     // The isolated app's container parks; the user's own keeps serving.
     let outcome = admin
-        .restore(x, name, Duration::from_millis(10))
+        .restore(x, name, NO_FLAGS, Duration::from_millis(10))
         .await
         .unwrap();
     assert_eq!(outcome, RestoreOutcome::Waiting);
@@ -1288,7 +1323,7 @@ async fn a_restore_parks_only_that_slot() {
         .unwrap();
     warm(&rig, Slot::Store(x)).await;
     admin
-        .restore(a.store, name, Duration::from_millis(10))
+        .restore(a.store, name, NO_FLAGS, Duration::from_millis(10))
         .await
         .unwrap();
     assert_eq!(
@@ -1331,9 +1366,17 @@ async fn a_restore_in_the_middle_of_a_move_parks_the_holder_too() {
     let name = SnapshotName::new(g, 1).unwrap();
     let short = Duration::from_millis(10);
     assert_eq!(
-        admin.restore(x, name, short).await.unwrap(),
+        admin.restore(x, name, NO_FLAGS, short).await.unwrap(),
         RestoreOutcome::Waiting
     );
+    // Asked again (a second restore while one waits is refused, so cancel it first).
+    let again = || {
+        let admin = &admin;
+        async move {
+            admin.cancel_restore(x).await.unwrap();
+            admin.restore(x, name, NO_FLAGS, short).await.unwrap()
+        }
+    };
     for slot in [Slot::Store(x), a.slot()] {
         assert_eq!(
             rig.lease_of(slot).await.park_requested(),
@@ -1354,13 +1397,1195 @@ async fn a_restore_in_the_middle_of_a_move_parks_the_holder_too() {
     };
     // The app's own container parked; the holder has not: not done yet.
     park(Slot::Store(x)).await;
-    assert_eq!(
-        admin.restore(x, name, short).await.unwrap(),
-        RestoreOutcome::Waiting
-    );
+    assert_eq!(again().await, RestoreOutcome::Waiting);
     park(a.slot()).await;
+    assert_eq!(again().await, RestoreOutcome::Parked);
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+fn newest(g: u64, s: u64) -> knoggin_state::record::Newest {
+    knoggin_state::record::Newest {
+        generation: g,
+        sequence: s,
+    }
+}
+
+fn refusal(e: knoggin_server::admin::AdminError) -> String {
+    e.to_string()
+}
+
+const UNDO: RestoreFlags = RestoreFlags {
+    undo_forgets: true,
+    below_floor: false,
+};
+
+/// The lifecycle task over the rig's bucket and records.
+fn lifecycle_of(rig: &Rig) -> knoggin_server::lifecycle::Lifecycle {
+    knoggin_server::lifecycle::Lifecycle {
+        db: rig.db.clone(),
+        postgres: None,
+        storage: rig.storage.clone(),
+        retention: knoggin_server::settings::RetentionSettings {
+            days: 7,
+            soft_delete_days: 7,
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_restore_from_before_a_forget_needs_the_flag_and_none_after_the_window() {
+    use knoggin_server::admin::{RESTORE_BELOW_FLOOR, RESTORE_UNDOES_FORGETS};
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let now = rig.clock.now();
+    for s in 1..=2 {
+        rig.storage.insert(
+            &names::snapshot_key(a.store, SnapshotName::new(7, s).unwrap()),
+            vec![0u8; 9],
+            Timestamp::from_millis(now),
+        );
+    }
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(newest(7, 2));
+            r.note_forget(newest(7, 2), 1, now);
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let before = SnapshotName::new(7, 1).unwrap();
+    let short = Duration::from_millis(10);
+    // The list says what goes when, and which snapshot holds forgotten memories.
+    let list = admin.snapshots(a.store, 7).await.unwrap();
+    let items = list["items"].as_array().unwrap();
+    let due = rig
+        .stores
+        .get_of(a.user, a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .pending_purges[0]
+        .due_ms;
+    assert_eq!(items[1]["name"], before.to_string());
+    assert_eq!(items[1]["retainedBecause"], "undo");
     assert_eq!(
-        admin.restore(x, name, short).await.unwrap(),
-        RestoreOutcome::Parked
+        items[1]["removeAt"],
+        Timestamp::from_millis(due).to_rfc3339().unwrap()
     );
+    assert_eq!(items[1]["removeBecause"], "forget");
+    assert_eq!(items[1]["holdsForgotten"], true);
+    assert_eq!(items[0]["retainedBecause"], "newest");
+    assert_eq!(items[0]["removeAt"], serde_json::Value::Null);
+    assert_eq!(items[0]["holdsForgotten"], false);
+
+    // Within the day: refused without the flag, accepted with it.
+    let e = admin
+        .restore(a.store, before, NO_FLAGS, short)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(e), RESTORE_UNDOES_FORGETS);
+    admin.restore(a.store, before, UNDO, short).await.unwrap();
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    let restore = record.value.restore.unwrap();
+    assert_eq!(
+        (restore.target, restore.forget_epoch, restore.undo_forgets),
+        (newest(7, 1), 1, true)
+    );
+    assert_eq!(restore.requested_ms, rig.clock.now());
+    // A cancel leaves the scheduled purge.
+    admin.cancel_restore(a.store).await.unwrap();
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.restore, None);
+    assert_eq!(record.value.pending_purges.len(), 1);
+
+    // After the window: refused either way...
+    rig.clock.advance(25 * HOUR_MS);
+    for flags in [NO_FLAGS, UNDO] {
+        let e = admin
+            .restore(a.store, before, flags, short)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(e), RESTORE_BELOW_FLOOR);
+    }
+    // ...except for a snapshot brought back from bucket versions, which lowers the floor;
+    // the next lifecycle pass keeps it as the restore target.
+    let back = RestoreFlags {
+        undo_forgets: true,
+        below_floor: true,
+    };
+    admin.restore(a.store, before, back, short).await.unwrap();
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.purge_below, Some(newest(7, 1)));
+    // The old floor comes back a day later.
+    assert!(record.value.pending_purges.is_empty());
+    let floor_again = record.value.floor_again.unwrap();
+    assert_eq!(
+        (floor_again.first, floor_again.below),
+        (newest(7, 2), newest(7, 2))
+    );
+    let again = floor_again.due_ms;
+    assert!(again > rig.clock.now() + 24 * HOUR_MS && again <= rig.clock.now() + 25 * HOUR_MS);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    let list = admin.snapshots(a.store, 7).await.unwrap();
+    assert_eq!(list["items"][1]["name"], before.to_string());
+    assert_eq!(list["items"][1]["retainedBecause"], "restore");
+    assert_eq!(list["items"][1]["holdsForgotten"], true);
+}
+
+/// A container for the account's slot under a fresh generation, claimed.
+async fn claimed(rig: &Rig, a: support::Account) -> support::Container {
+    rig.clock.advance(5_000);
+    let c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    assert_eq!(
+        c.claim(a.slot(), g, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    c
+}
+
+/// Saves a memory through `c`; its ID.
+async fn saved(c: &support::Container, a: support::Account, summary: &str) -> String {
+    let body = serde_json::json!({ "summary": summary }).to_string();
+    let (status, _, bytes) = c
+        .forward(a.user, a.store, Method::POST, "/v1/memories", body)
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    v["id"].as_str().unwrap().to_owned()
+}
+
+/// Forgets a memory through `c`; the status.
+async fn forgot(c: &support::Container, a: support::Account, id: &str) -> StatusCode {
+    c.forward(
+        a.user,
+        a.store,
+        Method::DELETE,
+        &format!("/v1/memories/{id}"),
+        Body::empty(),
+    )
+    .await
+    .0
+}
+
+/// Parks `c` with a final save and waits for it to end.
+async fn parked(c: &mut support::Container, reason: ParkReason) {
+    assert_eq!(c.park(reason).await, StatusCode::ACCEPTED);
+    c.end(SECONDS).await;
+}
+
+/// The operator's restore of `name`, carried out: the container serving the store parks,
+/// the next one opens the snapshot, commits it, and takes writes again.
+async fn restore_through(
+    rig: &Rig,
+    admin: &Admin,
+    a: support::Account,
+    serving: &mut support::Container,
+    name: knoggin_state::record::Newest,
+    flags: RestoreFlags,
+) -> support::Container {
+    let name = name.name().unwrap();
+    admin
+        .restore(a.store, name, flags, Duration::from_millis(10))
+        .await
+        .unwrap();
+    parked(serving, ParkReason::Restore).await;
+    let next = claimed(rig, a).await;
+    let committed = || async {
+        let (status, _, _) = next
+            .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        rig.stores
+            .get_of(a.user, a.store)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .restore
+            .is_none()
+    };
+    assert!(eventually(Duration::from_secs(15), committed).await);
+    let writable = || async {
+        let body = r#"{"summary":"written after a restore"}"#;
+        let (status, _, _) = next
+            .forward(a.user, a.store, Method::POST, "/v1/memories", body)
+            .await;
+        status == StatusCode::CREATED
+    };
+    assert!(eventually(Duration::from_secs(15), writable).await);
+    next
+}
+
+/// The newest snapshot the record names.
+async fn recorded(rig: &Rig, a: support::Account) -> knoggin_state::record::Newest {
+    rig.stores
+        .get_of(a.user, a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .newest
+        .unwrap()
+}
+
+/// Opens every snapshot object of the store with its own key: whether any holds one of
+/// `markers`.
+fn any_object_holds(rig: &Rig, a: support::Account, markers: &[&str]) -> Vec<String> {
+    let mut holding = Vec::new();
+    let keys = support::snapshots(rig, a.store);
+    assert!(!keys.is_empty());
+    for key in keys {
+        let bytes = rig.storage.get(&key).unwrap();
+        let (header, content) = knoggin_crypto::testing::open_snapshot(&bytes).unwrap();
+        let store = knoggin_core::Store::decode(header.content_format, &content).unwrap();
+        if store
+            .memories()
+            .any(|m| markers.contains(&m.summary.as_str()))
+        {
+            holding.push(key);
+        }
+    }
+    holding
+}
+
+/// Forget a marked memory, restore to before the forget with the flag, write, restore back
+/// to a snapshot from the time the forget held, and let the day pass: no object left in
+/// the bucket holds the memory.
+#[tokio::test]
+async fn going_back_and_forth_cannot_keep_a_forgotten_memory() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    saved(&c1, a, "kept").await;
+    let marker = saved(&c1, a, "the marker").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let before = recorded(&rig, a).await;
+    let mut c2 = claimed(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &marker).await, StatusCode::OK);
+    let forget = recorded(&rig, a).await;
+    // Undo the forget, then write while the memory is back.
+    let mut c3 = restore_through(&rig, &admin, a, &mut c2, before, UNDO).await;
+    assert!(
+        rig.stores
+            .get_of(a.user, a.store)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .pending_purges
+            .is_empty(),
+        "the undone forget has no purge"
+    );
+    saved(&c3, a, "while it was back").await;
+    // A day on, so that a daily window would keep the copies made while it was back.
+    rig.clock.advance(26 * HOUR_MS);
+    // Back to where the memory is forgotten: no flag needed, and it counts as a forget.
+    let mut c4 = restore_through(&rig, &admin, a, &mut c3, forget, NO_FLAGS).await;
+    parked(&mut c4, ParkReason::Drain).await;
+    assert!(!any_object_holds(&rig, a, &["the marker"]).is_empty());
+    rig.clock.advance(25 * HOUR_MS);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert_eq!(
+        any_object_holds(&rig, a, &["the marker"]),
+        Vec::<String>::new()
+    );
+}
+
+/// The same with two forgets in one hour, restoring to the snapshot between them.
+#[tokio::test]
+async fn going_back_and_forth_between_two_forgets_of_one_hour() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    let first = saved(&c1, a, "first marker").await;
+    let second = saved(&c1, a, "second marker").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let mut c2 = claimed(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &first).await, StatusCode::OK);
+    let between = recorded(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &second).await, StatusCode::OK);
+    let both = recorded(&rig, a).await;
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.pending_purges.len(), 1, "one hour, one purge");
+    // Between the two: the second forget is undone, the purge stays for the first.
+    let mut c3 = restore_through(&rig, &admin, a, &mut c2, between, UNDO).await;
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.pending_purges.len(), 1);
+    assert_eq!(record.value.left_behind.len(), 1);
+    saved(&c3, a, "while it was back").await;
+    rig.clock.advance(26 * HOUR_MS);
+    let mut c4 = restore_through(&rig, &admin, a, &mut c3, both, NO_FLAGS).await;
+    parked(&mut c4, ParkReason::Drain).await;
+    rig.clock.advance(25 * HOUR_MS);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert_eq!(
+        any_object_holds(&rig, a, &["first marker", "second marker"]),
+        Vec::<String>::new()
+    );
+}
+
+/// Forget, undo through the operator's restore, forget again: one purge, for the second
+/// forget. This holds only because the counter is raised at every open.
+#[tokio::test]
+async fn a_forget_after_an_undo_schedules_its_own_purge() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    let marker = saved(&c1, a, "the marker").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let before = recorded(&rig, a).await;
+    let mut c2 = claimed(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &marker).await, StatusCode::OK);
+    let mut c3 = restore_through(&rig, &admin, a, &mut c2, before, UNDO).await;
+    assert_eq!(forgot(&c3, a, &marker).await, StatusCode::OK);
+    let again = recorded(&rig, a).await;
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    let purges = record.value.pending_purges;
+    assert_eq!(purges.len(), 1, "{purges:?}");
+    assert_eq!((purges[0].first, purges[0].below), (again, again));
+    parked(&mut c3, ParkReason::Drain).await;
+}
+
+/// A container that dies between its upload and its commit: the next one loads the
+/// uploaded snapshot, and its first commit schedules the purge.
+#[tokio::test]
+async fn the_commit_after_a_lost_one_schedules_the_purge() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let c1 = claimed(&rig, a).await;
+    let marker = saved(&c1, a, "the marker").await;
+    let committed = || async {
+        rig.stores
+            .get_of(a.user, a.store)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .newest
+            .is_some()
+    };
+    assert!(eventually(Duration::from_secs(15), committed).await);
+    // Every commit fails from here: the forget's snapshot is uploaded, never committed.
+    rig.fail_commits.store(1_000, Ordering::SeqCst);
+    assert_eq!(
+        forgot(&c1, a, &marker).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert!(record.value.pending_purges.is_empty());
+    // A successor takes the lease (the first container is cut off), and commits work again.
+    rig.clock.advance(5_000);
+    let c2 = rig.container(quick()).await;
+    let g2 = rig.generation();
+    rig.lease(a.slot(), &c2, g2).await;
+    rig.fail_commits.store(0, Ordering::SeqCst);
+    assert_eq!(
+        c2.claim(a.slot(), g2, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let (_, _, body) = c2
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert!(
+        summaries(&body).is_empty(),
+        "the uploaded forget was loaded"
+    );
+    saved(&c2, a, "after").await;
+    let scheduled = || async {
+        let r = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+        r.value.pending_purges.len() == 1 && r.value.pending_purges[0].first.generation == g2
+    };
+    assert!(eventually(Duration::from_secs(15), scheduled).await);
+}
+
+/// A marked memory forgotten, then a restore to before the forget (with the flag) loaded
+/// by a container whose commits all fail, so its restored copy is uploaded and never
+/// committed. Returns that container, the forget snapshot and the container's generation.
+async fn restore_uploaded_not_committed(
+    rig: &Rig,
+    admin: &Admin,
+    a: support::Account,
+) -> (support::Container, knoggin_state::record::Newest, u64) {
+    let mut c1 = claimed(rig, a).await;
+    saved(&c1, a, "kept").await;
+    let marker = saved(&c1, a, "the marker").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let before = recorded(rig, a).await;
+    let mut c2 = claimed(rig, a).await;
+    assert_eq!(forgot(&c2, a, &marker).await, StatusCode::OK);
+    let forget = recorded(rig, a).await;
+    admin
+        .restore(
+            a.store,
+            before.name().unwrap(),
+            UNDO,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    parked(&mut c2, ParkReason::Restore).await;
+    let objects = support::snapshots(rig, a.store).len();
+    rig.fail_commits.store(1_000, Ordering::SeqCst);
+    let c3 = claimed(rig, a).await;
+    let (status, _, body) = c3
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut got = summaries(&body);
+    got.sort();
+    assert_eq!(got, ["kept", "the marker"], "the restore is loaded");
+    let uploaded = || async { support::snapshots(rig, a.store).len() > objects };
+    assert!(eventually(Duration::from_secs(15), uploaded).await);
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    let generation = record.value.holder.unwrap().generation;
+    assert_eq!(
+        record
+            .value
+            .restore
+            .unwrap()
+            .opened_after
+            .map(|n| n.generation),
+        Some(generation)
+    );
+    assert_eq!(record.value.newest, Some(forget), "nothing committed");
+    (c3, forget, generation)
+}
+
+/// A container for the account's slot under a fresh generation that cuts off the one
+/// before, claimed once commits work again.
+async fn successor(rig: &Rig, a: support::Account) -> (support::Container, u64) {
+    rig.clock.advance(5_000);
+    let c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    rig.fail_commits.store(0, Ordering::SeqCst);
+    assert_eq!(
+        c.claim(a.slot(), g, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    (c, g)
+}
+
+/// The summaries the store answers through `c`.
+async fn listed(c: &support::Container, a: support::Account) -> Vec<String> {
+    let (status, _, body) = c
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut got = summaries(&body);
+    got.sort();
+    got
+}
+
+/// A restore cancelled after its container uploaded the restored copy, and that container
+/// gone before any commit: the next container opens the newest commit, so the forgotten
+/// memory stays gone. What the cancelled restore's open could write is kept apart, from
+/// that open's first name up to the next open's, past the next commit too.
+#[tokio::test]
+async fn a_restore_cancelled_after_its_upload_is_never_loaded() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (_cut_off, forget, g3) = restore_uploaded_not_committed(&rig, &admin, a).await;
+    admin.cancel_restore(a.store).await.unwrap();
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.restore, None);
+    let [range] = record.value.abandoned[..] else {
+        panic!("{:?}", record.value.abandoned);
+    };
+    assert_eq!((range.from.generation, range.to), (g3, None));
+    let (c4, g4) = successor(&rig, a).await;
+    assert_eq!(
+        listed(&c4, a).await,
+        ["kept"],
+        "the forgotten memory stays gone"
+    );
+    assert_eq!(recorded(&rig, a).await, forget);
+    saved(&c4, a, "after").await;
+    let committed = || async {
+        let r = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+        r.value.newest.unwrap().generation == g4
+    };
+    assert!(eventually(Duration::from_secs(15), committed).await);
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(
+        record.value.abandoned,
+        [AbandonedRange {
+            to: Some(newest(g4, 1)),
+            ..range
+        }],
+        "its copy still holds the forgotten memory"
+    );
+    assert_eq!(listed(&c4, a).await, ["after", "kept"]);
+}
+
+/// The upload of a cancelled undo restore, the successor parked before any write: listed
+/// as holding the forgotten memory, restoring it needs `--undo-forgets` inside the day,
+/// and the lifecycle pass after the day removes it though it is the highest name. Brought
+/// back from bucket versions, it is refused either way.
+#[tokio::test]
+async fn a_cancelled_restores_upload_goes_with_its_target_and_is_never_restored_after_the_day() {
+    use knoggin_server::admin::{RESTORE_BELOW_FLOOR, RESTORE_UNDOES_FORGETS};
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (_cut_off, _, g3) = restore_uploaded_not_committed(&rig, &admin, a).await;
+    admin.cancel_restore(a.store).await.unwrap();
+    let (mut c4, _) = successor(&rig, a).await;
+    assert_eq!(listed(&c4, a).await, ["kept"]);
+    parked(&mut c4, ParkReason::Drain).await;
+    let list = admin.snapshots(a.store, 7).await.unwrap();
+    let top = &list["items"][0];
+    assert_eq!(top["generation"], g3, "the copy is the highest name");
+    assert_eq!(top["holdsForgotten"], true);
+    let copy: SnapshotName = top["name"].as_str().unwrap().parse().unwrap();
+    let key = names::snapshot_key(a.store, copy);
+    let bytes = rig.storage.get(&key).unwrap();
+    let short = Duration::from_millis(10);
+    let e = admin
+        .restore(a.store, copy, NO_FLAGS, short)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(e), RESTORE_UNDOES_FORGETS);
+    rig.clock.advance(25 * HOUR_MS);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(!support::snapshots(&rig, a.store).contains(&key), "removed");
+    assert!(any_object_holds(&rig, a, &["the marker"]).is_empty());
+    assert!(admin.restore(a.store, copy, UNDO, short).await.is_err());
+    rig.storage
+        .insert(&key, bytes, Timestamp::from_millis(rig.clock.now()));
+    for flags in [NO_FLAGS, UNDO] {
+        let e = admin
+            .restore(a.store, copy, flags, short)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(e), RESTORE_BELOW_FLOOR);
+    }
+}
+
+/// The same container retries the commit of a cancelled restore: it is refused as
+/// `restore_changed`, the container drops the store, and its next request opens the store
+/// again under the same generation, from the newest commit, not from its own upload.
+#[tokio::test]
+async fn a_restore_whose_commit_is_refused_after_a_cancel_reopens_without_its_upload() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (c3, forget, g3) = restore_uploaded_not_committed(&rig, &admin, a).await;
+    admin.cancel_restore(a.store).await.unwrap();
+    rig.fail_commits.store(0, Ordering::SeqCst);
+    let reopened = || async {
+        let (status, _, body) = c3
+            .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+            .await;
+        status == StatusCode::OK && summaries(&body) == ["kept"]
+    };
+    assert!(eventually(Duration::from_secs(30), reopened).await);
+    let refused = rig
+        .commits
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c["restored"].is_string());
+    assert!(refused, "the restore's commit reached the broker");
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.newest, Some(forget));
+    let [range] = record.value.abandoned[..] else {
+        panic!("{:?}", record.value.abandoned);
+    };
+    assert_eq!(
+        record.value.holder.unwrap().generation,
+        g3,
+        "the same container"
+    );
+    // The reopen closed the range at its own first name, above the upload.
+    let reopened_at = range.to.unwrap();
+    assert_eq!(reopened_at.generation, g3);
+    assert!(range.from < reopened_at);
+    // Its next save is named above the upload: the store's own.
+    saved(&c3, a, "after").await;
+    let saved_again = || async {
+        let r = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+        r.value.newest.is_some_and(|n| n >= reopened_at)
+    };
+    assert!(eventually(Duration::from_secs(15), saved_again).await);
+    assert_eq!(listed(&c3, a).await, ["after", "kept"]);
+}
+
+/// After a refused restore commit, the container reopens the store under the same
+/// generation; what it uploads from then on is the store's own: a save whose commit is
+/// lost is what its successor loads.
+#[tokio::test]
+async fn a_reopen_after_a_refused_restore_commit_keeps_its_own_later_uploads() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (c3, forget, _) = restore_uploaded_not_committed(&rig, &admin, a).await;
+    admin.cancel_restore(a.store).await.unwrap();
+    rig.fail_commits.store(0, Ordering::SeqCst);
+    let reopened = || async {
+        let (status, _, body) = c3
+            .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+            .await;
+        status == StatusCode::OK && summaries(&body) == ["kept"]
+    };
+    assert!(eventually(Duration::from_secs(30), reopened).await);
+    saved(&c3, a, "after").await;
+    let committed = || async { recorded(&rig, a).await > forget };
+    assert!(eventually(Duration::from_secs(15), committed).await);
+    // A forget whose snapshot is uploaded but never committed.
+    let gone = saved(&c3, a, "forgotten, commit lost").await;
+    rig.fail_commits.store(1_000, Ordering::SeqCst);
+    assert_eq!(forgot(&c3, a, &gone).await, StatusCode::SERVICE_UNAVAILABLE);
+    let (c4, _) = successor(&rig, a).await;
+    assert_eq!(
+        listed(&c4, a).await,
+        ["after", "kept"],
+        "the successor loaded the upload"
+    );
+}
+
+/// A restore loaded inside the day whose first save is retried through an outage until
+/// after the purge fell due: its commit is refused and the restore dropped, the forgotten
+/// memory stays gone, and the next lifecycle pass removes what it uploaded.
+#[tokio::test]
+async fn a_restore_saved_only_after_the_day_never_takes_effect() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (c3, forget, g3) = restore_uploaded_not_committed(&rig, &admin, a).await;
+    rig.clock.advance(25 * HOUR_MS);
+    rig.fail_commits.store(0, Ordering::SeqCst);
+    let dropped = || async {
+        let r = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+        r.value.restore.is_none()
+    };
+    assert!(eventually(Duration::from_secs(30), dropped).await);
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.newest, Some(forget), "nothing committed");
+    assert_eq!(record.value.abandoned.len(), 1);
+    assert_eq!(record.value.abandoned[0].from.generation, g3);
+    let reopened = || async {
+        let (status, _, body) = c3
+            .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+            .await;
+        status == StatusCode::OK && summaries(&body) == ["kept"]
+    };
+    assert!(eventually(Duration::from_secs(30), reopened).await);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(any_object_holds(&rig, a, &["the marker"]).is_empty());
+}
+
+/// Captures every log line of the process (nextest runs each test in a process of its
+/// own).
+fn capture_logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
+    #[derive(Clone)]
+    struct Sink(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Sink(logs.clone());
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+    logs
+}
+
+/// The old container forgets a memory the target holds after an undo restore was asked
+/// for, before it parks, and that forget answers: the restore is dropped at the next open
+/// and logged, the memory stays forgotten with its purge, and the restore asked for again
+/// afterwards undoes both forgets.
+#[tokio::test]
+async fn an_undo_restore_asked_before_a_forget_is_dropped_and_can_be_asked_again() {
+    let logs = capture_logs();
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    saved(&c1, a, "kept").await;
+    let marker = saved(&c1, a, "the marker").await;
+    let later = saved(&c1, a, "forgotten after the request").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let before = recorded(&rig, a).await;
+    let mut c2 = claimed(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &marker).await, StatusCode::OK);
+    admin
+        .restore(
+            a.store,
+            before.name().unwrap(),
+            UNDO,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    // Still the holder until it parks.
+    assert_eq!(forgot(&c2, a, &later).await, StatusCode::OK);
+    let second = recorded(&rig, a).await;
+    parked(&mut c2, ParkReason::Restore).await;
+    let mut c3 = claimed(&rig, a).await;
+    assert_eq!(listed(&c3, a).await, ["kept"], "both stay forgotten");
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.restore, None, "dropped at open");
+    assert_eq!(record.value.newest, Some(second));
+    assert!(
+        record
+            .value
+            .pending_purges
+            .iter()
+            .any(|p| p.below >= second && p.due_ms > rig.clock.now()),
+        "{:?}",
+        record.value.pending_purges
+    );
+    let log = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        log.lines()
+            .any(|l| l.contains("restore_dropped") && l.contains("forgot_meanwhile")),
+        "{log}"
+    );
+    // Asked for again, it undoes both forgets.
+    let c4 = restore_through(&rig, &admin, a, &mut c3, before, UNDO).await;
+    assert_eq!(
+        listed(&c4, a).await,
+        [
+            "forgotten after the request",
+            "kept",
+            "the marker",
+            "written after a restore"
+        ]
+    );
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert!(record.value.pending_purges.is_empty());
+}
+
+/// A restore whose container uploaded the restored copy and died, then dropped at the
+/// next open because a day on its target is below the floor: that open loads the newest
+/// commit, never the upload.
+#[tokio::test]
+async fn a_restore_dropped_at_open_after_its_upload_is_never_loaded() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (_cut_off, forget, g3) = restore_uploaded_not_committed(&rig, &admin, a).await;
+    rig.clock.advance(25 * HOUR_MS);
+    let (c4, _) = successor(&rig, a).await;
+    assert_eq!(
+        listed(&c4, a).await,
+        ["kept"],
+        "the forgotten memory stays gone"
+    );
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.restore, None, "dropped as expired");
+    let [range] = record.value.abandoned[..] else {
+        panic!("{:?}", record.value.abandoned);
+    };
+    assert_eq!(range.from.generation, g3);
+    assert!(
+        range.to.is_some_and(|to| to.generation > g3),
+        "closed by that open"
+    );
+    assert_eq!(record.value.newest, Some(forget));
+}
+
+/// A marked memory forgotten, then nine undo restores of the snapshot from before the
+/// forget, each cancelled after its container uploaded the restored copy, that container
+/// then stopped. Returns that snapshot and the first upload of each restore. With
+/// `hold_back_first`, what the first restore uploaded is taken out of the bucket and
+/// returned with its bytes, as if it were still on its way.
+async fn nine_cancelled_undo_restores(
+    rig: &Rig,
+    admin: &Admin,
+    a: support::Account,
+    hold_back_first: bool,
+) -> (SnapshotName, Vec<String>, Vec<(String, bytes::Bytes)>) {
+    let mut c1 = claimed(rig, a).await;
+    saved(&c1, a, "kept").await;
+    let marker = saved(&c1, a, "the marker").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let before = recorded(rig, a).await.name().unwrap();
+    let mut c2 = claimed(rig, a).await;
+    assert_eq!(forgot(&c2, a, &marker).await, StatusCode::OK);
+    parked(&mut c2, ParkReason::Drain).await;
+    let short = Duration::from_millis(10);
+    let mut copies = Vec::new();
+    let mut held_back = Vec::new();
+    for i in 0..9 {
+        admin.restore(a.store, before, UNDO, short).await.unwrap();
+        let objects = support::snapshots(rig, a.store);
+        rig.fail_commits.store(1_000, Ordering::SeqCst);
+        let mut c = claimed(rig, a).await;
+        assert_eq!(listed(&c, a).await, ["kept", "the marker"], "loaded");
+        let uploaded = || async { support::snapshots(rig, a.store).len() > objects.len() };
+        assert!(eventually(Duration::from_secs(15), uploaded).await);
+        let copy = support::snapshots(rig, a.store)
+            .into_iter()
+            .find(|k| !objects.contains(k))
+            .unwrap();
+        copies.push(copy);
+        admin.cancel_restore(a.store).await.unwrap();
+        // Its commit is refused now, and it stops.
+        rig.fail_commits.store(0, Ordering::SeqCst);
+        c.stop();
+        c.end(SECONDS).await;
+        if hold_back_first && i == 0 {
+            for k in support::snapshots(rig, a.store) {
+                if !objects.contains(&k) {
+                    held_back.push((k.clone(), rig.storage.get(&k).unwrap()));
+                    rig.storage.remove(&k);
+                }
+            }
+        }
+    }
+    (before, copies, held_back)
+}
+
+/// Nine undo restores in a row, each cancelled after its container uploaded the restored
+/// copy: none is refused, the store keeps eight copies apart, the oldest copy goes at the
+/// next lifecycle pass and its range at the open after that, and a restore of the newest
+/// copy still works.
+#[tokio::test]
+async fn nine_cancelled_restores_keep_eight_copies_apart_and_a_restore_still_works() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (_, copies, _) = nine_cancelled_undo_restores(&rig, &admin, a, false).await;
+    let (mut c, _) = successor(&rig, a).await;
+    assert_eq!(
+        listed(&c, a).await,
+        ["kept"],
+        "the forgotten memory stays gone"
+    );
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    let evicted: Vec<bool> = record.value.abandoned.iter().map(|r| r.evicted()).collect();
+    assert_eq!(evicted, [[true].as_slice(), &[false; 8]].concat());
+    // The oldest copy goes at once, whatever a window would keep; the others with their
+    // target.
+    let list = admin.snapshots(a.store, 7).await.unwrap();
+    let now = Timestamp::from_millis(rig.clock.now())
+        .to_rfc3339()
+        .unwrap();
+    let prefix = names::snapshot_prefix(a.store);
+    let remove_at = |key: &str| {
+        let name = names::name_in(&prefix, key).unwrap().to_string();
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["name"] == name.as_str())
+            .map(|i| i["removeAt"].clone())
+            .unwrap()
+    };
+    assert_eq!(remove_at(&copies[0]), now.as_str());
+    assert_ne!(remove_at(&copies[8]), now.as_str());
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    let left = support::snapshots(&rig, a.store);
+    assert!(!left.contains(&copies[0]), "the oldest copy is gone");
+    assert!(left.contains(&copies[8]));
+    // Once an upload on its way when it was pushed out has landed (the rig's upload links
+    // last 5 minutes), the next open sees it gone and drops its range.
+    rig.clock.advance(6 * 60_000);
+    parked(&mut c, ParkReason::Drain).await;
+    let mut c = claimed(&rig, a).await;
+    assert_eq!(listed(&c, a).await, ["kept"]);
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.abandoned.len(), 8);
+    assert!(record.value.abandoned.iter().all(|r| !r.evicted()));
+    // A restore of the newest copy still works: it counts as its target.
+    let newest_copy = names::name_in(&prefix, &copies[8]).unwrap();
+    let newest_copy = knoggin_state::record::Newest::from(newest_copy);
+    let c = restore_through(&rig, &admin, a, &mut c, newest_copy, UNDO).await;
+    assert_eq!(
+        listed(&c, a).await,
+        ["kept", "the marker", "written after a restore"]
+    );
+}
+
+/// Nine undo restores, each cancelled after its container uploaded the restored copy: the
+/// oldest copy, pushed out, is no restore target whatever the flags, before and after the
+/// next open, and the next lifecycle pass removes it; the snapshot it was copied from can be
+/// restored instead. A day after the forget, no object holds the forgotten memory.
+#[tokio::test]
+async fn a_copy_pushed_out_by_a_ninth_cancelled_restore_is_never_restored() {
+    use knoggin_server::admin::RESTORE_EVICTED;
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (before, copies, _) = nine_cancelled_undo_restores(&rig, &admin, a, false).await;
+    let prefix = names::snapshot_prefix(a.store);
+    let oldest = names::name_in(&prefix, &copies[0]).unwrap();
+    let short = Duration::from_millis(10);
+    let every_flag = [
+        NO_FLAGS,
+        UNDO,
+        RestoreFlags {
+            undo_forgets: true,
+            below_floor: true,
+        },
+    ];
+    for flags in every_flag {
+        let e = admin
+            .restore(a.store, oldest, flags, short)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(e), RESTORE_EVICTED, "{flags:?}");
+    }
+    let (c, _) = successor(&rig, a).await;
+    assert_eq!(listed(&c, a).await, ["kept"]);
+    for flags in every_flag {
+        let e = admin
+            .restore(a.store, oldest, flags, short)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal(e), RESTORE_EVICTED, "{flags:?}");
+    }
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(!support::snapshots(&rig, a.store).contains(&copies[0]));
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.restore, None);
+    // The snapshot it was copied from instead, inside the day.
+    admin.restore(a.store, before, UNDO, short).await.unwrap();
+    admin.cancel_restore(a.store).await.unwrap();
+    rig.clock.advance(25 * HOUR_MS);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert_eq!(
+        any_object_holds(&rig, a, &["the marker"]),
+        Vec::<String>::new()
+    );
+}
+
+/// The first of nine cancelled undo restores still has its upload on its way when the ninth
+/// pushes its range out. Opens keep the range, though their listings show none of its
+/// names, while an upload signed before the eviction may land: the late upload is never
+/// loaded, is no restore target, and goes at the next lifecycle pass. Past the upload-link
+/// lifetime and a minute, an open drops the range. A day after the forget, no object holds
+/// the forgotten memory.
+#[tokio::test]
+async fn a_late_upload_into_a_pushed_out_range_is_never_loaded() {
+    use knoggin_server::admin::RESTORE_EVICTED;
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (_, _, held_back) = nine_cancelled_undo_restores(&rig, &admin, a, true).await;
+    assert!(!held_back.is_empty());
+    let ranges = || async {
+        let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+        let evicted = record
+            .value
+            .abandoned
+            .iter()
+            .filter(|r| r.evicted())
+            .count();
+        (record.value.abandoned.len(), evicted)
+    };
+    let (mut c, _) = successor(&rig, a).await;
+    assert_eq!(listed(&c, a).await, ["kept"]);
+    assert_eq!(
+        ranges().await,
+        (9, 1),
+        "kept though none of its names is listed"
+    );
+    // The late upload lands.
+    for (key, bytes) in &held_back {
+        let at = Timestamp::from_millis(rig.clock.now());
+        rig.storage.insert(key, bytes.clone(), at);
+    }
+    parked(&mut c, ParkReason::Drain).await;
+    let mut c = claimed(&rig, a).await;
+    assert_eq!(listed(&c, a).await, ["kept"], "never loaded");
+    assert_eq!(ranges().await, (9, 1));
+    let prefix = names::snapshot_prefix(a.store);
+    let late = names::name_in(&prefix, &held_back[0].0).unwrap();
+    let e = admin
+        .restore(a.store, late, UNDO, Duration::from_millis(10))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(e), RESTORE_EVICTED);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    let left = support::snapshots(&rig, a.store);
+    assert!(held_back.iter().all(|(key, _)| !left.contains(key)), "gone");
+    // Past the rig's 5-minute upload links and a minute, the next open drops the range.
+    rig.clock.advance(6 * 60_000);
+    parked(&mut c, ParkReason::Drain).await;
+    let c = claimed(&rig, a).await;
+    assert_eq!(listed(&c, a).await, ["kept"]);
+    assert_eq!(ranges().await, (8, 0));
+    rig.clock.advance(25 * HOUR_MS);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert_eq!(
+        any_object_holds(&rig, a, &["the marker"]),
+        Vec::<String>::new()
+    );
+}
+
+/// Nine undo restores cancelled from a machine whose clock is hours behind or ahead of the
+/// router's: the cancel that pushes the oldest range out leaves its time to the router's
+/// next open. Three minutes after that open, by the router's clock, an open keeps the range
+/// though its listing shows none of its names, and the first restore's late upload is
+/// never loaded; past the upload-link lifetime and a minute, an open drops it.
+#[tokio::test]
+async fn a_cancel_on_another_clock_never_shortens_the_wait_for_a_late_upload() {
+    for skew in [-5 * HOUR_MS, 5 * HOUR_MS] {
+        let rig = Rig::start(Options::default()).await;
+        let router = rig.clock.clock();
+        let admin = Admin::new(
+            rig.db.clone(),
+            Arc::new(knoggin_state::testing::test_field_keys()),
+            Arc::new(rig.storage.without_delete()),
+            Arc::new(move || router() + skew),
+        );
+        let a = rig.account().await;
+        let (_, _, held_back) = nine_cancelled_undo_restores(&rig, &admin, a, true).await;
+        assert!(!held_back.is_empty());
+        let pushed_out = || async {
+            let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+            let evicted: Vec<_> = record
+                .value
+                .abandoned
+                .iter()
+                .filter(|r| r.evicted())
+                .map(|r| r.evicted_ms)
+                .collect();
+            (record.value.abandoned.len(), evicted)
+        };
+        assert_eq!(pushed_out().await, (9, vec![None]), "{skew}: no time yet");
+        let (mut c, _) = successor(&rig, a).await;
+        assert_eq!(listed(&c, a).await, ["kept"]);
+        let stamped = rig.clock.now();
+        assert_eq!(
+            pushed_out().await,
+            (9, vec![Some(stamped)]),
+            "{skew}: the router's time"
+        );
+        rig.clock.advance(3 * 60_000);
+        parked(&mut c, ParkReason::Drain).await;
+        let mut c = claimed(&rig, a).await;
+        assert_eq!(listed(&c, a).await, ["kept"]);
+        assert_eq!(pushed_out().await, (9, vec![Some(stamped)]), "{skew}");
+        // The late upload lands.
+        for (key, bytes) in &held_back {
+            let at = Timestamp::from_millis(rig.clock.now());
+            rig.storage.insert(key, bytes.clone(), at);
+        }
+        parked(&mut c, ParkReason::Drain).await;
+        let mut c = claimed(&rig, a).await;
+        assert_eq!(listed(&c, a).await, ["kept"], "{skew}: never loaded");
+        lifecycle_of(&rig)
+            .run_once(Timestamp::from_millis(rig.clock.now()))
+            .await
+            .unwrap();
+        let left = support::snapshots(&rig, a.store);
+        assert!(held_back.iter().all(|(key, _)| !left.contains(key)), "gone");
+        rig.clock.advance(stamped + 6 * 60_000 - rig.clock.now());
+        parked(&mut c, ParkReason::Drain).await;
+        let c = claimed(&rig, a).await;
+        assert_eq!(listed(&c, a).await, ["kept"]);
+        assert_eq!(pushed_out().await, (8, vec![]), "{skew}: dropped");
+    }
+}
+
+/// A waiting restore of a copy a ninth cancelled restore pushed out, already loaded, as a
+/// router that did not refuse such a restore wrote it; its container uploaded and was cut
+/// off, and the lifecycle removed the copy. The next open, past the upload-link lifetime
+/// and a minute, drops the restore as expired before it drops the pushed-out range, so the
+/// upload counts as the snapshot from before the forget: it shows the forgotten memory and
+/// is restored only with --undo-forgets.
+#[tokio::test]
+async fn an_upload_for_a_restore_of_a_pushed_out_copy_counts_as_the_snapshot_it_holds() {
+    use knoggin_server::admin::RESTORE_UNDOES_FORGETS;
+    use knoggin_state::record::{Newest, Restore};
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (before, copies, _) = nine_cancelled_undo_restores(&rig, &admin, a, false).await;
+    let (cut_off, g) = successor(&rig, a).await;
+    assert_eq!(listed(&cut_off, a).await, ["kept"]);
+    let prefix = names::snapshot_prefix(a.store);
+    let oldest = Newest::from(names::name_in(&prefix, &copies[0]).unwrap());
+    let upload = newest(g, 1_000);
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.restore = Some(Restore {
+                target: oldest,
+                forget_epoch: r.forget_epoch,
+                undo_forgets: true,
+                requested_ms: now,
+                opened_after: Some(newest(g, 999)),
+            });
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let bytes = rig.storage.get(&copies[1]).unwrap();
+    let key = names::snapshot_key(a.store, upload.name().unwrap());
+    rig.storage.insert(&key, bytes, Timestamp::from_millis(now));
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(!support::snapshots(&rig, a.store).contains(&copies[0]));
+    rig.clock.advance(6 * 60_000);
+    let (c, _) = successor(&rig, a).await;
+    assert_eq!(listed(&c, a).await, ["kept"]);
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    assert_eq!(record.value.restore, None, "dropped");
+    assert!(!record.value.abandoned(oldest), "its range is dropped");
+    assert_eq!(record.value.counts_as(upload), Newest::from(before));
+    assert!(record.value.holds_forgotten(upload));
+    let e = admin
+        .restore(
+            a.store,
+            upload.name().unwrap(),
+            NO_FLAGS,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refusal(e), RESTORE_UNDOES_FORGETS);
 }

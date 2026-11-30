@@ -116,6 +116,7 @@ impl EdgeEnv {
             keys.clone(),
             stores.clone(),
             7,
+            knoggin_state::system_clock(),
         ));
         let (model, rx) = watch::channel(fake_model_state(ModelStatus::Ready));
         let providers = Arc::new(OnceCell::new());

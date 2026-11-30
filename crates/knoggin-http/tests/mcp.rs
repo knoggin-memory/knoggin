@@ -710,6 +710,29 @@ async fn tool_lists_and_hints() {
         desc("get_memory"),
         "Fetch one memory by ID, with its full text."
     );
+    // The deleting tools say how long a person can undo them, and no tool says that
+    // something cannot be undone.
+    for (name, text) in [
+        (
+            "forget_memory",
+            "Delete one memory. For 24 hours the user can undo this in Knoggin by restoring an earlier snapshot; after that it is gone for good. Only do this when the user asks.",
+        ),
+        (
+            "forget_memories",
+            "Delete up to 100 memories. For 24 hours the user can undo this in Knoggin by restoring an earlier snapshot; after that they are gone for good. Use dryRun first. Only do this when the user asks.",
+        ),
+        (
+            "delete_namespace",
+            "Delete a namespace. With force it also deletes every memory in it. For 24 hours the user can undo this in Knoggin by restoring an earlier snapshot; after that they are gone for good. Use dryRun first. Only do this when the user asks.",
+        ),
+    ] {
+        assert_eq!(described(&full, name), text);
+    }
+    assert_eq!(desc("forget_memory"), described(&full, "forget_memory"));
+    for tool in full.iter().chain(&plugin) {
+        let text = tool["description"].as_str().unwrap();
+        assert!(!text.contains("cannot be undone"), "{text}");
+    }
 }
 
 /// Every documented argument is accepted by the parser and an undocumented one refused.
