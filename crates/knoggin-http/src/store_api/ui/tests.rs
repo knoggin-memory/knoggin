@@ -57,7 +57,8 @@ fn export(dir: &Path) {
         // The control routes.
         SessionView,
         Items<StoreView>,
-        NameBody,
+        CreateStore,
+        UpdateStore,
         StoreStatusView,
         Items<KeyView>,
         CreateKey,

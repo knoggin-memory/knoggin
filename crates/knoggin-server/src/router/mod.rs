@@ -490,6 +490,13 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         clock,
     )
     .map_err(|e| format!("the link clients: {e}"))?;
+    state.set_ask_park({
+        let fleet = fleet.clone();
+        Arc::new(move |slot, reason| {
+            let fleet = fleet.clone();
+            Box::pin(async move { fleet.ask_park(slot, reason).await })
+        })
+    });
     let events = match (&settings.provider_events, &edge.oauth) {
         (None, _) => None,
         (Some(p), Some(o)) => Some(Arc::new(ProviderEvents::new(

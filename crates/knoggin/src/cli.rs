@@ -137,8 +137,22 @@ enum Command {
 #[derive(Debug, Subcommand)]
 enum AppsCommand {
     List,
-    Create { name: String },
-    Delete { name: String },
+    Create {
+        name: String,
+        /// Serve the app from a container of its own (a Knoggin server only).
+        #[arg(long)]
+        isolated: bool,
+    },
+    /// Serve an app from a container of its own, or with `--off` from its owner's again (a
+    /// Knoggin server only).
+    Isolate {
+        name: String,
+        #[arg(long)]
+        off: bool,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1084,6 +1098,23 @@ async fn store_id(client: &Client, app: Option<&str>) -> anyhow::Result<String> 
         .ok_or_else(|| anyhow!("the daemon listed no personal store"))
 }
 
+/// One store of `knoggin apps list`.
+fn app_line(s: &Value) -> String {
+    format!(
+        "{}  {} ({}, {}{}), {} memories",
+        s["id"].as_str().unwrap_or(""),
+        s["name"].as_str().unwrap_or(""),
+        s["kind"].as_str().unwrap_or(""),
+        s["status"].as_str().unwrap_or(""),
+        if s["isolated"] == true {
+            ", isolated"
+        } else {
+            ""
+        },
+        s["memoryCount"]
+    )
+}
+
 async fn apps(ctx: &Ctx<'_>, c: AppsCommand) -> anyhow::Result<u8> {
     let client = ctx.client();
     match c {
@@ -1094,30 +1125,38 @@ async fn apps(ctx: &Ctx<'_>, c: AppsCommand) -> anyhow::Result<u8> {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|s| {
-                        format!(
-                            "{}  {} ({}, {}), {} memories",
-                            s["id"].as_str().unwrap_or(""),
-                            s["name"].as_str().unwrap_or(""),
-                            s["kind"].as_str().unwrap_or(""),
-                            s["status"].as_str().unwrap_or(""),
-                            s["memoryCount"]
-                        )
-                    })
+                    .map(app_line)
                     .collect::<Vec<_>>()
                     .join("\n")
             });
         }
-        AppsCommand::Create { name } => {
-            let v = client
-                .json(Method::POST, "/v1/stores", Some(&json!({ "name": name })))
-                .await?;
+        AppsCommand::Create { name, isolated } => {
+            let body = json!({ "name": name, "isolated": isolated });
+            let v = client.json(Method::POST, "/v1/stores", Some(&body)).await?;
             ctx.print(&v, || {
                 format!(
-                    "Created the app {} ({}).",
+                    "Created the app {} ({}){}.",
                     v["name"].as_str().unwrap_or(""),
-                    v["id"].as_str().unwrap_or("")
+                    v["id"].as_str().unwrap_or(""),
+                    if isolated { ", isolated" } else { "" }
                 )
+            });
+        }
+        AppsCommand::Isolate { name, off } => {
+            let id = store_id(&client, Some(&name)).await?;
+            let v = client
+                .json(
+                    Method::PATCH,
+                    &format!("/v1/stores/{id}"),
+                    Some(&json!({ "isolated": !off })),
+                )
+                .await?;
+            ctx.print(&v, || {
+                if off {
+                    format!("The app {name} is served by its owner's container again.")
+                } else {
+                    format!("The app {name} is served by a container of its own.")
+                }
             });
         }
         AppsCommand::Delete { name } => {
@@ -1574,5 +1613,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn the_app_list_shows_which_apps_are_isolated() {
+        let app = |isolated: bool| {
+            super::app_line(&serde_json::json!({
+                "id": "0193b7c2", "name": "Agent", "kind": "app", "status": "active",
+                "memoryCount": 3, "isolated": isolated
+            }))
+        };
+        assert_eq!(
+            app(true),
+            "0193b7c2  Agent (app, active, isolated), 3 memories"
+        );
+        assert_eq!(app(false), "0193b7c2  Agent (app, active), 3 memories");
     }
 }

@@ -2442,3 +2442,342 @@ async fn the_key_socket_serves_localhost_or_the_public_host() {
         .await;
     assert_eq!(r.error(), Code::RateLimited);
 }
+
+/// The edge as a server's router runs it.
+async fn server_env() -> EdgeEnv {
+    EdgeEnv::with(|c| c.role = knoggin_http::edge::Role::Server).await
+}
+
+async fn record(env: &EdgeEnv, store: StoreId) -> knoggin_state::record::StoreRecord {
+    env.stores.get(store).await.unwrap().unwrap().value
+}
+
+async fn patch(env: &EdgeEnv, store: StoreId, body: Value) -> support::Resp {
+    env.local(Method::PATCH, &format!("/v1/stores/{store}"), Some(body))
+        .await
+}
+
+const NEEDS_A_SERVER: &str = "Isolated apps need a Knoggin server. On this machine, run the agent \
+                              under another OS account (see Apps and keys).";
+
+#[tokio::test]
+async fn a_local_install_refuses_isolated() {
+    let env = EdgeEnv::new().await;
+    let r = env
+        .local(
+            Method::POST,
+            "/v1/stores",
+            Some(json!({ "name": "Agent", "isolated": true })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::InvalidArgument, "{}", r.json);
+    assert_eq!(r.json["error"]["message"], NEEDS_A_SERVER);
+    assert_eq!(r.json["error"]["field"], "isolated");
+    let list = env.local(Method::GET, "/v1/stores", None).await;
+    assert_eq!(list.json["items"].as_array().unwrap().len(), 1, "no app");
+    // `false` is what every local app is.
+    let r = env
+        .local(
+            Method::POST,
+            "/v1/stores",
+            Some(json!({ "name": "Agent", "isolated": false })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["isolated"], false);
+    let app = StoreId::from_uuid(uuid(&r.json["id"]));
+    let r = patch(&env, app, json!({ "isolated": true })).await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    assert_eq!(r.json["error"]["message"], NEEDS_A_SERVER);
+    // Nothing of a refused change is written, not even a name sent with it.
+    let r = patch(&env, app, json!({ "name": "Renamed", "isolated": true })).await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    let after = record(&env, app).await;
+    assert!(!after.isolated);
+    assert_eq!(after.name.expose(), "Agent");
+    let r = patch(&env, app, json!({ "isolated": false })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["isolated"], false);
+}
+
+#[tokio::test]
+async fn the_personal_store_cannot_be_isolated() {
+    for env in [server_env().await, EdgeEnv::new().await] {
+        for isolated in [true, false] {
+            let r = patch(&env, env.personal, json!({ "isolated": isolated })).await;
+            assert_eq!(r.error(), Code::InvalidArgument, "{isolated}: {}", r.json);
+            assert_eq!(r.json["error"]["field"], "isolated");
+        }
+        let personal = record(&env, env.personal).await;
+        assert!(!personal.isolated);
+        assert_eq!(personal.slot(), knoggin_state::record::Slot::User(env.user));
+    }
+}
+
+#[tokio::test]
+async fn store_views_show_isolated() {
+    use knoggin_state::record::Slot;
+    let env = server_env().await;
+    let r = env
+        .local(
+            Method::POST,
+            "/v1/stores",
+            Some(json!({ "name": "Untrusted", "isolated": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["isolated"], true);
+    let x = StoreId::from_uuid(uuid(&r.json["id"]));
+    assert_eq!(record(&env, x).await.slot(), Slot::Store(x));
+    let normal = env.app("Normal").await;
+    let list = env.local(Method::GET, "/v1/stores", None).await;
+    let shown: Vec<(&str, &Value)> = list.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| (s["name"].as_str().unwrap(), &s["isolated"]))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Personal", &json!(false)),
+            ("Normal", &json!(false)),
+            ("Untrusted", &json!(true))
+        ]
+    );
+    let one = env
+        .local(Method::GET, &format!("/v1/stores/{x}"), None)
+        .await;
+    assert_eq!(one.json["isolated"], true);
+    // Off again, and a rename with the setting in one request.
+    let r = patch(&env, x, json!({ "isolated": false })).await;
+    assert_eq!(r.json["isolated"], false, "{}", r.json);
+    assert_eq!(record(&env, x).await.slot(), Slot::User(env.user));
+    let r = patch(
+        &env,
+        normal,
+        json!({ "name": "Now isolated", "isolated": true }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        (&r.json["name"], &r.json["isolated"]),
+        (&json!("Now isolated"), &json!(true))
+    );
+    assert!(record(&env, normal).await.isolated);
+    // A rename alone keeps the setting.
+    let r = patch(&env, normal, json!({ "name": "Renamed" })).await;
+    assert_eq!(r.json["isolated"], true);
+    for bad in [json!({ "isolated": "yes" }), json!({ "shared": true })] {
+        let r = patch(&env, normal, bad.clone()).await;
+        assert_eq!(r.error(), Code::InvalidArgument, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_shared_app_keeps_its_container_whatever_isolated_says() {
+    use knoggin_state::record::Slot;
+    let env = server_env().await;
+    let app = env.app("Team").await;
+    env.stores
+        .update(env.user, app, |s| {
+            s.shared = true;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    for isolated in [true, false] {
+        let r = patch(&env, app, json!({ "isolated": isolated })).await;
+        assert_eq!(r.error(), Code::Conflict, "{isolated}: {}", r.json);
+        assert_eq!(
+            r.json["error"]["message"],
+            "A shared app always has its own container."
+        );
+    }
+    // The stored value is kept, whichever it is.
+    let after = record(&env, app).await;
+    assert_eq!((after.isolated, after.slot()), (false, Slot::Store(app)));
+    isolate(&env, app).await;
+    let r = patch(&env, app, json!({ "isolated": false })).await;
+    assert_eq!(r.error(), Code::Conflict);
+    assert!(record(&env, app).await.isolated);
+    let r = patch(&env, app, json!({ "name": "Team notes" })).await;
+    assert_eq!(r.status, StatusCode::OK, "a rename alone goes through");
+}
+
+#[tokio::test]
+async fn only_the_owner_changes_isolated() {
+    let env = server_env().await;
+    let (bob, _) = env.other_user("bob").await;
+    let theirs = StoreId::from_uuid(Uuid::now_v7());
+    env.stores
+        .create_app(
+            bob,
+            knoggin_state::NewStore {
+                id: theirs,
+                name: knoggin_core::Sensitive::new("Bob's agent".into()),
+            },
+            env.clock.now(),
+        )
+        .await
+        .unwrap();
+    for isolated in [true, false] {
+        let r = patch(&env, theirs, json!({ "isolated": isolated })).await;
+        assert_eq!(r.error(), Code::NotFound, "{isolated}: {}", r.json);
+    }
+    let after = record(&env, theirs).await;
+    assert!(!after.isolated);
+    assert_eq!(after.slot(), knoggin_state::record::Slot::User(bob));
+}
+
+/// An app made isolated, and a rename that changes the setting, are each one write: no
+/// failure part way leaves an app with its name but without the setting asked for.
+#[tokio::test]
+async fn a_name_and_the_isolated_setting_are_written_together() {
+    use knoggin_state::record::{ParkReason, Slot};
+    let env = server_env().await;
+    let asked = record_asks(&env);
+    let stores = &env.stores;
+    let version = move |store| async move { stores.get(store).await.unwrap().unwrap().version };
+    let plain = env.app("Plain").await;
+    let r = env
+        .local(
+            Method::POST,
+            "/v1/stores",
+            Some(json!({ "name": "Untrusted", "isolated": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let x = StoreId::from_uuid(uuid(&r.json["id"]));
+    assert_eq!(version(x).await, version(plain).await, "made in one write");
+    assert!(record(&env, x).await.isolated);
+
+    warm_lease(&env, Slot::User(env.user)).await;
+    set_holder(&env, plain, Slot::User(env.user), 1).await;
+    let before = version(plain).await;
+    let r = patch(&env, plain, json!({ "name": "Renamed", "isolated": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let after = record(&env, plain).await;
+    assert_eq!(
+        (after.name.expose().as_str(), after.isolated),
+        ("Renamed", true)
+    );
+    assert_eq!(version(plain).await, before + 1, "renamed in one write");
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(Slot::User(env.user), ParkReason::Moved)]
+    );
+
+    // A change refused inside the write renames nothing.
+    let r = env
+        .stores
+        .rename_with(
+            env.user,
+            plain,
+            knoggin_core::Sensitive::new("Refused".into()),
+            |_| Err::<(), _>(knoggin_state::StateError::Invalid("refused")),
+        )
+        .await;
+    assert!(r.is_err());
+    assert_eq!(record(&env, plain).await.name.expose(), "Renamed");
+    // A name that another app has, with the setting: neither changes.
+    let r = patch(
+        &env,
+        plain,
+        json!({ "name": "untrusted", "isolated": false }),
+    )
+    .await;
+    assert_eq!(r.error(), Code::AlreadyExists, "{}", r.json);
+    let after = record(&env, plain).await;
+    assert_eq!(
+        (after.name.expose().as_str(), after.isolated),
+        ("Renamed", true)
+    );
+}
+
+/// What the router's fleet is asked to park, by slot and reason.
+type Asked = Arc<
+    std::sync::Mutex<
+        Vec<(
+            knoggin_state::record::Slot,
+            knoggin_state::record::ParkReason,
+        )>,
+    >,
+>;
+
+fn record_asks(env: &EdgeEnv) -> Asked {
+    let asked: Asked = Arc::default();
+    let seen = asked.clone();
+    env.edge.set_ask_park(Arc::new(move |slot, reason| {
+        seen.lock().unwrap().push((slot, reason));
+        Box::pin(async {})
+    }));
+    asked
+}
+
+/// Turning the setting on or off asks the container that last opened the app to park at
+/// once, while that container's lease still has the holder's generation; the app's next
+/// open, from its new slot, then need not wait for it.
+#[tokio::test]
+async fn changing_isolated_asks_the_holder_to_park() {
+    use knoggin_state::record::{ParkReason, Slot};
+    let env = server_env().await;
+    let asked = record_asks(&env);
+    let (on, off, stale, parked) = (
+        env.app("Turned on").await,
+        env.app("Turned off").await,
+        env.app("Held long ago").await,
+        env.app("Held by a parked container").await,
+    );
+    for store in [off, stale, parked] {
+        isolate(&env, store).await;
+    }
+    for slot in [Slot::User(env.user), Slot::Store(off), Slot::Store(stale)] {
+        warm_lease(&env, slot).await;
+    }
+    let mut lease = knoggin_state::record::Lease::default();
+    lease.generation = 1;
+    lease.set_state(knoggin_state::record::LeaseState::Parked, env.clock.now());
+    knoggin_state::Leases::new(env.db.clone())
+        .put(Slot::Store(parked), &lease, knoggin_state::Cond::Any)
+        .await
+        .unwrap();
+    set_holder(&env, on, Slot::User(env.user), 1).await;
+    set_holder(&env, off, Slot::Store(off), 1).await;
+    // An older lease of the app's own slot opened it; that container is gone.
+    set_holder(&env, stale, Slot::Store(stale), 0).await;
+    set_holder(&env, parked, Slot::Store(parked), 1).await;
+    for (store, isolated) in [(on, true), (off, false), (stale, false), (parked, false)] {
+        let r = patch(&env, store, json!({ "isolated": isolated })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    }
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [
+            (Slot::User(env.user), ParkReason::Moved),
+            (Slot::Store(off), ParkReason::Moved)
+        ]
+    );
+}
+
+/// Setting the value a store already has moves nothing and parks nothing, and neither does
+/// a change back before any container opened the store in its new place.
+#[tokio::test]
+async fn an_unchanged_setting_parks_nothing() {
+    use knoggin_state::record::Slot;
+    let env = server_env().await;
+    let asked = record_asks(&env);
+    let app = env.app("Steady").await;
+    warm_lease(&env, Slot::User(env.user)).await;
+    set_holder(&env, app, Slot::User(env.user), 1).await;
+    let r = patch(&env, app, json!({ "isolated": false })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(asked.lock().unwrap().is_empty());
+    // On, then off again while the user's container still holds it: only the first
+    // change moves it.
+    for isolated in [true, false] {
+        let r = patch(&env, app, json!({ "isolated": isolated })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    }
+    assert_eq!(asked.lock().unwrap().len(), 1);
+}

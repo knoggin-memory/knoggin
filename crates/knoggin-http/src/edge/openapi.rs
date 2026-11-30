@@ -348,7 +348,7 @@ struct Idempotency {
         control::list_stores,
         control::create_store,
         control::get_store,
-        control::rename_store,
+        control::update_store,
         control::delete_store,
         control::undelete_store,
         control::list_keys,

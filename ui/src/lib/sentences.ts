@@ -63,6 +63,13 @@ export function containersPerUser(owner: boolean): string {
     : 'Too many of this app owner’s apps are open at once. Try again in a few minutes.';
 }
 
+/** The setting of an app that runs it in a container of its own, on a server. */
+export const ISOLATED = {
+  label: 'Run in its own container',
+  help: 'Keeps this app’s memories out of reach of your other agents even if one is broken into. Uses more of the server.',
+  tag: 'isolated',
+};
+
 /** A failed sign-in (`/signin?error=<code>`). "server" becomes "install" on a local install. */
 export function signInError(code: string, server: boolean): string {
   const where = server ? 'server' : 'install';

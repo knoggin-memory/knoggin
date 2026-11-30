@@ -1,19 +1,23 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- New app and Rename: one name field. A failed action shows the API's message under the field. -->
+<!-- New app and Rename: one name field, and on a server for a new app whether it runs in a
+     container of its own. A failed action shows the API's message under the field. -->
 <script lang="ts">
   import { goto } from '$app/navigation';
   import Dialog from './Dialog.svelte';
+  import IsolatedCheck from './IsolatedCheck.svelte';
   import { ApiError, patch, post } from '$lib/api/client';
   import type { Store } from '$lib/api/shapes';
   import { queryClient } from '$lib/query';
 
   let { open = $bindable(false), app = null }: { open?: boolean; app?: Store | null } = $props();
   let name = $state('');
+  let isolated = $state(false);
   let error = $state<string | null>(null);
   let busy = $state(false);
   $effect(() => {
     if (open) {
       name = app?.name ?? '';
+      isolated = false;
       error = null;
     }
   });
@@ -24,7 +28,7 @@
     if (!trimmed || busy) return;
     busy = true;
     try {
-      const s = app ? await patch<Store>(`/v1/stores/${app.id}`, { name: trimmed }) : await post<Store>('/v1/stores', { name: trimmed });
+      const s = app ? await patch<Store>(`/v1/stores/${app.id}`, { name: trimmed }) : await post<Store>('/v1/stores', { name: trimmed, isolated });
       await queryClient.invalidateQueries({ queryKey: ['stores'] });
       open = false;
       if (!app) goto(`/apps/${s.id}`);
@@ -56,6 +60,7 @@
     {:else}
       <span class="hint" id="app-name-note">{app ? 'Renaming changes the label only. Keys and memories stay as they are.' : 'A new, empty store with its own keys. You can rename it later.'}</span>
     {/if}
+    {#if !app}<IsolatedCheck id="app-isolated" bind:checked={isolated} />{/if}
   </form>
   {#snippet actions()}
     <button type="button" class="btn-secondary" onclick={() => (open = false)}>Cancel</button>

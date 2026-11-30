@@ -16,6 +16,17 @@ knoggin apps delete research
 - You can have up to 1,000 apps.
 - Deleting an app stops its keys at once. The app can be brought back for `retention.soft_delete_days` (7 days by default), from the web UI; after that it is erased for good. A store brought back returns as of its last snapshot, so writes from the last seconds before the delete may be missing.
 
+## Isolated apps
+
+On a server, an app can run in a container of its own. Give an agent you do not fully trust an isolated app.
+
+- **What it does.** A normal app is served by its owner's own container, together with the personal store and the owner's other normal apps. An isolated app is served by a container of its own, which can get that app's key and no other. Someone who breaks into the container of an isolated app reaches that app only; through a normal app they would reach the owner's personal store and other normal apps too.
+- **Turning it on.** Tick "Run in its own container" when you make the app (Apps, then New app), or later in the app's settings. Through the API, send `"isolated": true` with `POST /v1/stores` or `PATCH /v1/stores/{id}`; `false` turns it off. App lists show a small "isolated" label, and every store answer carries `isolated`.
+- **Changing it on an app in use** loses no write: the first requests to that app answer `unavailable` with `Retry-After` for a few seconds while it moves, and your own container may restart once.
+- **It uses more of the server:** one more container while the app is in use. An owner's isolated and shared apps count toward one limit, by default 5 of them open at once besides the owner's own container ([Operations](operations.md#containers-per-user)). Past it, a request to one more of those apps is refused with 429 `rate_limited`, reason `containers_per_user`, and the web UI says "Too many of your isolated and shared apps are open at once. Try again in a few minutes." The personal store and normal apps are not refused.
+- The personal store cannot be isolated. A shared app always has a container of its own, whatever the setting says, and its setting cannot be changed.
+- **On a local install** an app cannot be isolated: every store is served by the one daemon. To keep an agent you do not fully trust away from your memories there, run it under another OS account and give it only an app key, which it uses through the key-only socket ([Local install](local-install.md)).
+
 ## API keys
 
 A key looks like `knoggin_live_` followed by 43 characters. It is shown **once**, when it is made. Knoggin keeps only a hash of it and its first 8 characters, so that you can tell keys apart.

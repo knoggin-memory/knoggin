@@ -796,3 +796,96 @@ async fn turning_isolation_on_loses_no_write() {
         (200, vec!["personalnote".to_owned()])
     );
 }
+
+/// Makes an app through the router and a read-write key on it: the app's view and the key.
+async fn app_with_key(r: &RouterHandle, body: serde_json::Value) -> (serde_json::Value, String) {
+    let (status, app) = json(
+        r.req(reqwest::Method::POST, "/v1/stores")
+            .json(&body)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 201, "{app}");
+    let id = app["id"].as_str().unwrap();
+    let (status, key) = json(
+        r.req(reqwest::Method::POST, &format!("/v1/stores/{id}/keys"))
+            .json(&json!({ "name": "k", "permissions": ["memory:read", "memory:write"] }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 201, "{key}");
+    (app, key["secret"].as_str().unwrap().to_owned())
+}
+
+/// An app made isolated through the API is served by a container of its own, charged to
+/// its owner. One turned isolated later through the API moves to a container of its own
+/// too, with every write it was given.
+#[tokio::test]
+async fn apps_isolated_through_the_api_get_containers_of_their_own() {
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (user, _) = local_user(&d).await;
+    let (x, x_key) = app_with_key(&r, json!({ "name": "own", "isolated": true })).await;
+    assert_eq!(x["isolated"], true);
+    let x_id = StoreId::from_uuid(x["id"].as_str().unwrap().parse().unwrap());
+    assert_eq!(save(&r, Some(&x_key), "in x").await.0, 201);
+    assert_eq!(save(&r, None, "personalnote").await.0, 201);
+    let own = d.lease_of(Slot::Store(x_id)).await;
+    let mine = d.lease(user).await;
+    assert_eq!(
+        (own.state, mine.state),
+        (LeaseState::Warm, LeaseState::Warm)
+    );
+    assert_ne!(own.container_id, mine.container_id);
+    let record = d
+        .records()
+        .await
+        .into_iter()
+        .find(|c| Some(c.id) == own.container_id)
+        .unwrap();
+    assert_eq!(
+        (record.slot, record.charged_to),
+        (Some(Slot::Store(x_id)), Some(user))
+    );
+
+    let (later, later_key) = app_with_key(&r, json!({ "name": "later" })).await;
+    assert_eq!(later["isolated"], false);
+    let later_id = StoreId::from_uuid(later["id"].as_str().unwrap().parse().unwrap());
+    assert_eq!(save(&r, Some(&later_key), "before").await.0, 201);
+    let (status, changed) = json(
+        r.req(reqwest::Method::PATCH, &format!("/v1/stores/{later_id}"))
+            .json(&json!({ "isolated": true }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        (status, &changed["isolated"]),
+        (200, &json!(true)),
+        "{changed}"
+    );
+    let saved = eventually(LIMIT, || async {
+        let (status, _) = save(&r, Some(&later_key), "during").await;
+        assert!(status == 201 || status == 503, "{status}");
+        status == 201
+    })
+    .await;
+    assert!(saved, "the write after the change was not saved");
+    let (status, mut found) = summaries(&r, Some(&later_key)).await;
+    assert_eq!(status, 200);
+    found.sort();
+    assert_eq!(found, ["before", "during"]);
+    let moved = d.lease_of(Slot::Store(later_id)).await;
+    assert_eq!(moved.state, LeaseState::Warm);
+    assert_ne!(moved.container_id, own.container_id);
+    assert_ne!(moved.container_id, mine.container_id);
+    assert_eq!(
+        summaries(&r, Some(&x_key)).await,
+        (200, vec!["in x".to_owned()])
+    );
+}

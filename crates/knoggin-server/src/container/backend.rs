@@ -114,11 +114,13 @@ impl Link {
 
     /// One broker call with a JSON body; the answer's body on success, read into a
     /// buffer that wipes itself. A 429 without a reason is tried again after a pause.
+    /// A `not_found` answer becomes `not_found`, since what it means depends on the route.
     pub(crate) async fn call(
         &self,
         slot: Slot,
         path: &str,
         body: Vec<u8>,
+        not_found: BackendError,
     ) -> Result<Zeroizing<Vec<u8>>, BackendError> {
         let mut pause = Duration::from_millis(250);
         for _ in 0..BUSY_TRIES {
@@ -158,6 +160,12 @@ impl Link {
                 tokio::time::sleep(pause).await;
                 pause *= 2;
                 continue;
+            }
+            if error
+                .as_ref()
+                .is_some_and(|e| e.code == Code::NotFound.as_str())
+            {
+                return Err(not_found);
             }
             return Err(refusal(self, error));
         }
@@ -350,7 +358,12 @@ impl RouterBackend {
         body: Vec<u8>,
     ) -> Result<(), BackendError> {
         let path = paths::commit(store, name.sequence());
-        match self.link.call(self.slot, &path, body).await {
+        // Not the holder any more: drop the store.
+        match self
+            .link
+            .call(self.slot, &path, body, BackendError::Deleted)
+            .await
+        {
             Ok(_) => {
                 self.pending().remove(&store);
                 Ok(())
@@ -383,9 +396,17 @@ impl StoreBackend for RouterBackend {
                 sequence: n.sequence(),
             }),
         };
+        // The broker answers a store outside this container's slot `not_found`; marked
+        // deleted is `store_deleting`. A live store that has just changed slot reaches its
+        // new container on the client's next try.
         let bytes = self
             .link
-            .call(self.slot, &paths::open(store), to_json(&request)?)
+            .call(
+                self.slot,
+                &paths::open(store),
+                to_json(&request)?,
+                BackendError::Unavailable,
+            )
             .await?;
         let answer: OpenAnswer =
             serde_json::from_slice(&bytes).map_err(|_| BackendError::Unavailable)?;
@@ -474,7 +495,12 @@ impl StoreBackend for RouterBackend {
         };
         let bytes = self
             .link
-            .call(self.slot, &paths::snapshots(store), to_json(&request)?)
+            .call(
+                self.slot,
+                &paths::snapshots(store),
+                to_json(&request)?,
+                BackendError::Deleted,
+            )
             .await?;
         let link: UploadLink =
             serde_json::from_slice(&bytes).map_err(|_| BackendError::Unavailable)?;
