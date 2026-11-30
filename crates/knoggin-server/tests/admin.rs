@@ -28,21 +28,26 @@ use knoggin_crypto::testing::test_provider;
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_server::admin::{
     Admin, AdminError, BucketStep, CONTAINERS_RUN, ItemKey, MasterKey, NOT_PREPARED, RestoreFlags,
-    RestoreOutcome, RetireBefore, Rotated, bucket_selftest, cannot_write, finish_key_set,
-    prepare_rotation, replace_key_set, rotate_master_key, selftest,
+    RestoreOutcome, RetireBefore, Rotated, STOP_ALL_WAIT, StopAll, bucket_selftest, cannot_write,
+    finish_key_set, prepare_rotation, replace_key_set, rotate_master_key, selftest, stop_all,
 };
+use knoggin_server::launcher::{ContainerEnv, ContainerSpec, Launcher, LogLevel};
+use knoggin_server::link::{CertPin, InternalSecret};
 use knoggin_server::storage::{
     Fault, MemoryStorage, ObjectInfo, ObjectStorage, SignedRequest, StorageError, Weakness, names,
 };
+use knoggin_server::testing::{FakeLauncher, StubControl, stub_runner};
 use knoggin_state::record::{
-    AbandonedRange, ApiKey, BuildSpec, LeaseState, ParkReason, Permission, StoreRecord, User,
+    AbandonedRange, ApiKey, BuildSpec, Container, ContainerState, LeaseState, ParkReason,
+    Permission, StoreRecord, User,
 };
 use knoggin_state::testing::{StopsAfter, TestClock};
 use knoggin_state::{
-    ApiKeys, FieldKeys, Item, LocalFileDb, Meta, NewApiKey, NewStore, NewUser, Sessions, StateDb,
-    StateError, Stores, Users,
+    ApiKeys, Cond, Containers, FieldKeys, Item, LocalFileDb, Meta, NewApiKey, NewStore, NewUser,
+    Sessions, StateDb, StateError, Stores, Users,
 };
 use support::{Options, Rig, eventually, quick, settings};
+use uuid::Uuid;
 
 const GIB: u64 = 1 << 30;
 const SECONDS: Duration = Duration::from_secs(10);
@@ -309,6 +314,154 @@ async fn retire_before_sets_and_clears_the_time_and_counts_active_leases() {
             .retire_before_ms,
         None
     );
+}
+
+/// An admin over a database in memory, for the tests that run on paused time.
+async fn bare_admin(clock: &TestClock) -> (Admin, Containers) {
+    let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+    let storage = MemoryStorage::start(clock.clock()).await.unwrap();
+    let admin = Admin::new(
+        db.clone(),
+        Arc::new(knoggin_state::testing::test_field_keys()),
+        Arc::new(storage.without_delete()),
+        clock.clock(),
+    );
+    (admin, Containers::new(db))
+}
+
+/// Writes a container record in `state` that started at `started_ms`.
+async fn container_record(containers: &Containers, state: ContainerState, started_ms: i64) -> Uuid {
+    let id = Uuid::now_v7();
+    let mut c = Container::starting(id, "0.1.0".into(), String::new(), started_ms, i64::MAX);
+    c.state = state;
+    containers.put(&c, Cond::Absent).await.unwrap();
+    id
+}
+
+#[tokio::test(start_paused = true)]
+async fn retire_before_wait_ends_when_the_last_older_container_is_gone() {
+    let clock = TestClock::new();
+    let (admin, containers) = bare_admin(&clock).await;
+    let before = Timestamp::from_millis(1_000_000);
+    for state in [
+        ContainerState::Starting,
+        ContainerState::Ready,
+        ContainerState::Claimed,
+    ] {
+        container_record(&containers, state, 999_999).await;
+    }
+    // Gone, or started at or after the time: not waited for.
+    container_record(&containers, ContainerState::Gone, 1).await;
+    container_record(&containers, ContainerState::Claimed, 1_000_000).await;
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        admin
+            .wait_retired(before, Duration::from_secs(10))
+            .await
+            .unwrap(),
+        3
+    );
+    // At the deadline, not a look later.
+    assert_eq!(started.elapsed(), Duration::from_secs(10));
+
+    // The last older container goes 5 s in: the wait returns at the next look.
+    let last = container_record(&containers, ContainerState::Claimed, 0).await;
+    for c in containers.list().await.unwrap() {
+        if c.value.started_ms < before.millis() && c.value.id != last {
+            let mut gone = c.value.clone();
+            gone.state = ContainerState::Gone;
+            containers.put(&gone, c.cond()).await.unwrap();
+        }
+    }
+    let ending = {
+        let containers = containers.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let c = containers.get(last).await.unwrap().unwrap();
+            let mut gone = c.value.clone();
+            gone.state = ContainerState::Gone;
+            containers.put(&gone, c.cond()).await.unwrap();
+        })
+    };
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        admin
+            .wait_retired(before, Duration::from_secs(300))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(started.elapsed(), Duration::from_secs(6));
+    ending.await.unwrap();
+}
+
+/// A user container's launch for the fake launcher.
+fn user_container() -> ContainerSpec {
+    let id = Uuid::now_v7();
+    ContainerSpec {
+        container_id: id,
+        spec: String::new(),
+        env: ContainerEnv {
+            container_id: id,
+            launch_secret: InternalSecret::from_bytes([3; 32]).launch_secret(id),
+            router_url: "https://ignored.example:8443".into(),
+            router_cert_sha256: CertPin::of(b"internal cert"),
+            log_level: LogLevel::Warn,
+        },
+    }
+}
+
+#[tokio::test]
+async fn stop_all_stops_every_listed_container() {
+    let clock = TestClock::new();
+    let control = Arc::new(StubControl::default());
+    let fake = FakeLauncher::new(stub_runner("0.1.0", true, control), clock.clock());
+    for _ in 0..3 {
+        fake.launch(&user_container()).await.unwrap();
+    }
+    assert_eq!(fake.running(), 3);
+    let done = stop_all(&*fake, STOP_ALL_WAIT).await;
+    assert_eq!(
+        done,
+        StopAll {
+            stopped: 3,
+            left: Some(0)
+        }
+    );
+    assert_eq!(fake.running(), 0);
+    assert!(fake.list().await.unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn stop_all_reports_the_containers_left_after_150_seconds() {
+    let clock = TestClock::new();
+    let control = Arc::new(StubControl::default());
+    let fake = FakeLauncher::new(stub_runner("0.1.0", true, control), clock.clock());
+    for _ in 0..2 {
+        fake.launch(&user_container()).await.unwrap();
+    }
+    fake.fail_stop.store(true, Ordering::Relaxed);
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        stop_all(&*fake, STOP_ALL_WAIT).await,
+        StopAll {
+            stopped: 0,
+            left: Some(2)
+        }
+    );
+    assert_eq!(started.elapsed(), STOP_ALL_WAIT);
+    // A launcher that cannot be reached at the last look.
+    fake.unreachable.store(true, Ordering::Relaxed);
+    assert_eq!(
+        stop_all(&*fake, Duration::from_secs(4)).await,
+        StopAll {
+            stopped: 0,
+            left: None
+        }
+    );
+    fake.fail_stop.store(false, Ordering::Relaxed);
+    fake.unreachable.store(false, Ordering::Relaxed);
+    assert_eq!(stop_all(&*fake, STOP_ALL_WAIT).await.left, Some(0));
 }
 
 /// A state key set file over a database in memory, as Postgres's would be: the database

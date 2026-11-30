@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::bridge::{self, Bridge, Target, ToolSet};
 use crate::client::{Client, EXIT_LOCKED, EXIT_UNREACHABLE, Failure};
-use crate::config::{Config, Env, Flags, Home, LogLevel, Role};
+use crate::config::{Config, Env, Flags, Home, LauncherKind, LogLevel, Role};
 use crate::logging::{self, Sink};
 use crate::{daemon, keys, model, transfer};
 
@@ -305,7 +305,17 @@ enum AdminCommand {
         prepared: bool,
     },
     /// Park containers started before a time: `now`, an RFC 3339 time, or `clear`.
-    RetireBefore { when: String },
+    RetireBefore {
+        when: String,
+        /// Then wait up to this many seconds (1 to 3600) until none of those containers
+        /// runs; exit 1 if some still do.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        wait: Option<u64>,
+        /// After the wait, stop every user pod and wait up to 150 seconds until none is
+        /// left (Kubernetes only).
+        #[arg(long, requires = "wait")]
+        stop_all: bool,
+    },
     /// Make the routers' shared internal certificate and key.
     InternalCert {
         #[arg(long)]
@@ -599,6 +609,26 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     if let AdminCommand::RotateMasterKey { prepare, prepared } = c {
         return rotate_master_key(ctx, config, prepare, prepared).await;
     }
+    // `retire-before`'s refusals and its launcher come before the connections.
+    let mut pods = None;
+    if let AdminCommand::RetireBefore {
+        when,
+        wait,
+        stop_all,
+    } = &c
+    {
+        if wait.is_some() && when.parse::<admin::RetireBefore>()? == admin::RetireBefore::Clear {
+            bail!("--wait is not for clear: it waits for containers started before a time");
+        }
+        if *stop_all {
+            if config.launcher.kind != Some(LauncherKind::Kubernetes) {
+                bail!(
+                    "--stop-all is only for Kubernetes, where ended pods stay until they are deleted"
+                );
+            }
+            pods = Some(server::kubernetes_launcher(config, ctx.env)?);
+        }
+    }
     let keys = server::keys_setting(config)?;
     let state = server::state_setting(config, Role::Admin)?;
     let storage_settings = server::storage_settings(config)?;
@@ -733,12 +763,60 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 }
             }
         }
-        AdminCommand::RetireBefore { when } => {
-            let active = admin.retire_before(when.parse()?).await?;
+        AdminCommand::RetireBefore { when, wait, .. } => {
+            // `now` is read here, so that the wait counts from the time that was set.
+            let at = match when.parse()? {
+                admin::RetireBefore::Now => {
+                    admin::RetireBefore::At(knoggin_core::Timestamp::from_millis((admin.clock)()))
+                }
+                at => at,
+            };
+            let active = admin.retire_before(at).await?;
             ctx.print(&json!({ "activeLeases": active }), || {
                 format!("{active} leases are still active.")
             });
-            Ok(0)
+            let (Some(seconds), admin::RetireBefore::At(t)) = (wait, at) else {
+                return Ok(0);
+            };
+            let mut code = 0;
+            match admin.wait_retired(t, Duration::from_secs(seconds)).await {
+                Ok(0) => ctx.print(&json!({ "running": 0 }), || {
+                    format!("no container started before {t} is running")
+                }),
+                Ok(n) => {
+                    code = 1;
+                    ctx.print(&json!({ "running": n }), || {
+                        format!(
+                            "{n} containers started before {t} are still running after {seconds} s"
+                        )
+                    });
+                }
+                // `--stop-all` still runs.
+                Err(e) => {
+                    code = 1;
+                    eprintln!("knoggin: waiting for the containers: {e}");
+                }
+            }
+            if let Some(pods) = pods {
+                let done = admin::stop_all(&pods, admin::STOP_ALL_WAIT).await;
+                let stopped = done.stopped;
+                ctx.print(&json!({ "stoppedPods": stopped, "podsLeft": done.left }), || {
+                    let wait = admin::STOP_ALL_WAIT.as_secs();
+                    match done.left {
+                        Some(0) => format!("stopped {stopped} user pods"),
+                        Some(n) => format!(
+                            "stopped {stopped} user pods\n{n} user pods are still there after {wait} s"
+                        ),
+                        None => format!(
+                            "stopped {stopped} user pods\nthe cluster API could not be reached to see whether user pods are left after {wait} s"
+                        ),
+                    }
+                });
+                if done.left != Some(0) {
+                    code = 1;
+                }
+            }
+            Ok(code)
         }
         AdminCommand::Snapshot(_)
         | AdminCommand::Selftest

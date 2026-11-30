@@ -232,8 +232,10 @@ impl Server {
                 .unwrap()
                 .is_none()
         );
-        let o = self.admin(&["retire-before", "now"]);
+        // No container runs, so the wait ends at its first look.
+        let o = self.admin(&["retire-before", "now", "--wait", "5"]);
         assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert!(o.stdout.contains(r#"{"running":0}"#), "{}", o.stdout);
     }
 
     /// A rotation's first steps, as a run that stopped makes them: a new current key in the
