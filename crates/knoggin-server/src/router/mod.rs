@@ -251,20 +251,27 @@ pub async fn pods_router_url(router_url: &str) -> Result<String, String> {
     if host.parse::<Ipv4Addr>().is_ok() {
         return Ok(router_url.to_owned());
     }
+    // The URL keeps an IPv6 address in brackets.
+    if host.starts_with('[') {
+        return Err(format!(
+            "internal.router_url: {host} is an IPv6 address; containers reach the router over IPv4"
+        ));
+    }
     let port = url.port_or_known_default().unwrap_or(443);
-    let found: Vec<IpAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
-        Ok(addrs) => addrs.map(|a| a.ip()).collect(),
-        Err(_) => Vec::new(),
-    };
+    let found = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map(|addrs| addrs.map(|a| a.ip()).collect());
     let ip = one_ipv4(&host, found)?;
     url.set_ip_host(IpAddr::V4(ip))
         .map_err(|()| format!("internal.router_url: {router_url:?} cannot take an address"))?;
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }
 
-/// The one IPv4 address among `found`, the answers for `host`.
-fn one_ipv4(host: &str, found: impl IntoIterator<Item = IpAddr>) -> Result<Ipv4Addr, String> {
+/// The one IPv4 address among `found`, the answers for `host`. A failed lookup (cluster
+/// DNS not ready, a timeout) is reported as it is.
+fn one_ipv4(host: &str, found: std::io::Result<Vec<IpAddr>>) -> Result<Ipv4Addr, String> {
     let v4: BTreeSet<Ipv4Addr> = found
+        .map_err(|e| format!("internal.router_url: {host} could not be resolved: {e}"))?
         .into_iter()
         .filter_map(|ip| match ip.to_canonical() {
             IpAddr::V4(v4) => Some(v4),
@@ -841,12 +848,15 @@ mod tests {
     fn pods_get_the_one_ipv4_address_of_the_router_name() {
         let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
         assert_eq!(
-            one_ipv4("r", [v4("10.96.0.7")]),
+            one_ipv4("r", Ok(vec![v4("10.96.0.7")])),
             Ok("10.96.0.7".parse().unwrap())
         );
         // A dual-stack Service: the IPv4 address; the same address twice counts once.
         assert_eq!(
-            one_ipv4("r", [v4("fd00::7"), v4("10.96.0.7"), v4("10.96.0.7")]),
+            one_ipv4(
+                "r",
+                Ok(vec![v4("fd00::7"), v4("10.96.0.7"), v4("10.96.0.7")])
+            ),
             Ok("10.96.0.7".parse().unwrap())
         );
         let refused = |n: usize| {
@@ -855,12 +865,17 @@ mod tests {
                  Use a ClusterIP Service, not a headless one."
             )
         };
-        assert_eq!(one_ipv4("r", []), Err(refused(0)));
-        assert_eq!(one_ipv4("r", [v4("fd00::7")]), Err(refused(0)));
+        assert_eq!(one_ipv4("r", Ok(vec![])), Err(refused(0)));
+        assert_eq!(one_ipv4("r", Ok(vec![v4("fd00::7")])), Err(refused(0)));
         // A headless Service: one address per router.
         assert_eq!(
-            one_ipv4("r", [v4("10.244.1.5"), v4("10.244.2.9")]),
+            one_ipv4("r", Ok(vec![v4("10.244.1.5"), v4("10.244.2.9")])),
             Err(refused(2))
+        );
+        // A failed lookup says so, and does not blame the Service.
+        assert_eq!(
+            one_ipv4("r", Err(std::io::Error::other("SERVFAIL"))),
+            Err("internal.router_url: r could not be resolved: SERVFAIL".into())
         );
     }
 
@@ -872,8 +887,15 @@ mod tests {
             pods_router_url("https://localhost:8443").await.unwrap(),
             "https://127.0.0.1:8443"
         );
-        let e = pods_router_url("https://[fd00::7]:8443").await.unwrap_err();
-        assert!(e.contains("(found 0)"), "{e}");
+        // Refused from the URL alone, without a lookup.
+        assert_eq!(
+            pods_router_url("https://[fd00::7]:8443").await,
+            Err(
+                "internal.router_url: [fd00::7] is an IPv6 address; containers reach the \
+                 router over IPv4"
+                    .into()
+            )
+        );
         let e = pods_router_url("router:8443").await.unwrap_err();
         assert!(e.contains("names no host"), "{e}");
     }

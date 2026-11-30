@@ -162,6 +162,7 @@ impl Fleet {
         // pin) means the rollout stalls.
         let stalled = pass.records.iter().any(|c| {
             c.value.build == record.value.desired.build
+                && c.value.spec == record.value.desired.spec
                 && c.value.state == ContainerState::Gone
                 && c.value.cert_sha256.is_none()
         });

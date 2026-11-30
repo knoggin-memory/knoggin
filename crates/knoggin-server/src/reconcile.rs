@@ -594,14 +594,17 @@ impl Fleet {
     }
 
     /// Step 11: launches up to the target (at most 10 per pass, never past
-    /// `containers.max`), and retires ready containers of other builds and beyond it.
+    /// `containers.max`), and retires ready containers of other builds or launch specs and
+    /// beyond it. A rollout that changes only the launch spec (a task definition, or a
+    /// pod's size, image or runtime) moves users like one that changes the build.
     async fn pool(
         self: &Arc<Self>,
         pass: &Pass,
         claim: &knoggin_state::record::BuildSpec,
         slowly: bool,
     ) -> Result<(), StateError> {
-        let of_claim = |c: &&Versioned<Container>| c.value.build == claim.build;
+        let of_claim =
+            |c: &&Versioned<Container>| c.value.build == claim.build && c.value.spec == claim.spec;
         let mut ready: Vec<&Versioned<Container>> = pass
             .records
             .iter()
@@ -614,7 +617,7 @@ impl Fleet {
         let starting = pass
             .records
             .iter()
-            .filter(|c| c.value.state == ContainerState::Starting && c.value.build == claim.build)
+            .filter(|c| c.value.state == ContainerState::Starting && of_claim(c))
             .count();
         let target = self.config.containers.pool_target as usize;
         let have = ready.len() + starting;

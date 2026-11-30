@@ -1048,6 +1048,80 @@ async fn claims_switch_only_after_a_new_build_container_is_ready() {
 }
 
 #[tokio::test]
+async fn a_rollout_where_only_the_launch_spec_changes_moves_claims_to_the_new_spec() {
+    let w = World::new().await;
+    let meta = Meta::new(w.db.clone());
+    let spec = |s: &str| BuildSpec {
+        build: BUILD.into(),
+        spec: s.into(),
+    };
+    async fn ready(w: &World) -> Vec<String> {
+        let mut specs: Vec<String> = w
+            .containers()
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.value.state == ContainerState::Ready)
+            .map(|c| c.value.spec)
+            .collect();
+        specs.sort();
+        specs
+    }
+    knoggin_server::rollout::at_start(&meta, &spec("mem:1536"), false)
+        .await
+        .unwrap();
+    let old = w.fleet(BUILD, false, |c| {
+        c.spec = "mem:1536".into();
+        c.containers.pool_target = 1
+    });
+    let mut r = Reconciler::default();
+    assert!(old.take_leadership().await.unwrap());
+    old.pass(&mut r).await.unwrap();
+    wait_ready(&w, 1).await;
+    // A router of the same build whose containers get more memory starts, and leads once
+    // the old router's leadership runs out.
+    knoggin_server::rollout::at_start(&meta, &spec("mem:2048"), false)
+        .await
+        .unwrap();
+    let new = w.fleet(BUILD, false, |c| {
+        c.spec = "mem:2048".into();
+        c.containers.pool_target = 1
+    });
+    w.clock.advance(61_000);
+    let mut r2 = Reconciler::default();
+    assert!(new.take_leadership().await.unwrap());
+    new.pass(&mut r2).await.unwrap();
+    for _ in 0..50 {
+        if ready(&w).await.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(ready(&w).await, ["mem:1536", "mem:2048"]);
+    // Claims switch, and the pool stops the old spec's container, not the new one.
+    new.pass(&mut r2).await.unwrap();
+    assert_eq!(
+        meta.rollout().await.unwrap().unwrap().value.claim,
+        spec("mem:2048")
+    );
+    assert_eq!(ready(&w).await, ["mem:2048"]);
+    new.pass(&mut r2).await.unwrap();
+    assert_eq!(ready(&w).await, ["mem:2048"]);
+    let claimed = warm(&new, user()).await;
+    assert_eq!(
+        w.containers()
+            .get(claimed)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .spec,
+        "mem:2048"
+    );
+}
+
+#[tokio::test]
 async fn a_refused_launch_of_the_desired_build_sets_the_stalled_metric() {
     let metrics = metrics_exporter_prometheus::PrometheusBuilder::new()
         .install_recorder()
