@@ -2781,3 +2781,83 @@ async fn an_unchanged_setting_parks_nothing() {
     }
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
+
+/// The daemon's real routes, walked: every method of every route that names a store by
+/// its ID, a server admin's too, has a row in the role table (but the one route that has
+/// none, which is served), every row is a route the daemon serves, and the store layer's
+/// routes are exactly the routes with no store ID.
+#[tokio::test]
+async fn every_store_route_states_a_role() {
+    use knoggin_http::edge::access::{NO_ROW, ROLES, SELECTED, names_a_store, role_of};
+    use knoggin_http::testing::{allowed_methods, path_of, route_patterns};
+
+    let env = EdgeEnv::new().await;
+    let patterns = route_patterns(&env.app);
+    let mut served = Vec::new();
+    for pattern in patterns.iter().filter(|p| names_a_store(p)) {
+        // The socket passes the check; the method router then names what it serves.
+        let r = env.local(Method::TRACE, &path_of(pattern), None).await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{pattern}");
+        for method in allowed_methods(&r.headers) {
+            served.push((method, pattern.clone()));
+        }
+    }
+    for (method, pattern) in &served {
+        if (method.as_str(), pattern.as_str()) != NO_ROW {
+            assert!(
+                role_of(method, pattern).is_some(),
+                "{method} {pattern} has no row in the role table"
+            );
+        }
+    }
+    assert!(
+        served
+            .iter()
+            .any(|(m, p)| (m.as_str(), p.as_str()) == NO_ROW),
+        "{NO_ROW:?} is not served"
+    );
+    for (method, pattern, _) in ROLES {
+        assert!(
+            served.iter().any(|(m, p)| m == method && p == pattern),
+            "{method} {pattern} is in the role table but not served"
+        );
+    }
+    let mut selected: Vec<String> = SELECTED.iter().map(|p| (*p).to_owned()).collect();
+    selected.sort();
+    assert_eq!(route_patterns(&store_layer(env.host.clone())), selected);
+    for pattern in &selected {
+        assert!(patterns.contains(pattern), "{pattern}");
+    }
+    assert!(
+        patterns.len() > selected.len() + served.len(),
+        "the walk found the control routes too: {patterns:?}"
+    );
+}
+
+/// The owner on the socket gets through the store check on every route of the role table.
+#[tokio::test]
+async fn the_owner_on_the_socket_reaches_every_store_route() {
+    use knoggin_http::edge::access::ROLES;
+
+    let env = EdgeEnv::new().await;
+    let app = env.app("Work").await;
+    for (method, pattern, _) in ROLES {
+        let path = pattern
+            .replace("{id}", &app.to_string())
+            .replace("{keyId}", &Uuid::now_v7().to_string());
+        let method = Method::from_bytes(method.as_bytes()).unwrap();
+        // A body the handler accepts, so that the request reaches the store check.
+        let body = match (&method, pattern.ends_with("/keys")) {
+            (&Method::POST, true) => Some(json!({ "name": "agent" })),
+            (&Method::POST | &Method::PATCH, false) => Some(json!({})),
+            _ => None,
+        };
+        let r = env.local(method.clone(), &path, body).await;
+        assert!(
+            !(r.status == StatusCode::NOT_FOUND && r.json["error"]["message"] == "No such store")
+                && r.status != StatusCode::FORBIDDEN,
+            "{method} {path}: {}",
+            r.json
+        );
+    }
+}

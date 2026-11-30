@@ -38,6 +38,8 @@ pub struct EraseReport {
 struct UserMarks {
     issuer: String,
     sub_hash: String,
+    #[serde(default)]
+    email_hash: Option<String>,
     deleted_at_ms: Option<i64>,
 }
 
@@ -114,7 +116,8 @@ fn marks<T: DeserializeOwned>(item: &Item) -> Result<T, StateError> {
 /// `soft_delete_days` plus 10 minutes old: first its snapshots through
 /// `delete_snapshots`, then its API-key records, then its name item, ID item, record and
 /// the lease of its own slot in one write conditional on the record as read. Then erases every user whose mark is
-/// that old and who has no store left: sessions, lease, sign-in index and user records.
+/// that old and who has no store left: sessions, lease, sign-in index, email index item
+/// and user records.
 /// The user with issuer `local` is never erased. A run that stops part-way leaves records
 /// that the next run finishes.
 ///
@@ -200,6 +203,13 @@ where
                 let sessions = read_all(&*db, &keys::user_sessions(user), "").await?;
                 delete_session_pairs(&*db, user, sessions.into_iter().map(|i| i.sk)).await?;
                 let mut writes = lease_deletes(Slot::User(user));
+                if let Some(hash) = &user_marks.email_hash {
+                    writes.push(Write::delete(
+                        keys::user_emails(hash),
+                        user.to_string(),
+                        Cond::Any,
+                    ));
+                }
                 writes.extend([
                     Write::delete(keys::sub(&user_marks.sub_hash), ONE, Cond::Any),
                     Write::delete(keys::USERS, user.to_string(), Cond::Any),

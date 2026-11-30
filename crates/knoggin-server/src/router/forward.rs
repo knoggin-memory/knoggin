@@ -34,38 +34,9 @@ use crate::lease::{Caller, Fleet, Marked, POLL, db_error, peer_of};
 use crate::link::api::paths;
 use crate::link::{Peer, write_router_call};
 
-/// Every store-route pattern of the store layer; only these are forwarded.
-pub const STORE_ROUTES: &[&str] = &[
-    "/v1/memories",
-    "/v1/memories/batch",
-    "/v1/memories/forget",
-    "/v1/memories/move",
-    "/v1/memories/{id}",
-    "/v1/memories/{id}/reinforce",
-    "/v1/memories/{id}/supersede",
-    "/v1/memories/{id}/similar",
-    "/v1/recall",
-    "/v1/context",
-    "/v1/namespaces",
-    "/v1/namespaces/{name}",
-    "/v1/namespaces/{name}/stats",
-    "/v1/namespaces/{name}/policy",
-    "/v1/tags",
-    "/v1/export",
-    "/v1/import",
-    "/v1/ui/graph",
-    "/v1/ui/memories",
-    "/v1/ui/facets",
-    "/v1/ui/memories/{id}/history",
-    "/v1/ui/memories/{id}/neighbors",
-    "/v1/ui/search",
-    "/v1/ui/activity",
-    "/v1/ui/health",
-    "/v1/ui/system",
-    "/v1/ui/events",
-    "/mcp",
-    "/mcp/plugin",
-];
+/// Every store-route pattern of the store layer, the routes with no store ID; only these
+/// are forwarded.
+pub const STORE_ROUTES: &[&str] = knoggin_http::edge::access::SELECTED;
 
 /// A request body of up to this many bytes is buffered so that it can be sent again.
 const BUFFER_ONE: u64 = 1024 * 1024;

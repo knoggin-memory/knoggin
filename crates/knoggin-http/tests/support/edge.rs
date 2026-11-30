@@ -138,8 +138,8 @@ impl EdgeEnv {
         };
         let edge = EdgeState::new(config, parts).await.unwrap();
         let modes = mode_routes(LocalState {
+            edge: edge.clone(),
             host: host.clone(),
-            stores: stores.clone(),
             sessions: local.clone(),
             data_dir: dir.path().join("data"),
             key_provider: "key_file",

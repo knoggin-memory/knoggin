@@ -23,6 +23,7 @@ use knoggin_state::{NewApiKey, NewStore, StateError, Versioned};
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::access::StoreRole;
 use super::check::{Caller, Credential, SessionSeen, state_error};
 use super::shapes::{
     AccountDeleted, ContainerView, CreateKey, CreateStore, CreatedKey, DeleteAccount, Health,
@@ -119,18 +120,12 @@ fn not_found_store() -> ApiError {
     ApiError::not_found("No such store")
 }
 
-impl EdgeState {
-    /// A store of the caller, deleted or not; another user's store is `not_found`.
-    async fn own_store(&self, user: UserId, id: &str) -> Result<Versioned<StoreRecord>, ApiError> {
-        let id = StoreId::from_uuid(path_id(id)?);
-        self.inner()
-            .stores
-            .get_of(user, id)
-            .await
-            .map_err(state_error)?
-            .ok_or_else(not_found_store)
-    }
+/// A store ID from the path.
+fn store_id(text: &str) -> Result<StoreId, ApiError> {
+    path_id(text).map(StoreId::from_uuid)
+}
 
+impl EdgeState {
     /// Memory counts of the stores open in this process.
     fn live_counts(&self) -> HashMap<StoreId, u64> {
         self.inner()
@@ -517,7 +512,9 @@ pub(crate) async fn get_store(
     q: QueryMap,
 ) -> Answer {
     q.finish()?;
-    let store = edge.own_store(c.user.value.id, &id).await?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Viewer)
+        .await?;
     ok(&edge.store_view(&store.value))
 }
 
@@ -531,8 +528,13 @@ pub(crate) async fn update_store(
     JsonBody(body): JsonBody<UpdateStore>,
 ) -> Answer {
     q.finish()?;
-    // Only the owner's own stores: another user's is `not_found`.
-    let store = edge.own_store(c.user.value.id, &id).await?;
+    // Where the app runs is the owner's choice.
+    let least = if body.isolated.is_some() {
+        StoreRole::Owner
+    } else {
+        StoreRole::Admin
+    };
+    let (store, _) = edge.store_access(&c, store_id(&id)?, least).await?;
     let name = body
         .name
         .as_deref()
@@ -554,7 +556,7 @@ pub(crate) async fn update_store(
         s.isolated = isolated;
         Ok(changed)
     };
-    let (user, stores) = (c.user.value.id, &edge.inner().stores);
+    let (user, stores) = (store.value.user_id, &edge.inner().stores);
     let (moved, after) = match name {
         Some(name) => stores
             .rename_with(user, store.value.id, Sensitive::new(name), |s| {
@@ -648,7 +650,9 @@ pub(crate) async fn delete_store(
 ) -> Answer {
     q.finish()?;
     owner_only(&edge, &c)?;
-    let store = edge.own_store(c.user.value.id, &id).await?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Owner)
+        .await?;
     if store.value.kind == StoreKind::Personal {
         return Err(ApiError::invalid_argument(
             "id",
@@ -659,7 +663,7 @@ pub(crate) async fn delete_store(
     let inner = edge.inner();
     let after = inner
         .stores
-        .mark_deleted(c.user.value.id, store.value.id, now)
+        .mark_deleted(store.value.user_id, store.value.id, now)
         .await
         .map_err(state_error)?;
     edge.drop_open(store.value.id);
@@ -685,22 +689,26 @@ pub(crate) async fn undelete_store(
     q: QueryMap,
 ) -> Answer {
     q.finish()?;
-    let store = edge.own_store(c.user.value.id, &id).await?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Owner)
+        .await?;
     let (_, after) = edge
         .inner()
         .stores
-        .update(c.user.value.id, store.value.id, |s| match s.deleted_at_ms {
-            None => Err(Refused(ApiError::new(
-                Code::Conflict,
-                "The store is not deleted",
-            ))),
-            Some(at) if edge.undo_window_passed(at) => Err(Refused(ApiError::new(
-                Code::Conflict,
-                "The undo period has passed",
-            ))),
-            Some(_) => {
-                s.deleted_at_ms = None;
-                Ok(())
+        .update(store.value.user_id, store.value.id, |s| {
+            match s.deleted_at_ms {
+                None => Err(Refused(ApiError::new(
+                    Code::Conflict,
+                    "The store is not deleted",
+                ))),
+                Some(at) if edge.undo_window_passed(at) => Err(Refused(ApiError::new(
+                    Code::Conflict,
+                    "The undo period has passed",
+                ))),
+                Some(_) => {
+                    s.deleted_at_ms = None;
+                    Ok(())
+                }
             }
         })
         .await
@@ -726,7 +734,9 @@ pub(crate) async fn list_keys(
     q: QueryMap,
 ) -> Answer {
     q.finish()?;
-    let store = edge.own_store(c.user.value.id, &id).await?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Viewer)
+        .await?;
     let mut keys: Vec<_> = edge
         .inner()
         .api_keys
@@ -799,7 +809,9 @@ pub(crate) async fn create_key(
 ) -> Answer {
     q.finish()?;
     owner_only(&edge, &c)?;
-    let store = edge.own_store(c.user.value.id, &id).await?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
     let name = checked_name("name", &body.name)?;
     let permissions = match body.permissions.as_deref() {
         None => vec![Permission::Read, Permission::Write],
@@ -861,7 +873,9 @@ pub(crate) async fn rotate_key(
 ) -> Answer {
     q.finish()?;
     owner_only(&edge, &c)?;
-    let store = edge.own_store(c.user.value.id, &id).await?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
     let key_id = path_id(&key_id)?;
     let old = edge
         .inner()
@@ -924,7 +938,9 @@ pub(crate) async fn revoke_key(
 ) -> Answer {
     q.finish()?;
     owner_only(&edge, &c)?;
-    let store = edge.own_store(c.user.value.id, &id).await?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
     let key_id = path_id(&key_id)?;
     edge.inner()
         .api_keys

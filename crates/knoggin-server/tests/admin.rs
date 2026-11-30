@@ -571,8 +571,8 @@ impl Deployment {
     }
 
     /// Everything reads with the field key the current master key set opens, as it read
-    /// before: the person by their sign-in (whose index is named under the new field key),
-    /// their stores, the API key. The session is gone.
+    /// before: the person by their sign-in and by their email (both indexes named under the
+    /// new field key), their stores, the API key. The session is gone.
     async fn reads_everything(&self) {
         let provider = LocalKeyProvider::new(self.master_set());
         let fields = Arc::new(
@@ -587,11 +587,21 @@ impl Deployment {
             .unwrap()
             .unwrap();
         assert_eq!(found.value.id, self.user);
+        let email = found.value.email.as_ref().unwrap().expose().clone();
+        let by_email = Users::new(self.db.clone(), fields.clone())
+            .find_by_email(&email)
+            .await
+            .unwrap();
+        assert_eq!(by_email.len(), 1);
+        assert_eq!(by_email[0].value.id, self.user);
         let (mut user, stores, key) =
             records(&self.db, fields.clone(), self.user, &self.key_hash).await;
         let (user_before, stores_before, key_before) = &self.before;
         assert_ne!(user.sub_hash, user_before.sub_hash);
         user.sub_hash.clone_from(&user_before.sub_hash);
+        assert!(user_before.email_hash.is_some());
+        assert_ne!(user.email_hash, user_before.email_hash);
+        user.email_hash.clone_from(&user_before.email_hash);
         assert_eq!(&user, user_before);
         assert_eq!(&stores, stores_before);
         assert_eq!(stores.len(), 2);

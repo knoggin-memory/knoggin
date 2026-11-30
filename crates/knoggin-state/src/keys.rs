@@ -15,6 +15,11 @@ pub(crate) const USERS: &str = "users";
 pub(crate) fn sub(hash: &str) -> String {
     format!("sub#{hash}")
 }
+/// `user-emails#<hash>` / `<user id>`: the email index, one item per user whose verified
+/// email has that hash.
+pub(crate) fn user_emails(hash: &str) -> String {
+    format!("user-emails#{hash}")
+}
 pub(crate) fn user_stores(user: impl Display) -> String {
     format!("user-stores#{user}")
 }
@@ -53,6 +58,11 @@ pub(crate) const ROTATION: &str = "rotation";
 /// Hex HMAC of issuer, a newline and subject: the hash in `sub#<hash>`.
 pub(crate) fn sub_hash(keys: &FieldKeys, issuer: &str, subject: &str) -> String {
     keys.index_hmac(format!("{issuer}\n{subject}").as_bytes())
+}
+
+/// Hex HMAC of the lower-cased email: the hash in `user-emails#<hash>`.
+pub(crate) fn email_hash(keys: &FieldKeys, email: &str) -> String {
+    keys.index_hmac(email.to_lowercase().as_bytes())
 }
 
 /// Hex HMAC of the lower-cased name: the sort key of a store name item.

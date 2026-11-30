@@ -23,6 +23,7 @@ use knoggin_state::users::LOCAL_IDENTITY;
 use knoggin_state::{ApiKeys, NewStore, NewUser, StateError, Versioned};
 use uuid::Uuid;
 
+use super::access::StoreRole;
 use super::limits::{Cap, CredentialKey};
 use super::oauth::{Identity, Provider, Refusal, Resource, email_matches};
 use super::{Arrival, AuthMode, EdgeState, Role};
@@ -574,7 +575,8 @@ impl EdgeState {
 
     /// The server's user of an access token, created on first sight when the token
     /// carries a verified email that the allow-list admits. A newer verified email is
-    /// the one checked now; the stored copy follows with a bookkeeping write.
+    /// the one checked now; the stored copy follows with a bookkeeping write, which also
+    /// fills the email index for a user who is not in it yet.
     async fn token_user(&self, o: &Provider, id: &Identity) -> Result<Versioned<User>, ApiError> {
         let users = &self.inner().users;
         let verified = id.verified_email();
@@ -584,7 +586,7 @@ impl EdgeState {
             .map_err(state_error)?
         {
             if let Some(email) = verified
-                && stored_verified(&user.value) != Some(email)
+                && (stored_verified(&user.value) != Some(email) || user.value.email_hash.is_none())
             {
                 if users.note_email(&user, email).await.is_err() {
                     tracing::debug!(kind = "bookkeeping", "a newer email was not written");
@@ -752,14 +754,14 @@ impl EdgeState {
         }
     }
 
-    /// The store a store route acts on (step 11), with the export's `store` parameter.
+    /// The store a store route acts on (step 11), with the export's `store` parameter, and
+    /// what the caller is in it.
     async fn select_store(
         &self,
         caller: &Caller,
         map: &HeaderMap,
         store_param: Option<&str>,
-    ) -> Result<Versioned<StoreRecord>, ApiError> {
-        let inner = self.inner();
+    ) -> Result<(Versioned<StoreRecord>, StoreRole), ApiError> {
         let header = {
             let mut values = map.get_all(&headers::STORE).iter();
             match (values.next(), values.next()) {
@@ -773,7 +775,6 @@ impl EdgeState {
                 }
             }
         };
-        let user = caller.user.value.id;
         let named = match &caller.credential {
             Credential::ApiKey(k, _) => match (header, store_param) {
                 (Some(_), _) => {
@@ -818,34 +819,30 @@ impl EdgeState {
                 (None, None) => caller.user.value.personal_store_id,
             },
         };
-        let store = inner
-            .stores
-            .get_of(user, named)
-            .await
-            .map_err(state_error)?
-            .ok_or_else(|| ApiError::not_found("No such store"))?;
+        let (store, role) = self.store_access(caller, named, StoreRole::Viewer).await?;
         if store.value.deleted_at_ms.is_some() {
             return Err(ApiError::store_deleting());
         }
-        Ok(store)
+        Ok((store, role))
     }
 
-    /// Steps 5 to 11 once more, for a transfer that is still open.
-    async fn recheck(&self, p: &Presented, store: StoreId) -> Result<(), ApiError> {
+    /// Steps 5 to 11 once more, for a transfer that is still open: the caller still has
+    /// `least` in the store, and it is not deleted.
+    async fn recheck(
+        &self,
+        p: &Presented,
+        store: StoreId,
+        least: StoreRole,
+    ) -> Result<(), ApiError> {
         let caller = self
             .resolve(p, Access::Control, false)
             .await?
             .ok_or_else(unauthenticated)?;
-        let record = self
-            .inner()
-            .stores
-            .get_of(caller.user.value.id, store)
-            .await
-            .map_err(state_error)?;
-        match record {
-            Some(r) if r.value.deleted_at_ms.is_none() => Ok(()),
-            _ => Err(ApiError::store_deleting()),
+        let (record, _) = self.store_access(&caller, store, least).await?;
+        if record.value.deleted_at_ms.is_some() {
+            return Err(ApiError::store_deleting());
         }
+        Ok(())
     }
 }
 
@@ -1031,6 +1028,8 @@ pub(crate) async fn store(
 
 struct Prepared {
     store: Versioned<StoreRecord>,
+    /// What the re-check of a transfer asks of the caller.
+    least: StoreRole,
     presented: Presented,
     guards: Vec<super::limits::CapGuard>,
     transfer: Option<Cap>,
@@ -1061,7 +1060,7 @@ async fn prepare(
         Some(Cap::Export) => export_store_param(request.uri().query())?,
         _ => None,
     };
-    let store = edge
+    let (store, role) = edge
         .select_store(&caller, request.headers(), store_param.as_deref())
         .await?;
     edge.rate_limit(&caller)?;
@@ -1070,16 +1069,23 @@ async fn prepare(
     if let Some(cap) = transfer {
         guards.push(edge.inner().caps.take(user, cap)?);
     }
+    // A key's permissions are its own; a person's follow their role in the store.
     let permissions = match &caller.credential {
         Credential::ApiKey(k, _) if !k.value.permissions.contains(&Permission::Write) => {
             Permissions::READ
         }
-        Credential::ApiKey(..)
-        | Credential::Local
+        Credential::ApiKey(..) => Permissions::READ_WRITE,
+        Credential::Local
         | Credential::LocalSession(_)
         | Credential::Oauth(_)
         | Credential::Cookie(..)
-        | Credential::None => Permissions::READ_WRITE,
+        | Credential::None => {
+            if role >= StoreRole::Editor {
+                Permissions::READ_WRITE
+            } else {
+                Permissions::READ
+            }
+        }
     };
     let ctx = RequestContext {
         request_id: crate::trace::request_id(request).unwrap_or_else(Uuid::now_v7),
@@ -1103,6 +1109,11 @@ async fn prepare(
     });
     Ok(Prepared {
         store,
+        least: if transfer == Some(Cap::Import) {
+            StoreRole::Editor
+        } else {
+            StoreRole::Viewer
+        },
         presented: p,
         guards,
         transfer,
@@ -1141,6 +1152,7 @@ pub(crate) fn query_pairs(query: &str) -> Result<Vec<(String, String)>, ApiError
 async fn run(edge: &EdgeState, mut request: Request, next: Next, prepared: Prepared) -> Response {
     let Prepared {
         store,
+        least,
         presented,
         guards,
         transfer,
@@ -1152,7 +1164,7 @@ async fn run(edge: &EdgeState, mut request: Request, next: Next, prepared: Prepa
         move || -> BoxFuture<'static, bool> {
             let edge = edge.clone();
             let p = p.clone();
-            Box::pin(async move { edge.recheck(&p, store_id).await.is_ok() })
+            Box::pin(async move { edge.recheck(&p, store_id, least).await.is_ok() })
         }
     };
     if transfer == Some(Cap::Import) {
@@ -1340,10 +1352,10 @@ mod tests {
         };
         let p = Presented::headers(web, &map, None);
         clock.advance(23 * MILLIS_PER_DAY / 24);
-        assert!(edge.recheck(&p, personal).await.is_ok());
+        assert!(edge.recheck(&p, personal, StoreRole::Viewer).await.is_ok());
         clock.advance(2 * MILLIS_PER_DAY / 24);
         assert!(
-            edge.recheck(&p, personal).await.is_err(),
+            edge.recheck(&p, personal, StoreRole::Viewer).await.is_err(),
             "24 hours after the last request the session is idle, re-checks or not"
         );
     }
@@ -1414,9 +1426,12 @@ mod tests {
 
         let (id, map) = new_key().await;
         let p = Presented::headers(fixed.clone(), &map, None);
-        assert!(edge.recheck(&p, personal).await.is_ok());
+        assert!(edge.recheck(&p, personal, StoreRole::Viewer).await.is_ok());
         api_keys.revoke(personal, id, clock.now()).await.unwrap();
-        assert!(edge.recheck(&p, personal).await.is_err(), "revoked");
+        assert!(
+            edge.recheck(&p, personal, StoreRole::Viewer).await.is_err(),
+            "revoked"
+        );
 
         let (_, map) = new_key().await;
         let p = Presented::headers(fixed.clone(), &map, None);
@@ -1427,9 +1442,15 @@ mod tests {
             })
         };
         mark(Some(clock.now())).await.unwrap();
-        assert!(edge.recheck(&p, personal).await.is_err(), "store deleted");
+        assert!(
+            edge.recheck(&p, personal, StoreRole::Viewer).await.is_err(),
+            "store deleted"
+        );
         mark(None).await.unwrap();
-        assert!(edge.recheck(&p, personal).await.is_ok(), "store back");
+        assert!(
+            edge.recheck(&p, personal, StoreRole::Viewer).await.is_ok(),
+            "store back"
+        );
         users
             .update(user, |u: &mut User| {
                 u.deleted_at_ms = Some(clock.now());
@@ -1438,7 +1459,10 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(edge.recheck(&p, personal).await.is_err(), "user removed");
+        assert!(
+            edge.recheck(&p, personal, StoreRole::Viewer).await.is_err(),
+            "user removed"
+        );
     }
 
     /// An event stream through the whole edge, with a stub in place of the store layer:

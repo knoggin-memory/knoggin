@@ -20,12 +20,13 @@ use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::{hash_secret, random_token};
 use knoggin_state::users::LOCAL_IDENTITY;
-use knoggin_state::{Clock, EraseReport, NewStore, NewUser, StateDb, StateError, Stores, Users};
+use knoggin_state::{Clock, EraseReport, NewStore, NewUser, StateDb, StateError, Users};
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UnixListener};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::edge::access::StoreRole;
 use crate::edge::shapes::StoreStatusView;
 use crate::edge::{Arrival, Caller};
 use crate::error::{ApiError, Code, LockReason};
@@ -133,10 +134,10 @@ impl LocalSessions {
 /// What the daemon's mode routes read.
 #[derive(Clone)]
 pub struct LocalState {
+    /// The edge, whose store check the store status route makes.
+    pub edge: crate::edge::EdgeState,
     /// The store host.
     pub host: Arc<StoreHost>,
-    /// The store records.
-    pub stores: Stores,
     /// The local web sessions.
     pub sessions: Arc<LocalSessions>,
     /// `local.data_dir`, for the admin status.
@@ -191,11 +192,7 @@ pub(crate) async fn store_status(
     let id = Uuid::parse_str(&id)
         .map(StoreId::from_uuid)
         .map_err(|_| ApiError::invalid_argument("id", "the ID must be a UUID"))?;
-    s.stores
-        .get_of(c.user.value.id, id)
-        .await
-        .map_err(crate::edge::state_error)?
-        .ok_or_else(|| ApiError::not_found("No such store"))?;
+    s.edge.store_access(&c, id, StoreRole::Viewer).await?;
     let status = s.host.store_status(id);
     ok(&StoreStatusView::new(&status, Some(s.host.model_state())))
 }
