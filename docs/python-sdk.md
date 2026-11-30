@@ -195,12 +195,25 @@ pip install "knoggin[pydantic-ai]"
 
 ```python
 from pydantic_ai import Agent
-from knoggin.pydantic_ai import Memory
+from knoggin.pydantic_ai import KnogginCapability
 
-agent = Agent("<model>", capabilities=[Memory()])
+agent = Agent("<model>", capabilities=[KnogginCapability(user=lambda ctx: ctx.deps.user_id)])
 ```
 
-`Memory` gives the agent two tools, `recall_memories` and `remember`, and a short instruction on when to use them. `remember` needs your approval by default (`approve_writes=True`). It reads `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY`, or uses the local daemon; pass `client=` to give it your own `AsyncClient`.
+`KnogginCapability` (`id="knoggin"`) gives the agent two tools, `recall_memories` and `store_memory`, and a short instruction on when to use them. A save is made at once and the run never pauses: Knoggin asks nobody. It uses the default client, the local daemon's socket or `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY`; pass `client=` to give it your own. `user` (an end user's ID) or `namespace` is a string or a function of the run's `RunContext`; the model never chooses it, and a function that returns nothing gives the model no memory for that call. `save=False` leaves out the save tool, and `limit` (default 5) is how many memories a recall brings back. A wrong option raises `ConfigurationError` when the capability is made.
+
+`inject=True` also recalls before the first model request of each user turn and adds the notes block to that turn as Pydantic AI's framed data part (never to the system prompt), once per turn, with the `Recalled` in the part's `metadata["knoggin"]`. `ingest=` takes a model, a LiteLLM model name or a function, that turns each finished run's new turn into memories with `client.ingest`; a run that ends for approvals is ingested when it has been resumed and finished. Both are automatic memory: 2 seconds, no retries, a failure is logged and never fails the run, and with `ingest=` a read-only key stops the model calls after one WARNING. `recalled(result)` gives everything a run recalled, as one `Recalled`, read from the metadata of the recall tool's returns and of the notes part, also from a message history that was serialised and read back.
+
+When a person should approve each save, turn on Pydantic AI's own approval: `KnogginCapability(requires_approval=True)`, or wrap the tools in your own approval-required toolset. The run then ends with `DeferredToolRequests`, so give the agent `output_type=[str, DeferredToolRequests]`, and nothing reaches Knoggin until you run again with `deferred_tool_results`:
+
+```python
+agent = Agent("<model>", capabilities=[KnogginCapability(requires_approval=True)], output_type=[str, DeferredToolRequests])
+result = agent.run_sync("Remember that Maya is vegetarian")
+approvals = {c.tool_call_id: ToolApproved() for c in result.output.approvals}
+agent.run_sync(message_history=result.all_messages(), deferred_tool_results=DeferredToolResults(approvals=approvals))
+```
+
+A save approved more than `pending_timeout` seconds after the model asked for it (default 3600, from 60 to 86,400) is not made, and the model is told so. The tool reads when the model made the call from the `timestamp` of the model response in the message history that holds it, so the limit holds when the run is resumed in another process, from a history you stored and read back. A denied save writes nothing. Pydantic AI 2.71 has what this needs: `RunContext.tool_call_id` and `RunContext.messages`, and a response timestamp that survives serialising the history.
 
 ## OpenAI Agents SDK
 
@@ -230,6 +243,50 @@ async with mcp_server(user="u_123") as knoggin:          # over the local socket
 `mcp_server` gives the agent Knoggin's MCP tools for one namespace: an end user's (`user=`, a `for_user` client or an open `knoggin.scope(user=...)`), one you name, or the default namespace. An open scope is read when the server is made; unless you named the memory with `user=`, `namespace=` or a `for_user` client as `client=`, a call made inside a scope that names other memory is refused. A tool call refused that way, or by a wrong setting such as a daemon folder others can write, answers the model `Memory is unavailable right now.`, and the reason is logged at ERROR. The tools appear without a namespace argument, and every call is made in that namespace whatever the model sends; listing, creating, moving and deleting namespaces is not offered. Without an address it reaches the local daemon over its socket; `mcp_server("https://memory.example.com")` reads `KNOGGIN_API_KEY`. It sets no approval: `require_approval=` goes to the Agents SDK as you give it. Inside `knoggin.testing.fake()` it does not connect, because the fake does not serve MCP: test the agent with `memory_tools()`.
 
 The socket is the default: `Client()` uses it, and an MCP client can run the stdio command `knoggin mcp`, which reaches the daemon over the socket (in the Agents SDK, `MCPServerStdio`).
+
+## LiteLLM
+
+```sh
+pip install "knoggin[litellm]"
+```
+
+```python
+from knoggin.litellm import completion, acompletion
+
+reply = completion(model="openai/gpt-5-mini", messages=messages, user="u_123")
+```
+
+`completion` and `acompletion` take LiteLLM's own arguments and give back its own answer. Before the call they recall the memories of `user=` (without it, of the open `knoggin.scope()` or the default client's namespace) and put the notes block at the start of the last user message, never in the system prompt. They only read: they never save and never call a second model. The recall is automatic memory: 2 seconds, no retries, and it never counts as use. When memory cannot be reached the call goes ahead without it, with a WARNING for an outage and an ERROR, every time, for a wrong or expired key or a wrong setting.
+
+```python
+import litellm
+from knoggin.litellm import KnogginCallback
+
+litellm.callbacks = [KnogginCallback(ingest="openai/gpt-5-mini")]
+reply = await litellm.acompletion(model="openai/gpt-5-mini", messages=messages, user="u_123")
+```
+
+`KnogginCallback` does the same for LiteLLM's async calls, its `Router` and frameworks built on LiteLLM, once in each attempt, retries and fallbacks included. LiteLLM has no hook that can change a sync call, so a sync `litellm.completion` gets no memories from the callback, and the callback says so once, in a WARNING that names `knoggin.litellm.completion`; a call that passes its messages by position gets none either. Its options are `client`, `user` or `namespace` (a string, or a function of the `knoggin.litellm.Request`, whose `data` holds the call's arguments), `limit` (default 5) and `ingest`: a model, a LiteLLM model name or a function given the messages and answering the model's text, that turns each finished call's new turn, the last user message and the reply, into memories saved at once with `client.ingest`, sync calls included. Ingestion skips messages LiteLLM redacted (`turn_off_message_logging`), and a read-only key stops its model calls after one WARNING. The extraction model's own call is marked in its metadata, and Knoggin's hooks leave it alone. A user function that returns nothing gives that call no memory. The callback never fails a call. The IDs of the memories put in front of the model are in the call's metadata, under `knoggin_memory_ids`. LiteLLM cannot hold a call for a person's approval, so nothing waits anywhere.
+
+### LiteLLM Proxy
+
+```yaml
+litellm_settings:
+  callbacks: ["knoggin.litellm.callback"]
+```
+
+One line in the proxy's `config.yaml` loads the ready callback, configured by `KNOGGIN_BASE_URL` and `KNOGGIN_API_KEY` in the proxy's environment. With options, put a file next to `config.yaml` and name it instead:
+
+```python
+# knoggin_memory.py, then callbacks: ["knoggin_memory.callback"]
+from knoggin.litellm import KnogginCallback, by_team
+
+callback = KnogginCallback(user=by_team, ingest="knoggin-extractor")   # a model of the proxy's model_list
+```
+
+On the proxy, whose memory is a function of the request's virtual key: `by_user` (the default: the key's `user_id`, set by the proxy admin), `by_team`, `by_key` (the key's hash, never the key), or `by_end_user`, the end user a request names. Any holder of a virtual key can name any end user, so use `by_end_user` only when your own backend sets it. A request whose key names no one gets no memory. With `by_user`, `by_team` and `by_key`, nothing a caller sends, not a `user` field nor anything in its metadata, picks another user. The proxy serves chat, Responses and Anthropic Messages requests and leaves every other call type alone, and the IDs of the memories it showed are also in the `x-knoggin-memory-ids` response header, streamed answers included. A model name given to `ingest` is called through the proxy's own router, so it names a model of its `model_list`. An inject-only proxy needs only a read-only Knoggin key; one that ingests needs a read-write key. The proxy runs `litellm.callbacks` in their order and adds the `guardrails:` entries after them, so a guardrail sees the request with the notes in it.
+
+To give the proxy's agents Knoggin's tools instead, through LiteLLM's MCP gateway, each user with their own store or one team store, use the snippets in [`integrations/connectors/litellm-proxy/`](../integrations/connectors/litellm-proxy).
 
 ## The `knoggin` command
 

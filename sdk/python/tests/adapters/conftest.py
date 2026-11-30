@@ -3,16 +3,14 @@
 
 The tests reach no network: a TCP connection to anything but a loopback address is refused, and any
 such attempt fails the test, also when the framework swallowed the refusal. UDP, and so DNS lookups,
-are left alone. A framework's own switches for remote fetches and tracing are set before it is imported:
-LiteLLM's here, the others in their suite's conftest. The fixtures of the unit and contract tests are
-shared here too.
+are left alone. A framework's own switches for remote fetches and tracing are set before it is imported,
+in its suite's conftest. The fixtures of the unit and contract tests are shared here too.
 """
 
 from __future__ import annotations
 
 import errno
 import ipaddress
-import os
 import socket
 from collections.abc import Iterator
 from typing import Any
@@ -28,9 +26,6 @@ from ..contract.conftest import live as live
 from ..contract.conftest import target as target
 from ..unit.conftest import BASE
 from ..unit.conftest import clean_env as clean_env
-
-# LiteLLM: the model cost map that ships with it, not the one on GitHub.
-os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] = "True"
 
 
 def _local(sock: socket.socket, address: Any) -> bool:

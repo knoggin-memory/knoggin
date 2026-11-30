@@ -470,11 +470,12 @@ jobs:
         include:
           - versions: floor
             python: "3.11.18"
-            with: litellm==1.110.0
+            # With its proxy extra, whose own package is pinned to the same release.
+            with: litellm[proxy]==1.110.0
           - versions: newest
             python: "3.15.2"
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: read
     defaults:
@@ -482,6 +483,7 @@ jobs:
         working-directory: sdk/python
     env:
       UV_PYTHON_DOWNLOADS: manual
+      KNOGGIN_BIN: ${{ github.workspace }}/target/debug/knoggin
       UV_PYTHON: ${{ matrix.python }}
       # The floor run pins the framework; a test checks the pin against the extra.
       KNOGGIN_ADAPTER_FLOOR: ${{ matrix.with }}
@@ -498,11 +500,21 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/uv"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: uv python install "$UV_PYTHON"
+      # LiteLLM's MCP client is tested against a daemon built from this commit.
+      - run: rustup toolchain install
+        working-directory: .
+      # The sdk job and the adapter jobs that start a daemon share one cache of this build.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: knoggin-debug
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p knoggin --locked
+        working-directory: .
       - run: uv run --locked --group litellm ${KNOGGIN_ADAPTER_FLOOR:+--with "$KNOGGIN_ADAPTER_FLOOR"} pytest tests/adapters/litellm
       - if: matrix.versions == 'newest'
-        run: uv run --locked --group litellm pyright -p pyright-adapters.json tests/adapters/*.py tests/adapters/litellm
+        run: uv run --locked --group litellm pyright -p pyright-adapters.json src/knoggin/litellm.py tests/adapters/*.py tests/adapters/litellm
       - if: matrix.versions == 'newest'
-        run: uv run --locked --group litellm mypy tests/adapters/*.py tests/adapters/litellm/*.py
+        run: uv run --locked --group litellm mypy src/knoggin/litellm.py tests/adapters/*.py tests/adapters/litellm/*.py
 
   sdk-pydantic-ai:
     strategy:
@@ -698,9 +710,9 @@ jobs:
       - run: uv python install "$UV_PYTHON"
       - run: uv run --locked --group google-adk ${KNOGGIN_ADAPTER_FLOOR:+--with "$KNOGGIN_ADAPTER_FLOOR"} pytest tests/adapters/google_adk
       - if: matrix.versions == 'newest'
-        run: uv run --locked --group google-adk pyright -p pyright-adapters.json tests/adapters/*.py tests/adapters/google_adk
+        run: uv run --locked --group google-adk pyright -p pyright-adapters.json src/knoggin/google_adk.py tests/adapters/*.py tests/adapters/google_adk
       - if: matrix.versions == 'newest'
-        run: uv run --locked --group google-adk mypy tests/adapters/*.py tests/adapters/google_adk/*.py
+        run: uv run --locked --group google-adk mypy src/knoggin/google_adk.py tests/adapters/*.py tests/adapters/google_adk/*.py
 
   deps:
     # Dependency review needs GitHub Advanced Security on a private repository,

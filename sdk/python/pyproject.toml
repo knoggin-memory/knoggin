@@ -46,7 +46,8 @@ google-adk = ["google-adk>=2.15"]
 # CI job of its own; the groups conflict, so one lock file holds a resolution for each.
 [dependency-groups]
 dev = ["pytest", "respx", "ruff", "pyright", "mypy"]
-litellm = ["knoggin[litellm]"]
+# The proxy extra is what the tests of the LiteLLM Proxy load their config with.
+litellm = ["knoggin[litellm]", "litellm[proxy]"]
 pydantic-ai = ["knoggin[pydantic-ai]"]
 openai-agents = ["knoggin[openai-agents]"]
 # LangChain's MCP adapter (its `mcp` extra) is what the tests of `knoggin.mcp` connect with.
@@ -88,7 +89,14 @@ extend-immutable-calls = ["knoggin.Recalled", "knoggin.models.Recalled"]
 # The adapter modules and their tests need their framework's group: each adapter job checks its own.
 [tool.pyright]
 include = ["src", "tests"]
-exclude = ["src/knoggin/pydantic_ai.py", "src/knoggin/openai_agents.py", "src/knoggin/langchain.py", "tests/adapters"]
+exclude = [
+    "src/knoggin/pydantic_ai.py",
+    "src/knoggin/openai_agents.py",
+    "src/knoggin/langchain.py",
+    "src/knoggin/litellm.py",
+    "src/knoggin/google_adk.py",
+    "tests/adapters",
+]
 typeCheckingMode = "strict"
 pythonVersion = "3.11"
 reportPrivateUsage = false
@@ -97,7 +105,7 @@ reportPrivateUsage = false
 strict = true
 python_version = "3.11"
 files = ["src", "tests"]
-exclude = ['^src/knoggin/(pydantic_ai|openai_agents|langchain)\.py$', '^tests/adapters/']
+exclude = ['^src/knoggin/(pydantic_ai|openai_agents|langchain|litellm|google_adk)\.py$', '^tests/adapters/']
 
 # A bare `pytest` runs the core tests. The adapter tests run one framework at a time:
 # `uv run --locked --group <framework> pytest tests/adapters/<framework>`.

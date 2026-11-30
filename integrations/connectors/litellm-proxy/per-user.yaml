@@ -1,0 +1,12 @@
+# Merge into the LiteLLM Proxy's config.yaml: each user of the proxy reaches their own Knoggin store.
+# Each user enters their own Knoggin API key once; the proxy sends it as the bearer token.
+mcp_servers:
+  knoggin:
+    url: "https://memory.example.com/mcp/plugin"
+    transport: "http"
+    env_vars:
+      - name: KNOGGIN_API_KEY
+        scope: user
+        description: "Your Knoggin API key"
+    static_headers:
+      Authorization: "Bearer ${KNOGGIN_API_KEY}"
