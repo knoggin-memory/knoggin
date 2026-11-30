@@ -290,8 +290,14 @@ async fn a_person_deleted_at_the_provider_is_removed() {
         .find(|l| l.contains("deprovisioned"))
         .unwrap_or_else(|| panic!("{logs}"));
     assert!(line.contains(&todd.to_string()), "{line}");
-    for secret in [subject, "todd@example.com", API_KEY] {
-        assert!(!logs.contains(secret), "{secret} in {logs}");
+    for (case, secret) in [subject, "todd@example.com", API_KEY]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(
+            !logs.contains(secret),
+            "value {case} (subject, email, key) reached the logs"
+        );
     }
 }
 
