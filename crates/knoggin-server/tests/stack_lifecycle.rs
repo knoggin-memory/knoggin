@@ -83,8 +83,7 @@ async fn claim_serve_park_crash_and_restore() {
     // A crash after the snapshot loses nothing.
     let before = snapshots(&s, &u.personal).len();
     let alive = s.keep_alive(vec![u.token.clone()]);
-    let second_memory = s.save(&u.token, None, "second memory").await;
-    assert_eq!(second_memory.status, 201, "{}", second_memory.body);
+    assert_eq!(s.save(&u.token, None, "second memory").await.status, 201);
     assert!(
         eventually(limit, || async {
             snapshots(&s, &u.personal).len() > before
@@ -115,7 +114,19 @@ async fn claim_serve_park_crash_and_restore() {
     );
 
     // A forget answers once it is saved: a kill right after the answer keeps it forgotten.
-    let id = second_memory.json()["id"].as_str().unwrap().to_owned();
+    // The memory is in a snapshot first, so that only the forget's own save keeps it out.
+    let before = snapshots(&s, &u.personal).len();
+    let alive = s.keep_alive(vec![u.token.clone()]);
+    let doomed = s.save(&u.token, None, "forgotten memory").await;
+    assert_eq!(doomed.status, 201, "{}", doomed.body);
+    assert!(
+        eventually(limit, || async {
+            snapshots(&s, &u.personal).len() > before
+        })
+        .await,
+        "the write was never saved"
+    );
+    let id = doomed.json()["id"].as_str().unwrap().to_owned();
     let forgot = s
         .call(
             Method::DELETE,
@@ -128,9 +139,13 @@ async fn claim_serve_park_crash_and_restore() {
     assert_eq!(forgot.status, 200, "{}", forgot.body);
     let fourth = s.container_of(&u).unwrap();
     docker_ok(&["kill", "-s", "KILL", &fourth.docker_id]);
+    drop(alive);
     assert_eq!(
         s.summaries(&u.token, None).await,
-        (200, vec!["first memory".to_owned()])
+        (
+            200,
+            vec!["second memory".to_owned(), "first memory".to_owned()]
+        )
     );
 
     // Restore the first snapshot: the command parks the container and waits for it.
