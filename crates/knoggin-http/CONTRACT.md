@@ -134,13 +134,14 @@ the MCP client names an open store has seen (at most 32, with when), for `/v1/ui
 ## The edge layer (`edge`, `local`)
 
 - `EdgeState::new(EdgeConfig, EdgeParts)`: the settings (`EdgeConfig::local(own_url, version)`
-  for the daemon's defaults) and the state database, field keys, clock, and on the daemon the
+  for the daemon's defaults; `own_url` is `None` while the fixed listener is off) and the state database, field keys, clock, and on the daemon the
   store host and `LocalSessions`. The edge holds no key provider. The one `local` user must
   exist first: `local::ensure_local_user(users, now)`.
 - `edge_layer(edge, store_layer(host), local::mode_routes(LocalState { .. }))` is the daemon's
   whole API. Every request must carry an `edge::Arrival` extension: the listeners in
   `edge::listen` (`serve_tcp(listener, router, arrival, ListenConfig, shutdown)`,
-  `serve_unix(..)`) tag it; a test inserts it by hand.
+  `serve_unix(..)`, and `serve_unix_open(listener, router, Arrival::KeySocket, ..)` for the
+  key-only socket, which refuses no peer) tag it; a test inserts it by hand.
 - Control and mode handlers read `Extension<edge::Caller>`; store routes get the
   `RequestContext`. `Credential` has `Oauth` (an access token) and `Cookie` (a browser
   session from web sign-in) beside the local ones.
@@ -156,7 +157,9 @@ the MCP client names an open store has seen (at most 32, with when), for `/v1/ui
   `url`, `claims`, `mint`, `mint_with`, `rotate_keys`, `remove_key`, `kids`, `secrets`,
   `token_requests` and `require_basic`;
   its client secret is `TEST_SECRET`.
-- `local`: `prepare_run_dir`, `bind_socket`, `bind_loopback(port)` (127.0.0.1 and [::1]),
+- `local`: `prepare_run_dir`, `bind_socket`, `bind_key_socket(path, home)` and
+  `check_key_socket_folders(path, owner)` (the daemon's and the client's folder checks),
+  `bind_loopback(port)` (127.0.0.1 and [::1]),
   `web_label` + `web_authority` (the web listener's origin), `LocalSessions`, `erase_step`
   (now and hourly), `locked_router(reason, version, docs_url)`.
 - `edge::metrics_router(PrometheusHandle)` serves `/metrics` for `metrics.bind`; the binary

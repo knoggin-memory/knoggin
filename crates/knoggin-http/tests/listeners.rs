@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The daemon's listeners over real sockets: the Unix socket and its modes, the path limit,
-//! a stale socket file, the loopback pair, a TCP request without a credential, and the
-//! first-byte timeout.
+//! a stale socket file, the key-only socket and its folder checks, the loopback pair, a TCP
+//! request without a credential, and the first-byte timeout.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -18,8 +18,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use knoggin_http::edge::Arrival;
-use knoggin_http::edge::listen::{ListenConfig, serve_tcp, serve_unix};
-use knoggin_http::local::{bind_loopback, bind_socket, check_private_dir, prepare_run_dir};
+use knoggin_http::edge::listen::{ListenConfig, serve_tcp, serve_unix, serve_unix_open};
+use knoggin_http::local::{
+    bind_key_socket, bind_loopback, bind_socket, check_key_socket_folders, check_private_dir,
+    prepare_run_dir,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::oneshot;
@@ -219,4 +222,154 @@ async fn a_connection_that_sends_nothing_is_closed() {
     stop.send(()).unwrap();
     tcp.await.unwrap();
     unix.await.unwrap();
+}
+
+/// A folder for a key-only socket whose every folder up to `/` passes the folder check: under
+/// the target folder, else the home folder. Never under `/tmp`, which everyone can write.
+fn key_socket_dir() -> tempfile::TempDir {
+    let own = rustix::process::getuid().as_raw();
+    let bases = [
+        Some(std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))),
+        std::env::var_os("HOME").map(std::path::PathBuf::from),
+    ];
+    for base in bases.into_iter().flatten() {
+        let Ok(base) = base.canonicalize() else {
+            continue;
+        };
+        let Ok(dir) = tempfile::Builder::new().prefix("ks").tempdir_in(&base) else {
+            continue;
+        };
+        let path = dir.path().join("key.sock");
+        if path.as_os_str().len() <= 100 && check_key_socket_folders(&path, own).is_ok() {
+            return dir;
+        }
+    }
+    panic!("no folder here whose every parent only root or this user can write");
+}
+
+#[tokio::test]
+async fn loopback_listeners_do_not_set_so_reuseport() {
+    let listeners = bind_loopback(0).unwrap();
+    assert!(!listeners.is_empty());
+    for l in &listeners {
+        assert!(
+            !rustix::net::sockopt::socket_reuseport(l).unwrap(),
+            "{:?} has SO_REUSEPORT",
+            l.local_addr()
+        );
+    }
+}
+
+#[test]
+fn a_writable_ancestor_folder_is_refused() {
+    let own = rustix::process::getuid().as_raw();
+    let dir = key_socket_dir();
+    let inner = dir.path().join("a/b");
+    std::fs::create_dir_all(&inner).unwrap();
+    let socket = inner.join("key.sock");
+    assert!(check_key_socket_folders(&socket, own).is_ok());
+    // Writable by the group or by everyone, sticky or not, anywhere on the way down.
+    for (folder, mode) in [
+        (dir.path().join("a"), 0o775),
+        (dir.path().join("a"), 0o1777),
+        (inner.clone(), 0o757),
+        (inner.clone(), 0o1733),
+    ] {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        let e = check_key_socket_folders(&socket, own).unwrap_err();
+        assert!(e.to_string().contains("cannot write"), "{mode:o}: {e}");
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(check_key_socket_folders(&socket, own).is_ok());
+    // A link on the way: the real path must be given.
+    std::os::unix::fs::symlink(&inner, dir.path().join("link")).unwrap();
+    let e = check_key_socket_folders(&dir.path().join("link/key.sock"), own).unwrap_err();
+    assert!(e.to_string().contains("is a link"), "{e}");
+    // A relative path, or a folder that is not there.
+    assert!(check_key_socket_folders(Path::new("run/key.sock"), own).is_err());
+    assert!(check_key_socket_folders(&dir.path().join("none/key.sock"), own).is_err());
+    // The daemon refuses to bind there too.
+    std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let home = short_home();
+    assert!(bind_key_socket(&socket, home.path()).is_err());
+    assert!(!socket.exists());
+}
+
+#[test]
+fn a_socket_whose_owner_differs_from_its_folder_is_refused() {
+    let own = rustix::process::getuid().as_raw();
+    let dir = key_socket_dir();
+    let socket = dir.path().join("key.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert!(check_key_socket_folders(&socket, own).is_ok());
+    // A socket owned by another account than its folder's: a client checks the folders for
+    // the socket's owner, and this user's folders are not that account's.
+    let other = own.wrapping_add(1);
+    let e = check_key_socket_folders(&socket, other).unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("owned by root or by the socket's owner"),
+        "{e}"
+    );
+}
+
+#[tokio::test]
+async fn the_key_socket_is_open_to_every_account_and_needs_a_key() {
+    let env = EdgeEnv::new().await;
+    let home = short_home();
+    let dir = key_socket_dir();
+    let socket = dir.path().join("key.sock");
+    // Something in the way that is not a socket is never removed.
+    std::fs::write(&socket, b"mine").unwrap();
+    let e = bind_key_socket(&socket, home.path()).unwrap_err();
+    assert!(e.to_string().contains("not a socket"), "{e}");
+    assert_eq!(std::fs::read(&socket).unwrap(), b"mine");
+    std::fs::remove_file(&socket).unwrap();
+    // A socket that something answers on is not stale.
+    let live = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let e = bind_key_socket(&socket, home.path()).unwrap_err();
+    assert!(e.to_string().contains("answers on"), "{e}");
+    // Once nothing answers, it is stale and replaced.
+    drop(live);
+    let listener = bind_key_socket(&socket, home.path()).unwrap();
+    assert_eq!(mode(&socket), 0o666);
+    // Never inside the home's run folder, and never longer than 100 bytes.
+    let run = prepare_run_dir(home.path()).unwrap();
+    let e = bind_key_socket(&run.join("key.sock"), home.path()).unwrap_err();
+    assert!(e.to_string().contains("lies inside"), "{e}");
+    let long = dir.path().join("x".repeat(100));
+    assert!(bind_key_socket(&long, home.path()).is_err());
+    // Served with the key socket's rules: a credential is needed, health is open.
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(serve_unix_open(
+        listener,
+        env.app.clone(),
+        Arrival::KeySocket,
+        ListenConfig::DEFAULT,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let answer = exchange(
+        UnixStream::connect(&socket).await.unwrap(),
+        &get("/v1/memories", "localhost"),
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    let answer = exchange(
+        UnixStream::connect(&socket).await.unwrap(),
+        &get("/healthz", "localhost"),
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let (secret, _) = env
+        .key(env.personal, serde_json::json!(["memory:read"]), 90)
+        .await;
+    let request = format!(
+        "GET /v1/memories HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    );
+    let answer = exchange(UnixStream::connect(&socket).await.unwrap(), &request).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }

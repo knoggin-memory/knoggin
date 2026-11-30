@@ -147,7 +147,7 @@ mod tests {
     }
 
     fn server(mode: AuthMode, url: &str, test_mode: bool) -> EdgeConfig {
-        let mut c = EdgeConfig::local("http://127.0.0.1:1".into(), "0.1.0".into());
+        let mut c = EdgeConfig::local(Some("http://127.0.0.1:1".into()), "0.1.0".into());
         c.role = super::super::Role::Server;
         c.auth_mode = mode;
         c.public_url = Some(url.into());

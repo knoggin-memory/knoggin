@@ -57,26 +57,31 @@ struct Login {
 
 impl EdgeState {
     /// The provider, where the sign-in routes are served: mode `oauth`, on the router's
-    /// public listener, or on the daemon's fixed listener at the host and port of
-    /// `server.public_url` only, so that no cookie is set for a loopback address unless
-    /// that address is the public one (test mode).
+    /// public listener, or on the daemon's fixed listener or key-only socket at the host and
+    /// port of `server.public_url` only, so that no cookie is set for a loopback address
+    /// unless that address is the public one (test mode).
     fn sign_in_here(&self, arrival: &Arrival, headers: &HeaderMap) -> Result<&Provider, ApiError> {
         match (&self.inner().oauth, arrival) {
             (Some(o), Arrival::Public) => Ok(o),
-            (Some(o), Arrival::Fixed { .. }) if self.web_sign_in(arrival, headers) => Ok(o),
+            (Some(o), Arrival::Fixed { .. } | Arrival::KeySocket)
+                if self.web_sign_in(arrival, headers) =>
+            {
+                Ok(o)
+            }
             _ => Err(ApiError::not_found("No such route")),
         }
     }
 
     /// The session's `webSignIn`: true on a server with sign-in on; on a local install
-    /// only on the fixed listener, at the host and port of `server.public_url`.
+    /// only on the fixed listener or the key-only socket (a tunnel's), at the host and port
+    /// of `server.public_url`.
     pub(crate) fn web_sign_in(&self, arrival: &Arrival, headers: &HeaderMap) -> bool {
         let inner = self.inner();
         match (inner.config.role, &inner.oauth) {
             (_, None) => false,
             (Role::Server, Some(_)) => true,
             (Role::Local, Some(_)) => {
-                matches!(arrival, Arrival::Fixed { .. })
+                matches!(arrival, Arrival::Fixed { .. } | Arrival::KeySocket)
                     && inner.public.as_ref().is_some_and(|p| {
                         headers
                             .get(header::HOST)

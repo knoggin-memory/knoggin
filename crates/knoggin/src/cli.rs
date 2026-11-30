@@ -66,6 +66,9 @@ enum Command {
         /// A remote server's MCP address; needs KNOGGIN_API_KEY.
         #[arg(long)]
         url: Option<String>,
+        /// The absolute path of another account's key-only socket; needs KNOGGIN_API_KEY.
+        #[arg(long, conflicts_with = "url")]
+        socket: Option<PathBuf>,
     },
     /// Manage apps.
     #[command(subcommand)]
@@ -441,7 +444,11 @@ async fn dispatch(cli: Cli, env: &Env, warnings: Vec<&'static str>) -> anyhow::R
         }
         Command::Status => status(&ctx, &config).await,
         Command::Open { print_url } => open(&ctx, print_url).await,
-        Command::Mcp { tool_set, url } => mcp(&ctx, tool_set, url).await,
+        Command::Mcp {
+            tool_set,
+            url,
+            socket,
+        } => mcp(&ctx, tool_set, url, socket).await,
         Command::Apps(c) => apps(&ctx, c).await,
         Command::Keys(c) => api_keys(&ctx, c).await,
         Command::Export { app, out } => {
@@ -833,18 +840,24 @@ async fn ensure_running(ctx: &Ctx<'_>) -> anyhow::Result<bool> {
     }
 }
 
+/// `, listening on http://<address>` when the fixed TCP listener is on, else nothing.
+fn listening(address: Option<&str>) -> String {
+    address.map_or_else(String::new, |a| format!(", listening on http://{a}"))
+}
+
 async fn start(ctx: &Ctx<'_>) -> anyhow::Result<u8> {
     let started = ensure_running(ctx).await?;
-    let address = daemon::read_lock_info(&ctx.home)
-        .map(|i| i.address)
-        .unwrap_or_default();
+    let address = daemon::read_lock_info(&ctx.home).and_then(|i| i.address);
     ctx.print(&json!({ "started": started, "address": address }), || {
         let first = if started {
             "Knoggin started"
         } else {
             "Knoggin is already running"
         };
-        format!("{first} at http://{address}\nRun `knoggin open` for the web UI.")
+        format!(
+            "{first}{}.\nRun `knoggin open` for the web UI.",
+            listening(address.as_deref())
+        )
     });
     Ok(0)
 }
@@ -875,7 +888,7 @@ async fn status(ctx: &Ctx<'_>, config: &Config) -> anyhow::Result<u8> {
         }
         Err(f) => return Err(f.into()),
     };
-    let address = daemon::read_lock_info(&ctx.home).map(|i| i.address);
+    let address = daemon::read_lock_info(&ctx.home).and_then(|i| i.address);
     let mut rows = Vec::new();
     let mut model = Value::Null;
     let mut locked = false;
@@ -899,8 +912,8 @@ async fn status(ctx: &Ctx<'_>, config: &Config) -> anyhow::Result<u8> {
     });
     ctx.print(&out, || {
         let mut t = format!(
-            "Knoggin is running at http://{}\nModel: {} ({})\nMaster key: {}\nStores:",
-            address.as_deref().unwrap_or("?"),
+            "Knoggin is running{}.\nModel: {} ({})\nMaster key: {}\nStores:",
+            listening(address.as_deref()),
             model["name"].as_str().unwrap_or("?"),
             model["state"].as_str().unwrap_or("?"),
             source.unwrap_or("?"),
@@ -974,9 +987,28 @@ async fn open(ctx: &Ctx<'_>, print_url: bool) -> anyhow::Result<u8> {
     Ok(0)
 }
 
-async fn mcp(ctx: &Ctx<'_>, tool_set: ToolSet, url: Option<String>) -> anyhow::Result<u8> {
-    let target = match url {
-        Some(url) => {
+async fn mcp(
+    ctx: &Ctx<'_>,
+    tool_set: ToolSet,
+    url: Option<String>,
+    socket: Option<PathBuf>,
+) -> anyhow::Result<u8> {
+    let target = match (url, socket) {
+        (_, Some(socket)) => {
+            if !socket.is_absolute() {
+                bail!("`knoggin mcp --socket` needs an absolute path");
+            }
+            let key = ctx
+                .env
+                .api_key
+                .clone()
+                .ok_or_else(|| anyhow!("`knoggin mcp --socket` needs KNOGGIN_API_KEY"))?;
+            Target::Local {
+                client: Client::key_socket(socket, key),
+                start: None,
+            }
+        }
+        (Some(url), None) => {
             bridge::check_url(&url).map_err(|m| anyhow!(m))?;
             let key = ctx
                 .env
@@ -988,7 +1020,7 @@ async fn mcp(ctx: &Ctx<'_>, tool_set: ToolSet, url: Option<String>) -> anyhow::R
                 .build()?;
             Target::Remote { http, url, key }
         }
-        None => {
+        (None, None) => {
             let (home, config_path, level) = (
                 ctx.home.clone(),
                 ctx.config_path.clone(),
@@ -996,9 +1028,9 @@ async fn mcp(ctx: &Ctx<'_>, tool_set: ToolSet, url: Option<String>) -> anyhow::R
             );
             Target::Local {
                 client: ctx.client().with_api_key(ctx.env.api_key.clone()),
-                start: Box::new(move || {
+                start: Some(Box::new(move || {
                     daemon::spawn_detached(&home, config_path.as_deref(), level).map(drop)
-                }),
+                })),
             }
         }
     };

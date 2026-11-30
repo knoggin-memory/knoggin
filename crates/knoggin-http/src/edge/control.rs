@@ -287,7 +287,7 @@ impl EdgeState {
         app: Option<Option<SessionApp>>,
     ) -> SessionView {
         let c = &self.inner().config;
-        let public = c.public_url.clone().unwrap_or_else(|| c.own_url.clone());
+        let public = c.public_url.clone().or_else(|| c.own_url.clone());
         let mut view = SessionView {
             mode: match c.role {
                 Role::Local => "local",
@@ -297,7 +297,7 @@ impl EdgeState {
             version: c.version.clone(),
             source_url: c.source_url.clone(),
             docs_url: format!("{}/blob/v{}/docs", c.source_url, c.version),
-            mcp_url: format!("{public}/mcp"),
+            mcp_url: public.as_ref().map(|p| format!("{p}/mcp")),
             public_url: public,
             signed_in: false,
             signed_out_reason: None,
@@ -1122,7 +1122,7 @@ mod tests {
             host: None,
             local: None,
         };
-        let config = EdgeConfig::local("http://127.0.0.1:7690".into(), "0.1.0".into());
+        let config = EdgeConfig::local(Some("http://127.0.0.1:7690".into()), "0.1.0".into());
         let edge = EdgeState::new(config, parts).await.unwrap();
         let revoked = || async {
             api_keys

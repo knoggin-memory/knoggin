@@ -1365,7 +1365,10 @@ async fn local_web_sessions() {
     assert_eq!(r.error(), Code::Unauthenticated);
     // Another daemon run knows nothing of it.
     let restarted = EdgeState::new(
-        knoggin_http::edge::EdgeConfig::local(format!("http://127.0.0.1:{PORT}"), "0.1.0".into()),
+        knoggin_http::edge::EdgeConfig::local(
+            Some(format!("http://127.0.0.1:{PORT}")),
+            "0.1.0".into(),
+        ),
         EdgeParts {
             db: env.db.clone(),
             field_keys: env.fields.clone(),
@@ -2256,4 +2259,186 @@ async fn the_create_namespace_header_reaches_a_save_through_the_credential_check
         .map(|n| n["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["default", "u-1"]);
+}
+
+#[tokio::test]
+async fn session_has_null_addresses_without_a_listener() {
+    let env = EdgeEnv::with(|c| c.own_url = None).await;
+    let r = env.local(Method::GET, "/v1/session", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["publicUrl"], Value::Null);
+    assert_eq!(r.json["mcpUrl"], Value::Null);
+    // `server.public_url` is the address whether the fixed listener is on or not.
+    let env = EdgeEnv::with(|c| {
+        c.own_url = None;
+        c.public_url = Some("https://memory.example.com".into());
+    })
+    .await;
+    let r = env.local(Method::GET, "/v1/session", None).await;
+    assert_eq!(r.json["publicUrl"], "https://memory.example.com");
+    assert_eq!(r.json["mcpUrl"], "https://memory.example.com/mcp");
+}
+
+#[tokio::test]
+async fn key_socket_arrival_refuses_session_tokens_and_needs_a_credential() {
+    let env = EdgeEnv::new().await;
+    let key_socket = || Arrival::KeySocket;
+    // No credential: every route but the open ones is unauthenticated, as on the fixed
+    // listener, and the session route answers signed out.
+    for (method, uri) in [
+        (Method::POST, SAVE),
+        (Method::GET, "/v1/memories"),
+        (Method::GET, "/v1/stores"),
+        (Method::GET, "/v1/admin/status"),
+        (Method::DELETE, "/v1/account"),
+        (Method::POST, "/v1/local/browser-code"),
+    ] {
+        let r = env.call(key_socket(), method.clone(), uri, None, &[]).await;
+        assert_eq!(r.error(), Code::Unauthenticated, "{method} {uri}");
+    }
+    let r = env
+        .call(key_socket(), Method::GET, "/v1/session", None, &[])
+        .await;
+    assert_eq!(r.json["signedIn"], false);
+    assert_eq!(
+        env.call(key_socket(), Method::GET, "/healthz", None, &[])
+            .await
+            .status,
+        StatusCode::OK
+    );
+    // A local web session token works on the web listener only.
+    let token = redeem(&env, &browser_code(&env).await).await.json["sessionToken"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = env
+        .bearer(web(), &token, Method::GET, "/v1/memories", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    for uri in ["/v1/memories", "/v1/stores", "/v1/session"] {
+        let r = env
+            .bearer(key_socket(), &token, Method::GET, uri, None)
+            .await;
+        if uri == "/v1/session" {
+            assert_eq!(r.json["signedIn"], false, "{}", r.json);
+        } else {
+            assert_eq!(r.error(), Code::Unauthenticated, "{uri}");
+        }
+    }
+    // An API key reaches its own store and no control route.
+    let app = env.app("Agent").await;
+    let (secret, _) = env
+        .key(app, json!(["memory:read", "memory:write"]), 90)
+        .await;
+    let saved = env
+        .bearer(
+            key_socket(),
+            &secret,
+            Method::POST,
+            SAVE,
+            save_body("from an agent"),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::CREATED, "{}", saved.json);
+    let theirs = env
+        .call(
+            Arrival::Socket,
+            Method::GET,
+            "/v1/memories",
+            None,
+            &[("knoggin-store", &app.to_string())],
+        )
+        .await;
+    assert_eq!(theirs.json["items"].as_array().unwrap().len(), 1);
+    let mine = env.local(Method::GET, "/v1/memories", None).await;
+    assert_eq!(mine.json["items"].as_array().unwrap().len(), 0);
+    for (method, uri) in control_routes(&env, app) {
+        let auth = format!("Bearer {secret}");
+        let r = env
+            .call(
+                key_socket(),
+                method.clone(),
+                &uri,
+                Some(json!({})),
+                &[("authorization", &auth)],
+            )
+            .await;
+        assert_eq!(r.error(), Code::PermissionDenied, "{method} {uri}");
+    }
+    let r = env
+        .bearer(key_socket(), &secret, Method::GET, "/v1/session", None)
+        .await;
+    assert_eq!(r.json["credential"]["kind"], "api_key", "{}", r.json);
+}
+
+#[tokio::test]
+async fn the_key_socket_serves_localhost_or_the_public_host() {
+    let env = EdgeEnv::with(|c| c.public_url = Some("https://memory.example.com".into())).await;
+    let (secret, _) = env.key(env.personal, json!(["memory:read"]), 90).await;
+    let auth = format!("Bearer {secret}");
+    let on = |host: &'static str| {
+        let auth = auth.clone();
+        let env = &env;
+        async move {
+            env.call(
+                Arrival::KeySocket,
+                Method::GET,
+                "/v1/memories",
+                None,
+                &[("authorization", &auth), ("host", host)],
+            )
+            .await
+        }
+    };
+    for host in [
+        "localhost",
+        "localhost:80",
+        "memory.example.com",
+        "memory.example.com:443",
+    ] {
+        assert_eq!(on(host).await.status, StatusCode::OK, "{host}");
+    }
+    for host in [
+        "127.0.0.1",
+        "localhost:7690",
+        "[::1]",
+        "evil.example",
+        "memory.example.com:80",
+    ] {
+        assert_eq!(on(host).await.error(), Code::PermissionDenied, "{host}");
+    }
+    // A browser behind the tunnel: the public origin only.
+    for (origin, served) in [
+        ("https://memory.example.com", true),
+        ("http://localhost", true),
+        ("https://evil.example", false),
+        ("http://127.0.0.1:7690", false),
+    ] {
+        let r = env
+            .call(
+                Arrival::KeySocket,
+                Method::GET,
+                "/v1/memories",
+                None,
+                &[("authorization", &auth), ("origin", origin)],
+            )
+            .await;
+        assert_eq!(r.status == StatusCode::OK, served, "{origin}: {}", r.json);
+    }
+    // Requests without a credential share the fixed listener's bucket.
+    let env = EdgeEnv::with(tight).await;
+    for _ in 0..2 {
+        let r = env
+            .call(fixed(), Method::GET, "/v1/stores", None, &[])
+            .await;
+        assert_eq!(r.error(), Code::Unauthenticated);
+    }
+    let r = env
+        .call(Arrival::KeySocket, Method::GET, "/v1/stores", None, &[])
+        .await;
+    assert_eq!(r.error(), Code::Unauthenticated);
+    let r = env
+        .call(Arrival::KeySocket, Method::GET, "/v1/stores", None, &[])
+        .await;
+    assert_eq!(r.error(), Code::RateLimited);
 }

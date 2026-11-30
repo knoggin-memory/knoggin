@@ -191,6 +191,12 @@ fn host(request: &Request, arrival: &Arrival, public: Option<&Origin>) -> Result
                 })
         }
         Arrival::Public => public.is_some_and(|p| p.host.matches(&sent, p.default_port())),
+        // A tunnel sends the public host; the local clients (`knoggin mcp --socket`, the
+        // SDK's `socket_path`) send `localhost`.
+        Arrival::KeySocket => {
+            public.is_some_and(|p| p.host.matches(&sent, p.default_port()))
+                || (sent.host == "localhost" && sent.port.unwrap_or(80) == 80)
+        }
         Arrival::Socket => true,
     };
     if ok { Ok(()) } else { Err(refused()) }
@@ -209,6 +215,10 @@ fn allowed_origins(arrival: &Arrival, public: Option<&Origin>) -> Vec<Origin> {
             out.extend(LOOPBACK.iter().map(|n| Origin::http(n, *port)));
         }
         Arrival::Public => out.extend(public.cloned()),
+        Arrival::KeySocket => {
+            out.extend(public.cloned());
+            out.push(Origin::http("localhost", 80));
+        }
         Arrival::Socket => {}
     }
     out

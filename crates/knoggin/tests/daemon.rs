@@ -1168,3 +1168,159 @@ fn the_real_keychain_holds_the_master_key_and_the_anchor() {
     assert_eq!(home.sock("GET", "/v1/memories", &[], None).status, 200);
     assert_eq!(d.stop(), 0);
 }
+
+/// The port of the web UI's address that `knoggin open --print-url` prints.
+fn web_port(home: &Home) -> u16 {
+    let o = home.run(&["open", "--print-url"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    let authority = o.stdout.trim().strip_prefix("http://").unwrap();
+    let authority = authority.split('/').next().unwrap();
+    authority.rsplit(':').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn with_no_bind_the_daemon_opens_no_fixed_port() {
+    let home = Home::new();
+    let mut d = home.daemon_with(|c| {
+        c.env_remove("KNOGGIN_SERVER__BIND");
+    });
+    let lock: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(home.root().join("run/daemon.lock")).unwrap())
+            .unwrap();
+    assert_eq!(lock["address"], serde_json::Value::Null, "{lock}");
+    // The only TCP port it holds is the web UI's, on the loopback addresses.
+    let ports = support::listening_ports(d.child.as_ref().unwrap().id());
+    let web = web_port(&home);
+    assert!(
+        !ports.is_empty() && ports.iter().all(|p| *p == web),
+        "{ports:?} beside {web}"
+    );
+    // The commands and the session name no address.
+    assert_eq!(home.json(&["status"])["address"], serde_json::Value::Null);
+    let started = home.json(&["start"]);
+    assert_eq!(started["address"], serde_json::Value::Null, "{started}");
+    let o = home.run(&["start"]);
+    assert_eq!(
+        o.stdout,
+        "Knoggin is already running.\nRun `knoggin open` for the web UI.\n"
+    );
+    assert!(
+        home.run(&["status"])
+            .stdout
+            .starts_with("Knoggin is running.\n")
+    );
+    let session = home.sock("GET", "/v1/session", &[], None).json();
+    assert_eq!(session["publicUrl"], serde_json::Value::Null, "{session}");
+    assert_eq!(session["mcpUrl"], serde_json::Value::Null, "{session}");
+    assert_eq!(d.stop(), 0);
+    assert!(!d.stderr().contains("tcp_listener_on"), "{}", d.stderr());
+}
+
+#[test]
+fn with_bind_set_the_address_is_served_and_logged() {
+    let home = Home::new();
+    let mut d = home.daemon();
+    let address = home.address();
+    let port: u16 = address.rsplit(':').next().unwrap().parse().unwrap();
+    assert!(support::listening_ports(d.child.as_ref().unwrap().id()).contains(&port));
+    assert_eq!(home.tcp("GET", "/healthz", &[], None).status, 200);
+    let o = home.run(&["start"]);
+    assert_eq!(
+        o.stdout,
+        format!(
+            "Knoggin is already running, listening on http://{address}.\nRun `knoggin open` for the web UI.\n"
+        )
+    );
+    assert_eq!(home.json(&["status"])["address"], address.as_str());
+    let session = home.sock("GET", "/v1/session", &[], None).json();
+    assert_eq!(session["publicUrl"], format!("http://{address}"));
+    assert_eq!(session["mcpUrl"], format!("http://{address}/mcp"));
+    assert_eq!(d.stop(), 0);
+    let log = d.stderr();
+    assert_eq!(log.matches("tcp_listener_on").count(), 1, "{log}");
+    assert!(
+        log.contains(
+            "the TCP listener is on: while Knoggin is stopped, another account on this machine \
+             can take the port and receive the keys sent to it. Use `knoggin mcp` where you can."
+        ),
+        "{log}"
+    );
+}
+
+#[test]
+fn a_key_socket_in_an_unsafe_place_refuses_start() {
+    let dir = support::key_socket_dir();
+    // Inside the home's own run folder.
+    let home = Home::new();
+    let inside = home.root().join("run/key.sock");
+    let e = refused(&home.with("KNOGGIN_SERVER__KEY_SOCKET", inside.to_str().unwrap()));
+    assert!(e.contains("lies inside"), "{e}");
+    // A relative path.
+    let e = refused(&Home::new().with("KNOGGIN_SERVER__KEY_SOCKET", "key.sock"));
+    assert!(e.contains("absolute"), "{e}");
+    // A folder that others can write, or one that is not there.
+    let open = dir.path().join("open");
+    chmod(&open, 0o777);
+    let e = refused(&Home::new().with(
+        "KNOGGIN_SERVER__KEY_SOCKET",
+        open.join("key.sock").to_str().unwrap(),
+    ));
+    assert!(e.contains("cannot write"), "{e}");
+    let e = refused(&Home::new().with(
+        "KNOGGIN_SERVER__KEY_SOCKET",
+        dir.path().join("none/key.sock").to_str().unwrap(),
+    ));
+    assert!(e.contains("server.key_socket"), "{e}");
+    // A file in the way stays.
+    let file = dir.path().join("key.sock");
+    std::fs::write(&file, b"not a socket").unwrap();
+    let e = refused(&Home::new().with("KNOGGIN_SERVER__KEY_SOCKET", file.to_str().unwrap()));
+    assert!(e.contains("not a socket"), "{e}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"not a socket");
+}
+
+/// Sign-in on with no TCP listener: the tunnel forwards to the key-only socket, where the
+/// sign-in routes answer at the public host and an access token reaches the personal store.
+#[test]
+fn sign_in_through_the_key_socket_without_a_tcp_listener() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let issuer = rt
+        .block_on(knoggin_http::testing::issuer::TestIssuer::start(true))
+        .unwrap();
+    let (home, port) = oauth_home(issuer.url());
+    let dir = support::key_socket_dir();
+    let socket = dir.path().join("key.sock");
+    let home = home.with("KNOGGIN_SERVER__KEY_SOCKET", socket.to_str().unwrap());
+    let mut d = home.daemon_with(|c| {
+        c.env_remove("KNOGGIN_SERVER__BIND");
+    });
+    assert_eq!(
+        std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o666
+    );
+    let public = format!("127.0.0.1:{port}");
+    let host = [("Host", public.as_str())];
+    eventually("discovery works", || {
+        home.at(&socket, "GET", "/auth/login", &host, None).status == 303
+    });
+    // Sign-in is served at the public host only.
+    let r = home.at(&socket, "GET", "/auth/login", &[], None);
+    assert_eq!(r.status, 404, "{}", r.text());
+    let token = format!(
+        "Bearer {}",
+        issuer.mint(&issuer.claims("alice", &format!("http://{public}")))
+    );
+    let r = home.at(
+        &socket,
+        "GET",
+        "/v1/memories",
+        &[("Authorization", &token)],
+        None,
+    );
+    assert_eq!(r.status, 200, "{}", r.text());
+    // Without a credential the key socket serves nothing of the store.
+    let r = home.at(&socket, "GET", "/v1/memories", &[], None);
+    assert_eq!(r.status, 401, "{}", r.text());
+    assert_eq!(d.stop(), 0);
+    assert!(!socket.exists(), "a clean stop removes the key socket");
+}

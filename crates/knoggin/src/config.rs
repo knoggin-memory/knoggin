@@ -222,6 +222,7 @@ impl Default for Config {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Server {
     pub(crate) bind: Option<SocketAddr>,
+    pub(crate) key_socket: Option<PathBuf>,
     pub(crate) public_url: Option<String>,
     pub(crate) trusted_proxies: Vec<String>,
     pub(crate) image_digest: Option<String>,
@@ -594,6 +595,7 @@ const KEYS: &[(&str, Kind)] = {
     &[
         ("source_url", Str),
         ("server.bind", Str),
+        ("server.key_socket", Str),
         ("server.public_url", Str),
         ("server.trusted_proxies", List),
         ("server.image_digest", Str),
@@ -834,14 +836,10 @@ impl Config {
     /// Fills in the defaults that depend on the role or the home folder.
     fn resolve(&mut self, env: &Env, role: Role) {
         let server = role.is_server();
-        let bind = if server {
-            "0.0.0.0:8080"
-        } else {
-            "127.0.0.1:7690"
-        };
-        self.server
-            .bind
-            .get_or_insert_with(|| bind.parse().unwrap_or(LOCAL_BIND));
+        // The daemon opens no TCP port for agents unless `server.bind` asks for one.
+        if server {
+            self.server.bind.get_or_insert(SERVER_BIND);
+        }
         self.auth.mode.get_or_insert(if server {
             AuthMode::Oauth
         } else {
@@ -940,6 +938,14 @@ impl Config {
                 );
             }
         }
+        if let Some(path) = &self.server.key_socket
+            && !path.is_absolute()
+        {
+            bail!(
+                "server.key_socket must be an absolute path, not {}",
+                path.display()
+            );
+        }
         if let Some(bind) = self.metrics.bind.as_deref().filter(|b| !b.is_empty()) {
             bind.parse::<SocketAddr>()
                 .map_err(|_| anyhow!("metrics.bind: {bind:?} is not an address and port"))?;
@@ -947,9 +953,10 @@ impl Config {
         Ok(())
     }
 
-    /// The fixed listener's address.
-    pub(crate) fn bind(&self) -> SocketAddr {
-        self.server.bind.unwrap_or(LOCAL_BIND)
+    /// The fixed listener's address: always set on a server role, and on the daemon only
+    /// when `server.bind` turns its TCP listener on.
+    pub(crate) fn bind(&self) -> Option<SocketAddr> {
+        self.server.bind
     }
 
     /// `auth.mode` after the role's default.
@@ -1021,9 +1028,9 @@ impl Config {
     }
 }
 
-const LOCAL_BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
-    std::net::Ipv4Addr::LOCALHOST,
-    7690,
+const SERVER_BIND: SocketAddr = SocketAddr::V4(std::net::SocketAddrV4::new(
+    std::net::Ipv4Addr::UNSPECIFIED,
+    8080,
 ));
 
 fn default_file(env: &Env, role: Role) -> PathBuf {
@@ -1104,7 +1111,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let c = load(d.path(), "", &[], &Flags::default()).unwrap();
         assert_eq!(c.log.level, LogLevel::Info);
-        assert_eq!(c.bind().to_string(), "127.0.0.1:7690");
+        assert_eq!(c.bind(), None);
         let c = load(
             d.path(),
             "[log]\nlevel = \"warn\"\n",
@@ -1139,6 +1146,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.source_url, "https://x.example/src");
+    }
+
+    #[test]
+    fn the_local_role_has_no_tcp_listener_by_default() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Flags::default();
+        let c = load(d.path(), "", &[], &f).unwrap();
+        assert_eq!(c.bind(), None);
+        assert_eq!(c.server.key_socket, None);
+        assert!(
+            !c.effective().iter().any(|(k, _)| k == "server.bind"),
+            "{:?}",
+            c.effective()
+        );
+        // A loopback address turns it on, from the file or the environment.
+        let c = load(d.path(), "[server]\nbind = \"127.0.0.1:7690\"\n", &[], &f).unwrap();
+        assert_eq!(
+            c.bind().map(|b| b.to_string()).as_deref(),
+            Some("127.0.0.1:7690")
+        );
+        let vars = [
+            ("KNOGGIN_SERVER__BIND", "[::1]:7691"),
+            ("KNOGGIN_SERVER__KEY_SOCKET", "/var/lib/knoggin/me/key.sock"),
+        ];
+        let c = load(d.path(), "", &vars, &f).unwrap();
+        assert_eq!(
+            c.bind().map(|b| b.to_string()).as_deref(),
+            Some("[::1]:7691")
+        );
+        assert_eq!(
+            c.server.key_socket.as_deref(),
+            Some(Path::new("/var/lib/knoggin/me/key.sock"))
+        );
+        let e = load(
+            d.path(),
+            "[server]\nkey_socket = \"run/key.sock\"\n",
+            &[],
+            &f,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            e.contains("server.key_socket must be an absolute path"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_server_role_keeps_its_bind_default() {
+        let d = tempfile::tempdir().unwrap();
+        let p = file(d.path(), "");
+        for role in [Role::Router, Role::Lifecycle, Role::Launcher, Role::Admin] {
+            let c = Config::load(&env(d.path(), &[]), role, Some(&p), &Flags::default()).unwrap();
+            assert_eq!(
+                c.bind().map(|b| b.to_string()).as_deref(),
+                Some("0.0.0.0:8080"),
+                "{role:?}"
+            );
+        }
+        let vars = [("KNOGGIN_SERVER__BIND", "0.0.0.0:9000")];
+        let c = Config::load(
+            &env(d.path(), &vars),
+            Role::Router,
+            Some(&p),
+            &Flags::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            c.bind().map(|b| b.to_string()).as_deref(),
+            Some("0.0.0.0:9000")
+        );
     }
 
     #[test]
@@ -1369,7 +1448,10 @@ mod tests {
             &Flags::default(),
         )
         .unwrap();
-        assert_eq!(c.bind().to_string(), "0.0.0.0:8080");
+        assert_eq!(
+            c.bind().map(|b| b.to_string()).as_deref(),
+            Some("0.0.0.0:8080")
+        );
         assert_eq!(c.auth_mode(), AuthMode::Oauth);
         assert_eq!(c.log.format, Some(LogFormat::Json));
         assert_eq!(

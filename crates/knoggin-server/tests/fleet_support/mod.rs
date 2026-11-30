@@ -228,7 +228,7 @@ impl Deployment {
 
     /// The edge settings of a router whose public listener is `public`.
     pub fn edge(&self, public: &str) -> EdgeConfig {
-        let mut c = EdgeConfig::local("http://127.0.0.1:1".into(), "0.1.0".into());
+        let mut c = EdgeConfig::local(Some("http://127.0.0.1:1".into()), "0.1.0".into());
         c.role = Role::Server;
         c.public_url = Some(public.into());
         c.test_mode = true;

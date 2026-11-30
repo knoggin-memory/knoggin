@@ -89,6 +89,10 @@ pub enum Arrival {
         /// The bound port.
         port: u16,
     },
+    /// The daemon's key-only Unix socket (`server.key_socket`), which any account may
+    /// connect to: it takes the fixed listener's rules, so every request needs an API key
+    /// or an access token.
+    KeySocket,
     /// The daemon's local web listener, with this run's web origin's host and port.
     Web {
         /// `<label>.localhost:<port>` or `127.0.0.1:<port>`.
@@ -135,8 +139,8 @@ pub struct EdgeConfig {
     /// `server.public_url`, if set.
     pub public_url: Option<String>,
     /// The daemon's own fixed address (`http://127.0.0.1:7690`), the session's `publicUrl`
-    /// when `server.public_url` is not set.
-    pub own_url: String,
+    /// when `server.public_url` is not set; `None` while the fixed listener is off.
+    pub own_url: Option<String>,
     /// `source_url`.
     pub source_url: String,
     /// The build's version.
@@ -170,7 +174,7 @@ pub struct EdgeConfig {
 
 impl EdgeConfig {
     /// The local daemon's defaults in mode `none`.
-    pub fn local(own_url: String, version: String) -> Self {
+    pub fn local(own_url: Option<String>, version: String) -> Self {
         Self {
             role: Role::Local,
             auth_mode: AuthMode::None,
@@ -347,15 +351,18 @@ impl EdgeState {
         self.0.ready.store(ready, Ordering::Relaxed);
     }
 
-    /// Step 1 on the listeners that have an address bucket: the daemon's fixed bucket, or
-    /// the router's bucket per client address. Other listeners are not charged.
+    /// Step 1 on the listeners that have an address bucket: the daemon's fixed bucket (its
+    /// fixed listener and key-only socket share it), or the router's bucket per client
+    /// address. Other listeners are not charged.
     pub(crate) fn charge_address(
         &self,
         arrival: &Arrival,
         client: Option<ClientAddr>,
     ) -> Result<(), ApiError> {
         match (arrival, &self.0.per_address, client) {
-            (Arrival::Fixed { .. }, _, _) => self.0.unauthenticated.take(&(), "address"),
+            (Arrival::Fixed { .. } | Arrival::KeySocket, _, _) => {
+                self.0.unauthenticated.take(&(), "address")
+            }
             (Arrival::Public, Some(b), Some(ClientAddr(ip))) => {
                 b.take(&limits::address_key(ip), "address")
             }
@@ -366,7 +373,9 @@ impl EdgeState {
     /// Gives back what [`Self::charge_address`] took, for a sign-in that worked.
     pub(crate) fn give_back_address(&self, arrival: &Arrival, client: Option<ClientAddr>) {
         match (arrival, &self.0.per_address, client) {
-            (Arrival::Fixed { .. }, _, _) => self.0.unauthenticated.give_back(&()),
+            (Arrival::Fixed { .. } | Arrival::KeySocket, _, _) => {
+                self.0.unauthenticated.give_back(&())
+            }
             (Arrival::Public, Some(b), Some(ClientAddr(ip))) => {
                 b.give_back(&limits::address_key(ip));
             }

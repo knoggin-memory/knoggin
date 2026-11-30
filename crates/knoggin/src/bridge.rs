@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! `knoggin mcp`: the stdio bridge. One JSON-RPC message
 //! per line in, one per line out; each message goes to the daemon over its Unix socket as
-//! `POST /mcp` (or `/mcp/plugin`), or with `--url` to a remote server. It holds no tool
-//! logic.
+//! `POST /mcp` (or `/mcp/plugin`), with `--socket` over a key-only socket, or with `--url`
+//! to a remote server. It holds no tool logic.
 
 use std::net::IpAddr;
 use std::path::Path;
@@ -44,10 +44,11 @@ impl ToolSet {
 
 /// Where the messages go.
 pub(crate) enum Target {
-    /// The local daemon. `start` starts one when the socket does not answer.
+    /// The local daemon. `start` starts one when the socket does not answer; a key-only
+    /// socket has none, since another account runs its daemon.
     Local {
         client: Client,
-        start: Box<dyn Fn() -> anyhow::Result<()> + Send + Sync>,
+        start: Option<Box<dyn Fn() -> anyhow::Result<()> + Send + Sync>>,
     },
     /// A remote server with an API key.
     Remote {
@@ -293,8 +294,14 @@ impl Bridge {
                 let first = client
                     .call(Method::POST, path, headers, Some(body.clone()))
                     .await;
-                let reply = match first {
-                    Err(SendError::NotRunning) => {
+                let reply = match (first, start) {
+                    (Err(SendError::NotRunning), None) => {
+                        return Err(
+                            "Knoggin does not answer on the key socket; the account that runs it must start it"
+                                .into(),
+                        );
+                    }
+                    (Err(SendError::NotRunning), Some(start)) => {
                         if let Err(e) = start() {
                             return Err(not_started(&format!("{e:#}")));
                         }
@@ -313,7 +320,7 @@ impl Bridge {
                             }
                         }
                     }
-                    other => other,
+                    (other, _) => other,
                 };
                 match reply {
                     Ok(r) => Ok(Answer {

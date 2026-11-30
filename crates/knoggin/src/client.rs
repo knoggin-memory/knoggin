@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The small HTTP client that the local commands and the stdio bridge use over the
-//! daemon's Unix socket. It sends no
-//! secret, never opens a TCP port, and connects only when the home folder and the socket's
-//! peer are this user's own.
+//! daemon's Unix socket. It never opens a TCP port, and connects only when the home folder
+//! and the socket's peer are this user's own. With an API key it can instead reach another
+//! account's key-only socket, once that socket passes the ownership checks.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -96,18 +96,26 @@ pub(crate) fn api_failure(body: &Value, status: StatusCode) -> Failure {
     }
 }
 
-/// The client of one home's daemon.
+/// The client of one home's daemon, or of a key-only socket.
 #[derive(Clone)]
 pub(crate) struct Client {
-    home: Home,
-    socket: PathBuf,
+    at: At,
     api_key: Option<Sensitive<String>>,
+}
+
+/// Where a [`Client`] connects.
+#[derive(Debug, Clone)]
+enum At {
+    /// `<home>/run/daemon.sock`, this user's own daemon.
+    Home(Home),
+    /// A key-only socket (`server.key_socket`), whose daemon may run as another account.
+    KeySocket(PathBuf),
 }
 
 impl fmt::Debug for Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
-            .field("socket", &self.socket)
+            .field("at", &self.at)
             .field("api_key", &self.api_key.is_some())
             .finish()
     }
@@ -143,9 +151,17 @@ impl From<SendError> for Failure {
 impl Client {
     pub(crate) fn new(home: &Home) -> Self {
         Self {
-            home: home.clone(),
-            socket: home.socket(),
+            at: At::Home(home.clone()),
             api_key: None,
+        }
+    }
+
+    /// The client of the key-only socket at `path`, with the API key that every request
+    /// there needs. It reads nothing from this account's home.
+    pub(crate) fn key_socket(path: PathBuf, key: Sensitive<String>) -> Self {
+        Self {
+            at: At::KeySocket(path),
+            api_key: Some(key),
         }
     }
 
@@ -156,16 +172,28 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<UnixStream, SendError> {
-        for dir in [self.home.root().to_owned(), self.home.run()] {
-            match knoggin_http::local::check_private_dir(&dir) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(SendError::NotRunning);
+        let (socket, owner, foreign) = match &self.at {
+            At::Home(home) => {
+                for dir in [home.root().to_owned(), home.run()] {
+                    match knoggin_http::local::check_private_dir(&dir) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            return Err(SendError::NotRunning);
+                        }
+                        Err(e) => return Err(SendError::NotPrivate(e.to_string())),
+                    }
                 }
-                Err(e) => return Err(SendError::NotPrivate(e.to_string())),
+                let own = rustix::process::getuid().as_raw();
+                let foreign = "the process on the daemon socket is not this user's";
+                (home.socket(), own, foreign)
             }
-        }
-        let stream = UnixStream::connect(&self.socket)
+            At::KeySocket(path) => {
+                let owner = key_socket_owner(path)?;
+                let foreign = "the process on the key socket does not run as the socket's owner";
+                (path.clone(), owner, foreign)
+            }
+        };
+        let stream = UnixStream::connect(&socket)
             .await
             .map_err(|e| match e.kind() {
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
@@ -173,12 +201,9 @@ impl Client {
                 }
                 _ => SendError::Io(e.to_string()),
             })?;
-        let own = rustix::process::getuid().as_raw();
         match stream.peer_cred() {
-            Ok(c) if c.uid() == own => Ok(stream),
-            _ => Err(SendError::NotPrivate(
-                "the process on the daemon socket is not this user's".into(),
-            )),
+            Ok(c) if c.uid() == owner => Ok(stream),
+            _ => Err(SendError::NotPrivate(foreign.into())),
         }
     }
 
@@ -271,6 +296,27 @@ impl Client {
         let body = body.map(|b| Bytes::from(b.to_string()));
         self.call(method, path, &headers, body).await?.ok()
     }
+}
+
+/// The checks of a key-only socket before anything is sent: the path is a socket, and
+/// every folder down to it passes `check_key_socket_folders` for the socket's owner, whose
+/// user ID the process behind it must then have.
+fn key_socket_owner(path: &std::path::Path) -> Result<u32, SendError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(SendError::NotRunning),
+        Err(e) => return Err(SendError::Io(format!("{}: {e}", path.display()))),
+    };
+    if !meta.file_type().is_socket() {
+        return Err(SendError::NotPrivate(format!(
+            "{} is not a socket",
+            path.display()
+        )));
+    }
+    knoggin_http::local::check_key_socket_folders(path, meta.uid())
+        .map_err(|e| SendError::NotPrivate(e.to_string()))?;
+    Ok(meta.uid())
 }
 
 /// The `Knoggin-Store` header for a store ID.

@@ -208,3 +208,88 @@ fn no_tcp_is_opened_and_a_daemon_that_cannot_start_gets_an_answer() {
     let o = home.run(&["mcp", "--url", "https://memory.example.com/mcp"]);
     assert!(o.stderr.contains("KNOGGIN_API_KEY"), "{}", o.stderr);
 }
+
+#[test]
+fn a_key_socket_is_reached_with_a_key_from_an_empty_home() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = support::key_socket_dir();
+    let socket = dir.path().join("key.sock");
+    let path = socket.to_str().unwrap();
+    let home = Home::new().with("KNOGGIN_SERVER__KEY_SOCKET", path);
+    let mut d = home.daemon();
+    home.json(&["apps", "create", "Agent"]);
+    let secret = home.json(&["keys", "create", "--app", "agent"])["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let key = [("KNOGGIN_API_KEY", secret.as_str())];
+    // The agent's account: no config file, no data folder, not even its home.
+    let agent = Home::new();
+    let script = [
+        modern(1, "tools/list", json!({})),
+        call(
+            2,
+            "store_memory",
+            json!({ "summary": "Through the key socket" }),
+        ),
+    ];
+    let (out, err) = bridge(&agent, &["--socket", path], &script, &key);
+    assert_eq!(out.len(), 2, "{err}");
+    assert_eq!(tool_names(&out[0]).len(), 18, "{err}");
+    assert!(out[1]["result"]["isError"].is_null(), "{err}{}", out[1]);
+    assert!(!agent.root().exists(), "the agent's home stays empty");
+    // The key reached its app, not the personal store.
+    let personal = home.sock("GET", "/v1/memories", &[], None).json();
+    assert_eq!(personal["items"], json!([]));
+    let (out, _) = bridge(
+        &agent,
+        &["--socket", path],
+        &[call(1, "list_memories", json!({}))],
+        &key,
+    );
+    assert_eq!(
+        tool_json(&out[0])["items"][0]["summary"],
+        "Through the key socket"
+    );
+    // A key is needed, the path is absolute, and it goes with --url never.
+    let o = agent.run(&["mcp", "--socket", path]);
+    assert!(o.stderr.contains("needs KNOGGIN_API_KEY"), "{}", o.stderr);
+    let mut c = agent.cmd(&["mcp", "--socket", "key.sock"]);
+    let o = c.env("KNOGGIN_API_KEY", &secret).output().unwrap();
+    assert!(String::from_utf8_lossy(&o.stderr).contains("absolute"));
+    let o = agent.run(&[
+        "mcp",
+        "--socket",
+        path,
+        "--url",
+        "https://memory.example.com/mcp",
+    ]);
+    assert_ne!(o.code, 0);
+    // A folder on the way that others can write: refused before anything is sent.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let (out, _) = bridge(
+        &agent,
+        &["--socket", path],
+        &[modern(1, "ping", json!({}))],
+        &key,
+    );
+    let message = out[0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("cannot write"), "{}", out[0]);
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Stopped: the bridge says so and starts nothing.
+    assert_eq!(d.stop(), 0);
+    assert!(!socket.exists());
+    let (out, _) = bridge(
+        &agent,
+        &["--socket", path],
+        &[modern(1, "ping", json!({}))],
+        &key,
+    );
+    let message = out[0]["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("does not answer on the key socket"),
+        "{}",
+        out[0]
+    );
+    assert!(!agent.root().exists());
+}

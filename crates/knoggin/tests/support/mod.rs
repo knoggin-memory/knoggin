@@ -164,6 +164,25 @@ impl Home {
         )
     }
 
+    /// A request on another Unix socket, such as the key-only one.
+    pub fn at(
+        &self,
+        socket: &Path,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+    ) -> Resp {
+        let s = UnixStream::connect(socket).unwrap();
+        request(
+            s,
+            method,
+            path,
+            headers,
+            body.map(|b| b.to_string().into_bytes()),
+        )
+    }
+
     /// A request on the fixed TCP listener.
     pub fn tcp(
         &self,
@@ -367,6 +386,54 @@ fn dechunk(mut b: &[u8]) -> Vec<u8> {
         out.extend_from_slice(&b[end + 2..end + 2 + len]);
         b = &b[end + 2 + len + 2..];
     }
+}
+
+/// A folder for a key-only socket whose every folder up to `/` passes the daemon's check:
+/// under the target folder, else the home folder. Never under `/tmp`, which everyone can
+/// write.
+pub fn key_socket_dir() -> TempDir {
+    let own = rustix::process::getuid().as_raw();
+    let bases = [
+        Some(PathBuf::from(env!("CARGO_TARGET_TMPDIR"))),
+        std::env::var_os("HOME").map(PathBuf::from),
+    ];
+    for base in bases.into_iter().flatten() {
+        let Ok(base) = base.canonicalize() else {
+            continue;
+        };
+        let Ok(dir) = tempfile::Builder::new().prefix("ks").tempdir_in(&base) else {
+            continue;
+        };
+        let path = dir.path().join("key.sock");
+        if path.as_os_str().len() <= 100
+            && knoggin_http::local::check_key_socket_folders(&path, own).is_ok()
+        {
+            return dir;
+        }
+    }
+    panic!("no folder here whose every parent only root or this user can write");
+}
+
+/// The TCP ports process `pid` listens on, from `lsof`.
+pub fn listening_ports(pid: u32) -> Vec<u16> {
+    let out = Command::new("lsof")
+        .args([
+            "-a",
+            "-p",
+            &pid.to_string(),
+            "-iTCP",
+            "-sTCP:LISTEN",
+            "-P",
+            "-n",
+            "-Fn",
+        ])
+        .output()
+        .expect("running lsof");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.strip_prefix('n'))
+        .filter_map(|a| a.rsplit(':').next()?.parse().ok())
+        .collect()
 }
 
 /// Runs `knoggin mcp` in `home` with `lines` on stdin and returns its output lines.
