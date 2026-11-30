@@ -4,7 +4,7 @@
 //! name, so that their sessions and keys stop within about a minute. The cursor, in
 //! `meta` / `provider-events`, holds the last event fully handled.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use knoggin_core::Timestamp;
@@ -39,6 +39,9 @@ pub struct ProviderEvents {
     meta: Meta,
     removal: Removal,
     clock: Clock,
+    /// When the last event fully handled was made at the provider, as far as this router
+    /// knows: the lag metric counts from it.
+    last_event_ms: Mutex<Option<i64>>,
 }
 
 impl std::fmt::Debug for ProviderEvents {
@@ -119,12 +122,14 @@ impl ProviderEvents {
             meta: Meta::new(db.clone()),
             removal: Removal::new(db, fields),
             clock,
+            last_event_ms: Mutex::new(None),
         })
     }
 
     /// One pass: pages through the events after the cursor, at most 10 pages, and removes
     /// each person they name. What goes wrong is logged; the next pass starts again from
-    /// the cursor.
+    /// the cursor. Every pass, also one that fails, sets the lag metric: now minus when the
+    /// last event handled was made, so it keeps growing while the events cannot be read.
     pub async fn pass(&self) {
         if let Err(e) = self.pages().await {
             tracing::warn!(
@@ -133,12 +138,35 @@ impl ProviderEvents {
                 "the identity provider's events were not all handled; the next pass tries again"
             );
         }
+        if let Some(at) = self.last_event() {
+            let lag = (self.now() - at).max(0) as f64 / 1000.0;
+            metrics::gauge!("knoggin_provider_events_lag_seconds").set(lag);
+        }
+    }
+
+    fn last_event(&self) -> Option<i64> {
+        *self
+            .last_event_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Notes that an event made at `at` was handled, here or by another router.
+    fn note_event(&self, at: Option<i64>) {
+        let mut last = self
+            .last_event_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = (*last).max(at);
     }
 
     async fn pages(&self) -> Result<(), StateError> {
         let cursor = self.meta.provider_cursor().await?;
         let mut cond = knoggin_state::record::cond_of(cursor.as_ref());
-        let mut after = cursor.map(|c| c.value.after).unwrap_or_default();
+        let (mut after, mut event_ms) = cursor
+            .map(|c| (c.value.after, c.value.event_ms))
+            .unwrap_or_default();
+        self.note_event(event_ms);
         for _ in 0..MAX_PAGES {
             let page = match self.fetch(&after).await {
                 Ok(page) => page,
@@ -147,7 +175,7 @@ impl ProviderEvents {
                         kind = "provider_events_cursor_expired",
                         "the identity provider no longer knows the event cursor; the next pass reads the last 30 days again"
                     );
-                    return self.save(String::new(), cond).await.map(drop);
+                    return self.save(String::new(), event_ms, cond).await.map(drop);
                 }
                 Err(Fetch::Failed(status)) => {
                     tracing::warn!(
@@ -167,13 +195,13 @@ impl ProviderEvents {
                 }
                 handled.clone_from(&event.id);
                 if let Ok(at) = Timestamp::parse_rfc3339(&event.created_at) {
-                    let lag = (self.now() - at.millis()).max(0) as f64 / 1000.0;
-                    metrics::gauge!("knoggin_provider_events_lag_seconds").set(lag);
+                    event_ms = event_ms.max(Some(at.millis()));
                 }
             }
+            self.note_event(event_ms);
             let moved = handled != after;
             if moved {
-                match self.save(handled.clone(), cond).await {
+                match self.save(handled.clone(), event_ms, cond).await {
                     Ok(next) => cond = next,
                     // Another router moved the cursor: this pass stops.
                     Err(StateError::Conflict) => return Ok(()),
@@ -191,8 +219,9 @@ impl ProviderEvents {
         Ok(())
     }
 
-    /// Removes the person an event names, unless nobody here has that subject or an admin
-    /// removed them already.
+    /// Removes the person an event names, unless nobody here has that subject. A person an
+    /// admin removed already goes through the removal again too: it finishes a removal that
+    /// failed part-way, and writes nothing on one that is complete.
     async fn handle(&self, event: &Event) -> Result<(), StateError> {
         if event.event != EVENTS {
             return Ok(());
@@ -200,9 +229,6 @@ impl ProviderEvents {
         let Some(user) = self.users.find(&self.issuer, &event.data.id).await? else {
             return Ok(());
         };
-        if user.value.deleted_by == Some(DeletedBy::Admin) {
-            return Ok(());
-        }
         remove_user(
             &self.removal,
             user.value.id,
@@ -211,19 +237,27 @@ impl ProviderEvents {
             self.now(),
         )
         .await?;
-        tracing::info!(
-            kind = "deprovisioned",
-            user_id = %user.value.id,
-            "a person deleted at the identity provider was removed"
-        );
+        if user.value.deleted_by != Some(DeletedBy::Admin) {
+            tracing::info!(
+                kind = "deprovisioned",
+                user_id = %user.value.id,
+                "a person deleted at the identity provider was removed"
+            );
+        }
         Ok(())
     }
 
     /// Writes the cursor under `cond`; the condition the next write needs.
-    async fn save(&self, after: String, cond: Cond) -> Result<Cond, StateError> {
+    async fn save(
+        &self,
+        after: String,
+        event_ms: Option<i64>,
+        cond: Cond,
+    ) -> Result<Cond, StateError> {
         let cursor = ProviderCursor {
             after,
             updated_ms: self.now(),
+            event_ms,
         };
         self.meta.put_provider_cursor(&cursor, cond).await?;
         Ok(Cond::Version(match cond {

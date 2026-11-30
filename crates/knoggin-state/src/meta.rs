@@ -25,6 +25,10 @@ pub struct ProviderCursor {
     pub after: String,
     /// When it was written.
     pub updated_ms: i64,
+    /// When the last event fully handled was made at the provider: the sync's lag counts
+    /// from it, also on a router that has handled no event since it started.
+    #[serde(default)]
+    pub event_ms: Option<i64>,
 }
 
 impl Record for ProviderCursor {}

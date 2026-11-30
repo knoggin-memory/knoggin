@@ -1677,6 +1677,7 @@ async fn leader_and_rollout(db: &Arc<dyn StateDb>, clock: &TestClock) {
     let c = crate::ProviderCursor {
         after: "event_01".into(),
         updated_ms: now,
+        event_ms: Some(now - 1_000),
     };
     meta.put_provider_cursor(&c, Cond::Absent).await.unwrap();
     let got = meta.provider_cursor().await.unwrap().unwrap();
@@ -1685,6 +1686,7 @@ async fn leader_and_rollout(db: &Arc<dyn StateDb>, clock: &TestClock) {
     let empty = crate::ProviderCursor {
         after: String::new(),
         updated_ms: now + 1,
+        event_ms: c.event_ms,
     };
     meta.put_provider_cursor(&empty, got.cond()).await.unwrap();
     conflict(meta.put_provider_cursor(&c, got.cond()).await);

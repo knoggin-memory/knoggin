@@ -316,6 +316,7 @@ async fn an_answer_that_is_not_2xx_keeps_the_cursor() {
             &ProviderCursor {
                 after: "event_0".into(),
                 updated_ms: 1,
+                event_ms: None,
             },
             Cond::Absent,
         )
@@ -374,6 +375,138 @@ async fn a_removal_that_fails_stops_the_pass_and_the_next_pass_handles_the_same_
     sync.pass().await;
     assert!(w.removed(a).await && w.removed(b).await);
     assert_eq!(w.cursor().await.as_deref(), Some("event_2"));
+}
+
+#[tokio::test]
+async fn a_removal_that_fails_after_the_mark_is_finished_by_the_next_pass() {
+    let w = world().await;
+    let a = w.person("user_a").await;
+    w.stub.answer(|q| {
+        if q.contains_key("after") {
+            (200, list(&[]))
+        } else {
+            (200, list(&[deleted("event_1", "user_a")]))
+        }
+    });
+    // The person is marked, then their stores cannot be marked.
+    *w.db.fail.lock().unwrap() = Some("user-stores#");
+    let sync = w.sync();
+    sync.pass().await;
+    assert!(w.removed(a).await);
+    assert_eq!(w.cursor().await, None, "the removal is not finished");
+    *w.db.fail.lock().unwrap() = None;
+    sync.pass().await;
+    let at = w.users.get(a).await.unwrap().unwrap().value.deleted_at_ms;
+    let stores = w.stores.list(a).await.unwrap();
+    assert!(!stores.is_empty());
+    for store in stores {
+        assert_eq!(store.value.deleted_at_ms, at, "marked with the person");
+    }
+    assert!(
+        w.db.query(&format!("user-sessions#{a}"), "", 10, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(w.cursor().await.as_deref(), Some("event_1"));
+}
+
+#[tokio::test]
+async fn a_pass_reads_page_after_page_and_saves_the_cursor_after_each() {
+    let w = world().await;
+    let a = w.person("user_a").await;
+    let b = w.person("user_b").await;
+    w.stub.answer(|q| match q.get("after").map(String::as_str) {
+        None => (200, list(&[deleted("event_1", "user_a")])),
+        Some("event_1") => (200, list(&[deleted("event_2", "user_b")])),
+        Some(_) => (200, list(&[])),
+    });
+    w.sync().pass().await;
+    assert!(w.removed(a).await && w.removed(b).await);
+    let asked: Vec<_> = w
+        .stub
+        .seen()
+        .iter()
+        .map(|q| q.get("after").cloned())
+        .collect();
+    assert_eq!(
+        asked,
+        [None, Some("event_1".into()), Some("event_2".into())]
+    );
+    let cursor = w.meta.provider_cursor().await.unwrap().unwrap();
+    assert_eq!(
+        (cursor.value.after.as_str(), cursor.version),
+        ("event_2", 2),
+        "written once after each page with events"
+    );
+}
+
+#[tokio::test]
+async fn a_pass_reads_at_most_10_pages_and_the_next_pass_goes_on() {
+    let w = world().await;
+    // An endless list: every page names one event and the next page.
+    w.stub.answer(|q| {
+        let n: u32 = q
+            .get("after")
+            .map_or(0, |a| a.trim_start_matches("event_").parse().unwrap());
+        (
+            200,
+            list(&[deleted(&format!("event_{}", n + 1), "user_nobody_here")]),
+        )
+    });
+    let sync = w.sync();
+    sync.pass().await;
+    assert_eq!(w.stub.seen().len(), 10);
+    let cursor = w.meta.provider_cursor().await.unwrap().unwrap();
+    assert_eq!(
+        (cursor.value.after.as_str(), cursor.version),
+        ("event_10", 10)
+    );
+    sync.pass().await;
+    let seen = w.stub.seen();
+    assert_eq!(seen.len(), 20);
+    assert_eq!(seen[10]["after"], "event_10");
+    assert_eq!(w.cursor().await.as_deref(), Some("event_20"));
+}
+
+#[tokio::test]
+async fn the_lag_keeps_growing_while_the_events_cannot_be_read() {
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let handle = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    let lag = || -> Option<f64> {
+        let text = handle.render();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("knoggin_provider_events_lag_seconds "))?;
+        Some(line.rsplit(' ').next().unwrap().parse().unwrap())
+    };
+    let w = world().await;
+    let mut event = deleted("event_1", "user_nobody_here");
+    event["created_at"] = json!(
+        Timestamp::from_millis(w.clock.now() - 5_000)
+            .to_rfc3339()
+            .unwrap()
+    );
+    w.stub.answer(move |q| {
+        if q.contains_key("after") {
+            (200, list(&[]))
+        } else {
+            (200, list(&[event.clone()]))
+        }
+    });
+    let sync = w.sync();
+    sync.pass().await;
+    assert_eq!(lag(), Some(5.0));
+    // The provider answers 500 for an hour: the lag grows with it.
+    w.stub.answer(|_| (500, json!({ "message": "oops" })));
+    w.clock.advance(3_600_000);
+    sync.pass().await;
+    assert_eq!(lag(), Some(3_605.0));
+    // A router that has handled nothing yet counts from the cursor.
+    w.clock.advance(1_000);
+    w.sync().pass().await;
+    assert_eq!(lag(), Some(3_606.0));
 }
 
 #[tokio::test]
@@ -450,6 +583,7 @@ async fn an_expired_cursor_is_cleared_by_a_write_and_the_next_pass_reads_from_a_
             &ProviderCursor {
                 after: "event_old".into(),
                 updated_ms: 1,
+                event_ms: None,
             },
             Cond::Absent,
         )

@@ -26,7 +26,7 @@ The web UI's **Server status** page, for admins, shows the build, the containers
 | `knoggin_container_embed_queue_depth`, `knoggin_container_open_stores` | Load on the containers |
 | `knoggin_reconcile_seconds`, `knoggin_hosts_draining` | The router's own loop |
 | `knoggin_state_items_refused_total` | Records in the state database that do not open with the state key. Any at all means a record was changed outside Knoggin |
-| `knoggin_provider_events_lag_seconds` | With the WorkOS event sync on: how old the last event the router handled was. It grows when the router cannot read the events; the logs then say `provider_events_failed` |
+| `knoggin_provider_events_lag_seconds` | With the WorkOS event sync on: how old the last event the router handled was, set at every pass. It grows while nobody is deleted at WorkOS, and when the router cannot read the events; the logs then say `provider_events_failed` |
 
 Route labels are route patterns, never real paths, so no ID reaches a metric.
 
