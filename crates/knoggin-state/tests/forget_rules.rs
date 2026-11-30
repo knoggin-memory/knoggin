@@ -494,6 +494,37 @@ fn a_floor_lowered_by_a_fast_operator_clock_moves_no_purge_sooner() {
     assert_eq!(r.ask_restore(n(1, 2), true, false, due - 2 * HOUR), Ok(()));
 }
 
+/// Two bucket-versions runbooks, both cancelled, the second after the first one's old floor
+/// came back and while the store sat idle (nothing folded it). The second lowers the floor
+/// to its target at once: the old floor's return does not wait a day longer, and a plain
+/// undo of a snapshot whose forget's day is over is still refused.
+#[test]
+fn a_second_lowered_floor_takes_an_earlier_runbooks_due_floor_with_it() {
+    let mut r = record();
+    r.note_forget(n(1, 8), 1, T0);
+    let due = r.pending_purges[0].due_ms;
+    r.ask_restore(n(1, 2), true, true, due + HOUR).unwrap();
+    r.abandon_restore(None);
+    let t2 = r.floor_again.unwrap().due_ms + HOUR;
+    assert_eq!(r.floor_at(t2), Some(n(1, 8)));
+    let before = r.clone();
+    r.ask_restore(n(1, 5), true, true, t2).unwrap();
+    r.abandon_restore(None);
+    for t in (0..60).map(|k| t2 - 2 * HOUR + k * HOUR) {
+        assert!(r.floor_at(t) <= before.floor_at(t), "raised at {}", t - t2);
+    }
+    assert_eq!(r.floor_at(t2), Some(n(1, 5)), "the floor is at the target");
+    assert_eq!(
+        r.remove_at(n(1, 3), t2),
+        Some(t2),
+        "n(1, 3) is below the floor"
+    );
+    assert_eq!(
+        r.ask_restore(n(1, 3), true, false, t2),
+        Err(RestoreRefused::BelowFloor)
+    );
+}
+
 #[test]
 fn a_clock_that_goes_back_adds_no_entry_and_never_brings_a_purge_forward() {
     let mut r = record();

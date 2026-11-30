@@ -1008,8 +1008,10 @@ impl StoreRecord {
     /// versions: lowers the floor in effect at `now_ms` to `target`. It never raises the
     /// floor, and folds nothing: `now_ms` is the operator's clock, so `purge_below` and every
     /// purge due by it that lies above `target` only drop to `target`, each keeping its due
-    /// time. A purge the routers do not see as due yet still waits for its own time, and
-    /// can still be undone until then.
+    /// time. An earlier lowered floor's return that is due by it joins those purges the
+    /// same way. Such a purge the routers do not see as due yet still waits for its own
+    /// time, but its undo point moves to just below `target`: only a restore of a snapshot
+    /// below `target` undoes it.
     ///
     /// The old floor comes back 24 to 25 hours from now (`floor_again`), like a new forget,
     /// so the restore's commit sees that it undid forgets (and remembers the names it
@@ -1029,10 +1031,17 @@ impl StoreRecord {
                 p.first = p.first.min(target);
             }
         }
+        if let Some(fa) = self.floor_again.take_if(|p| p.due_ms <= now_ms) {
+            self.pending_purges.push(PendingPurge {
+                first: fa.first.min(target),
+                below: fa.below.min(target),
+                ..fa
+            });
+        }
         let due_ms = due_after(now_ms);
-        // ponytail: one slot, so an earlier lowered floor's return merges into this one and
-        // waits for the later time, even below `target`; never sooner. Keep both if a
-        // second runbook restore inside a day matters.
+        // ponytail: one slot, so an earlier lowered floor's return that is not due yet
+        // merges into this one and waits for the later time, even below `target`; never
+        // sooner. Keep both if a second runbook restore inside a day matters.
         let again = self.floor_again.get_or_insert(PendingPurge {
             first: floor,
             below: floor,
