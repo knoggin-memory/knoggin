@@ -592,8 +592,8 @@ async fn memories(s: &Stack, cred: &Cred) -> Answer {
 /// Network isolation and parking on the local stack, through Docker: the probes from inside A's
 /// container and from the services, isolated apps at the broker, the container's description,
 /// a second stack beside this one, and A's park once `alive` stops. Returns the user
-/// containers' logs, read before they park, and the names, texts and key secrets the
-/// isolated apps were given, which must show nowhere.
+/// containers' logs (the isolated apps' containers' too), each read before it parks, and the
+/// names, texts and key secrets the isolated apps were given, which must show nowhere.
 async fn local_containers(
     s: &Stack,
     a: &stack::User,
@@ -607,12 +607,11 @@ async fn local_containers(
     assert_ne!(ca.docker_id, cb.docker_id, "one container per user");
     network_probes(s, &ca, &cb);
     broker_probes(s, &ca, a, b, a_app).await;
-    let isolated_markers = isolated_app_probes(s, &ca, &cb, a, b, a_app).await;
+    let (mut user_logs, isolated_markers) = isolated_app_probes(s, &ca, &cb, a, b, a_app).await;
     container_description(s, &ca);
     service_probes(s);
     bucket_probes(s);
     second_stack_leaves_this_one_alone(s, &[&ca, &cb]).await;
-    let mut user_logs = String::new();
     for c in s.user_containers() {
         user_logs.push_str(&text(&docker(&["logs", &c.docker_id])));
     }
@@ -930,8 +929,9 @@ async fn broker_probes(
 /// owner's container, another user's container nor another isolated app's container can
 /// open it. Its container counts toward its owner's limit (2 on this stack, the owner's own
 /// container included): while it runs, a second isolated app of A's is refused, and A's
-/// personal store is still served. Returns what the apps were given that must show
-/// nowhere: their names, a memory's text and the key secrets.
+/// personal store is still served. Returns the apps' containers' logs, read before they
+/// park, and what the apps were given that must show nowhere: their names, a memory's text
+/// and the key secrets.
 ///
 /// Under another runtime (gVisor) every broker call is refused with 409 (see
 /// [`broker_probes`]).
@@ -942,7 +942,7 @@ async fn isolated_app_probes(
     a: &stack::User,
     b: &stack::User,
     a_app: &str,
-) -> Vec<String> {
+) -> (String, Vec<String>) {
     let sfx = suffix();
     let isolated = |user: &stack::User, name: String| {
         let user = user.clone();
@@ -1048,6 +1048,10 @@ async fn isolated_app_probes(
         200,
         "A's own container still serves A"
     );
+    let logs = [&cx, &cbx]
+        .iter()
+        .map(|c| stack::text(&docker(&["logs", &c.docker_id])))
+        .collect();
     drop(alive);
     let mut markers = names.to_vec();
     markers.push(text);
@@ -1056,7 +1060,7 @@ async fn isolated_app_probes(
             markers.push(t);
         }
     }
-    markers
+    (logs, markers)
 }
 
 /// One broker `open` from inside `c`'s network namespace, with `c`'s own launch secret,
