@@ -95,6 +95,14 @@ fn apps_keys_export_import_and_reembed() {
     let keys = home.json(&["keys", "list", "--app", "notes"]);
     assert!(keys["items"][0]["revokedAt"].is_string());
     assert_eq!(home.json(&["keys", "create"])["key"]["name"], "cli");
+    // Any whole number of days up to the maximum.
+    let short = home.json(&["keys", "create", "--name", "short", "--expires-days", "3"]);
+    let at = |f: &str| {
+        knoggin_core::Timestamp::parse_rfc3339(short["key"][f].as_str().unwrap())
+            .unwrap()
+            .millis()
+    };
+    assert_eq!(at("expiresAt") - at("createdAt"), 3 * 86_400_000, "{short}");
     assert_ne!(home.run(&["keys", "list", "--app", "nope"]).code, 0);
 
     for s in ["first memory", "second memory"] {
@@ -302,7 +310,13 @@ fn config_check_model_verify_and_test_mode() {
     assert_eq!(o.code, 1);
     assert_eq!(o.json()["graph"], "missing");
     // Wrong usage is 2.
-    assert_eq!(home.run(&["keys", "create", "--expires-days", "7"]).code, 2);
+    for days in ["seven", "-1", "1.5"] {
+        assert_eq!(
+            home.run(&["keys", "create", "--expires-days", days]).code,
+            2,
+            "{days}"
+        );
+    }
     assert_eq!(home.run(&["frobnicate"]).code, 2);
 }
 

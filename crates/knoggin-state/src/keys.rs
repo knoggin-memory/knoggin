@@ -47,6 +47,7 @@ pub(crate) const META: &str = "meta";
 pub(crate) const ROLLOUT: &str = "rollout";
 pub(crate) const FIELD_KEY: &str = "field-key";
 pub(crate) const SCHEMA: &str = "schema";
+pub(crate) const PROVIDER_EVENTS: &str = "provider-events";
 
 /// Hex HMAC of issuer, a newline and subject: the hash in `sub#<hash>`.
 pub(crate) fn sub_hash(keys: &FieldKeys, issuer: &str, subject: &str) -> String {

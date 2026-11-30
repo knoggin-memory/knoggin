@@ -26,6 +26,7 @@ The web UI's **Server status** page, for admins, shows the build, the containers
 | `knoggin_container_embed_queue_depth`, `knoggin_container_open_stores` | Load on the containers |
 | `knoggin_reconcile_seconds`, `knoggin_hosts_draining` | The router's own loop |
 | `knoggin_state_items_refused_total` | Records in the state database that do not open with the state key. Any at all means a record was changed outside Knoggin |
+| `knoggin_provider_events_lag_seconds` | With the WorkOS event sync on: how old the last event the router handled was, set at every pass. It grows while nobody is deleted at WorkOS, and when the router cannot read the events; the logs then say `provider_events_failed` |
 
 Route labels are route patterns, never real paths, so no ID reaches a metric.
 
@@ -36,6 +37,10 @@ A user's own container serves their personal store and every app of theirs. An i
 `containers.max_per_user` (6) is the most containers one user may have at once, their own included, so at most 5 isolated or shared apps of one owner run at a time. One user can therefore hold 6 times `containers.memory_mib`; size the host or `max_hosts` for that. `0` turns the limit off; the smallest limit is 2 (a user's own container and one app), so 1 is refused at start.
 
 When an owner's apps would pass it, a request to one more app is refused with 429 `rate_limited`, reason `containers_per_user`, and `Retry-After: 30`. The personal store and normal apps are never refused by it. An app container is counted again each time it is claimed: more than `max(6, 3 × (max_per_user − 1))` claims for one owner's apps in 10 minutes are refused the same way with `Retry-After: 60`. The limit is checked by each router from the container records, so two routers that claim at the same moment can each pass it by one.
+
+## Key lifetime
+
+`limits.key_max_days` (365) is the longest lifetime a person may give an API key, from 1 to 3,650 days. New and rotated keys get 90 days by default, or the maximum when it is lower. Lowering it later does not shorten keys that exist.
 
 ## Logs
 
@@ -58,6 +63,7 @@ Admin commands run where the router runs, with its config, and act on the state 
 | `admin retire-before now` | Parks the containers started before now, a few at a time. Also an RFC 3339 time, or `clear` |
 | `admin rotate-master-key` | Makes a new master key, which wraps every key from then on (one host) |
 | `admin internal-cert --out-dir <dir>` | Makes the routers' shared internal certificate and key |
+| `admin users remove --subject <subject>` | Removes a person, as the Users page does: their sessions end and the keys of their own stores stop, for good. `--email <address>` removes every account whose verified email that is, ignoring letter case. Exits 0 when the person is removed or was already, 1 when nobody matches |
 | `admin snapshot inspect <file>`, `admin snapshot export <file> --out <file>` | Reads a downloaded snapshot (below) |
 
 Store IDs are in the web UI's Users and Server status pages. `--json` prints any command's output as JSON.

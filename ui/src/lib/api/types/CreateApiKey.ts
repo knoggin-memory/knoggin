@@ -10,6 +10,6 @@ export type CreateApiKey = { name: string,
  */
 permissions: Array<string> | null, 
 /**
- * 30, 90 (the default), 180 or 365.
+ * 1 up to `keyMaxDays` of the session; 90 by default, or `keyMaxDays` when lower.
  */
 expiresInDays: number | null, };

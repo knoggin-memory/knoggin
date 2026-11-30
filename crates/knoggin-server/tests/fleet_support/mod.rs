@@ -555,6 +555,13 @@ pub struct Logs {
 
 impl Logs {
     pub fn capture() -> Self {
+        // A global subscriber that takes every line and writes none. With only this thread's
+        // subscriber, another test's thread that reaches a log line first records that
+        // nobody listens to it, for every thread, and this one never sees it.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
+        });
         let sink = Arc::new(std::sync::Mutex::new(Vec::new()));
         let writer = sink.clone();
         let subscriber = tracing_subscriber::fmt()

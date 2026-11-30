@@ -64,10 +64,13 @@ impl ApiKeys {
     }
 
     /// Creates a key: both copies, with a check that the store record is as just read and
-    /// not deleted. A store with 1,000 key records is `LimitReached`.
+    /// not deleted. `user` is the user the store sits under; `created_by` is the person
+    /// making the key. A store with 1,000 key records is `LimitReached`.
+    #[expect(clippy::too_many_arguments, reason = "one new key and who makes it")]
     pub async fn create(
         &self,
         user: UserId,
+        created_by: UserId,
         store: StoreId,
         new: NewApiKey,
         name: Sensitive<String>,
@@ -75,7 +78,7 @@ impl ApiKeys {
         now: i64,
     ) -> Result<ApiKey, StateError> {
         self.check_bound(store).await?;
-        let key = new_key(user, store, &new, name, permissions, now);
+        let key = new_key(user, created_by, store, &new, name, permissions, now);
         let hash = keys::secret_hash(&new.hash);
         for _ in 0..RETRIES {
             let mut writes = self.key_writes(&hash, &key, None, None)?;
@@ -92,10 +95,12 @@ impl ApiKeys {
     }
 
     /// Makes a new key with the old one's name and permissions and revokes the old one, in
-    /// one write that also checks the store record. A revoked or unknown old key is `NotFound`.
+    /// one write that also checks the store record. The new key's `created_by` is the person
+    /// rotating. A revoked or unknown old key is `NotFound`.
     pub async fn rotate(
         &self,
         user: UserId,
+        created_by: UserId,
         store: StoreId,
         old_id: Uuid,
         new: NewApiKey,
@@ -110,6 +115,7 @@ impl ApiKeys {
             }
             let key = new_key(
                 user,
+                created_by,
                 store,
                 &new,
                 old_key.value.name.clone(),
@@ -165,6 +171,22 @@ impl ApiKeys {
         ))
     }
 
+    /// Revokes every key of the store that is not revoked. A key whose `key#` copy is gone
+    /// cannot be used and is passed over.
+    pub async fn revoke_all(&self, store: StoreId, now: i64) -> Result<(), StateError> {
+        // ponytail: one write per key, at most 1,000 per store; batch it if undoing a heavy account is ever slow
+        for k in self.list(store).await? {
+            if k.value.key.revoked_ms.is_some() {
+                continue;
+            }
+            match self.revoke(store, k.value.key.id, now).await {
+                Ok(_) | Err(StateError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
     /// The listing copy (`store-keys#<store>`) of `key`, if it exists.
     pub async fn twin(&self, key: &ApiKey) -> Result<Option<Versioned<StoreKey>>, StateError> {
         read(
@@ -177,7 +199,7 @@ impl ApiKeys {
     }
 
     /// Whether `twin`, the listing copy, agrees with `key`, the copy the credential check
-    /// read for the key string whose SHA-256 is `hash`: the same hash, store, owner,
+    /// read for the key string whose SHA-256 is `hash`: the same hash, store, owner, maker,
     /// permissions, expiry and revocation. A record changed or put back without the other
     /// copy makes them disagree.
     pub fn copies_agree(key: &ApiKey, hash: &[u8; 32], twin: Option<&StoreKey>) -> bool {
@@ -186,6 +208,7 @@ impl ApiKeys {
                 && t.key.id == key.id
                 && t.key.store_id == key.store_id
                 && t.key.user_id == key.user_id
+                && t.key.created_by == key.created_by
                 && t.key.permissions == key.permissions
                 && t.key.key_expires_ms == key.key_expires_ms
                 && t.key.revoked_ms == key.revoked_ms
@@ -313,6 +336,7 @@ impl ApiKeys {
 
 fn new_key(
     user: UserId,
+    created_by: UserId,
     store: StoreId,
     new: &NewApiKey,
     name: Sensitive<String>,
@@ -323,6 +347,7 @@ fn new_key(
         id: new.id,
         store_id: store,
         user_id: user,
+        created_by,
         name,
         prefix: new.prefix.clone(),
         permissions,
@@ -330,5 +355,41 @@ fn new_key(
         key_expires_ms: new.key_expires_ms,
         last_used_day: None,
         revoked_ms: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_record_written_without_its_maker_still_opens() {
+        let id = || UserId::from_uuid(Uuid::now_v7());
+        let new = NewApiKey {
+            id: Uuid::now_v7(),
+            hash: [0; 32],
+            prefix: "abcdefgh".into(),
+            key_expires_ms: 2_000,
+        };
+        let key = new_key(
+            id(),
+            id(),
+            StoreId::from_uuid(Uuid::now_v7()),
+            &new,
+            Sensitive::new("k".into()),
+            vec![Permission::Read],
+            1_000,
+        );
+        let mut v = serde_json::to_value(&key).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("created_by").is_some());
+        let back: ApiKey = serde_json::from_value(v).unwrap();
+        assert_eq!(back.created_by, UserId::default());
+        assert_eq!(
+            ApiKey {
+                created_by: key.created_by,
+                ..back
+            },
+            key
+        );
     }
 }

@@ -2,8 +2,9 @@
 //! The reconcile loop: one router at a time leads,
 //! through the record `leader/reconcile`, taken when absent or expired or when this
 //! router's build is newer than the holder's, and renewed every 10 seconds. Every 30
-//! seconds the leader runs one pass of thirteen steps, each safe to repeat. When the
-//! launcher cannot be reached, the steps that need it are skipped.
+//! seconds the leader runs one pass of thirteen steps, each safe to repeat, and then, with
+//! a WorkOS API key, the identity provider's event sync. When the launcher cannot be
+//! reached, the steps that need it are skipped.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -22,6 +23,7 @@ use uuid::Uuid;
 use crate::launcher::{BuildInfo, ContainerInfo};
 use crate::lease::{Caller, Fleet, peer_of, reason_str, runs};
 use crate::link::api::{ContainerPhase, Counters};
+use crate::provider_events::ProviderEvents;
 use crate::rollout::batch;
 use crate::storage::names;
 
@@ -89,8 +91,13 @@ impl Drop for Reconciler {
 
 /// Runs the loop until `stop` resolves. Leadership is renewed every 10 seconds also while
 /// a pass runs; a pass ends at once when a renewal fails (another router may lead from
-/// then on) or when `stop` resolves.
-pub async fn run(fleet: Arc<Fleet>, stop: impl Future<Output = ()>) {
+/// then on) or when `stop` resolves. `events` is the identity provider's event sync, the
+/// last step of each pass.
+pub async fn run(
+    fleet: Arc<Fleet>,
+    events: Option<Arc<ProviderEvents>>,
+    stop: impl Future<Output = ()>,
+) {
     let mut stop = std::pin::pin!(stop);
     let mut state = Reconciler::default();
     let mut last_pass: Option<Instant> = None;
@@ -113,7 +120,13 @@ pub async fn run(fleet: Arc<Fleet>, stop: impl Future<Output = ()>) {
         let started = std::time::Instant::now();
         let mut lost = false;
         {
-            let pass = fleet.pass(&mut state);
+            let pass = async {
+                let result = fleet.pass(&mut state).await;
+                if let Some(events) = &events {
+                    events.pass().await;
+                }
+                result
+            };
             tokio::pin!(pass);
             loop {
                 tokio::select! {

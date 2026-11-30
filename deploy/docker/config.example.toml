@@ -22,6 +22,14 @@ admin_subjects = []
 allowed_emails = []
 allowed_email_domains = []
 open_sign_up = false
+# With AuthKit: a WorkOS API key lets Knoggin remove a person within a minute of their
+# deletion in WorkOS (docs/sign-in.md). make-secrets.sh writes it when
+# KNOGGIN_WORKOS_API_KEY is set.
+# workos_api_key_file = "/run/secrets/workos_api_key"
+
+[limits]
+# The longest lifetime, in days, anyone may give an API key: 1 to 3650.
+key_max_days = 365
 
 [log]
 format = "json"

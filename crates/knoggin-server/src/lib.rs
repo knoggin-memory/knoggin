@@ -18,6 +18,7 @@ pub mod lease;
 pub mod lifecycle;
 pub mod link;
 pub mod pool;
+pub mod provider_events;
 pub mod reconcile;
 pub mod rollout;
 pub mod router;

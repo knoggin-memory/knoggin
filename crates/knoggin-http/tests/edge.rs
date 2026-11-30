@@ -161,6 +161,7 @@ async fn api_key_lifecycle() {
     assert_eq!(random.len(), 43);
     assert_eq!(key["prefix"], &random[..8]);
     assert_eq!(key["lastUsedOn"], Value::Null);
+    assert_eq!(key["createdBy"], env.user.to_string());
     let id = uuid(&key["id"]);
     // Listed without its secret.
     let list = env
@@ -236,6 +237,7 @@ async fn api_key_lifecycle() {
     assert_eq!(rotated.status, StatusCode::CREATED, "{}", rotated.json);
     let new_secret = rotated.json["secret"].as_str().unwrap().to_owned();
     assert_eq!(rotated.json["key"]["name"], "laptop");
+    assert_eq!(rotated.json["key"]["createdBy"], env.user.to_string());
     let created =
         knoggin_core::Timestamp::parse_rfc3339(rotated.json["key"]["createdAt"].as_str().unwrap())
             .unwrap();
@@ -333,9 +335,20 @@ async fn key_expiry_and_the_warning_header() {
         .bearer(fixed(), &secret, Method::GET, "/v1/memories", None)
         .await;
     assert_eq!(r.error(), Code::Unauthenticated, "expired");
-    // Bounds of the request.
+    // Bounds of the request: any whole number of days from 1 to the maximum, 365 here.
+    for days in [1, 7, 365] {
+        let r = env
+            .local(
+                Method::POST,
+                &format!("/v1/stores/{}/keys", env.personal),
+                Some(json!({ "name": "x", "expiresInDays": days })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{days}: {}", r.json);
+    }
     for body in [
-        json!({ "name": "x", "expiresInDays": 7 }),
+        json!({ "name": "x", "expiresInDays": 0 }),
+        json!({ "name": "x", "expiresInDays": 366 }),
         json!({ "name": "", }),
         json!({ "name": "x".repeat(65) }),
         json!({ "name": "x", "permissions": ["memory:write"] }),
@@ -350,6 +363,122 @@ async fn key_expiry_and_the_warning_header() {
             .await;
         assert_eq!(r.error(), Code::InvalidArgument, "{body}");
     }
+}
+
+#[tokio::test]
+async fn a_lower_maximum_bounds_new_keys_and_their_default() {
+    let env = EdgeEnv::with(|c| c.key_max_days = 30).await;
+    let keys = format!("/v1/stores/{}/keys", env.personal);
+    let r = env
+        .local(
+            Method::POST,
+            &keys,
+            Some(json!({ "name": "x", "expiresInDays": 31 })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    assert!(
+        r.json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("between 1 and 30"),
+        "{}",
+        r.json
+    );
+    // Without `expiresInDays` a key gets 90 days, or the maximum when that is lower.
+    let r = env
+        .local(Method::POST, &keys, Some(json!({ "name": "x" })))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let expires =
+        knoggin_core::Timestamp::parse_rfc3339(r.json["key"]["expiresAt"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(expires.millis(), env.clock.now() + 30 * MILLIS_PER_DAY);
+    let s = env.local(Method::GET, "/v1/session", None).await;
+    assert_eq!(s.json["keyMaxDays"], 30);
+    // Lowering the maximum later does not shorten a key that exists.
+    let env = EdgeEnv::new().await;
+    let (secret, _) = env.key(env.personal, json!(["memory:read"]), 365).await;
+    let s = env.local(Method::GET, "/v1/session", None).await;
+    assert_eq!(s.json["keyMaxDays"], 365);
+    assert_eq!(
+        env.bearer(fixed(), &secret, Method::GET, "/v1/memories", None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_rotated_key_keeps_its_old_lifetime_unless_another_is_asked() {
+    let env = EdgeEnv::new().await;
+    let (_, key) = env.key(env.personal, json!(["memory:read"]), 7).await;
+    let rotate = |id: &Value| {
+        format!(
+            "/v1/stores/{}/keys/{}/rotate",
+            env.personal,
+            id.as_str().unwrap()
+        )
+    };
+    let lifetime = |k: &Value| {
+        let at = |f: &str| {
+            knoggin_core::Timestamp::parse_rfc3339(k[f].as_str().unwrap())
+                .unwrap()
+                .millis()
+        };
+        at("expiresAt") - at("createdAt")
+    };
+    env.clock.advance(MILLIS_PER_DAY);
+    let r = env.local(Method::POST, &rotate(&key["id"]), None).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(lifetime(&r.json["key"]), 7 * MILLIS_PER_DAY);
+    let r = env
+        .local(
+            Method::POST,
+            &rotate(&r.json["key"]["id"]),
+            Some(json!({ "expiresInDays": 3 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(lifetime(&r.json["key"]), 3 * MILLIS_PER_DAY);
+    let r = env
+        .local(
+            Method::POST,
+            &rotate(&r.json["key"]["id"]),
+            Some(json!({ "expiresInDays": 366 })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn a_short_key_is_warned_about_in_its_second_half() {
+    let env = EdgeEnv::new().await;
+    let (secret, _) = env.key(env.personal, json!(["memory:read"]), 2).await;
+    let r = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/memories", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert!(
+        r.headers.get("knoggin-key-expires").is_none(),
+        "a new 2-day key"
+    );
+    env.clock.advance(MILLIS_PER_DAY - 1000);
+    let r = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/memories", None)
+        .await;
+    assert!(
+        r.headers.get("knoggin-key-expires").is_none(),
+        "more than a day left"
+    );
+    env.clock.advance(2000);
+    let r = env
+        .bearer(fixed(), &secret, Method::GET, "/v1/memories", None)
+        .await;
+    assert!(
+        r.headers.get("knoggin-key-expires").is_some(),
+        "less than a day left"
+    );
 }
 
 #[tokio::test]
@@ -914,6 +1043,7 @@ async fn admin_removal_of_another_user() {
     knoggin_state::ApiKeys::new(env.db.clone(), env.fields.clone())
         .create(
             bob,
+            bob,
             bob_store,
             knoggin_state::NewApiKey {
                 id: Uuid::now_v7(),
@@ -956,11 +1086,20 @@ async fn admin_removal_of_another_user() {
         .local(Method::POST, &format!("/v1/users/{bob}/undelete"), None)
         .await;
     assert_eq!(back.json["deletedAt"], Value::Null, "{}", back.json);
+    // The undo of an admin's removal brings the data back, never the keys.
     assert_eq!(
         env.bearer(fixed(), &secret, Method::GET, "/v1/memories", None)
             .await
-            .status,
-        StatusCode::OK
+            .error(),
+        Code::Unauthenticated
+    );
+    let stores = env
+        .local(Method::GET, &format!("/v1/users/{bob}/stores"), None)
+        .await;
+    assert_eq!(
+        stores.json["items"][0]["status"], "active",
+        "{}",
+        stores.json
     );
 }
 
@@ -1943,10 +2082,13 @@ async fn a_key_whose_copies_disagree_stops_working() {
     let app = env.app("notes").await;
     // Each change is made to the `key#` copy alone, as a forged or older copy would be.
     type Change = fn(&mut Value, StoreId);
-    let changes: [(&str, Change); 5] = [
+    let changes: [(&str, Change); 6] = [
         ("store", |d, app| d["store_id"] = json!(app.to_string())),
         ("owner", |d, _| {
             d["user_id"] = json!(Uuid::now_v7().to_string())
+        }),
+        ("maker", |d, _| {
+            d["created_by"] = json!(Uuid::now_v7().to_string())
         }),
         ("permissions", |d, _| {
             d["permissions"] = json!(["memory:read", "memory:write"]);

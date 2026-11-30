@@ -53,7 +53,15 @@ A token refused for its audience gets `401 invalid_token`, with the metadata add
 
 **Admins.** A person is an admin when their subject is in `auth.admin_subjects`, or their verified email is in `auth.admin_emails`. Prefer subjects: a subject never changes hands. The check runs on every request, so taking someone out of the config takes effect at once. Nobody becomes an admin by signing in first, and an admin must still be let in by the allow-list or by open sign-up. An admin can list and remove users and read the server status, but cannot read anyone's memories through Knoggin.
 
-**Removing someone.** Remove them at the provider and in Knoggin (the Users page). To keep someone out for good, take them off the allow-list or remove them at the provider.
+## Removing someone
+
+Removing a person in Knoggin ends their browser sessions at once and stops the API keys of their own stores at once, for good. Their data stays for `retention.soft_delete_days` (7 days by default), and an admin can bring it back in that time, but never the keys: the person makes new ones. A person who deletes their own account can undo it in the same days, and then their keys work again.
+
+- **With AuthKit and the event sync on**, delete the person in WorkOS. Knoggin removes them within about a minute: set `auth.workos_api_key_file` to a file that holds a WorkOS API key, and the router reads WorkOS's `user.deleted` events every 30 seconds.
+- **Otherwise**, also remove them in Knoggin, on the Users page or with `knoggin admin users remove --subject <subject>` (or `--email <address>`, for every account whose verified email that is). Until you do, their API keys keep working until each key's own expiry.
+- **Either way**, apps they share with others keep working for everyone else.
+
+An access token the provider already issued works until it expires, so give access tokens a lifetime of 5 to 10 minutes at the provider. Removal is not a ban: a person who is still at the provider and on the allow-list can sign in again after the data is erased, and gets a new, empty account. To keep someone out, take them off the allow-list or remove them at the provider. Taking someone off the allow-list refuses all their requests, keys included, but is not a removal: nothing is erased.
 
 ## Setting up AuthKit
 

@@ -64,9 +64,69 @@ async fn call(
     answer.json().await.unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs docker"]
-async fn admin_selftest_on_dynamodb_and_kms() {
+/// A running moto with the state table and a KMS key.
+struct Moto {
+    container: testcontainers::ContainerAsync<GenericImage>,
+    endpoint: String,
+    http: reqwest::Client,
+    arn: String,
+}
+
+impl Moto {
+    /// A home whose child processes reach moto alone.
+    fn home(&self) -> Home {
+        Home::new()
+            .with("AWS_ENDPOINT_URL", &self.endpoint)
+            .with("AWS_REGION", "us-east-1")
+            .with("AWS_ACCESS_KEY_ID", "testing")
+            .with("AWS_SECRET_ACCESS_KEY", "testing")
+            .with("AWS_CONFIG_FILE", "/dev/null")
+            .with("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
+            .with("AWS_EC2_METADATA_DISABLED", "true")
+    }
+
+    /// The SDK config of a process in `home` that reaches moto.
+    async fn sdk(&self, home: &Home) -> knoggin_server::aws::SdkConfig {
+        let creds = home.dir.path().join("aws-credentials");
+        std::fs::write(
+            &creds,
+            "[default]\naws_access_key_id = testing\naws_secret_access_key = testing\n",
+        )
+        .unwrap();
+        knoggin_server::aws::sdk_config(Some("us-east-1"), Some(&creds))
+            .await
+            .to_builder()
+            .endpoint_url(&self.endpoint)
+            .build()
+    }
+
+    /// The table as a router opens it (`create`) or as an admin command does.
+    async fn open(&self, home: &Home, create: bool) -> knoggin_state::DynamoDb {
+        let sdk = self.sdk(home).await;
+        let kms = knoggin_server::kms::KmsKeyProvider::new(&sdk, &self.arn);
+        knoggin_state::DynamoDb::open(
+            aws_sdk_dynamodb::config::Builder::from(&sdk),
+            "knoggin-state",
+            knoggin_state::system_clock(),
+            &kms,
+            create,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The field keys under the KMS key, made on first use as a router makes them.
+    async fn fields(
+        &self,
+        home: &Home,
+        db: std::sync::Arc<dyn knoggin_state::StateDb>,
+    ) -> knoggin_state::FieldKeys {
+        let kms = knoggin_server::kms::KmsKeyProvider::new(&self.sdk(home).await, &self.arn);
+        knoggin_state::Meta::new(db).field_keys(&kms).await.unwrap()
+    }
+}
+
+async fn moto() -> Moto {
     let image = pinned_image("moto");
     let (name, digest) = image.rsplit_once(':').unwrap();
     let container = GenericImage::new(name, digest)
@@ -112,15 +172,20 @@ async fn admin_selftest_on_dynamodb_and_kms() {
     .await;
     let key = call(&http, &endpoint, "kms", "TrentService.CreateKey", json!({})).await;
     let arn = key["KeyMetadata"]["Arn"].as_str().unwrap().to_owned();
+    Moto {
+        container,
+        endpoint,
+        http,
+        arn,
+    }
+}
 
-    let home = Home::new()
-        .with("AWS_ENDPOINT_URL", &endpoint)
-        .with("AWS_REGION", "us-east-1")
-        .with("AWS_ACCESS_KEY_ID", "testing")
-        .with("AWS_SECRET_ACCESS_KEY", "testing")
-        .with("AWS_CONFIG_FILE", "/dev/null")
-        .with("AWS_SHARED_CREDENTIALS_FILE", "/dev/null")
-        .with("AWS_EC2_METADATA_DISABLED", "true");
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn admin_selftest_on_dynamodb_and_kms() {
+    let m = moto().await;
+    let (http, endpoint, arn) = (m.http.clone(), m.endpoint.clone(), m.arn.clone());
+    let home = m.home();
     // An admin command on a table without a state key stops: only a router makes one.
     let (config_path, home) = write_config(home, &arn, &endpoint);
     let (o, home) = selftest(home, config_path.clone()).await;
@@ -132,31 +197,9 @@ async fn admin_selftest_on_dynamodb_and_kms() {
     );
 
     // The state key as a router makes it at its first start.
-    let creds = home.dir.path().join("aws-credentials");
-    std::fs::write(
-        &creds,
-        "[default]\naws_access_key_id = testing\naws_secret_access_key = testing\n",
-    )
-    .unwrap();
-    let sdk = knoggin_server::aws::sdk_config(Some("us-east-1"), Some(&creds))
-        .await
-        .to_builder()
-        .endpoint_url(&endpoint)
-        .build();
-    let kms = knoggin_server::kms::KmsKeyProvider::new(&sdk, &arn);
-    let open = |create: bool| {
-        knoggin_state::DynamoDb::open(
-            aws_sdk_dynamodb::config::Builder::from(&sdk),
-            "knoggin-state",
-            knoggin_state::system_clock(),
-            &kms,
-            create,
-        )
-    };
-    open(true).await.unwrap();
+    m.open(&home, true).await;
 
     let (o, home) = selftest(home, config_path).await;
-    drop(home);
     let report = o.json();
     // The bucket check is not this test's: moto's S3 has no bucket here.
     assert_eq!(report["stateDatabase"], "ok", "{}", o.stderr);
@@ -178,14 +221,155 @@ async fn admin_selftest_on_dynamodb_and_kms() {
     assert_eq!(item["Item"]["version"]["N"], "1");
     assert!(item["Item"]["doc"]["B"].is_string(), "{item}");
     // Opened with the state key, the record says schema version 1.
-    let db = open(false).await.unwrap();
+    let db = m.open(&home, false).await;
+    drop(home);
     let schema = knoggin_state::StateDb::get(&db, "meta", "schema")
         .await
         .unwrap()
         .unwrap();
     assert_eq!(schema.doc["version"], 1);
 
-    container.rm().await.unwrap();
+    m.container.rm().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn admin_users_remove_by_subject_or_email_on_dynamodb() {
+    use knoggin_core::{Sensitive, StoreId, UserId};
+    use knoggin_state::record::DeletedBy;
+    use knoggin_state::{NewStore, NewUser, Sessions, StateDb, Stores, Users};
+    use std::sync::Arc;
+
+    let m = moto().await;
+    let home = m.home();
+    let db: Arc<dyn StateDb> = Arc::new(m.open(&home, true).await);
+    let fields = Arc::new(m.fields(&home, db.clone()).await);
+    let users = Users::new(db.clone(), fields.clone());
+    let issuer = "https://example-name-12.authkit.app";
+    let mut people = Vec::new();
+    for (subject, email) in [
+        ("user_bob", "Bob@Example.com"),
+        ("user_ann", "ann@example.com"),
+    ] {
+        let id = UserId::from_uuid(uuid::Uuid::now_v7());
+        users
+            .create(
+                NewUser {
+                    id,
+                    issuer: issuer.into(),
+                    subject: Sensitive::new(subject.into()),
+                    email: Some(Sensitive::new(email.into())),
+                    email_verified: true,
+                    name: None,
+                },
+                NewStore {
+                    id: StoreId::from_uuid(uuid::Uuid::now_v7()),
+                    name: Sensitive::new("Personal".into()),
+                },
+                knoggin_state::system_clock()(),
+            )
+            .await
+            .unwrap();
+        Sessions::new(db.clone(), fields.clone())
+            .create(
+                &[people.len() as u8 + 1; 32],
+                id,
+                knoggin_state::system_clock()(),
+                86_400_000,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        people.push(id);
+    }
+    let (config_path, home) = write_config(home, &m.arn, &m.endpoint);
+    let mut text = std::fs::read_to_string(&config_path).unwrap();
+    text.push_str(&format!("[auth]\nissuer = \"{issuer}\"\n"));
+    std::fs::write(&config_path, text).unwrap();
+    let run = |home: Home, args: Vec<String>| async move {
+        tokio::task::spawn_blocking(move || {
+            let config = config_path_of(&home);
+            let mut all = vec!["--json".to_owned(), "--config".to_owned(), config];
+            all.extend(args);
+            let all: Vec<&str> = all.iter().map(String::as_str).collect();
+            (home.run(&all), home)
+        })
+        .await
+        .unwrap()
+    };
+    let removed = |o: &support::Out| o.json()["removed"].clone();
+    let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    // By subject, as the admin route does: marked by an admin, stores marked, sessions gone.
+    let (o, home) = run(
+        home,
+        args(&["admin", "users", "remove", "--subject", "user_bob"]),
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(removed(&o), json!([people[0].to_string()]));
+    let check = |id: UserId| {
+        let (users, db, fields) = (users.clone(), db.clone(), fields.clone());
+        async move {
+            let u = users.get(id).await.unwrap().unwrap().value;
+            let stores = Stores::new(db.clone(), fields).list(id).await.unwrap();
+            let sessions = db
+                .query(&format!("user-sessions#{id}"), "", 10, None)
+                .await
+                .unwrap();
+            (
+                u.deleted_by == Some(DeletedBy::Admin) && u.deleted_at_ms.is_some(),
+                stores.iter().all(|s| s.value.deleted_at_ms.is_some()),
+                sessions.is_empty(),
+            )
+        }
+    };
+    assert_eq!(check(people[0]).await, (true, true, true));
+    assert_eq!(check(people[1]).await, (false, false, false));
+    // A second run finds the person removed already and exits 0.
+    let (o, home) = run(
+        home,
+        args(&["admin", "users", "remove", "--subject", "user_bob"]),
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    // By email, ignoring letter case.
+    let (o, home) = run(
+        home,
+        args(&["admin", "users", "remove", "--email", "ANN@example.COM"]),
+    )
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(removed(&o), json!([people[1].to_string()]));
+    assert_eq!(check(people[1]).await, (true, true, true));
+    // Nobody with that sign-in: exit 1.
+    let mut home = home;
+    for who in [
+        ["--subject", "user_nobody"],
+        ["--email", "nobody@example.com"],
+    ] {
+        let mut a = args(&["admin", "users", "remove"]);
+        a.extend(args(&who));
+        let (o, back) = run(home, a).await;
+        home = back;
+        assert_eq!(o.code, 1, "{who:?}: {}", o.stderr);
+        assert!(
+            o.stderr.contains("nobody here has that sign-in"),
+            "{}",
+            o.stderr
+        );
+    }
+    drop(home);
+    m.container.rm().await.unwrap();
+}
+
+fn config_path_of(home: &Home) -> String {
+    home.dir
+        .path()
+        .join("server.toml")
+        .to_str()
+        .unwrap()
+        .to_owned()
 }
 
 /// Writes the server config into `home`; returns its path and the home.

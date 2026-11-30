@@ -45,6 +45,14 @@ struct UserMarks {
 struct StoreMarks {
     id: StoreId,
     deleted_at_ms: Option<i64>,
+    #[serde(default)]
+    shared: bool,
+}
+
+/// A store's ID index item: the user it sits under.
+#[derive(Deserialize)]
+struct IndexMarks {
+    user_id: UserId,
 }
 
 /// What thinning needs of one store that is not marked deleted. Read without the field
@@ -109,6 +117,11 @@ fn marks<T: DeserializeOwned>(item: &Item) -> Result<T, StateError> {
 /// that old and who has no store left: sessions, lease, sign-in index and user records.
 /// The user with issuer `local` is never erased. A run that stops part-way leaves records
 /// that the next run finishes.
+///
+/// A user whose mark is due but who still has a shared app with no deletion mark of its
+/// own has not had it handed on: nothing of that user is erased, and the run counts it in
+/// `stores_failed`. Right before a store's snapshots go, its ID index is read again; a
+/// store that sits under another user by then was handed on and is left alone.
 pub async fn erase<F, Fut, E>(
     db: Arc<dyn StateDb>,
     now: i64,
@@ -139,10 +152,36 @@ where
             let user_marks: UserMarks = marks(&user_item)?;
             let user_due = due(user_marks.deleted_at_ms);
             let stores_pk = keys::user_stores(user);
+            let items = read_all(&*db, &stores_pk, "").await?;
+            let stores = items
+                .iter()
+                .map(marks::<StoreMarks>)
+                .collect::<Result<Vec<_>, _>>()?;
+            if user_due
+                && let Some(kept) = stores
+                    .iter()
+                    .find(|s| s.shared && s.deleted_at_ms.is_none())
+            {
+                report.stores_failed += 1;
+                tracing::error!(
+                    kind = "shared_app_not_handed_on",
+                    user_id = %user,
+                    store_id = %kept.id,
+                    "a removed user still owns a shared app that was not handed on; nothing of the user is erased"
+                );
+                continue;
+            }
             let mut left = 0;
-            for item in read_all(&*db, &stores_pk, "").await? {
-                let store: StoreMarks = marks(&item)?;
+            for (item, store) in items.iter().zip(&stores) {
                 if !(user_due || due(store.deleted_at_ms)) {
+                    left += 1;
+                    continue;
+                }
+                let sits_here = match db.get(&keys::store(store.id), ONE).await? {
+                    Some(index) => marks::<IndexMarks>(&index)?.user_id == user,
+                    None => false,
+                };
+                if !sits_here {
                     left += 1;
                     continue;
                 }

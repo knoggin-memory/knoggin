@@ -3489,11 +3489,16 @@
           "prefix",
           "permissions",
           "createdAt",
+          "createdBy",
           "expiresAt"
         ],
         "properties": {
           "createdAt": {
             "$ref": "#/components/schemas/Timestamp"
+          },
+          "createdBy": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The person who made the key, or last rotated it."
           },
           "expiresAt": {
             "$ref": "#/components/schemas/Timestamp"
@@ -3555,11 +3560,16 @@
                 "prefix",
                 "permissions",
                 "createdAt",
+                "createdBy",
                 "expiresAt"
               ],
               "properties": {
                 "createdAt": {
                   "$ref": "#/components/schemas/Timestamp"
+                },
+                "createdBy": {
+                  "$ref": "#/components/schemas/UserId",
+                  "description": "The person who made the key, or last rotated it."
                 },
                 "expiresAt": {
                   "$ref": "#/components/schemas/Timestamp"
@@ -4049,7 +4059,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "30, 90 (the default), 180 or 365.",
+            "description": "1 up to `keyMaxDays` of the session; 90 by default, or `keyMaxDays` when lower.",
             "minimum": 0
           },
           "name": {
@@ -6512,6 +6522,7 @@
               "null"
             ],
             "format": "int32",
+            "description": "1 up to `keyMaxDays` of the session; by default the old key's own lifetime.",
             "minimum": 0
           }
         },
@@ -6548,6 +6559,7 @@
           "signedIn",
           "softDeleteDays",
           "retentionDays",
+          "keyMaxDays",
           "webSignIn"
         ],
         "properties": {
@@ -6574,6 +6586,12 @@
               "null"
             ],
             "format": "int64",
+            "minimum": 0
+          },
+          "keyMaxDays": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The longest lifetime, in days, that a new or rotated API key may get.",
             "minimum": 0
           },
           "mcpUrl": {

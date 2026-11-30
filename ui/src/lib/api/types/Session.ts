@@ -21,4 +21,8 @@ auth: string, version: string, sourceUrl: string, docsUrl: string, publicUrl: st
  * `expired`, `account_removed`, `not_allowed`, or `wrong_address` for an access token
  * made for another of this server's addresses, when a credential was refused.
  */
-signedOutReason?: string, provider: Provider | null, user: SessionUser | null, credential: SessionCredential | null, personalStoreId: StoreId | null, softDeleteDays: number, retentionDays: number, idleSeconds: number | null, webSignIn: boolean, };
+signedOutReason?: string, provider: Provider | null, user: SessionUser | null, credential: SessionCredential | null, personalStoreId: StoreId | null, softDeleteDays: number, retentionDays: number, 
+/**
+ * The longest lifetime, in days, that a new or rotated API key may get.
+ */
+keyMaxDays: number, idleSeconds: number | null, webSignIn: boolean, };

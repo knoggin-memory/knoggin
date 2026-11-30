@@ -151,8 +151,10 @@ enum KeysCommand {
         name: String,
         #[arg(long)]
         read_only: bool,
-        #[arg(long, value_parser = ["30", "90", "180", "365"])]
-        expires_days: Option<String>,
+        /// Days until the key stops working: from 1 up to the server's maximum (365 unless
+        /// the operator changed it); 90 by default.
+        #[arg(long, value_name = "N")]
+        expires_days: Option<u32>,
     },
     Revoke {
         key_id: String,
@@ -265,6 +267,23 @@ enum AdminCommand {
     InternalCert {
         #[arg(long)]
         out_dir: PathBuf,
+    },
+    /// Manage the people of a server.
+    #[command(subcommand)]
+    Users(UsersCommand),
+}
+
+#[derive(Debug, Subcommand)]
+enum UsersCommand {
+    /// Remove a person: their sessions end and their keys stop at once, for good.
+    #[command(group = clap::ArgGroup::new("who").required(true).args(["subject", "email"]))]
+    Remove {
+        /// Their sign-in subject at `auth.issuer`.
+        #[arg(long)]
+        subject: Option<String>,
+        /// Every account whose verified email this is, ignoring letter case.
+        #[arg(long)]
+        email: Option<String>,
     },
 }
 
@@ -583,6 +602,17 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
             .await
             .map_err(|e| anyhow!("the field key: {e}"))?,
     );
+    if let AdminCommand::Users(UsersCommand::Remove { subject, email }) = &c {
+        return remove_users(
+            ctx,
+            config,
+            db,
+            fields,
+            subject.as_deref(),
+            email.as_deref(),
+        )
+        .await;
+    }
     let admin = Admin::new(db, fields, storage, clock);
     match c {
         AdminCommand::Snapshots { store } => {
@@ -653,7 +683,86 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         AdminCommand::Snapshot(_)
         | AdminCommand::Selftest
         | AdminCommand::RotateMasterKey
-        | AdminCommand::InternalCert { .. } => Ok(0),
+        | AdminCommand::InternalCert { .. }
+        | AdminCommand::Users(_) => Ok(0),
+    }
+}
+
+/// `knoggin admin users remove`: removes everyone the subject or email names, as an admin
+/// on the Users page does. Exit 0 when each was removed, or was already; 1 when nobody
+/// matches or a removal failed.
+async fn remove_users(
+    ctx: &Ctx<'_>,
+    config: &Config,
+    db: Arc<dyn knoggin_state::StateDb>,
+    fields: Arc<knoggin_state::FieldKeys>,
+    subject: Option<&str>,
+    email: Option<&str>,
+) -> anyhow::Result<u8> {
+    use knoggin_state::record::DeletedBy;
+    use knoggin_state::{Removal, Users, remove_user, system_clock};
+    let users = Users::new(db.clone(), fields.clone());
+    let found = match (subject, email) {
+        (Some(subject), _) => {
+            let issuer = config
+                .auth
+                .issuer
+                .as_deref()
+                .filter(|i| !i.is_empty())
+                .ok_or_else(|| anyhow!("--subject needs auth.issuer"))?;
+            users.find(issuer, subject).await?.into_iter().collect()
+        }
+        (None, Some(email)) => users_with_email(&users, email).await?,
+        (None, None) => Vec::new(),
+    };
+    if found.is_empty() {
+        bail!("nobody here has that sign-in");
+    }
+    let removal = Removal::new(db, fields);
+    let mut removed = Vec::new();
+    let mut failed = false;
+    for user in found {
+        let id = user.value.id;
+        match remove_user(&removal, id, DeletedBy::Admin, None, system_clock()()).await {
+            Ok(_) => removed.push(id.to_string()),
+            Err(e) => {
+                eprintln!("knoggin: removing {id}: {e}");
+                failed = true;
+            }
+        }
+    }
+    ctx.print(&json!({ "removed": removed }), || {
+        removed
+            .iter()
+            .map(|id| format!("Removed {id}."))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    Ok(u8::from(failed))
+}
+
+/// Every account whose verified email is `email`, ignoring letter case.
+async fn users_with_email(
+    users: &knoggin_state::Users,
+    email: &str,
+) -> anyhow::Result<Vec<knoggin_state::Versioned<knoggin_state::record::User>>> {
+    // ponytail: reads every user record; add an email index if a server ever holds more than a few thousand people
+    let mut out = Vec::new();
+    let mut after = None;
+    loop {
+        let page = users.list(200, after).await?;
+        after = page.last().map(|u| u.value.id);
+        let full = page.len() == 200;
+        out.extend(page.into_iter().filter(|u| {
+            u.value.email_verified
+                && u.value
+                    .email
+                    .as_ref()
+                    .is_some_and(|e| e.expose().eq_ignore_ascii_case(email))
+        }));
+        if !full {
+            return Ok(out);
+        }
     }
 }
 
@@ -1024,7 +1133,7 @@ async fn api_keys(ctx: &Ctx<'_>, c: KeysCommand) -> anyhow::Result<u8> {
                 body["permissions"] = json!(["memory:read"]);
             }
             if let Some(d) = expires_days {
-                body["expiresInDays"] = json!(d.parse::<u32>()?);
+                body["expiresInDays"] = json!(d);
             }
             let v = client
                 .json(Method::POST, &format!("/v1/stores/{id}/keys"), Some(&body))
@@ -1301,4 +1410,62 @@ async fn healthcheck(ctx: &Ctx<'_>, url: Option<String>) -> anyhow::Result<u8> {
         if ready { "ready" } else { "not ready" }.into()
     });
     Ok(u8::from(!ready))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use knoggin_core::{Sensitive, StoreId, UserId};
+    use knoggin_state::testing::{TestClock, test_field_keys};
+    use knoggin_state::{LocalFileDb, NewStore, NewUser, StateDb, Users};
+
+    #[tokio::test]
+    async fn an_email_names_every_account_whose_verified_email_it_is_in_any_case() {
+        let clock = TestClock::new();
+        let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+        let users = Users::new(db, Arc::new(test_field_keys()));
+        let mut ids = Vec::new();
+        for (subject, email, verified) in [
+            ("a", "Pat@Example.com", true),
+            ("b", "pat@example.com", true),
+            ("c", "pat@example.com", false),
+            ("d", "other@example.com", true),
+        ] {
+            let id = UserId::from_uuid(uuid::Uuid::now_v7());
+            users
+                .create(
+                    NewUser {
+                        id,
+                        issuer: "https://idp.example".into(),
+                        subject: Sensitive::new(subject.into()),
+                        email: Some(Sensitive::new(email.into())),
+                        email_verified: verified,
+                        name: None,
+                    },
+                    NewStore {
+                        id: StoreId::from_uuid(uuid::Uuid::now_v7()),
+                        name: Sensitive::new("Personal".into()),
+                    },
+                    clock.now(),
+                )
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        let mut found: Vec<UserId> = super::users_with_email(&users, "PAT@example.COM")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|u| u.value.id)
+            .collect();
+        found.sort_by_key(|id| id.uuid());
+        assert_eq!(found, ids[..2].to_vec());
+        assert!(
+            super::users_with_email(&users, "nobody@example.com")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

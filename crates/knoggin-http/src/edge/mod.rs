@@ -53,7 +53,7 @@ use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::UserId;
 use knoggin_state::{
-    ApiKeys, Clock, FieldKeys, Leases, Sessions, StateDb, StateError, Stores, Users,
+    ApiKeys, Clock, FieldKeys, Leases, Removal, Sessions, StateDb, StateError, Stores, Users,
 };
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::RequestId;
@@ -160,6 +160,8 @@ pub struct EdgeConfig {
     pub per_user: Option<Rate>,
     /// The request timeout of the control routes.
     pub limits: StoreLimits,
+    /// `limits.key_max_days`: the longest lifetime a person may give an API key.
+    pub key_max_days: u32,
     /// `KNOGGIN_TEST_MODE=1`: an `http` issuer and redirects from it are accepted.
     pub test_mode: bool,
     /// The `auth.*` settings; required with mode `oauth`.
@@ -190,6 +192,7 @@ impl EdgeConfig {
             per_address: None,
             per_user: None,
             limits: StoreLimits::default(),
+            key_max_days: 365,
             test_mode: false,
             oauth: None,
         }
@@ -208,6 +211,7 @@ pub(crate) struct Inner {
     pub(crate) api_keys: ApiKeys,
     pub(crate) sessions: Sessions,
     pub(crate) leases: Leases,
+    pub(crate) removal: Removal,
     pub(crate) fields: Arc<FieldKeys>,
     pub(crate) oauth: Option<Arc<Provider>>,
     pub(crate) clock: Clock,
@@ -299,6 +303,7 @@ impl EdgeState {
             api_keys: ApiKeys::new(parts.db.clone(), parts.field_keys.clone()),
             sessions: Sessions::new(parts.db.clone(), parts.field_keys.clone()),
             leases: Leases::new(parts.db.clone()),
+            removal: Removal::new(parts.db.clone(), parts.field_keys.clone()),
             users,
             clock: parts.clock,
             host: parts.host,

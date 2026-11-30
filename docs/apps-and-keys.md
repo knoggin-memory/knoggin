@@ -22,7 +22,7 @@ A key looks like `knoggin_live_` followed by 43 characters. It is shown **once**
 
 ```sh
 knoggin keys create --app research --name laptop-agent             # read and write, 90 days
-knoggin keys create --app research --read-only --expires-days 30   # read only
+knoggin keys create --app research --read-only --expires-days 30   # read only, 30 days
 knoggin keys list --app research
 knoggin keys revoke <key id> --app research
 ```
@@ -31,10 +31,11 @@ Without `--app`, these commands act on your personal store. On a server, make ke
 
 - **A key reaches one store**, with the permissions it was made with: read, or read and write. There is no write-only key.
 - **A read-only key** can recall and list, but never save, change or forget. A recall with it is not recorded either. It is how you stop an agent from saving: an agent with a read-write key saves without asking you.
-- **Every key expires**, after 30, 90, 180 or 365 days; 90 by default. From 14 days before, every answer carries the header `Knoggin-Key-Expires`, and the Python SDK warns once.
-- **Rotating** a key, in the web UI, makes a new key with the same name and permissions and revokes the old one at once. The new key lives 90 days unless you choose another lifetime.
+- **Every key expires.** You choose when, from 1 day up to the server's maximum, 365 days unless the operator changed it; 90 by default. The web UI offers 7, 30, 90, 180 and 365 days, or a date. From 14 days before the end, or from halfway through a key's life when that is later, every answer carries the header `Knoggin-Key-Expires`, and the Python SDK warns once. A key's expiry never changes after it is made.
+- **Rotating** a key, in the web UI, makes a new key with the same name and permissions and revokes the old one at once. The new key keeps the old one's lifetime unless you choose another.
 - **Revoking** stops a key on its next request. An open event stream, export or import that uses it ends within a minute.
 - A key gives access only; it encrypts nothing. Revoking or rotating it never touches your memories.
+- **A key belongs to its store.** It acts for whoever the store belongs to now. When a person is removed, the keys of their own stores stop at once and for good, also if an admin later brings their data back ([Sign-in](sign-in.md#removing-someone)).
 - A store holds at most 1,000 key records, revoked and expired ones included. Records leave 30 days after a key expired or was revoked, so normal rotation never reaches the limit.
 
 ## Using a key

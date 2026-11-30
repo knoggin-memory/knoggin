@@ -93,6 +93,8 @@ pub(crate) struct KeyView {
     #[schema(value_type = Vec<String>, example = json!(["memory:read", "memory:write"]))]
     pub(crate) permissions: Vec<&'static str>,
     pub(crate) created_at: Timestamp,
+    /// The person who made the key, or last rotated it.
+    pub(crate) created_by: UserId,
     pub(crate) expires_at: Timestamp,
     /// `YYYY-MM-DD`, or `null`.
     pub(crate) last_used_on: Option<String>,
@@ -114,6 +116,7 @@ impl KeyView {
                 })
                 .collect(),
             created_at: Timestamp::from_millis(k.created_ms),
+            created_by: k.created_by,
             expires_at: Timestamp::from_millis(k.key_expires_ms),
             last_used_on: k.last_used_day.clone(),
             revoked_at: k.revoked_ms.map(Timestamp::from_millis),
@@ -150,7 +153,7 @@ pub(crate) struct CreateKey {
     pub(crate) name: String,
     /// `["memory:read"]` or both (the default).
     pub(crate) permissions: Option<Vec<String>>,
-    /// 30, 90 (the default), 180 or 365.
+    /// 1 up to `keyMaxDays` of the session; 90 by default, or `keyMaxDays` when lower.
     pub(crate) expires_in_days: Option<u32>,
 }
 
@@ -160,6 +163,7 @@ pub(crate) struct CreateKey {
 #[schema(as = RotateApiKey)]
 #[ts(rename = "RotateApiKey")]
 pub(crate) struct RotateKey {
+    /// 1 up to `keyMaxDays` of the session; by default the old key's own lifetime.
     pub(crate) expires_in_days: Option<u32>,
 }
 
@@ -290,6 +294,8 @@ pub(crate) struct SessionView {
     pub(crate) personal_store_id: Option<StoreId>,
     pub(crate) soft_delete_days: u32,
     pub(crate) retention_days: u32,
+    /// The longest lifetime, in days, that a new or rotated API key may get.
+    pub(crate) key_max_days: u32,
     pub(crate) idle_seconds: Option<u64>,
     pub(crate) web_sign_in: bool,
 }

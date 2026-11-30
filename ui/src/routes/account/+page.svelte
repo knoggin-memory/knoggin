@@ -13,6 +13,7 @@
   import { ApiError, del, downloadExport, get, post, token } from '$lib/api/client';
   import type { AdminStatus } from '$lib/api/shapes';
   import { count, days } from '$lib/format';
+  import { LEAVE_SHARED_APPS } from '$lib/sentences';
 
   const s = $derived(session.value);
   const profile = $derived(session.cookieSession && s?.user ? who(s.user) : null);
@@ -165,6 +166,7 @@
     Your personal store, your apps and their keys are scheduled for deletion{session.cookieSession
       ? `, and you are signed out. Sign in again within ${days(undoDays)} to undo it.`
       : `. You can undo it for ${days(undoDays)}.`}
+    {#if session.server && session.signInOn}{LEAVE_SHARED_APPS}{/if}
   </p>
   <button type="button" class="link small start" onclick={() => (deleting = false)}>Export first</button>
   {#if error}<span class="field-error" role="alert">{error}</span>{/if}

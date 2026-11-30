@@ -44,6 +44,7 @@ use crate::lease::{Fleet, FleetConfig, peer_of};
 use crate::link::api::{ClaimLimits, ClaimSettings};
 use crate::link::{ContainerCaller, LinkError};
 use crate::link::{ServerIdentity, serve_tls, server_config};
+use crate::provider_events::ProviderEvents;
 use crate::settings::{Cidr, RouterSettings};
 use crate::storage::ObjectStorage;
 
@@ -249,6 +250,8 @@ pub struct RouterRole {
     pub one_host: bool,
     /// How long a stop waits for parking containers and requests in flight (110 s).
     pub shutdown_wait: Duration,
+    /// The identity provider's event sync, with a WorkOS API key.
+    pub events: Option<Arc<ProviderEvents>>,
 }
 
 /// The listeners' sockets, bound by the caller but not listening: nothing can connect
@@ -487,6 +490,22 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         clock,
     )
     .map_err(|e| format!("the link clients: {e}"))?;
+    let events = match (&settings.provider_events, &edge.oauth) {
+        (None, _) => None,
+        (Some(p), Some(o)) => Some(Arc::new(ProviderEvents::new(
+            p,
+            o.issuer.clone(),
+            edge.test_mode,
+            db.clone(),
+            fields.clone(),
+            fleet.clock.clone(),
+        )?)),
+        (Some(_), None) => {
+            return Err(
+                "auth.workos_api_key needs auth.mode = \"oauth\": the events name people by their sign-in subject".into(),
+            );
+        }
+    };
     let broker = broker(&fleet, keys, &settings, one_host.is_some())
         .map_err(|e| format!("the broker: {e}"))?;
     let modes = status::mode_routes(
@@ -520,6 +539,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             settings,
             one_host: one_host.is_some(),
             shutdown_wait: timing.shutdown_wait,
+            events,
         },
         listeners,
     ))
@@ -545,6 +565,7 @@ pub async fn run(
         settings,
         one_host,
         shutdown_wait,
+        events,
     } = role;
     let identity = match ServerIdentity::from_pem(
         &settings.internal.cert,
@@ -610,6 +631,7 @@ pub async fn run(
     ));
     let reconcile = tokio::spawn(crate::reconcile::run(
         fleet.clone(),
+        events,
         std::future::pending::<()>(),
     ));
     stop.await;

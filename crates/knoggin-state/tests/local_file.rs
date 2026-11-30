@@ -451,6 +451,7 @@ async fn no_personal_field_is_readable_in_the_decrypted_state_file() {
     ApiKeys::new(db.clone(), keys.clone())
         .create(
             uid,
+            uid,
             store,
             key,
             "marker-key-name".to_owned().into(),

@@ -119,6 +119,22 @@ impl Stores {
         .await
     }
 
+    /// Marks the store deleted at `at`, keeping an earlier mark. Deleting a store and
+    /// removing its owner both mark it through here.
+    pub async fn mark_deleted(
+        &self,
+        user: UserId,
+        id: StoreId,
+        at: i64,
+    ) -> Result<Versioned<StoreRecord>, StateError> {
+        self.update(user, id, |s| {
+            s.deleted_at_ms.get_or_insert(at);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .map(|(_, after)| after)
+    }
+
     /// Renames a store and moves its name item in the same write. A name another store
     /// of the user holds is `AlreadyExists`.
     pub async fn rename(

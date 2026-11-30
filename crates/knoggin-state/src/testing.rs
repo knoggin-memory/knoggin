@@ -26,7 +26,7 @@ use crate::db::{Clock, Cond, Item, MAX_WRITES, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::record::{
     Container, ContainerState, EndKind, Holder, Leader, Lease, LeaseState, ParkReason, Permission,
-    Rollout, Slot, StopReason, StoreKind, StoreRecord, Versioned, utc_day,
+    Rollout, Slot, StopReason, StoreKey, StoreKind, StoreRecord, Versioned, utc_day,
 };
 use crate::seal::FieldKeys;
 use crate::stores::{MAX_APPS, store_writes};
@@ -940,6 +940,7 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
     let created = api
         .create(
             erin.id,
+            erin.id,
             store,
             k1.clone(),
             s("marker-key-one"),
@@ -1034,25 +1035,40 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
         Err(StateError::NotFound)
     ));
 
-    // Rotation: a new key with the same name and permissions, the old one revoked.
+    // The maker is kept on both copies, apart from the user the store sits under.
+    let maker = UserId::from_uuid(Uuid::now_v7());
     let k2 = new_key(30);
-    api.create(
-        erin.id,
-        store,
-        k2.clone(),
-        s("marker-key-two"),
-        vec![Permission::Read],
-        now,
-    )
-    .await
-    .unwrap();
+    let made = api
+        .create(
+            erin.id,
+            maker,
+            store,
+            k2.clone(),
+            s("marker-key-two"),
+            vec![Permission::Read],
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!((made.user_id, made.created_by), (erin.id, maker));
+    assert_eq!(api.get(&k2.hash).await.unwrap().unwrap().value, made);
+    let listed = api.list(store).await.unwrap();
+    assert!(listed.iter().any(|k| k.value.key == made));
+
+    // Rotation: a new key with the same name and permissions, made by the person rotating,
+    // the old one revoked.
+    let rotator = UserId::from_uuid(Uuid::now_v7());
     let k3 = new_key(90);
     let rotated = api
-        .rotate(erin.id, store, k2.id, k3.clone(), now + 10)
+        .rotate(erin.id, rotator, store, k2.id, k3.clone(), now + 10)
         .await
         .unwrap();
     assert_eq!(rotated.name.expose(), "marker-key-two");
     assert_eq!(rotated.permissions, vec![Permission::Read]);
+    assert_eq!(rotated.created_by, rotator);
+    assert_eq!(api.get(&k3.hash).await.unwrap().unwrap().value, rotated);
+    let listed = api.list(store).await.unwrap();
+    assert!(listed.iter().any(|k| k.value.key == rotated));
     assert!(
         api.get(&k3.hash)
             .await
@@ -1066,7 +1082,9 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
         Some(now + 10)
     );
     assert_eq!(api.list(store).await.unwrap().len(), 3);
-    let r = api.rotate(erin.id, store, k1.id, new_key(90), now).await;
+    let r = api
+        .rotate(erin.id, erin.id, store, k1.id, new_key(90), now)
+        .await;
     assert!(matches!(r, Err(StateError::NotFound)), "{r:?}");
 
     // A deleted store takes no key.
@@ -1079,11 +1097,21 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
         .unwrap();
     let k4 = new_key(90);
     let r = api
-        .create(erin.id, store, k4.clone(), s("k4"), both.to_vec(), now)
+        .create(
+            erin.id,
+            erin.id,
+            store,
+            k4.clone(),
+            s("k4"),
+            both.to_vec(),
+            now,
+        )
         .await;
     assert!(matches!(r, Err(StateError::StoreDeleted)), "{r:?}");
     assert!(api.get(&k4.hash).await.unwrap().is_none());
-    let r = api.rotate(erin.id, store, k3.id, new_key(90), now).await;
+    let r = api
+        .rotate(erin.id, erin.id, store, k3.id, new_key(90), now)
+        .await;
     assert!(matches!(r, Err(StateError::StoreDeleted)), "{r:?}");
     stores
         .update(erin.id, store, |r| {
@@ -1092,9 +1120,43 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
         })
         .await
         .unwrap();
-    api.create(erin.id, store, k4, s("k4"), both.to_vec(), now)
-        .await
-        .unwrap();
+    api.create(
+        erin.id,
+        erin.id,
+        store,
+        k4.clone(),
+        s("k4"),
+        both.to_vec(),
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Revoking every key of a store: each live key's two copies get the time, a revoked
+    // key keeps its own, and a second run writes nothing.
+    let before = api.list(store).await.unwrap();
+    assert!(before.iter().any(|k| k.value.key.revoked_ms.is_none()));
+    api.revoke_all(store, now + 20).await.unwrap();
+    let after = api.list(store).await.unwrap();
+    assert_eq!(after.len(), before.len());
+    for (b, a) in before.iter().zip(&after) {
+        let want = b.value.key.revoked_ms.or(Some(now + 20));
+        assert_eq!(a.value.key.revoked_ms, want, "{}", a.value.key.id);
+    }
+    for hash in [&k3.hash, &k4.hash] {
+        let k = api.get(hash).await.unwrap().unwrap();
+        assert_eq!(k.value.revoked_ms, Some(now + 20));
+        assert!(!k.value.is_active(now + 20));
+    }
+    let versions =
+        |list: &[Versioned<StoreKey>]| list.iter().map(|k| k.version).collect::<Vec<_>>();
+    api.revoke_all(store, now + 30).await.unwrap();
+    let again = api.list(store).await.unwrap();
+    assert_eq!(versions(&again), versions(&after), "nothing written twice");
+    assert_eq!(
+        api.get(&k3.hash).await.unwrap().unwrap().value.revoked_ms,
+        Some(now + 20)
+    );
 
     // At most 1,000 key records per store, revoked ones included.
     let app = new_store("keys app");
@@ -1114,6 +1176,7 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
     let r = api
         .create(
             erin.id,
+            erin.id,
             app_id,
             new_key(90),
             s("one too many"),
@@ -1123,7 +1186,7 @@ async fn api_keys(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestCloc
         .await;
     assert!(matches!(r, Err(StateError::LimitReached)), "{r:?}");
     let r = api
-        .rotate(erin.id, app_id, Uuid::now_v7(), new_key(90), now)
+        .rotate(erin.id, erin.id, app_id, Uuid::now_v7(), new_key(90), now)
         .await;
     assert!(matches!(r, Err(StateError::LimitReached)), "{r:?}");
     let wipe: Vec<Write> = (0..crate::api_keys::MAX_KEY_RECORDS)
@@ -1608,6 +1671,26 @@ async fn leader_and_rollout(db: &Arc<dyn StateDb>, clock: &TestClock) {
     assert_eq!(got.value, r);
     conflict(meta.put_rollout(&r, Cond::Absent).await);
     meta.put_rollout(&r, got.cond()).await.unwrap();
+
+    // The identity provider's event cursor: written under a version, cleared by a write.
+    assert!(meta.provider_cursor().await.unwrap().is_none());
+    let c = crate::ProviderCursor {
+        after: "event_01".into(),
+        updated_ms: now,
+        event_ms: Some(now - 1_000),
+    };
+    meta.put_provider_cursor(&c, Cond::Absent).await.unwrap();
+    let got = meta.provider_cursor().await.unwrap().unwrap();
+    assert_eq!(got.value, c);
+    conflict(meta.put_provider_cursor(&c, Cond::Absent).await);
+    let empty = crate::ProviderCursor {
+        after: String::new(),
+        updated_ms: now + 1,
+        event_ms: c.event_ms,
+    };
+    meta.put_provider_cursor(&empty, got.cond()).await.unwrap();
+    conflict(meta.put_provider_cursor(&c, got.cond()).await);
+    assert_eq!(meta.provider_cursor().await.unwrap().unwrap().value, empty);
 }
 
 async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock) {
@@ -1635,6 +1718,7 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
         key_expires_ms: t0 + 1000 * MILLIS_PER_DAY,
     };
     api.create(
+        gina.id,
         gina.id,
         app_id,
         key.clone(),

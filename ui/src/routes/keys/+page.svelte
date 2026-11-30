@@ -12,7 +12,7 @@
   import { keysQuery, liveKey, storesQuery } from '$lib/queries';
   import { store } from '$lib/store.svelte';
   import { session, dayLabel } from '$lib/session.svelte';
-  import { days, daysUntil, longDate } from '$lib/format';
+  import { days, daysUntil, keyLifetime, longDate } from '$lib/format';
   import type { ApiKey } from '$lib/api/shapes';
   import { KEYS_ELSEWHERE } from '$lib/sentences';
 
@@ -21,9 +21,9 @@
   const name = $derived(current?.name ?? 'Personal');
   const keys = keysQuery(() => store.id);
   const live = $derived((keys.data ?? []).filter((k) => liveKey(k)));
-  const soon = $derived(
-    live.filter((k) => daysUntil(k.expiresAt) <= 14).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))[0],
-  );
+  /** Expiring soon: within 14 days, or within half its lifetime when that is shorter, as the API warns. */
+  const expiring = (k: ApiKey) => daysUntil(k.expiresAt) <= Math.min(14, keyLifetime(k) / 2);
+  const soon = $derived(live.filter(expiring).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))[0]);
   // A cookie session at a local install's public address cannot make, rotate or revoke keys.
   const own = $derived(!session.remoteLocal);
   let creating = $state(false);
@@ -46,7 +46,7 @@
     <LoadFailed error={keys.error} onretry={() => keys.refetch()} />
   {:else}
     {#if soon}
-      <Banner warn title="{soon.name} expires in {days(daysUntil(soon.expiresAt))}." text="Rotate it to keep its agent connected. The new key gets 90 days.">
+      <Banner warn title="{soon.name} expires in {days(daysUntil(soon.expiresAt))}." text="Rotate it to keep its agent connected. The new key keeps its lifetime unless you choose another.">
         {#snippet action()}
           {#if own}<button type="button" class="btn-secondary btn-small" onclick={() => (rotating = soon)}>Rotate…</button>{/if}
         {/snippet}
@@ -72,7 +72,7 @@
                 <span role="cell" class="tags">{#each perms(k) as p (p)}<span class="tag">{p}</span>{/each}</span>
                 <span role="cell" class="val">{longDate(k.createdAt)}</span>
                 <span role="cell" class="val">{dayLabel(k.lastUsedOn)}</span>
-                <span role="cell"><span class={left <= 14 ? 'tag warn' : 'val'}>in {left} d</span></span>
+                <span role="cell"><span class={expiring(k) ? 'tag warn' : 'val'}>in {left} d</span></span>
                 <span role="cell" class="end">
                   {#if own}
                     <DropdownMenu.Root>
