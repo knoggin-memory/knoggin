@@ -404,9 +404,9 @@ impl Fleet {
         })
     }
 
-    /// Claim steps 1 and 2: picks a ready container of the claim build and writes the
-    /// lease `claiming` and the container `claimed` in one write; steps 3 and 4 run as a
-    /// task of the router's own.
+    /// Claim steps 1 and 2: picks a ready container of the claim build and launch spec and
+    /// writes the lease `claiming` and the container `claimed` in one write; steps 3 and 4
+    /// run as a task of the router's own.
     async fn try_claim(
         self: &Arc<Self>,
         slot: Slot,
@@ -431,14 +431,17 @@ impl Fleet {
         let candidate = records.iter().find(|c| {
             c.value.state == ContainerState::Ready
                 && c.value.build == build.build
+                && c.value.spec == build.spec
                 && c.value.stop_reason().is_none()
                 && retire_before.is_none_or(|t| c.value.started_ms >= t)
                 && peer_of(c.value.address.as_deref(), c.value.cert_sha256.as_deref()).is_some()
         });
         let Some(found) = candidate else {
-            let starting = records
-                .iter()
-                .any(|c| c.value.state == ContainerState::Starting && c.value.build == build.build);
+            let starting = records.iter().any(|c| {
+                c.value.state == ContainerState::Starting
+                    && c.value.build == build.build
+                    && c.value.spec == build.spec
+            });
             if starting {
                 return Ok(Step::Wait);
             }

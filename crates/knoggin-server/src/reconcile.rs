@@ -34,7 +34,6 @@ pub const LEADER_MS: i64 = 30_000;
 /// How often the leader runs a pass.
 pub const PASS_EVERY: Duration = Duration::from_secs(30);
 
-const START_MS: i64 = 120_000;
 const CLAIM_MS: i64 = 60_000;
 const PARK_REQUEST_MS: i64 = 2 * 3_600_000;
 const GONE_KEEP_MS: i64 = 3_600_000;
@@ -251,8 +250,10 @@ impl Fleet {
             self.strays(&pass).await;
             // 4. Stuck starts. One the launcher has not listed twice in a row has ended (a
             // router that died before `launch` leaves such a record on ECS).
+            let start_ms = i64::try_from(self.config.containers.start_seconds.saturating_mul(1000))
+                .unwrap_or(i64::MAX);
             for c in &pass.records {
-                if c.value.state == ContainerState::Starting && now - c.value.started_ms > START_MS
+                if c.value.state == ContainerState::Starting && now - c.value.started_ms > start_ms
                 {
                     let unseen = state.unseen.get(&c.value.id).is_some_and(|n| *n >= 2);
                     self.gone_as(
@@ -593,14 +594,17 @@ impl Fleet {
     }
 
     /// Step 11: launches up to the target (at most 10 per pass, never past
-    /// `containers.max`), and retires ready containers of other builds and beyond it.
+    /// `containers.max`), and retires ready containers of other builds or launch specs and
+    /// beyond it. A rollout that changes only the launch spec (a task definition, or a
+    /// pod's size, image or runtime) moves users like one that changes the build.
     async fn pool(
         self: &Arc<Self>,
         pass: &Pass,
         claim: &knoggin_state::record::BuildSpec,
         slowly: bool,
     ) -> Result<(), StateError> {
-        let of_claim = |c: &&Versioned<Container>| c.value.build == claim.build;
+        let of_claim =
+            |c: &&Versioned<Container>| c.value.build == claim.build && c.value.spec == claim.spec;
         let mut ready: Vec<&Versioned<Container>> = pass
             .records
             .iter()
@@ -613,7 +617,7 @@ impl Fleet {
         let starting = pass
             .records
             .iter()
-            .filter(|c| c.value.state == ContainerState::Starting && c.value.build == claim.build)
+            .filter(|c| c.value.state == ContainerState::Starting && of_claim(c))
             .count();
         let target = self.config.containers.pool_target as usize;
         let have = ready.len() + starting;

@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, anyhow, bail};
 use knoggin_core::Sensitive;
+use knoggin_server::launcher::kubernetes::check_runtime_class;
+use knoggin_server::settings::KubernetesSettings;
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
@@ -36,6 +38,11 @@ pub(crate) struct Env {
     pub(crate) cwd: PathBuf,
     /// `ORT_DYLIB_PATH`, the ONNX Runtime library; read, never set.
     pub(crate) ort_dylib: Option<PathBuf>,
+    /// `KUBERNETES_SERVICE_HOST`, which the kubelet sets in every pod: the cluster's API
+    /// server.
+    pub(crate) kubernetes_host: Option<String>,
+    /// `KUBERNETES_SERVICE_PORT`.
+    pub(crate) kubernetes_port: Option<String>,
 }
 
 impl fmt::Debug for Env {
@@ -79,6 +86,11 @@ impl Env {
             .get("ORT_DYLIB_PATH")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from);
+        let named = |name: &str| vars.get(name).filter(|v| !v.is_empty()).cloned();
+        let (kubernetes_host, kubernetes_port) = (
+            named("KUBERNETES_SERVICE_HOST"),
+            named("KUBERNETES_SERVICE_PORT"),
+        );
         Ok(Self {
             home,
             home_set,
@@ -96,6 +108,8 @@ impl Env {
                 .collect(),
             cwd,
             ort_dylib,
+            kubernetes_host,
+            kubernetes_port,
         })
     }
 
@@ -473,6 +487,7 @@ pub(crate) struct Keys {
 pub(crate) enum LauncherKind {
     Ecs,
     Docker,
+    Kubernetes,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -482,6 +497,7 @@ pub(crate) struct Launcher {
     pub(crate) bind: String,
     pub(crate) ecs: Ecs,
     pub(crate) docker: Docker,
+    pub(crate) kubernetes: Kubernetes,
 }
 
 impl Default for Launcher {
@@ -491,6 +507,7 @@ impl Default for Launcher {
             bind: "0.0.0.0:7070".into(),
             ecs: Ecs::default(),
             docker: Docker::default(),
+            kubernetes: Kubernetes::default(),
         }
     }
 }
@@ -503,6 +520,70 @@ pub(crate) struct Ecs {
     pub(crate) subnets: Vec<String>,
     pub(crate) security_groups: Vec<String>,
     pub(crate) capacity_provider: Option<String>,
+}
+
+/// `launcher.kubernetes.*`, read only with `launcher.kind = "kubernetes"`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Kubernetes {
+    pub(crate) namespace: String,
+    pub(crate) instance: String,
+    pub(crate) image: String,
+    pub(crate) service_account: String,
+    pub(crate) cpu_request_millis: u32,
+    pub(crate) cpu_limit_millis: u32,
+    pub(crate) priority_class: Option<String>,
+    pub(crate) node_selector: Vec<String>,
+    pub(crate) tolerations: Vec<String>,
+    pub(crate) image_pull_secrets: Vec<String>,
+    pub(crate) host_users: bool,
+    pub(crate) read_nodes: bool,
+}
+
+impl Default for Kubernetes {
+    fn default() -> Self {
+        Self {
+            namespace: String::new(),
+            instance: "knoggin".into(),
+            image: String::new(),
+            service_account: "knoggin-user".into(),
+            cpu_request_millis: 100,
+            cpu_limit_millis: 1000,
+            priority_class: None,
+            node_selector: Vec::new(),
+            tolerations: Vec::new(),
+            image_pull_secrets: Vec::new(),
+            host_users: true,
+            read_nodes: false,
+        }
+    }
+}
+
+impl Kubernetes {
+    /// The launcher's settings, each item read and every value checked.
+    pub(crate) fn settings(&self) -> anyhow::Result<KubernetesSettings> {
+        fn items<T: std::str::FromStr<Err = String>>(list: &[String]) -> anyhow::Result<Vec<T>> {
+            list.iter()
+                .map(|i| i.parse().map_err(|e: String| anyhow!(e)))
+                .collect()
+        }
+        let settings = KubernetesSettings {
+            namespace: self.namespace.clone(),
+            instance: self.instance.clone(),
+            image: self.image.clone(),
+            service_account: self.service_account.clone(),
+            cpu_request_millis: self.cpu_request_millis,
+            cpu_limit_millis: self.cpu_limit_millis,
+            priority_class: self.priority_class.clone().filter(|c| !c.is_empty()),
+            node_selector: items(&self.node_selector)?,
+            tolerations: items(&self.tolerations)?,
+            image_pull_secrets: self.image_pull_secrets.clone(),
+            host_users: self.host_users,
+            read_nodes: self.read_nodes,
+        };
+        settings.validate().map_err(|e| anyhow!(e))?;
+        Ok(settings)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,6 +614,7 @@ pub(crate) struct Containers {
     pub(crate) claim_wait_ms: u64,
     pub(crate) max_per_user: u32,
     pub(crate) runtime: String,
+    pub(crate) start_seconds: u64,
 }
 
 impl Default for Containers {
@@ -547,6 +629,7 @@ impl Default for Containers {
             claim_wait_ms: 20_000,
             max_per_user: 6,
             runtime: String::new(),
+            start_seconds: 120,
         }
     }
 }
@@ -659,6 +742,18 @@ const KEYS: &[(&str, Kind)] = {
         ("launcher.ecs.capacity_provider", Str),
         ("launcher.docker.url", Str),
         ("launcher.docker.token_file", Str),
+        ("launcher.kubernetes.namespace", Str),
+        ("launcher.kubernetes.instance", Str),
+        ("launcher.kubernetes.image", Str),
+        ("launcher.kubernetes.service_account", Str),
+        ("launcher.kubernetes.cpu_request_millis", Int),
+        ("launcher.kubernetes.cpu_limit_millis", Int),
+        ("launcher.kubernetes.priority_class", Str),
+        ("launcher.kubernetes.node_selector", List),
+        ("launcher.kubernetes.tolerations", List),
+        ("launcher.kubernetes.image_pull_secrets", List),
+        ("launcher.kubernetes.host_users", Bool),
+        ("launcher.kubernetes.read_nodes", Bool),
         ("containers.user_net_cidr", Str),
         ("containers.memory_mib", Int),
         ("containers.pool_target", Int),
@@ -668,6 +763,7 @@ const KEYS: &[(&str, Kind)] = {
         ("containers.claim_wait_ms", Int),
         ("containers.max_per_user", Int),
         ("containers.runtime", Str),
+        ("containers.start_seconds", Int),
         ("internal.bind", Str),
         ("internal.router_url", Str),
         ("internal.secret_file", Str),
@@ -937,6 +1033,21 @@ impl Config {
                     "containers.runtime has no effect on ECS; choose user_compute in the AWS module instead"
                 );
             }
+        }
+        if !(30..=1800).contains(&self.containers.start_seconds) {
+            bail!("containers.start_seconds must be between 30 and 1800");
+        }
+        if self.launcher.kind == Some(LauncherKind::Kubernetes) {
+            self.launcher.kubernetes.settings()?;
+            if self
+                .internal
+                .router_url
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                bail!("internal.router_url must be set with launcher.kind = \"kubernetes\"");
+            }
+            check_runtime_class(runtime).map_err(|e| anyhow!(e))?;
         }
         if let Some(path) = &self.server.key_socket
             && !path.is_absolute()
@@ -1351,6 +1462,217 @@ mod tests {
             "{e:#}"
         );
         assert!(load(d.path(), "[launcher]\nkind = \"ecs\"\n", &[], &f).is_ok());
+    }
+
+    const IMAGE: &str = "ghcr.io/knoggin-memory/knoggin@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn the_kubernetes_launcher_takes_every_setting_from_the_file_or_the_environment() {
+        use knoggin_server::settings::{NodeLabel, Toleration};
+        let d = tempfile::tempdir().unwrap();
+        let f = Flags::default();
+        // The least: the namespace, the image and the router's address.
+        let least = format!(
+            "[launcher]\nkind = \"kubernetes\"\n[launcher.kubernetes]\nnamespace = \"users\"\n\
+             image = \"{IMAGE}\"\n[internal]\nrouter_url = \"https://knoggin-internal.k.svc:8443\"\n"
+        );
+        let c = load(d.path(), &least, &[], &f).unwrap();
+        assert_eq!(c.launcher.kind, Some(LauncherKind::Kubernetes));
+        let k = c.launcher.kubernetes.settings().unwrap();
+        assert_eq!(
+            (k.namespace.as_str(), k.instance.as_str(), k.image.as_str()),
+            ("users", "knoggin", IMAGE)
+        );
+        assert_eq!(k.service_account, "knoggin-user");
+        assert_eq!((k.cpu_request_millis, k.cpu_limit_millis), (100, 1000));
+        assert_eq!(k.priority_class, None);
+        assert!(k.node_selector.is_empty() && k.tolerations.is_empty());
+        assert!(k.image_pull_secrets.is_empty());
+        assert!(k.host_users && !k.read_nodes);
+        assert_eq!(c.containers.start_seconds, 120);
+        assert_eq!(c.containers.runtime, "");
+
+        let label = |k: &str, v: &str| NodeLabel {
+            key: k.into(),
+            value: v.into(),
+        };
+        let taint = |k: &str, v: Option<&str>, e: &str| Toleration {
+            key: k.into(),
+            value: v.map(Into::into),
+            effect: e.into(),
+        };
+        let check = |c: &Config| {
+            let k = c.launcher.kubernetes.settings().unwrap();
+            assert_eq!(
+                (k.namespace.as_str(), k.instance.as_str()),
+                ("knoggin-users", "blue")
+            );
+            assert_eq!(k.service_account, "store");
+            assert_eq!((k.cpu_request_millis, k.cpu_limit_millis), (250, 2000));
+            assert_eq!(k.priority_class.as_deref(), Some("knoggin-users"));
+            assert_eq!(
+                k.node_selector,
+                vec![label("pool", "users"), label("zone", "")]
+            );
+            assert_eq!(
+                k.tolerations,
+                vec![
+                    taint("dedicated", Some("knoggin"), "NoSchedule"),
+                    taint("spot", None, "NoExecute"),
+                ]
+            );
+            assert_eq!(k.image_pull_secrets, vec!["ghcr".to_owned()]);
+            assert!(!k.host_users && k.read_nodes);
+            assert_eq!(c.containers.start_seconds, 300);
+            assert_eq!(c.containers.runtime, "gvisor");
+        };
+        let file = format!(
+            "[launcher]\nkind = \"kubernetes\"\n[launcher.kubernetes]\n\
+             namespace = \"knoggin-users\"\ninstance = \"blue\"\nimage = \"{IMAGE}\"\n\
+             service_account = \"store\"\ncpu_request_millis = 250\ncpu_limit_millis = 2000\n\
+             priority_class = \"knoggin-users\"\nnode_selector = [\"pool=users\", \"zone=\"]\n\
+             tolerations = [\"dedicated=knoggin:NoSchedule\", \"spot:NoExecute\"]\n\
+             image_pull_secrets = [\"ghcr\"]\nhost_users = false\nread_nodes = true\n\
+             [containers]\nstart_seconds = 300\nruntime = \"gvisor\"\n\
+             [internal]\nrouter_url = \"https://knoggin-internal.k.svc:8443\"\n"
+        );
+        check(&load(d.path(), &file, &[], &f).unwrap());
+        let vars = [
+            ("KNOGGIN_LAUNCHER__KIND", "kubernetes"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__NAMESPACE", "knoggin-users"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__INSTANCE", "blue"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__IMAGE", IMAGE),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__SERVICE_ACCOUNT", "store"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__CPU_REQUEST_MILLIS", "250"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__CPU_LIMIT_MILLIS", "2000"),
+            (
+                "KNOGGIN_LAUNCHER__KUBERNETES__PRIORITY_CLASS",
+                "knoggin-users",
+            ),
+            (
+                "KNOGGIN_LAUNCHER__KUBERNETES__NODE_SELECTOR",
+                "pool=users, zone=",
+            ),
+            (
+                "KNOGGIN_LAUNCHER__KUBERNETES__TOLERATIONS",
+                "dedicated=knoggin:NoSchedule,spot:NoExecute",
+            ),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__IMAGE_PULL_SECRETS", "ghcr"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__HOST_USERS", "false"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__READ_NODES", "true"),
+            ("KNOGGIN_CONTAINERS__START_SECONDS", "300"),
+            ("KNOGGIN_CONTAINERS__RUNTIME", "gvisor"),
+            (
+                "KNOGGIN_INTERNAL__ROUTER_URL",
+                "https://knoggin-internal.k.svc:8443",
+            ),
+        ];
+        check(&load(d.path(), "", &vars, &f).unwrap());
+        // An empty priority class is none.
+        let vars = [("KNOGGIN_LAUNCHER__KUBERNETES__PRIORITY_CLASS", "")];
+        let c = load(d.path(), &least, &vars, &f).unwrap();
+        assert_eq!(
+            c.launcher.kubernetes.settings().unwrap().priority_class,
+            None
+        );
+    }
+
+    #[test]
+    fn the_kubernetes_launcher_refuses_each_bad_setting_with_its_text() {
+        let d = tempfile::tempdir().unwrap();
+        let f = Flags::default();
+        let base = [
+            ("KNOGGIN_LAUNCHER__KIND", "kubernetes"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__NAMESPACE", "users"),
+            ("KNOGGIN_LAUNCHER__KUBERNETES__IMAGE", IMAGE),
+            ("KNOGGIN_INTERNAL__ROUTER_URL", "https://r.k.svc:8443"),
+        ];
+        assert!(load(d.path(), "", &base, &f).is_ok());
+        let refused = |change: &[(&str, &str)], text: &str| {
+            let mut vars: BTreeMap<&str, &str> = base.iter().copied().collect();
+            for &(k, v) in change {
+                vars.insert(k, v);
+            }
+            let vars: Vec<(&str, &str)> = vars.into_iter().collect();
+            let e = load(d.path(), "", &vars, &f).unwrap_err();
+            assert_eq!(format!("{e:#}"), text, "{change:?}");
+        };
+        refused(
+            &[("KNOGGIN_LAUNCHER__KUBERNETES__NAMESPACE", "")],
+            "launcher.kubernetes.namespace must be set",
+        );
+        let tagged = IMAGE.split_once('@').unwrap().0.to_owned() + ":0.1.0";
+        let short = &IMAGE[..IMAGE.len() - 1];
+        for image in ["", tagged.as_str(), short] {
+            refused(
+                &[("KNOGGIN_LAUNCHER__KUBERNETES__IMAGE", image)],
+                "launcher.kubernetes.image must be <repository>@sha256:<64 hex digits>",
+            );
+        }
+        refused(
+            &[
+                ("KNOGGIN_LAUNCHER__KUBERNETES__CPU_REQUEST_MILLIS", "500"),
+                ("KNOGGIN_LAUNCHER__KUBERNETES__CPU_LIMIT_MILLIS", "400"),
+            ],
+            "launcher.kubernetes.cpu_limit_millis must be at least cpu_request_millis",
+        );
+        refused(
+            &[("KNOGGIN_LAUNCHER__KUBERNETES__CPU_LIMIT_MILLIS", "16001")],
+            "launcher.kubernetes.cpu_limit_millis must be between 10 and 16000",
+        );
+        for item in ["dedicated", "dedicated=knoggin:Never", "=x:NoSchedule"] {
+            refused(
+                &[("KNOGGIN_LAUNCHER__KUBERNETES__TOLERATIONS", item)],
+                &format!(
+                    "launcher.kubernetes.tolerations: {item:?} is not key=value:Effect or key:Effect"
+                ),
+            );
+        }
+        for item in ["pool", "=users", "a=b=c"] {
+            refused(
+                &[("KNOGGIN_LAUNCHER__KUBERNETES__NODE_SELECTOR", item)],
+                &format!("launcher.kubernetes.node_selector: {item:?} is not key=value"),
+            );
+        }
+        refused(
+            &[("KNOGGIN_INTERNAL__ROUTER_URL", "")],
+            "internal.router_url must be set with launcher.kind = \"kubernetes\"",
+        );
+        for runtime in ["runsc.v2", "Gvisor", "kata_qemu"] {
+            refused(
+                &[("KNOGGIN_CONTAINERS__RUNTIME", runtime)],
+                &format!(
+                    "containers.runtime: {runtime:?} is not a RuntimeClass name (a DNS label: up \
+                     to 63 of a-z, 0-9 and '-', starting and ending with a letter or digit)"
+                ),
+            );
+        }
+        let vars = [
+            base.as_slice(),
+            &[("KNOGGIN_CONTAINERS__RUNTIME", "kata-qemu")],
+        ]
+        .concat();
+        assert!(load(d.path(), "", &vars, &f).is_ok());
+        // The settings are read only for this launcher.
+        assert!(load(d.path(), "[launcher.kubernetes]\nimage = \"x\"\n", &[], &f).is_ok());
+        // `containers.start_seconds` holds on every launcher.
+        for bad in ["29", "1801"] {
+            let e = load(
+                d.path(),
+                "",
+                &[("KNOGGIN_CONTAINERS__START_SECONDS", bad)],
+                &f,
+            )
+            .unwrap_err();
+            assert_eq!(
+                format!("{e:#}"),
+                "containers.start_seconds must be between 30 and 1800"
+            );
+        }
+        for good in ["30", "1800"] {
+            let vars = [("KNOGGIN_CONTAINERS__START_SECONDS", good)];
+            assert!(load(d.path(), "", &vars, &f).is_ok(), "{good}");
+        }
     }
 
     #[test]

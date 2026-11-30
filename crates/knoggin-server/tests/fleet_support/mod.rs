@@ -108,6 +108,9 @@ pub struct Tweak<'a> {
     pub settings: &'a mut RouterSettings,
     pub edge: &'a mut EdgeConfig,
     pub one_host: &'a mut bool,
+    /// Blob links through the router without one host, as on Kubernetes (one host always
+    /// has them).
+    pub relay: &'a mut bool,
     pub timing: &'a mut Timing,
     /// The public listener's address.
     pub public: SocketAddr,
@@ -319,6 +322,7 @@ impl Deployment {
         let mut settings = self.settings(&router_url);
         let mut edge = self.edge(&url);
         let mut one_host = true;
+        let mut relay = false;
         let mut timing = Timing {
             silence: Duration::from_secs(2),
             events_silence: Duration::from_secs(3),
@@ -329,13 +333,15 @@ impl Deployment {
             settings: &mut settings,
             edge: &mut edge,
             one_host: &mut one_host,
+            relay: &mut relay,
             timing: &mut timing,
             public: public_addr,
         });
         let start = RouterStart {
             edge,
             settings,
-            one_host: one_host.then(|| router_url.clone()),
+            one_host,
+            relay: (one_host || relay).then(|| router_url.clone()),
             build: BuildInfo::new(build),
             spec: if one_host {
                 String::new()

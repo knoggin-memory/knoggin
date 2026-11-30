@@ -2,7 +2,8 @@
 //! Launching and the pool: the record is written
 //! `starting` before the launcher is called; the rest of a launch (the handle, waiting
 //! for the address, `hello` with its proof, `ready`) runs as a task of the router's own,
-//! bounded by 120 seconds. After a refused launch a router launches at most once a minute.
+//! bounded by `containers.start_seconds`. After a refused launch a router launches at
+//! most once a minute.
 
 use std::net::{SocketAddr, SocketAddrV4};
 use std::sync::Arc;
@@ -21,9 +22,6 @@ use crate::launcher::{ContainerEnv, ContainerInfo, ContainerSpec, LaunchError, L
 use crate::lease::{Caller, Fleet, runs};
 use crate::link::api::{self, HelloAnswer, shared_protocol};
 use crate::link::{CertPin, Nonce, Peer, fetch_unpinned};
-
-/// How long a container may take from launch to a checked `hello`.
-pub const START_LIMIT: Duration = Duration::from_secs(120);
 
 /// How often a starting container is described and greeted.
 const EVERY: Duration = Duration::from_secs(1);
@@ -110,7 +108,7 @@ impl Fleet {
 
     /// The rest of a launch after the `starting` write: the handle, the address, `hello`, `ready`.
     async fn run_launch(self: Arc<Self>, id: Uuid, spec: String) {
-        let deadline = Instant::now() + START_LIMIT;
+        let deadline = Instant::now() + Duration::from_secs(self.config.containers.start_seconds);
         match tokio::time::timeout_at(deadline, self.start(id, spec)).await {
             Ok(Ok(())) => {}
             Ok(Err(Failed::Refused)) => {}

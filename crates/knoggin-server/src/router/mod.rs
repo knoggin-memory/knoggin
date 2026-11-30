@@ -6,14 +6,16 @@
 //! Start-up runs in this order: the config guards ([`guards`]),
 //! the state database (60 seconds; Postgres migrates), the schema record, the field key,
 //! in mode `none` the users check (`knoggin_http::edge::guard::router_users`), discovery,
-//! the bucket self-test, on one host the launcher's `attach`, the rollout record
+//! the bucket self-test, on one host the launcher's `attach`, on Kubernetes the trial user
+//! pod, the rollout record
 //! ([`crate::rollout::at_start`]), and last the listeners ([`run`]). The binary does the
 //! steps that build its pieces and calls these in that order.
 
 pub mod forward;
 pub mod status;
 
-use std::net::{IpAddr, SocketAddr};
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -172,7 +174,7 @@ pub fn guarded(app: Router) -> Router {
 }
 
 /// The broker on the router's internal listener, over the fleet's leases, stores and
-/// per-address counts. `one_host` turns the blob route on. A container's `parked` writes
+/// per-address counts. `relay` turns the blob route on. A container's `parked` writes
 /// the records "Mark gone" writes once a container has ended, then stops it
 /// ([`Fleet::finish_parked`]). The broker asks a container to park through
 /// [`Fleet::ask_park`].
@@ -180,7 +182,7 @@ pub fn broker(
     fleet: &Arc<Fleet>,
     keys: Arc<dyn KeyProvider>,
     settings: &RouterSettings,
-    one_host: bool,
+    relay: bool,
 ) -> Result<Router, LinkError> {
     let parked_fleet = fleet.clone();
     let on_parked: OnParked = Arc::new(move |caller: ContainerCaller| {
@@ -203,7 +205,7 @@ pub fn broker(
         memory_limit_bytes: settings.containers.memory_limit_bytes(),
         upload_bytes_per_hour: settings.upload_bytes_per_hour(),
         retention_days: settings.retention.days,
-        one_host,
+        one_host: relay,
         peers: fleet.limits().clone(),
         on_parked,
         ask_park: {
@@ -231,6 +233,57 @@ pub fn internal_admit(
             return None;
         }
         limits.admit(peer)
+    }
+}
+
+/// The router's address for user pods on Kubernetes, which have no DNS:
+/// `internal.router_url` with its host resolved once to its one IPv4 address. An IPv4
+/// address is used as it is. Containers pin the router's certificate and ignore the server
+/// name, so an address works. Refused unless the host resolves to exactly one IPv4 address:
+/// a headless Service gives one per router pod, and pods would reach only the one picked.
+pub async fn pods_router_url(router_url: &str) -> Result<String, String> {
+    let mut url = reqwest::Url::parse(router_url)
+        .map_err(|_| format!("internal.router_url: {router_url:?} is not a URL"))?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("internal.router_url: {router_url:?} names no host"))?
+        .to_owned();
+    if host.parse::<Ipv4Addr>().is_ok() {
+        return Ok(router_url.to_owned());
+    }
+    // The URL keeps an IPv6 address in brackets.
+    if host.starts_with('[') {
+        return Err(format!(
+            "internal.router_url: {host} is an IPv6 address; containers reach the router over IPv4"
+        ));
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let found = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map(|addrs| addrs.map(|a| a.ip()).collect());
+    let ip = one_ipv4(&host, found)?;
+    url.set_ip_host(IpAddr::V4(ip))
+        .map_err(|()| format!("internal.router_url: {router_url:?} cannot take an address"))?;
+    Ok(url.as_str().trim_end_matches('/').to_owned())
+}
+
+/// The one IPv4 address among `found`, the answers for `host`. A failed lookup (cluster
+/// DNS not ready, a timeout) is reported as it is.
+fn one_ipv4(host: &str, found: std::io::Result<Vec<IpAddr>>) -> Result<Ipv4Addr, String> {
+    let v4: BTreeSet<Ipv4Addr> = found
+        .map_err(|e| format!("internal.router_url: {host} could not be resolved: {e}"))?
+        .into_iter()
+        .filter_map(|ip| match ip.to_canonical() {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    match (v4.first(), v4.len()) {
+        (Some(ip), 1) => Ok(*ip),
+        (_, n) => Err(format!(
+            "internal.router_url: {host} must resolve to exactly one IPv4 address (found {n}). \
+             Use a ClusterIP Service, not a headless one."
+        )),
     }
 }
 
@@ -290,7 +343,7 @@ pub struct Backends {
     pub state_db: &'static str,
     /// `key_file` or `kms`.
     pub key_provider: &'static str,
-    /// `docker` or `ecs`.
+    /// `docker`, `ecs` or `kubernetes`.
     pub launcher: &'static str,
 }
 
@@ -303,13 +356,22 @@ pub struct RouterStart {
     pub edge: EdgeConfig,
     /// The router's settings.
     pub settings: RouterSettings,
-    /// One host (`launcher.kind = "docker"`): the router URL a launch names, which the
-    /// launcher service replaces with the router's address on each container's own network.
-    /// `None` on AWS, where containers use `internal.router_url`.
-    pub one_host: Option<String>,
+    /// One host (`launcher.kind = "docker"`): the trusted-proxy and public peer guards, the
+    /// internal listener's `containers.user_net_cidr` filter, the claim build is the
+    /// router's own, a container the launcher no longer knows has ended, and every
+    /// container parks when the router stops.
+    pub one_host: bool,
+    /// The relay: the router's address as containers reach it. When set, the broker hands
+    /// out blob links through the router, so containers never reach the bucket. On one host
+    /// the router URL a launch names, which the launcher service replaces with the router's
+    /// address on each container's own network; on Kubernetes [`pods_router_url`] of
+    /// `internal.router_url`. `None` on AWS, where containers use `internal.router_url` and
+    /// the bucket.
+    pub relay: Option<String>,
     /// This build.
     pub build: BuildInfo,
-    /// This router's spec (`launcher.ecs.task_definition`; empty on one host).
+    /// This router's spec (`launcher.ecs.task_definition`, the Kubernetes launch spec; empty
+    /// on one host).
     pub spec: String,
     /// The state database.
     pub db: Arc<dyn StateDb>,
@@ -326,8 +388,8 @@ pub struct RouterStart {
     /// The metrics router, for `listeners.metrics`.
     pub metrics: Option<Router>,
     /// The start-up steps the binary owns, run after discovery and before the rollout
-    /// record: the bucket self-test and, on one host, `DockerLauncher::attach`. An error
-    /// stops the start.
+    /// record: the bucket self-test and, on one host, `DockerLauncher::attach`, on
+    /// Kubernetes the trial user pod. An error stops the start.
     pub before_rollout: Option<BoxFuture<'static, Result<(), String>>>,
     /// For the admin status.
     pub backends: Backends,
@@ -340,6 +402,7 @@ impl std::fmt::Debug for RouterStart {
         f.debug_struct("RouterStart")
             .field("build", &self.build)
             .field("one_host", &self.one_host)
+            .field("relay", &self.relay)
             .finish_non_exhaustive()
     }
 }
@@ -362,6 +425,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         mut edge,
         settings,
         one_host,
+        relay,
         build,
         spec,
         db,
@@ -383,13 +447,13 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
     edge.per_user = Some(rate(settings.limits.per_user));
     edge.idle_seconds = Some(settings.containers.idle_seconds);
     // 1. The config guards.
-    for warning in guards(&edge, &settings, one_host.is_some())? {
+    for warning in guards(&edge, &settings, one_host)? {
         tracing::warn!(kind = "start", "{warning}");
     }
     let identity =
         ServerIdentity::from_pem(&settings.internal.cert, settings.internal.key.expose())
             .map_err(|e| format!("internal.cert and internal.key: {e}"))?;
-    let router_url = match (&one_host, &settings.internal.router_url) {
+    let router_url = match (&relay, &settings.internal.router_url) {
         (Some(url), _) | (None, Some(url)) => url.clone(),
         (None, None) => return Err("internal.router_url must be set outside one host".into()),
     };
@@ -464,7 +528,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             router_id: Uuid::now_v7(),
             build: build.clone(),
             spec,
-            one_host: one_host.is_some(),
+            one_host,
             test_mode: edge.test_mode,
             containers: settings.containers.clone(),
             claim: ClaimSettings {
@@ -514,8 +578,8 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             );
         }
     };
-    let broker = broker(&fleet, keys, &settings, one_host.is_some())
-        .map_err(|e| format!("the broker: {e}"))?;
+    let broker =
+        broker(&fleet, keys, &settings, relay.is_some()).map_err(|e| format!("the broker: {e}"))?;
     let modes = status::mode_routes(
         state.clone(),
         fleet.clone(),
@@ -546,7 +610,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             broker,
             metrics,
             settings,
-            one_host: one_host.is_some(),
+            one_host,
             shutdown_wait: timing.shutdown_wait,
             events,
         },
@@ -778,6 +842,62 @@ mod tests {
             client_address(mapped, &h, &trusted),
             "203.0.113.9".parse::<IpAddr>().unwrap()
         );
+    }
+
+    #[test]
+    fn pods_get_the_one_ipv4_address_of_the_router_name() {
+        let v4 = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(
+            one_ipv4("r", Ok(vec![v4("10.96.0.7")])),
+            Ok("10.96.0.7".parse().unwrap())
+        );
+        // A dual-stack Service: the IPv4 address; the same address twice counts once.
+        assert_eq!(
+            one_ipv4(
+                "r",
+                Ok(vec![v4("fd00::7"), v4("10.96.0.7"), v4("10.96.0.7")])
+            ),
+            Ok("10.96.0.7".parse().unwrap())
+        );
+        let refused = |n: usize| {
+            format!(
+                "internal.router_url: r must resolve to exactly one IPv4 address (found {n}). \
+                 Use a ClusterIP Service, not a headless one."
+            )
+        };
+        assert_eq!(one_ipv4("r", Ok(vec![])), Err(refused(0)));
+        assert_eq!(one_ipv4("r", Ok(vec![v4("fd00::7")])), Err(refused(0)));
+        // A headless Service: one address per router.
+        assert_eq!(
+            one_ipv4("r", Ok(vec![v4("10.244.1.5"), v4("10.244.2.9")])),
+            Err(refused(2))
+        );
+        // A failed lookup says so, and does not blame the Service.
+        assert_eq!(
+            one_ipv4("r", Err(std::io::Error::other("SERVFAIL"))),
+            Err("internal.router_url: r could not be resolved: SERVFAIL".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_router_url_for_pods_keeps_an_address_and_resolves_a_name() {
+        let ip = "https://10.96.0.7:8443";
+        assert_eq!(pods_router_url(ip).await.unwrap(), ip);
+        assert_eq!(
+            pods_router_url("https://localhost:8443").await.unwrap(),
+            "https://127.0.0.1:8443"
+        );
+        // Refused from the URL alone, without a lookup.
+        assert_eq!(
+            pods_router_url("https://[fd00::7]:8443").await,
+            Err(
+                "internal.router_url: [fd00::7] is an IPv6 address; containers reach the \
+                 router over IPv4"
+                    .into()
+            )
+        );
+        let e = pods_router_url("router:8443").await.unwrap_err();
+        assert!(e.contains("names no host"), "{e}");
     }
 
     #[test]

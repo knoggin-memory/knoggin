@@ -3671,7 +3671,7 @@
           },
           "launcher": {
             "type": "string",
-            "description": "`none`, `docker` or `ecs`."
+            "description": "`none`, `docker`, `ecs` or `kubernetes`."
           },
           "objectStorage": {
             "type": "string",

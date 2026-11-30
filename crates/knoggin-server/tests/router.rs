@@ -551,6 +551,81 @@ async fn a_starting_record_whose_launch_never_happened_ends_and_claims_go_on() {
 }
 
 #[tokio::test]
+async fn the_reconcile_loop_ends_a_stuck_start_after_the_start_limit_setting() {
+    let w = World::new().await;
+    let f = w.fleet(BUILD, false, |c| c.containers.start_seconds = 300);
+    let orphan = knoggin_state::record::Container::starting(
+        Uuid::now_v7(),
+        BUILD.into(),
+        String::new(),
+        w.clock.now(),
+        i64::MAX,
+    );
+    w.containers()
+        .put(&orphan, knoggin_state::Cond::Absent)
+        .await
+        .unwrap();
+    let mut r = Reconciler::default();
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut r).await.unwrap();
+    // Past the default 120 seconds, within the 300 set.
+    w.clock.advance(121_000);
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut r).await.unwrap();
+    assert_eq!(w.state(orphan.id).await, ContainerState::Starting);
+    w.clock.advance(180_000);
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut r).await.unwrap();
+    assert_eq!(w.state(orphan.id).await, ContainerState::Gone);
+}
+
+/// A launcher whose containers start but never report an address.
+#[derive(Debug)]
+struct NoAddress;
+
+#[async_trait::async_trait]
+impl Launcher for NoAddress {
+    async fn launch(&self, _: &ContainerSpec) -> Result<LaunchHandle, LaunchError> {
+        Ok(LaunchHandle("no-address".into()))
+    }
+    async fn describe(&self, _: &[LaunchHandle]) -> Result<Vec<ContainerInfo>, LaunchError> {
+        Ok(vec![])
+    }
+    async fn list(&self) -> Result<Vec<ContainerInfo>, LaunchError> {
+        Ok(vec![])
+    }
+    async fn stop(&self, _: &LaunchHandle, _: &str) -> Result<(), LaunchError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pool_waits_for_a_launch_as_long_as_the_start_limit_setting() {
+    let w = World::new().await;
+    // On one host a container the launcher does not know is gone at once, so the record
+    // shows when the launch was given up.
+    let f = w.fleet_on(Arc::new(NoAddress), BUILD, true, |c| {
+        c.containers.start_seconds = 300;
+    });
+    assert!(
+        f.launch(BuildSpec {
+            build: BUILD.into(),
+            spec: String::new()
+        })
+        .await
+        .unwrap()
+    );
+    let id = w.containers().list().await.unwrap()[0].value.id;
+    // Past the default 120 seconds, within the 300 set.
+    tokio::time::sleep(Duration::from_secs(121)).await;
+    assert_eq!(w.state(id).await, ContainerState::Starting);
+    tokio::time::sleep(Duration::from_secs(178)).await;
+    assert_eq!(w.state(id).await, ContainerState::Starting);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(w.state(id).await, ContainerState::Gone);
+}
+
+#[tokio::test]
 async fn a_step_the_state_database_fails_does_not_stop_the_pass() {
     let w = World::new().await;
     let f = w.fleet(BUILD, true, |c| c.containers.pool_target = 1);
@@ -1016,6 +1091,130 @@ async fn claims_switch_only_after_a_new_build_container_is_ready() {
         .filter(|c| c.value.build == "0.1.0" && c.value.state == ContainerState::Ready)
         .count();
     assert_eq!(old_ready, 0);
+}
+
+#[tokio::test]
+async fn a_rollout_where_only_the_launch_spec_changes_moves_claims_to_the_new_spec() {
+    let w = World::new().await;
+    let meta = Meta::new(w.db.clone());
+    let spec = |s: &str| BuildSpec {
+        build: BUILD.into(),
+        spec: s.into(),
+    };
+    async fn ready(w: &World) -> Vec<String> {
+        let mut specs: Vec<String> = w
+            .containers()
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.value.state == ContainerState::Ready)
+            .map(|c| c.value.spec)
+            .collect();
+        specs.sort();
+        specs
+    }
+    knoggin_server::rollout::at_start(&meta, &spec("mem:1536"), false)
+        .await
+        .unwrap();
+    let old = w.fleet(BUILD, false, |c| {
+        c.spec = "mem:1536".into();
+        c.containers.pool_target = 1
+    });
+    let mut r = Reconciler::default();
+    assert!(old.take_leadership().await.unwrap());
+    old.pass(&mut r).await.unwrap();
+    wait_ready(&w, 1).await;
+    // A router of the same build whose containers get more memory starts, and leads once
+    // the old router's leadership runs out.
+    knoggin_server::rollout::at_start(&meta, &spec("mem:2048"), false)
+        .await
+        .unwrap();
+    let new = w.fleet(BUILD, false, |c| {
+        c.spec = "mem:2048".into();
+        c.containers.pool_target = 1
+    });
+    w.clock.advance(61_000);
+    let mut r2 = Reconciler::default();
+    assert!(new.take_leadership().await.unwrap());
+    new.pass(&mut r2).await.unwrap();
+    for _ in 0..50 {
+        if ready(&w).await.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(ready(&w).await, ["mem:1536", "mem:2048"]);
+    // Claims switch, and the pool stops the old spec's container, not the new one.
+    new.pass(&mut r2).await.unwrap();
+    assert_eq!(
+        meta.rollout().await.unwrap().unwrap().value.claim,
+        spec("mem:2048")
+    );
+    assert_eq!(ready(&w).await, ["mem:2048"]);
+    new.pass(&mut r2).await.unwrap();
+    assert_eq!(ready(&w).await, ["mem:2048"]);
+    let claimed = warm(&new, user()).await;
+    assert_eq!(
+        w.containers()
+            .get(claimed)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .spec,
+        "mem:2048"
+    );
+}
+
+#[tokio::test]
+async fn a_container_of_the_old_launch_spec_is_never_claimed_after_a_switch() {
+    let w = World::new().await;
+    let meta = Meta::new(w.db.clone());
+    let spec = |s: &str| BuildSpec {
+        build: BUILD.into(),
+        spec: s.into(),
+    };
+    let spec_of = |id: Uuid| {
+        let containers = w.containers();
+        async move { containers.get(id).await.unwrap().unwrap().value.spec }
+    };
+    knoggin_server::rollout::at_start(&meta, &spec("mem:2048"), false)
+        .await
+        .unwrap();
+    let f = w.fleet(BUILD, false, |c| c.spec = "mem:2048".into());
+    // A start of the old spec that never ends does not make claims wait for it.
+    let stuck = knoggin_state::record::Container::starting(
+        Uuid::now_v7(),
+        BUILD.into(),
+        "mem:1536".into(),
+        w.clock.now(),
+        i64::MAX,
+    );
+    w.containers()
+        .put(&stuck, knoggin_state::Cond::Absent)
+        .await
+        .unwrap();
+    assert_eq!(spec_of(warm(&f, user()).await).await, "mem:2048");
+    // A launch of the old spec, begun before the switch, becomes ready after it.
+    assert!(f.launch(spec("mem:1536")).await.unwrap());
+    wait_ready(&w, 1).await;
+    let old = w
+        .containers()
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|c| c.value.state == ContainerState::Ready)
+        .unwrap()
+        .value;
+    assert_eq!(old.spec, "mem:1536");
+    assert_eq!(spec_of(warm(&f, user()).await).await, "mem:2048");
+    assert_eq!(
+        w.state(old.id).await,
+        ContainerState::Ready,
+        "never claimed"
+    );
 }
 
 #[tokio::test]

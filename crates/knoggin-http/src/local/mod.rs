@@ -207,7 +207,7 @@ pub(crate) struct Backends {
     object_storage: &'static str,
     /// `keychain`, `key_file` or `kms`.
     key_provider: &'static str,
-    /// `none`, `docker` or `ecs`.
+    /// `none`, `docker`, `ecs` or `kubernetes`.
     launcher: &'static str,
 }
 
