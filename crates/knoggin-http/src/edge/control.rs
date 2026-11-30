@@ -209,15 +209,26 @@ impl EdgeState {
                     .map_err(state_error)?;
             }
         }
+        // Only the mark decided on above is cleared. A removal that landed since `user` was
+        // read (an admin's, the command's or the provider's) may need the keys revoked, so
+        // this undo writes nothing; asked again, it decides from a fresh read.
         let (_, after) = inner
             .users
             .update(user.value.id, |u: &mut User| {
+                if (u.deleted_at_ms, u.deleted_by)
+                    != (user.value.deleted_at_ms, user.value.deleted_by)
+                {
+                    return Err(Refused(ApiError::new(
+                        Code::Conflict,
+                        "The account changed meanwhile; try again",
+                    )));
+                }
                 u.deleted_at_ms = None;
                 u.deleted_by = None;
-                Ok::<_, StateError>(())
+                Ok(())
             })
             .await
-            .map_err(state_error)?;
+            .map_err(|r| r.0)?;
         for store in inner
             .stores
             .list(user.value.id)
@@ -1057,6 +1068,100 @@ mod tests {
         // The default never passes a lower maximum.
         assert_eq!(lifetime_days(None, 90, 30).unwrap(), 30);
         assert!(lifetime_days(Some(31), 90, 30).is_err());
+    }
+
+    /// An undo read the person as deleted by themselves; an admin's removal lands before
+    /// the undo writes. The undo clears nothing, and the next undo, from a fresh read,
+    /// revokes the keys.
+    #[tokio::test]
+    async fn an_undo_read_before_an_admins_removal_clears_nothing() {
+        use std::sync::Arc;
+
+        use knoggin_state::testing::{TestClock, test_field_keys};
+        use knoggin_state::{ApiKeys, LocalFileDb, StateDb, Users};
+
+        use crate::edge::{EdgeConfig, EdgeParts};
+
+        let clock = TestClock::new();
+        let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+        let fields = Arc::new(test_field_keys());
+        let users = Users::new(db.clone(), fields.clone());
+        let api_keys = ApiKeys::new(db.clone(), fields.clone());
+        let user = crate::local::ensure_local_user(&users, clock.now())
+            .await
+            .unwrap();
+        let personal = users
+            .get(user)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .personal_store_id;
+        let (_, hash, prefix) = new_api_key().unwrap();
+        let key = api_keys
+            .create(
+                user,
+                user,
+                personal,
+                NewApiKey {
+                    id: Uuid::now_v7(),
+                    hash,
+                    prefix,
+                    key_expires_ms: clock.now() + 90 * MILLIS_PER_DAY,
+                },
+                Sensitive::new("k".into()),
+                vec![Permission::Read],
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        let parts = EdgeParts {
+            db,
+            field_keys: fields,
+            clock: clock.clock(),
+            host: None,
+            local: None,
+        };
+        let config = EdgeConfig::local("http://127.0.0.1:7690".into(), "0.1.0".into());
+        let edge = EdgeState::new(config, parts).await.unwrap();
+        let revoked = || async {
+            api_keys
+                .list(personal)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|k| k.value.key.id == key.id)
+                .unwrap()
+                .value
+                .key
+                .revoked_ms
+        };
+
+        edge.mark_user_deleted(user, DeletedBy::Owner, None)
+            .await
+            .unwrap();
+        let stale = users.get(user).await.unwrap().unwrap();
+        edge.mark_user_deleted(user, DeletedBy::Admin, None)
+            .await
+            .unwrap();
+        let refused = edge.unmark_user(&stale).await.unwrap_err();
+        assert_eq!(refused.code, Code::Conflict);
+        let now = users.get(user).await.unwrap().unwrap().value;
+        assert_eq!(now.deleted_by, Some(DeletedBy::Admin), "the removal stands");
+        assert_eq!(now.deleted_at_ms, stale.value.deleted_at_ms);
+        let store = edge.inner().stores.get(personal).await.unwrap().unwrap();
+        assert!(
+            store.value.deleted_at_ms.is_some(),
+            "the store stays marked"
+        );
+
+        let fresh = users.get(user).await.unwrap().unwrap();
+        edge.unmark_user(&fresh).await.unwrap();
+        assert!(revoked().await.is_some(), "an admin's removal ends the key");
+        assert_eq!(
+            users.get(user).await.unwrap().unwrap().value.deleted_at_ms,
+            None
+        );
     }
 
     #[test]
