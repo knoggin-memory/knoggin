@@ -293,3 +293,22 @@ fn a_key_socket_is_reached_with_a_key_from_an_empty_home() {
     );
     assert!(!agent.root().exists());
 }
+
+#[test]
+fn a_key_socket_path_that_is_not_a_socket_is_refused() {
+    // The folders pass, so only the check that the path is a socket stops it.
+    let dir = support::key_socket_dir();
+    let file = dir.path().join("key.sock");
+    std::fs::write(&file, b"mine").unwrap();
+    let agent = Home::new();
+    let (out, err) = bridge(
+        &agent,
+        &["--socket", file.to_str().unwrap()],
+        &[modern(1, "ping", json!({}))],
+        &[("KNOGGIN_API_KEY", "kn_not_sent")],
+    );
+    let message = out[0]["error"]["message"].as_str().unwrap();
+    assert!(message.contains("is not a socket"), "{}{err}", out[0]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"mine");
+    assert!(!agent.root().exists());
+}

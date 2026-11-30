@@ -311,6 +311,14 @@ fn a_socket_whose_owner_differs_from_its_folder_is_refused() {
             .contains("owned by root or by the socket's owner"),
         "{e}"
     );
+    // Every folder on the way passes, yet the socket's own folder is root's and the socket
+    // is another account's: refused. Root's own socket there is fine.
+    let e = check_key_socket_folders(Path::new("/key.sock"), 4242).unwrap_err();
+    assert!(
+        e.to_string().contains("must belong to the socket's owner"),
+        "{e}"
+    );
+    assert!(check_key_socket_folders(Path::new("/key.sock"), 0).is_ok());
 }
 
 #[tokio::test]
