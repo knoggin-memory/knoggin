@@ -416,9 +416,13 @@ impl ThinRules<'_> {
 }
 
 /// The files of a listing by name, and the path of each file that is a point (see
-/// [`path_indexes`]). A file is a point when every file on that path is listed exactly once
-/// and each `prev` names a lower name.
-fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
+/// [`path_indexes`]). A file is a point when every file on that path is listed exactly once,
+/// each `prev` names a lower name, and the path of a file at or above `floor` stays at or
+/// above it.
+fn paths(
+    objects: &[SnapshotObject],
+    floor: Option<SnapshotName>,
+) -> (FilesByName, Vec<Option<Vec<usize>>>) {
     let files: Vec<SnapshotFile> = objects
         .iter()
         .map(|o| SnapshotFile {
@@ -429,7 +433,14 @@ fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
     let by_name = files_by_name(&files);
     let paths = files
         .iter()
-        .map(|f| path_indexes(&files, &by_name, f.name))
+        .map(|f| {
+            // Names fall along a path, so its last file, the full copy, is its lowest.
+            path_indexes(&files, &by_name, f.name).filter(|p| {
+                floor.is_none_or(|floor| {
+                    f.name < floor || p.last().is_some_and(|&j| files[j].name >= floor)
+                })
+            })
+        })
         .collect();
     (by_name, paths)
 }
@@ -458,7 +469,8 @@ fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
 ///    removed.
 ///
 /// A point is a file whose path (the file, the file it names as `prev`, and so on down to
-/// a full copy) is complete, with every name on it listed once.
+/// a full copy) is complete, with every name on it listed once, and, for a file at or above
+/// the floor, stays at or above the floor.
 ///
 /// Step 2. Every file on the path of a retained point that has no label gets `chain`.
 ///
@@ -468,8 +480,10 @@ fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
 /// until it is 24 hours old. It pushes out no point: the window's highest point keeps its
 /// label. Every listed file the recorded newest, a retained restore
 /// target or another retained file that is not a point is built on gets `chain`, whether or
-/// not its path is complete. The caller deletes the removed files highest name first, so a
-/// pass that stops half-way leaves no file that a remaining one is built on missing.
+/// not its path is complete; below the floor only the recorded newest's do, so nothing else
+/// keeps a file that a forget removes. The caller deletes the removed files highest name
+/// first, so a pass that stops half-way leaves no file that a remaining one is built on
+/// missing.
 ///
 /// Windows follow the UTC clock. `last_modified` only places a file in a window; within a
 /// window the highest name wins, so a late upload never pushes out a higher name. A
@@ -479,7 +493,7 @@ pub fn thin(
     rules: &ThinRules<'_>,
     now: Timestamp,
 ) -> Vec<Option<RetainedBecause>> {
-    let (by_name, paths) = paths(objects);
+    let (by_name, paths) = paths(objects, rules.floor);
     let points: Vec<bool> = paths.iter().map(Option::is_some).collect();
     let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
     let now = now.millis();
@@ -553,7 +567,8 @@ pub fn thin(
     }
     // Step 3: what the recorded newest, a retained restore target and every other retained
     // file that is not a point (a kept or waiting one whose full copy is missing from this
-    // listing) are built on.
+    // listing or lies below the floor) are built on. Only the recorded newest's walk passes
+    // the floor: the store opens from it.
     let restore = rules.restore.filter(|r| {
         names
             .iter()
@@ -563,20 +578,21 @@ pub fn thin(
     let unplaced = (0..objects.len())
         .filter(|&i| !points[i] && labels[i].is_some())
         .map(|i| names[i]);
-    let mut todo: Vec<SnapshotName> = rules
+    let mut todo: Vec<(SnapshotName, bool)> = rules
         .newest
+        .map(|n| (n, true))
         .into_iter()
-        .chain(restore)
-        .chain(unplaced)
+        .chain(restore.into_iter().chain(unplaced).map(|n| (n, false)))
         .collect();
     let mut seen = std::collections::BTreeSet::new();
-    while let Some(name) = todo.pop() {
-        if !seen.insert(name) {
+    while let Some((name, past_floor)) = todo.pop() {
+        let below_floor = rules.floor.is_some_and(|f| name < f);
+        if (below_floor && !past_floor) || !seen.insert((name, past_floor)) {
             continue;
         }
         for &i in by_name.get(&name).into_iter().flatten() {
             labels[i].get_or_insert(RetainedBecause::Chain);
-            todo.extend(objects[i].prev);
+            todo.extend(objects[i].prev.map(|p| (p, past_floor)));
         }
     }
     // Step 3: a file that is not a point waits, unless a rule removed it.

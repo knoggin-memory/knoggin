@@ -938,6 +938,61 @@ mod thinning {
     }
 
     #[test]
+    fn a_file_built_on_one_below_the_floor_waits_and_keeps_nothing_below_it() {
+        // Full copy 1 and change 3 (built on a missing 2) lie below the floor 4. Change 5 is
+        // built on 1 and change 6 on 3: their paths reach below the floor, so neither is a
+        // point. They wait, and what they are built on below the floor goes in this pass.
+        let old = NOW - 30 * DAY;
+        let objects = [
+            file(1, None, old),
+            file(3, Some(2), old),
+            file(4, None, NOW - 2 * HOUR),
+            file(5, Some(1), NOW - HOUR),
+            file(6, Some(3), NOW - 30 * MIN),
+            file(7, None, NOW - 10 * MIN),
+        ];
+        let rules = ThinRules {
+            floor: Some(name(4)),
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [
+                None,
+                None,
+                Some("hourly"),
+                Some("waiting"),
+                Some("waiting"),
+                Some("newest")
+            ]
+        );
+        // Kept, 5 is still built on nothing a forget left: 1 goes all the same.
+        let mut marks = [mark(5, MarkKind::Auto)];
+        marks[0].kept = true;
+        let kept = ThinRules {
+            marks: &marks,
+            ..rules
+        };
+        assert_eq!(
+            with_rules(&objects, &kept, NOW)[..4],
+            [None, None, Some("hourly"), Some("pinned")]
+        );
+        // Without the floor, 5 is a point and keeps its full copy.
+        assert_eq!(
+            with_rules(
+                &objects,
+                &ThinRules {
+                    floor: None,
+                    ..kept
+                },
+                NOW
+            )[..4],
+            [Some("chain"), Some("chain"), Some("hourly"), Some("pinned")]
+        );
+    }
+
+    #[test]
     fn a_chain_missing_its_full_copy_keeps_its_window_points_while_the_windows_last() {
         // Full copy 1, change 2 on it, change 3 on 2: each the daily point of its day and
         // older than a day. Full copy 4 is the recorded newest.
