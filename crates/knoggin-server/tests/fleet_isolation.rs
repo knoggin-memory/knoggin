@@ -991,3 +991,103 @@ async fn apps_isolated_through_the_api_get_containers_of_their_own() {
         (200, vec!["in x".to_owned()])
     );
 }
+
+/// Restoring one app of the user's own container through the store call: `close` saves
+/// and closes that store alone, `open` loads its restore in the same container, and the
+/// user's personal store stays open in that container throughout, with what was written
+/// to it: nothing parks, and no other container is claimed.
+#[tokio::test]
+async fn restoring_one_app_never_pauses_the_users_personal_store() {
+    use knoggin_server::link::api::{StoreCallState, StoreVerb};
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (user, personal) = local_user(&d).await;
+    let (x, x_key) = app_with_key(&r, json!({ "name": "x" })).await;
+    let x_id = StoreId::from_uuid(x["id"].as_str().unwrap().parse().unwrap());
+    let slot = Slot::User(user);
+    let router_url = format!("https://127.0.0.1:{}", r.internal.port());
+    let fleet = d.fleet("0.1.0", true, &router_url).await;
+    assert_eq!(save(&r, Some(&x_key), "x before").await.0, 201);
+    assert_eq!(save(&r, None, "personal note").await.0, 201);
+    let held = d.lease(user).await;
+    assert_eq!(held.state, LeaseState::Warm);
+    // `close` saves the app and closes it; the snapshot it committed is its newest.
+    let closed = fleet
+        .store_call(slot, user, x_id, StoreVerb::Close)
+        .await
+        .unwrap();
+    assert_eq!(closed.state, StoreCallState::Closed);
+    let target = closed.committed.unwrap();
+    let stores = d.stores().await;
+    let newest = |id: StoreId| {
+        let stores = stores.clone();
+        async move { stores.get(id).await.unwrap().unwrap().value.newest }
+    };
+    let target = knoggin_state::record::Newest {
+        generation: target.generation,
+        sequence: target.sequence,
+    };
+    assert_eq!(newest(x_id).await, Some(target));
+    // A later write reopens the app; then a restore of the earlier snapshot is asked, as
+    // the restore route writes it, and the app is closed and opened through the store call.
+    assert_eq!(save(&r, Some(&x_key), "x after").await.0, 201);
+    let now = (d.clock)();
+    stores
+        .update(user, x_id, |rec| {
+            rec.ask_restore(target, false, false, now).unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(save(&r, None, "personal while x closes").await.0, 201);
+    let closed = fleet
+        .store_call(slot, user, x_id, StoreVerb::Close)
+        .await
+        .unwrap();
+    assert_eq!(closed.state, StoreCallState::Closed);
+    // Only the app closed: the personal store is still open in the container.
+    let container = d
+        .records()
+        .await
+        .into_iter()
+        .find(|c| Some(c.id) == held.container_id)
+        .unwrap();
+    let status = fleet
+        .status(container.id, peer(&container), None, LIMIT)
+        .await
+        .unwrap();
+    let open: Vec<StoreId> = status.stores.iter().map(|s| s.store_id).collect();
+    assert_eq!(open, [personal]);
+    let opened = fleet
+        .store_call(slot, user, x_id, StoreVerb::Open)
+        .await
+        .unwrap();
+    assert_eq!(opened.state, StoreCallState::Open);
+    let done = eventually(LIMIT, || async {
+        let rec = stores.get(x_id).await.unwrap().unwrap().value;
+        rec.restore.is_none() && rec.newest > Some(target)
+    })
+    .await;
+    assert!(done, "the restore was committed");
+    assert_eq!(
+        summaries(&r, Some(&x_key)).await,
+        (200, vec!["x before".to_owned()])
+    );
+    // The same container, the same generation, no park asked for or done.
+    let after = d.lease(user).await;
+    assert_eq!(
+        (after.state, after.container_id, after.generation),
+        (LeaseState::Warm, held.container_id, held.generation)
+    );
+    assert_eq!(after.park_requested(), None);
+    let mut notes = summaries(&r, None).await.1;
+    notes.sort();
+    assert_eq!(notes, ["personal note", "personal while x closes"]);
+    let claimed: Vec<_> = d
+        .records()
+        .await
+        .into_iter()
+        .filter(|c| c.slot.is_some())
+        .collect();
+    assert_eq!(claimed.len(), 1, "one container all along");
+}

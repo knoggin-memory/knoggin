@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The bodies of the container's routes that a router calls: `hello`, `claim`, `park` and `status`,
-//! and the route paths. The router builds them, the container answers them; both sides use these
+//! The bodies of the container's routes that a router calls: `hello`, `claim`, `park`,
+//! `status` and the store call, and the route paths. The router builds them, the container answers them; both sides use these
 //! types so that they agree. The broker's bodies belong to the broker.
 
 use knoggin_core::StoreId;
@@ -33,6 +33,8 @@ pub mod paths {
     pub const PARK: &str = "/internal/v1/park";
     /// `GET`, optionally `?store=<store id>`; answers [`super::StatusAnswer`].
     pub const STATUS: &str = "/internal/v1/status";
+    /// `POST` [`super::StoreCall`]; answers [`super::StoreCallAnswer`].
+    pub const STORE: &str = "/internal/v1/store";
     /// The value of `Knoggin-Internal-Status` on the 503 of a parking container.
     pub const PARKING: &str = "parking";
 }
@@ -106,6 +108,67 @@ pub struct ClaimLimits {
 pub struct ParkRequest {
     /// Why.
     pub reason: ParkReason,
+}
+
+/// The body of the store call: one verb on one store of the claimed slot. Nothing else in
+/// the container pauses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoreCall {
+    /// The store.
+    pub store_id: StoreId,
+    /// What to do.
+    pub verb: StoreVerb,
+}
+
+/// What a store call does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreVerb {
+    /// Saves an open store with unsaved changes now and waits for the commit; otherwise
+    /// nothing.
+    Save,
+    /// Saves, then closes that one store.
+    Close,
+    /// Opens the store through the broker, as a request would.
+    Open,
+    /// Opens the store and writes a full copy when a rule asks for one.
+    Compact,
+}
+
+impl StoreVerb {
+    /// How long the router waits for the answer: 10 seconds for `save` and `close`, 150
+    /// for `open` and `compact`.
+    pub fn limit(self) -> std::time::Duration {
+        std::time::Duration::from_secs(match self {
+            Self::Save | Self::Close => 10,
+            Self::Open | Self::Compact => 150,
+        })
+    }
+}
+
+/// Where a store stands after a store call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreCallState {
+    /// Open in the container.
+    Open,
+    /// Not open in the container.
+    Closed,
+    /// It could not be opened; `reason` says why.
+    Locked,
+}
+
+/// The answer of the store call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreCallAnswer {
+    /// Where the store stands.
+    pub state: StoreCallState,
+    /// The newest snapshot of the store this container committed, if any.
+    pub committed: Option<crate::broker::api::NameParts>,
+    /// For `locked`: the lock reason.
+    pub reason: Option<LockReason>,
 }
 
 /// Where a container stands, in its `status` answer.
@@ -331,6 +394,39 @@ mod tests {
             serde_json::json!(["metadata_reachable", "swap_enabled"])
         );
         assert_eq!(serde_json::from_value::<HelloAnswer>(json).unwrap(), warned);
+    }
+
+    #[test]
+    fn the_store_call_has_the_specified_shape() {
+        let call: StoreCall = serde_json::from_str(
+            r#"{"storeId":"00000000-0000-0000-0000-000000000000","verb":"close"}"#,
+        )
+        .unwrap();
+        assert_eq!(call.verb, StoreVerb::Close);
+        assert!(
+            serde_json::from_str::<StoreCall>(
+                r#"{"storeId":"00000000-0000-0000-0000-000000000000","verb":"park"}"#
+            )
+            .is_err()
+        );
+        let answer = StoreCallAnswer {
+            state: StoreCallState::Locked,
+            committed: Some(crate::broker::api::NameParts {
+                generation: 3,
+                sequence: 4,
+            }),
+            reason: Some(LockReason::OutOfMemory),
+        };
+        assert_eq!(
+            serde_json::to_value(&answer).unwrap(),
+            serde_json::json!({
+                "state": "locked",
+                "committed": { "generation": 3, "sequence": 4 },
+                "reason": "out_of_memory"
+            })
+        );
+        assert_eq!(StoreVerb::Save.limit().as_secs(), 10);
+        assert_eq!(StoreVerb::Compact.limit().as_secs(), 150);
     }
 
     #[test]

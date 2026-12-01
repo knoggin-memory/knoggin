@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The container's routes: `hello`, `claim`,
-//! `park` and `status` for the router, and every forwarded store request, which passes
+//! `park`, `status` and the store call for the router, and every forwarded store request, which passes
 //! the router token, the claim's user, the parking state and the 64 MiB of bodies in
 //! flight before the store layer sees it with a `RequestContext` rebuilt from the
 //! internal headers.
@@ -22,9 +22,12 @@ use axum::routing::{get, post};
 use bytes::Bytes;
 use hyper::body::Frame;
 use knoggin_core::StoreId;
+use knoggin_core::snapshot::SnapshotName;
 use knoggin_http::ctx::{self, RequestContext, headers};
-use knoggin_http::error::{ApiError, Code};
-use knoggin_http::host::{EmbedWaits, Embedder, HostConfig, SnapshotTiming, StoreHost};
+use knoggin_http::error::{ApiError, Code, LockReason};
+use knoggin_http::host::{
+    BackendError, EmbedWaits, Embedder, HostConfig, SnapshotTiming, StoreHost,
+};
 use knoggin_http::mcp::McpConfig;
 use knoggin_http::settings::{IMPORT_LINE_BYTES, StoreLimits};
 use knoggin_http::store_api::store_layer;
@@ -36,9 +39,10 @@ use uuid::Uuid;
 use super::{
     ActivityGuard, BODY_BYTES_IN_FLIGHT, Claim, EMBED_ALLOWANCE, Phase, RouterBackend, Shared,
 };
+use crate::broker::api::NameParts;
 use crate::link::api::{
     ClaimRequest, ContainerPhase, Counters, HelloAnswer, PROTOCOLS, ParkRequest, StatusAnswer,
-    StoreLock, StoreReport, paths,
+    StoreCall, StoreCallAnswer, StoreCallState, StoreLock, StoreReport, StoreVerb, paths,
 };
 use crate::link::{CallRefused, MAX_ANSWER_BYTES, Nonce, verify_router_call};
 use crate::settings::store_budget;
@@ -55,6 +59,7 @@ pub(super) fn app(shared: Arc<Shared>) -> Router {
         .route(paths::CLAIM, post(claim))
         .route(paths::PARK, post(park))
         .route(paths::STATUS, get(status))
+        .route(paths::STORE, post(store_call))
         .route_layer(middleware::from_fn_with_state(shared.clone(), router_call));
     Router::new()
         .route(paths::HELLO, get(hello))
@@ -221,6 +226,73 @@ async fn park(State(s): S, body: Body) -> Response {
     s.park_stands.store(true, Ordering::SeqCst);
     s.wake.notify_one();
     StatusCode::ACCEPTED.into_response()
+}
+
+/// The store call: one verb on one store of the claim, which nothing else in the
+/// container waits for. `compact` opens the store: every save writes a full copy.
+async fn store_call(State(s): S, body: Body) -> Response {
+    let call: StoreCall = match json_body(body).await {
+        Ok(c) => c,
+        Err(e) => return e.into_response(),
+    };
+    if s.lease_lost() {
+        return ApiError::unavailable(2).into_response();
+    }
+    let Some(claim) = s.claim.get().cloned() else {
+        return ApiError::internal().into_response();
+    };
+    if s.phase() == Phase::Parking {
+        return parking();
+    }
+    // An isolated or shared app's container holds that store only. The broker refuses to
+    // open any other store of another slot.
+    if let Slot::Store(own) = claim.slot
+        && own != call.store_id
+    {
+        return ApiError::not_found("No such store").into_response();
+    }
+    let host = &claim.host;
+    let id = call.store_id;
+    let saved = |r: Result<Option<SnapshotName>, BackendError>, state| match r {
+        Ok(committed) => json(&answer(state, committed, None)),
+        Err(e) => {
+            tracing::warn!(store_id = %id, kind = e.kind(), "a store call's save failed");
+            ApiError::unavailable(2).into_response()
+        }
+    };
+    match call.verb {
+        StoreVerb::Save => {
+            let state = if host.is_open(id) {
+                StoreCallState::Open
+            } else {
+                StoreCallState::Closed
+            };
+            saved(host.save(id).await, state)
+        }
+        StoreVerb::Close => saved(host.close(id).await, StoreCallState::Closed),
+        StoreVerb::Open | StoreVerb::Compact => match host.open(id).await {
+            Ok(committed) => json(&answer(StoreCallState::Open, committed, None)),
+            Err(e) => match host.lock_of(id) {
+                Some(reason) => json(&answer(StoreCallState::Locked, None, Some(reason))),
+                None => e.into_response(),
+            },
+        },
+    }
+}
+
+fn answer(
+    state: StoreCallState,
+    committed: Option<SnapshotName>,
+    reason: Option<LockReason>,
+) -> StoreCallAnswer {
+    StoreCallAnswer {
+        state,
+        committed: committed.map(|n| NameParts {
+            generation: n.generation(),
+            sequence: n.sequence(),
+        }),
+        reason,
+    }
 }
 
 #[derive(Deserialize)]

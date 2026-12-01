@@ -142,7 +142,10 @@ let end: ServeEnd = container::serve_on(listener, ServeConfig {
 
 The role answers `hello` (needs `Knoggin-Protocol`; a nonce is answered once; 503 until the
 model is ready and the start checks are done, whose warnings it then lists), `claim`
-(409 `conflict` on a second one), `park` (202) and `status` behind the router token, and any
+(409 `conflict` on a second one), `park` (202), `status` and the store call (`POST
+/internal/v1/store`, `link::api::StoreCall { storeId, verb: save | close | open | compact }`,
+answering `StoreCallAnswer { state: open | closed | locked, committed, reason }`; it touches
+that one store only, and `compact` opens it) behind the router token, and any
 other path as a forwarded store request (`RequestContext::write_internal_headers` plus
 `write_router_call`). While parking it answers 503 with `Knoggin-Internal-Status: parking`.
 
@@ -178,15 +181,20 @@ serve_tls(listener, tls, router, move |peer| {
 - The broker's bodies are `broker::api` (`OpenAnswer`, `UploadLink`, `CommitRequest`, ...);
   errors are `{"error":{"code","message","reason"?}}` with `BrokerCode` (`lease_lost` = 409).
 - Every commit carries `forgetEpoch`: `StoreRecord::note_forget` schedules the purge of older
-  snapshots, and a commit with `restored` runs `StoreRecord::restore_committed`. A
-  `forgetEpoch` more than 1,000,000,000 above the record's is `invalid_argument`. A `restored`
-  that is not the record's waiting restore is 409 `conflict`, reason `restore_changed`, which
-  `RouterBackend` answers by dropping the store unsaved; so is a restore commit whose target is
-  below the floor by then (`StoreRecord::restore_expired`), which also drops the restore as
-  `expired`, and one after which a forget was committed (`StoreRecord::forgot_meanwhile`),
-  dropped as `forgot_meanwhile`. `open` drops a restore that may not happen (log kind
-  `restore_dropped`, reason `expired`, or `forgot_meanwhile` with or without
-  `undo_forgets`) and answers the record's `forgetEpoch`. Every open calls
+  snapshots. `open` checks a waiting restore with `StoreRecord::restore_to_load` and drops one
+  that may not happen (log kind `restore_dropped`; `StoreRecord::drop_restore` with reason
+  `expired` for a day or a wait that is over or no ID, `forgot_meanwhile` with or without
+  `undo_forgets`, `snapshot_missing` for a target not listed); else it answers `restore: {id,
+  from}`. A commit completes a restore only when its `restored: {id, from}` names the record's
+  unfinished restore (`StoreRecord::restore_commit_check`): another one is 409 `conflict`,
+  reason `restore_changed`, which `RouterBackend` answers by dropping the store unsaved; a
+  restore whose target fell below the floor by then, or after which a forget was committed,
+  is dropped (`expired`, `forgot_meanwhile`) and answered the same. The restore's own commit
+  runs `StoreRecord::finish_restore` in the same record update: the snapshot newest until then
+  is marked before-restore for `retention.days` and is the restore's `before`, and the undo
+  rule applies. Every commit ends with `StoreRecord::drop_spent_marks`. A
+  `forgetEpoch` more than 1,000,000,000 above the record's is `invalid_argument`. `open`
+  answers the record's `forgetEpoch`. Every open calls
   `StoreRecord::note_open(first new name, loads restore)`: the open that loads a restore notes
   where its uploads begin (`Restore.opened_after`), and a restore cleared without its commit
   (`StoreRecord::expire_restore` or `fail_restore` at that drop or that refused commit,
@@ -226,7 +234,7 @@ serve_tls(listener, tls, router, move |peer| {
 | `container` | `knoggin serve` role (takes `ContainerEnv`, `BuildInfo`, `test_mode`, listen address, optional local address); the middleware; `hello`/`claim`/`park`/`status` handlers with `link::api`; `RouterBackend` (a `StoreBackend` over the broker); the park sequence |
 | `broker` | the internal listener's routes (`open`, `room`, `snapshots`, `commit`, `parked`, the one-host blob route) with their bodies, limits and per-address counts; the blob route checks the raw path with `names::parse_snapshot_key` and rebuilds the query from the signed parameters (`MemoryStorage` uses S3's names, `x-id` included) |
 | `router` | `knoggin router` wiring (edge layer, forwarder, filter, internal listener, start-up order, peer checks with `Cidr`) |
-| `lease` | lease state machine, claim, Mark gone, wait loop |
+| `lease` | lease state machine, claim, Mark gone, wait loop; `Fleet::store_call(slot, owner, store, verb)` (to the slot's warm container within `StoreVerb::limit`, 10 s or 150 s; none there: `save`/`close` answer `closed`, `open`/`compact` claim one as a system job, at most `SYSTEM_JOBS` (4) per router, neither refused by nor charged to the owner's app containers; a `close` with no answer asks the park, `StoreCallFailed::Parking`) |
 | `pool` | launching (`Launcher::launch`, `describe`, `hello`), pool size |
 | `reconcile` | leader lock and the 30-second loop, rollout (`BuildInfo::compare`) |
 | `testing` | a `Launcher` that runs the container role in process on `127.0.0.x` |
