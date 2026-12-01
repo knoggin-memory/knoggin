@@ -6,22 +6,22 @@
 //! they write a request that the reconcile loop carries out. The binary prints.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use knoggin_core::snapshot::RetainedBecause;
 use knoggin_core::snapshot::{SnapshotName, SnapshotObject, ThinRules, thin};
 use knoggin_core::time::MILLIS_PER_DAY;
-use knoggin_core::{StoreId, Timestamp};
+use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_state::record::{
-    Actor, BeginRefused, ContainerState, LeaseState, Newest, ParkReason, RestoreAsk,
-    RestoreRefused, RestoreState, Rollout, Slot, StoreRecord,
+    Actor, AppAction, AppEvent, BeginRefused, ContainerState, LeaseState, Newest, ParkReason,
+    RestoreAsk, RestoreRefused, RestoreState, Rollout, Slot, StoreRecord,
 };
 use knoggin_state::{
-    Clock, Containers, FieldKeys, Leases, Meta, StateDb, StateError, Stores, reseal,
+    Clock, Containers, FieldKeys, Leases, Members, Meta, StateDb, StateError, Stores, reseal,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -132,6 +132,8 @@ pub struct Admin {
     pub db: Arc<dyn StateDb>,
     /// Stores, sealed with the field key.
     pub stores: Stores,
+    /// People in shared apps, and their changes.
+    pub members: Members,
     /// The bucket.
     pub storage: Arc<dyn ObjectStorage>,
     /// The time.
@@ -163,7 +165,8 @@ impl Admin {
         clock: Clock,
     ) -> Self {
         Self {
-            stores: Stores::new(db.clone(), fields),
+            stores: Stores::new(db.clone(), fields.clone()),
+            members: Members::new(db.clone(), fields),
             db,
             storage,
             clock,
@@ -172,6 +175,54 @@ impl Admin {
 
     fn now(&self) -> i64 {
         (self.clock)()
+    }
+
+    /// Writes `decide` into the record of `store`, which sits under `user`, with the entries
+    /// of "Changes to this app" that `events` finds between the record as read and as
+    /// decided: in the same write for an app that is shared or was until this change, and
+    /// as audit lines once it is done.
+    async fn update_noted<R>(
+        &self,
+        user: UserId,
+        store: StoreId,
+        decide: impl FnMut(&mut StoreRecord) -> Result<R, AdminError>,
+        events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent>,
+    ) -> Result<R, AdminError> {
+        let noted = Mutex::new(Vec::new());
+        let (done, _) = self
+            .stores
+            .update_with(user, store, decide, |old, new| {
+                let found = events(&old.value, new);
+                let writes = if old.value.shared || new.shared {
+                    found
+                        .iter()
+                        .map(|e| self.members.event_write(store, e))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    Vec::new()
+                };
+                *noted.lock().unwrap_or_else(PoisonError::into_inner) = found;
+                Ok(writes)
+            })
+            .await?;
+        for e in noted.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            knoggin_http::edge::audit(store, &e);
+        }
+        Ok(done)
+    }
+
+    /// An entry of `action` by the server admin, now.
+    fn admin_event(&self, action: AppAction, detail: &Value) -> AppEvent {
+        AppEvent {
+            id: Uuid::now_v7(),
+            at_ms: self.now(),
+            actor: None,
+            actor_key: None,
+            as_server_admin: true,
+            action,
+            subject: None,
+            detail: Some(Sensitive::new(detail.to_string())),
+        }
     }
 
     async fn record(&self, store: StoreId) -> Result<StoreRecord, AdminError> {
@@ -295,9 +346,26 @@ impl Admin {
             undoes,
             scope_restore: None,
         };
-        self.stores
-            .update(record.user_id, store, |r| restore_checks(r, &ask, now))
-            .await?;
+        let detail = json!({ "restore": ask.id, "snapshot": snapshot.to_string() });
+        let started = |_: &StoreRecord, new: &StoreRecord| {
+            let action = if undoes.is_some() {
+                AppAction::RestoreUndone
+            } else {
+                AppAction::RestoreStarted
+            };
+            let mut events = vec![self.admin_event(action, &detail)];
+            if flags.undo_forgets && new.holds_forgotten(ask.target) {
+                events.push(self.admin_event(AppAction::ForgetUndone, &detail));
+            }
+            events
+        };
+        self.update_noted(
+            record.user_id,
+            store,
+            |r| restore_checks(r, &ask, now),
+            started,
+        )
+        .await?;
         let targets = self.park_for_restore(&record).await?;
         let leases = Leases::new(self.db.clone());
         let deadline = tokio::time::Instant::now() + wait;
@@ -365,12 +433,23 @@ impl Admin {
     /// pushes out gets its time from the router's next open, not from this machine's clock.
     pub async fn cancel_restore(&self, store: StoreId) -> Result<(), AdminError> {
         let record = self.record(store).await?;
-        self.stores
-            .update(record.user_id, store, |r| {
+        let cancelled = |old: &StoreRecord, _: &StoreRecord| {
+            if old.restore.is_none() {
+                return Vec::new();
+            }
+            let restore = old.last_restore.as_ref().map(|l| l.id);
+            vec![self.admin_event(AppAction::RestoreCancelled, &json!({ "restore": restore }))]
+        };
+        self.update_noted(
+            record.user_id,
+            store,
+            |r| {
                 r.cancel_restore(None);
-                Ok::<_, StateError>(())
-            })
-            .await?;
+                Ok(())
+            },
+            cancelled,
+        )
+        .await?;
         self.park_for_restore(&record).await?;
         Ok(())
     }

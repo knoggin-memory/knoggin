@@ -3866,3 +3866,86 @@ async fn snapshot_and_restore_actions_write_their_records() {
     assert_eq!(kept["detail"]["snapshot"], first.as_str(), "{kept}");
     assert_eq!(r.json["items"][10]["actor"], t.bob_id.as_str());
 }
+
+/// A key's snapshot actions in a shared app are in its changes as the key's, with no
+/// person; a server admin who is not in the app is in them as a server admin.
+#[tokio::test]
+async fn a_keys_and_a_server_admins_snapshot_actions_say_who_did_them() {
+    let t = team_on(S::clocked().await).await;
+    let s = &t.s;
+    let id = store_id(&t.app);
+    let r = s
+        .in_store(
+            &t.carol,
+            &t.app,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "the marker" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    s.e.host.save(id).await.unwrap();
+    s.e.backend.flush_store(id).await.unwrap();
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::POST,
+            &format!("/v1/stores/{}/keys", t.app),
+            Some(json!({
+                "name": "manager",
+                "permissions": ["memory:read", "memory:write", "snapshots:manage"],
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let (key, key_id) = (
+        r.json["secret"].as_str().unwrap().to_owned(),
+        r.json["key"]["id"].as_str().unwrap().to_owned(),
+    );
+    let r = s.token(&key, Method::GET, "/v1/snapshots", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let first = r.json["items"][0]["id"].as_str().unwrap().to_owned();
+    let r = s
+        .token(
+            &key,
+            Method::PATCH,
+            &format!("/v1/snapshots/{first}"),
+            Some(json!({ "kept": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s
+        .cookie(
+            &t.root,
+            Method::PATCH,
+            &format!("/v1/stores/{}/snapshots/{first}", t.app),
+            Some(json!({ "kept": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::GET,
+            &format!("/v1/stores/{}/changes", t.app),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let kept: Vec<&Value> = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "snapshot_kept")
+        .collect();
+    assert_eq!(kept.len(), 2, "{}", r.json);
+    let (by_key, by_admin) = (kept[0], kept[1]);
+    assert_eq!(by_key["actor"], Value::Null, "{by_key}");
+    assert_eq!(by_key["actorKey"], key_id.as_str(), "{by_key}");
+    assert_eq!(by_key["asServerAdmin"], false, "{by_key}");
+    assert_eq!(by_key["detail"]["snapshot"], first.as_str(), "{by_key}");
+    let root_id = id_of(s, &t.root).await;
+    assert_eq!(by_admin["actor"], root_id.as_str(), "{by_admin}");
+    assert_eq!(by_admin["actorKey"], Value::Null, "{by_admin}");
+    assert_eq!(by_admin["asServerAdmin"], true, "{by_admin}");
+}

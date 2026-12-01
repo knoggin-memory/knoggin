@@ -279,7 +279,7 @@ pub(crate) struct ChangeMember {
 pub(crate) struct ChangeView {
     pub(crate) id: Uuid,
     pub(crate) at: Timestamp,
-    /// The person who did it; `null` for the system.
+    /// The person who did it; `null` for the system and for a key.
     pub(crate) actor: Option<UserId>,
     /// The key that did it.
     pub(crate) actor_key: Option<Uuid>,

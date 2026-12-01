@@ -2071,7 +2071,7 @@ pub struct AppEvent {
     pub id: Uuid,
     /// When.
     pub at_ms: i64,
-    /// The person who did it; `None` for the system.
+    /// The person who did it; `None` for the system and for a key.
     pub actor: Option<UserId>,
     /// The key that did it.
     pub actor_key: Option<Uuid>,

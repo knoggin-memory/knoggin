@@ -524,15 +524,22 @@ struct Acting {
 }
 
 impl Acting {
-    /// An entry of "Changes to this app" of `action` by this caller, now.
+    /// An entry of "Changes to this app" of `action` by this caller, now: by the key for a
+    /// key, by the person for anyone else, marked as a server admin's for an operator.
     fn event(
         &self,
         edge: &EdgeState,
         action: AppAction,
         detail: Option<serde_json::Value>,
     ) -> AppEvent {
+        let (actor, actor_key) = match self.actor {
+            Actor::Key(k) => (None, Some(k)),
+            _ => (Some(self.user), None),
+        };
         AppEvent {
-            actor: Some(self.user),
+            actor,
+            actor_key,
+            as_server_admin: self.operator,
             ..edge.event_by(None, action, None, detail)
         }
     }

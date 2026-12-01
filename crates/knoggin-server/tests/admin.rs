@@ -1737,6 +1737,61 @@ async fn a_restore_parks_only_that_slot() {
     assert_eq!(rig.lease_of(Slot::Store(x)).await.park_requested(), None);
 }
 
+/// An operator's restore and its cancel in a shared app are in the app's changes, as a
+/// server admin's with no person and no key, in the same write as the restore.
+#[tokio::test]
+async fn an_operators_restore_and_cancel_are_in_a_shared_apps_changes() {
+    use knoggin_state::record::AppAction;
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let app = rig.app(a.user, "team").await;
+    rig.stores
+        .update(a.user, app, |r| {
+            r.shared = true;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let name = SnapshotName::new(rig.generation(), 1).unwrap();
+    rig.storage.insert(
+        &names::snapshot_key(app, name),
+        bytes::Bytes::from_static(b"s"),
+        Timestamp::from_millis(rig.clock.now()),
+    );
+    admin
+        .restore(app, name, NO_FLAGS, Duration::from_millis(10))
+        .await
+        .unwrap();
+    let restore = rig
+        .stores
+        .get_of(a.user, app)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .last_restore
+        .unwrap()
+        .id;
+    admin.cancel_restore(app).await.unwrap();
+    let events = admin.members.events(app, 10, None).await.unwrap();
+    let actions: Vec<AppAction> = events.iter().map(|e| e.action).collect();
+    assert_eq!(
+        actions,
+        [AppAction::RestoreStarted, AppAction::RestoreCancelled]
+    );
+    for e in &events {
+        assert_eq!(
+            (e.actor, e.actor_key, e.as_server_admin),
+            (None, None, true)
+        );
+    }
+    let detail: serde_json::Value =
+        serde_json::from_str(events[0].detail.as_ref().unwrap().expose()).unwrap();
+    assert_eq!(detail["snapshot"], name.to_string());
+    assert_eq!(detail["restore"], restore.to_string());
+}
+
 /// A store in the middle of a slot change: the restore parks the container that serves it
 /// and the one that still holds it, and is done only once both are.
 #[tokio::test]

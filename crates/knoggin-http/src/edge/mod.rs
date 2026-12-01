@@ -37,6 +37,7 @@ pub mod guard;
 pub mod limits;
 pub mod listen;
 mod members;
+pub use members::audit;
 pub mod oauth;
 pub mod openapi;
 pub(crate) mod shapes;
