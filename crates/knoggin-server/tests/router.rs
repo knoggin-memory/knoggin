@@ -23,6 +23,7 @@ use http_body_util::BodyExt;
 use knoggin_core::{StoreId, UserId};
 use knoggin_http::ctx::{CredentialKind, CredentialRef, Permissions, Serving};
 use knoggin_http::{Code, RequestContext};
+use knoggin_server::admin::{Admin, RetireBefore, STOP_ALL_WAIT, StopAll, stop_all};
 use knoggin_server::launcher::{
     BuildInfo, ContainerInfo, ContainerSpec, LaunchError, LaunchHandle, Launcher, LogLevel,
 };
@@ -988,6 +989,7 @@ async fn a_container_the_launcher_stops_listing_is_marked_gone_on_the_second_pas
                     spec: String::new(),
                 },
                 retire_before_ms: None,
+                launches_stopped: false,
             },
             knoggin_state::Cond::Absent,
         )
@@ -1415,6 +1417,109 @@ async fn retire_before_parks_in_batches_of_a_tenth() {
     for u in &newer {
         assert_eq!(w.lease(*u).await.park_requested(), None);
     }
+}
+
+/// An admin over the world's database, with the rollout record a router writes at start.
+async fn admin_with_rollout(w: &World) -> Admin {
+    let own = BuildSpec {
+        build: BUILD.into(),
+        spec: String::new(),
+    };
+    knoggin_server::rollout::at_start(&Meta::new(w.db.clone()), &own, false)
+        .await
+        .unwrap();
+    Admin::new(
+        w.db.clone(),
+        Arc::new(test_field_keys()),
+        Arc::new(w.storage.without_delete()),
+        w.clock.clock(),
+    )
+}
+
+/// An uninstall: `retire-before --stop-all` stops launches, then every user container. The
+/// pool refills none of them over the passes that follow, and fills again once
+/// `retire-before clear` lets the routers launch.
+#[tokio::test]
+async fn while_launches_are_stopped_the_pool_launches_nothing_until_clear() {
+    let w = World::new().await;
+    let admin = admin_with_rollout(&w).await;
+    let f = w.fleet(BUILD, false, |c| c.containers.pool_target = 2);
+    let mut r = Reconciler::default();
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut r).await.unwrap();
+    wait_ready(&w, 2).await;
+
+    admin.stop_launches().await.unwrap();
+    assert_eq!(
+        stop_all(&*w.launcher, STOP_ALL_WAIT).await,
+        StopAll {
+            stopped: 2,
+            left: Some(0)
+        }
+    );
+    for _ in 0..3 {
+        f.pass(&mut r).await.unwrap();
+        assert!(w.launcher.list().await.unwrap().is_empty());
+        assert_eq!(w.count(ContainerState::Starting).await, 0);
+    }
+    assert_eq!(w.count(ContainerState::Ready).await, 0);
+    // A launch asked for directly is held back too.
+    assert!(
+        !f.launch(BuildSpec {
+            build: BUILD.into(),
+            spec: String::new(),
+        })
+        .await
+        .unwrap()
+    );
+    assert!(w.launcher.list().await.unwrap().is_empty());
+
+    admin.retire_before(RetireBefore::Clear).await.unwrap();
+    f.pass(&mut r).await.unwrap();
+    wait_ready(&w, 2).await;
+    assert_eq!(w.launcher.running(), 2);
+}
+
+/// While launches are stopped a running container is still served and still parks; a
+/// request that then needs a new container gets `unavailable` with `Retry-After: 30`, and
+/// nothing is launched for it.
+#[tokio::test]
+async fn while_launches_are_stopped_a_request_that_needs_a_new_container_is_refused() {
+    let w = World::new().await;
+    let admin = admin_with_rollout(&w).await;
+    let f = w.fleet(BUILD, false, |_| {});
+    let u = user();
+    let id = warm(&f, u).await;
+
+    admin.stop_launches().await.unwrap();
+    assert_eq!(warm(&f, u).await, id, "the running container still serves");
+    let c = w.containers().get(id).await.unwrap().unwrap().value;
+    let peer = knoggin_server::link::Peer {
+        address: c.address.unwrap().parse().unwrap(),
+        pin: c.cert_sha256.unwrap().parse().unwrap(),
+    };
+    assert!(
+        f.park(id, peer, ParkReason::Upgrade).await,
+        "it still parks"
+    );
+    f.finish_parked(id).await.unwrap();
+    assert_eq!(w.lease(u).await.state, LeaseState::Parked);
+    let records = w.containers().list().await.unwrap().len();
+
+    for who in [u, user()] {
+        let e = f
+            .acquire(Slot::User(who), who, Duration::from_secs(8))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.code, e.reason, e.retry_after),
+            (Code::Unavailable, None, Some(30))
+        );
+    }
+    assert_eq!(w.containers().list().await.unwrap().len(), records);
+
+    admin.retire_before(RetireBefore::Clear).await.unwrap();
+    warm(&f, u).await;
 }
 
 // ---- Forwarding -----------------------------------------------------------------------

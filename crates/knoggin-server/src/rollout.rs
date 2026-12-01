@@ -32,6 +32,7 @@ pub async fn at_start(
                     claim: own.clone(),
                     desired: own.clone(),
                     retire_before_ms: None,
+                    launches_stopped: false,
                 },
                 Cond::Absent,
             ),

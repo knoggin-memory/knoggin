@@ -424,6 +424,33 @@ async fn the_store_status_does_not_wake_a_container_and_the_admin_status_counts(
     assert_eq!(v["containers"]["claimed"], 1);
     assert_eq!(v["rollout"], serde_json::Value::Null, "one host");
     assert_eq!(v["users"]["total"], 1);
+    assert_eq!(v["pool"]["launchesStopped"], false);
+    // `admin retire-before --stop-all` stopped launches.
+    let build = knoggin_state::record::BuildSpec {
+        build: "0.1.0".into(),
+        spec: String::new(),
+    };
+    knoggin_state::Meta::new(a.db.clone())
+        .put_rollout(
+            &knoggin_state::record::Rollout {
+                claim: build.clone(),
+                desired: build,
+                retire_before_ms: Some(a.clock.now()),
+                launches_stopped: true,
+            },
+            knoggin_state::Cond::Any,
+        )
+        .await
+        .unwrap();
+    let r = call(
+        &a,
+        CLIENT,
+        req(Method::GET, "/v1/admin/status")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(json(r).await["pool"]["launchesStopped"], true);
 }
 
 #[tokio::test]

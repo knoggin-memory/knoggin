@@ -44,7 +44,8 @@ pub(crate) struct LaunchGate {
 impl Fleet {
     /// Starts one container of `build`: writes its record `starting`, then runs the
     /// launch as a task of the router's own. Returns `false` when a refused launch in the
-    /// last minute holds launches back.
+    /// last minute holds launches back, or while the rollout record stops launches (an
+    /// uninstall stops every user container).
     pub async fn launch(self: &Arc<Self>, build: BuildSpec) -> Result<bool, StateError> {
         let now = self.now();
         {
@@ -52,6 +53,14 @@ impl Fleet {
             if gate.refused_ms.is_some_and(|t| now - t < 60_000) {
                 return Ok(false);
             }
+        }
+        if self
+            .meta
+            .rollout()
+            .await?
+            .is_some_and(|r| r.value.launches_stopped)
+        {
+            return Ok(false);
         }
         let id = Uuid::now_v7();
         let record = Container::starting(

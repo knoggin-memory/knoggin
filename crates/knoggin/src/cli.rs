@@ -771,6 +771,11 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 }
                 at => at,
             };
+            // Before the time and the wait, so that no router launches a container the stop
+            // would miss; parking goes on.
+            if pods.is_some() {
+                admin.stop_launches().await?;
+            }
             let active = admin.retire_before(at).await?;
             let waited = match (wait, at) {
                 (Some(seconds), admin::RetireBefore::At(t)) => {
@@ -827,6 +832,7 @@ fn retire_report(
     if let Some(done) = stopped {
         value["stoppedPods"] = json!(done.stopped);
         value["podsLeft"] = json!(done.left);
+        lines.push("no router launches a user container until `admin retire-before clear`".into());
         lines.push(format!("stopped {} user pods", done.stopped));
         let wait = knoggin_server::admin::STOP_ALL_WAIT.as_secs();
         match done.left {
@@ -1927,7 +1933,9 @@ mod tests {
             (
                 json!({ "activeLeases": 0, "running": 0, "stoppedPods": 2, "podsLeft": 0 }),
                 format!(
-                    "0 leases are still active.\nno container started before {at} is running\nstopped 2 user pods"
+                    "0 leases are still active.\nno container started before {at} is running\n\
+                     no router launches a user container until `admin retire-before clear`\n\
+                     stopped 2 user pods"
                 ),
                 0
             )

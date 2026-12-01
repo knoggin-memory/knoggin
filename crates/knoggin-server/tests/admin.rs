@@ -395,6 +395,47 @@ async fn retire_before_wait_ends_when_the_last_older_container_is_gone() {
     ending.await.unwrap();
 }
 
+/// `retire-before --stop-all` stops launches in the rollout record; another time keeps
+/// them stopped, and only `retire-before clear` lets them start again.
+#[tokio::test]
+async fn stop_launches_holds_until_retire_before_clear() {
+    let clock = TestClock::new();
+    let (admin, _) = bare_admin(&clock).await;
+    let meta = Meta::new(admin.db.clone());
+    let read = || async { meta.rollout().await.unwrap().unwrap().value };
+    // No router has written the rollout record yet.
+    assert!(matches!(
+        admin.stop_launches().await,
+        Err(AdminError::Refused(_))
+    ));
+    let own = BuildSpec {
+        build: "0.1.0".into(),
+        spec: String::new(),
+    };
+    knoggin_server::rollout::at_start(&meta, &own, false)
+        .await
+        .unwrap();
+    assert!(!read().await.launches_stopped);
+
+    admin.retire_before(RetireBefore::Now).await.unwrap();
+    admin.stop_launches().await.unwrap();
+    let record = read().await;
+    assert!(record.launches_stopped);
+    assert_eq!(record.retire_before_ms, Some(clock.now()));
+    assert_eq!(record.claim, own);
+
+    let at = Timestamp::parse_rfc3339("2026-11-23T10:00:00Z").unwrap();
+    admin.retire_before(RetireBefore::At(at)).await.unwrap();
+    let record = read().await;
+    assert!(record.launches_stopped);
+    assert_eq!(record.retire_before_ms, Some(at.millis()));
+
+    admin.retire_before(RetireBefore::Clear).await.unwrap();
+    let record = read().await;
+    assert!(!record.launches_stopped);
+    assert_eq!(record.retire_before_ms, None);
+}
+
 /// A database whose reads fail while `down` is set: a failover or a dropped connection.
 #[derive(Debug)]
 struct Flaky {

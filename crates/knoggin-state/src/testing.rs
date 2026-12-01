@@ -1858,6 +1858,7 @@ async fn leader_and_rollout(db: &Arc<dyn StateDb>, clock: &TestClock) {
         claim: spec.clone(),
         desired: spec,
         retire_before_ms: None,
+        launches_stopped: false,
     };
     meta.put_rollout(&r, Cond::Absent).await.unwrap();
     let got = meta.rollout().await.unwrap().unwrap();
@@ -2308,6 +2309,7 @@ async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixtur
             claim: spec.clone(),
             desired: spec,
             retire_before_ms: None,
+            launches_stopped: false,
         },
         Cond::Absent,
     )
