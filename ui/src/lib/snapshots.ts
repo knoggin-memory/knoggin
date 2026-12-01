@@ -4,9 +4,6 @@
 import type { FoldedHour, Snapshot, WhoView } from './api/shapes';
 import { dayMonth, dayMonthTime } from './format';
 
-const HOUR = 3_600_000;
-const DAY = 24 * HOUR;
-
 const KIND: Record<string, string> = { automatic: 'Automatic', manual: 'Manual', before_restore: 'Before restore' };
 
 /** The name to show: its own, or the default drawn in local time (the API sends it in UTC). */
@@ -103,13 +100,6 @@ export function withFolds(items: Snapshot[], folded: FoldedHour[]): Row[] {
   return rows;
 }
 
-/** Whether no window of thinning holds the snapshot any more once nobody keeps it: past its
- *  last hourly and daily window and, for a manual or before-restore one, its own time.
- *  ponytail: by time alone; a point inside its windows that another point outranks is also
- *  released to a 24-hour removal, and the row shows that after the change. */
-export function pastWindows(s: Snapshot, retentionDays: number, now = Date.now()): boolean {
-  const t = Math.min(Date.parse(s.takenAt), now);
-  const windowsEnd = Math.max(t + DAY, Math.floor(t / DAY) * DAY + retentionDays * DAY);
-  const marked = s.kind === 'automatic' ? 0 : Date.parse(s.markedAt ?? s.takenAt) + retentionDays * DAY;
-  return now >= windowsEnd && now >= marked;
-}
+/** Whether `text` has the shape of a store ID (a UUID). Anything else, such as `..`, would
+ *  lead a request built from it to another route. */
+export const isStoreId = (text: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text);

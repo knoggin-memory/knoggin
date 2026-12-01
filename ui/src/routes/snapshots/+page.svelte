@@ -21,11 +21,13 @@
   import { session } from '$lib/session.svelte';
   import { ago, bytes, dayMonth, dayMonthTime, days, ms } from '$lib/format';
   import { cleanupDelayed, restoreFailed, snapshotRefusal, SNAPSHOTS, type Named } from '$lib/sentences';
-  import { chips, controls, displayName, keptTitle, pastWindows, roleOf, staysText, whoText, withFolds } from '$lib/snapshots';
+  import { chips, controls, displayName, isStoreId, keptTitle, roleOf, staysText, whoText, withFolds } from '$lib/snapshots';
 
   const DAY = 86_400_000;
   const stores = storesQuery();
-  const id = $derived(page.url.searchParams.get('store') ?? store.id);
+  const asked = $derived(page.url.searchParams.get('store'));
+  /** The store, or `null` for a `?store=` that is not a store ID: no request is built from it. */
+  const id = $derived(asked === null ? store.id : isStoreId(asked) ? asked : null);
   const current = $derived(stores.data?.find((s) => s.id === id));
   const storeName = $derived(current?.kind === 'personal' ? 'Personal store' : (current?.name ?? 'This store'));
   const role = $derived(roleOf({ local: !!session.local, remoteLocal: session.remoteLocal, own: !stores.isSuccess || !!current, isAdmin: session.isAdmin }));
@@ -42,8 +44,11 @@
   }));
   const data = $derived(list.data);
   const rows = $derived(data ? withFolds(data.items, data.folded) : []);
-  /** The points of each folded hour that has been opened. */
-  let hours = $state<Record<string, Snapshot[] | 'loading'>>({});
+  /** The points of each folded hour that has been opened, for this store only. */
+  let hours = $derived.by<Record<string, Snapshot[] | 'loading'>>(() => {
+    void id;
+    return {};
+  });
   const all = $derived([...(data?.items ?? []), ...Object.values(hours).flatMap((h) => (h === 'loading' ? [] : h))]);
   const byId = (sid: string | null | undefined) => all.find((s) => s.id === sid);
   const refresh = async () => {
@@ -57,13 +62,17 @@
       return;
     }
     hours = { ...hours, [hour]: 'loading' };
+    const from = id;
+    let items: Snapshot[] | null = null;
     try {
-      const r = await get<SnapshotList>(`${base}/snapshots`, { query: { hour } });
-      hours = { ...hours, [hour]: r.items };
+      items = (await get<SnapshotList>(`${base}/snapshots`, { query: { hour } })).items;
     } catch {
-      const { [hour]: _, ...rest } = hours;
-      hours = rest;
+      /* the fold stays closed */
     }
+    // Another store was opened meanwhile: its folds are its own.
+    if (from !== id) return;
+    const { [hour]: _, ...rest } = hours;
+    hours = items ? { ...rest, [hour]: items } : rest;
   }
 
   // The banners.
@@ -97,7 +106,7 @@
   }
   const one = (s: Snapshot) => `${base}/snapshots/${encodeURIComponent(s.id)}`;
   const keep = (s: Snapshot) => rowAct(s, () => patch(one(s), { kept: true }));
-  const release = (s: Snapshot) => (pastWindows(s, retention) ? show('release', s) : rowAct(s, () => patch(one(s), { kept: false })));
+  const release = (s: Snapshot) => (s.releaseRemoves ? show('release', s) : rowAct(s, () => patch(one(s), { kept: false })));
   const undelete = (s: Snapshot) => rowAct(s, () => patch(one(s), { deleted: false }));
   const copyId = (s: Snapshot) => navigator.clipboard.writeText(s.id).catch(() => undefined);
   let cancelError = $state<string | null>(null);
@@ -255,11 +264,13 @@
   <PageHeader title="Snapshots" meta={storeName} />
   <div class="toolbar">
     <p class="lede">{SNAPSHOTS.intro(days(retention))}</p>
-    {#if can.manage}<div class="end"><button type="button" class="btn-primary" onclick={() => show('now')}>Snapshot now</button></div>{/if}
+    {#if can.manage && id}<div class="end"><button type="button" class="btn-primary" onclick={() => show('now')}>Snapshot now</button></div>{/if}
   </div>
   {#if !can.manage}<p class="caption">{SNAPSHOTS.lookOnly}</p>{/if}
 
-  {#if list.isPending}
+  {#if asked !== null && !id}
+    <div class="empty"><p>No store with this ID.</p></div>
+  {:else if list.isPending}
     <Loading />
   {:else if list.isError || !data}
     <LoadFailed error={list.error} onretry={() => list.refetch()} />

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { describe, expect, it } from 'vitest';
 import type { Snapshot } from './api/shapes';
-import { chips, controls, displayName, keptTitle, pastWindows, roleOf, staysText, whoText, withFolds } from './snapshots';
+import { chips, controls, displayName, keptTitle, isStoreId, roleOf, staysText, whoText, withFolds } from './snapshots';
 
 const UTC = 'UTC';
 const snap = (over: Partial<Snapshot> = {}): Snapshot => ({
@@ -17,6 +17,7 @@ const snap = (over: Partial<Snapshot> = {}): Snapshot => ({
   kept: false,
   keptBy: null,
   keptAt: null,
+  releaseRemoves: false,
   createdBy: null,
   setIds: [],
   stays: 'thinning',
@@ -96,15 +97,11 @@ describe('folded hours', () => {
   });
 });
 
-describe('stop keeping', () => {
-  const now = Date.parse('2026-12-10T12:00:00Z');
-  it('asks first only past every window', () => {
-    expect(pastWindows(snap({ takenAt: '2026-11-26T09:12:00Z' }), 7, now)).toBe(true);
-    expect(pastWindows(snap({ takenAt: '2026-12-09T20:00:00Z' }), 7, now)).toBe(false);
-    // One day of retention: yesterday's point is still in its hourly window.
-    expect(pastWindows(snap({ takenAt: '2026-12-09T20:00:00Z' }), 1, now)).toBe(false);
-    expect(pastWindows(snap({ takenAt: '2026-12-02T09:00:00Z' }), 7, now)).toBe(true);
-    // A manual one holds its own 7 days from when it was marked.
-    expect(pastWindows(snap({ kind: 'manual', takenAt: '2026-12-01T09:00:00Z', markedAt: '2026-12-05T09:00:00Z' }), 7, now)).toBe(false);
+describe('store IDs', () => {
+  it('takes a UUID and nothing that could reach another route', () => {
+    expect(isStoreId('0b5a7c1e-3f2d-4e6a-9b8c-1d2e3f4a5b6c')).toBe(true);
+    expect(isStoreId('0B5A7C1E-3F2D-4E6A-9B8C-1D2E3F4A5B6C')).toBe(true);
+    for (const bad of ['', '..', '.', '../admin', '../../v1/account/undelete#', '0b5a7c1e-3f2d-4e6a-9b8c-1d2e3f4a5b6c/..', '0b5a7c1e-3f2d-4e6a-9b8c-1d2e3f4a5b6c?x', 'personal'])
+      expect(isStoreId(bad), bad).toBe(false);
   });
 });
