@@ -569,8 +569,10 @@ async fn open(
     // restore this open loads notes where its uploads begin.
     let mut next = record.value.clone();
     next.holder = Some(me);
-    if dropped.is_some() {
-        next.abandon_restore(Some(now_ms));
+    match dropped {
+        Some("forgot_meanwhile") => next.fail_restore("forgot_meanwhile", Some(now_ms)),
+        Some(_) => next.expire_restore(Some(now_ms)),
+        None => {}
     }
     let names: Vec<SnapshotName> = listed.iter().map(|(n, _)| *n).collect();
     let link_ttl_ms = i64::try_from(broker.config.link_ttl.as_millis()).unwrap_or(i64::MAX);
@@ -1011,13 +1013,13 @@ async fn commit(
                     // through an outage past the purge): the day is over. The restore is
                     // dropped as expired, and what was uploaded for it is abandoned.
                     Some(_) if r.restore_expired(now_ms) => {
-                        r.abandon_restore(Some(now_ms));
+                        r.expire_restore(Some(now_ms));
                         return Ok(Committed::Dropped("expired"));
                     }
                     // A forget was committed after the restore was asked for: dropped like at
                     // open, with or without a person's yes, so that forget is never undone.
                     Some(_) if r.forgot_meanwhile() => {
-                        r.abandon_restore(Some(now_ms));
+                        r.fail_restore("forgot_meanwhile", Some(now_ms));
                         return Ok(Committed::Dropped("forgot_meanwhile"));
                     }
                     Some(_) => {}

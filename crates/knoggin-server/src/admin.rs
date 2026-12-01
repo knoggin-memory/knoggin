@@ -273,7 +273,7 @@ impl Admin {
         let record = self.record(store).await?;
         self.stores
             .update(record.user_id, store, |r| {
-                r.abandon_restore(None);
+                r.cancel_restore(None);
                 Ok::<_, StateError>(())
             })
             .await?;

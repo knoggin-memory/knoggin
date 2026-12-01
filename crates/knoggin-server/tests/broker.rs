@@ -1667,7 +1667,9 @@ async fn a_commit_with_a_higher_forget_counter_schedules_a_purge() {
     assert_eq!(record.forget_epoch, 1);
     let purge = record.pending_purges[0];
     assert_eq!((purge.first, purge.below), (at(g, 2), at(g, 2)));
-    assert!(purge.due_ms > now + DAY_MS && purge.due_ms <= now + DAY_MS + HOUR_MS);
+    assert!(
+        purge.due_ms.unwrap() > now + DAY_MS && purge.due_ms.unwrap() <= now + DAY_MS + HOUR_MS
+    );
     // A lower or equal counter does not.
     assert_eq!(
         commit_epoch(&rig, id, a, (g, 3), 1, None).await.0,
@@ -1975,7 +1977,7 @@ async fn a_restore_commit_after_its_target_fell_below_the_floor_is_refused() {
     assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
     commit_epoch(&rig, id, a, (g, 1), 0, None).await;
     commit_epoch(&rig, id, a, (g, 2), 1, None).await;
-    let due = record_of(&rig, a).await.pending_purges[0].due_ms;
+    let due = record_of(&rig, a).await.pending_purges[0].due_ms.unwrap();
     let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {

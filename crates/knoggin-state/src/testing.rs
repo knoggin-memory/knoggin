@@ -30,9 +30,9 @@ use crate::keys::{self, ONE};
 use crate::meta::ProviderCursor;
 use crate::record::{
     Account, Actor, ChainFigures, Container, ContainerState, EndKind, Holder, Keeper, KeeperId,
-    Leader, Lease, LeaseState, MarkKind, NameRange, Newest, ParkReason, Permission, RebaseDue,
-    RestoreAsk, Rollout, Slot, SnapshotText, StopReason, StoreKey, StoreKind, StoreRecord,
-    Versioned, utc_day,
+    Leader, Lease, LeaseState, MarkKind, NameRange, Newest, ParkReason, PendingPurge, Permission,
+    RebaseDue, RestoreAsk, Rollout, Slot, SnapshotText, StopReason, StoreKey, StoreKind,
+    StoreRecord, Versioned, utc_day,
 };
 use crate::reseal::{self, Report};
 use crate::seal::FieldKeys;
@@ -1998,6 +1998,13 @@ async fn marks_restores_and_chain_figures_round_trip(
         attempts: 2,
         next_try_ms: now + 1000,
     });
+    // A purge that waits for its full copy has no due time yet.
+    expected.pending_purges.push(PendingPurge {
+        first: at(7),
+        below: at(8),
+        due_ms: None,
+        last_epoch: 1,
+    });
     stores
         .update(user.id, id, |r| {
             *r = expected.clone();
@@ -2018,6 +2025,12 @@ async fn marks_restores_and_chain_figures_round_trip(
     assert_eq!(view.thin_marks(now), expected.thin_marks(now));
     assert_eq!(view.thin_marks(now).len(), 2);
     assert_eq!(view.restore.map(|r| r.target), Some(at(3)));
+    // Never due while it waits: no floor, and its undo point is kept.
+    assert_eq!(view.floor_at(now + 30 * MILLIS_PER_DAY), None);
+    assert_eq!(
+        view.not_due_firsts(now + 30 * MILLIS_PER_DAY),
+        [at(7).name().unwrap()]
+    );
     let again = view.read_again(&**db).await.unwrap().unwrap();
     assert_eq!(again.thin_marks(now), expected.thin_marks(now));
 }

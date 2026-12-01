@@ -92,7 +92,9 @@ fn one_restore_in_five_minutes_and_six_an_hour() {
     let mut r = record();
     let first = ask(n(1, 3));
     r.begin_restore(&first, T0).unwrap();
-    r.cancel_restore(Some(T0));
+    r.note_open(n(2, 1), true);
+    r.finish_restore(first.id, n(2, 1), Some(n(1, 9)), 0, T0, 7)
+        .unwrap();
     assert_eq!(
         r.begin_restore(&ask(n(1, 4)), T0 + MIN),
         Err(BeginRefused::RateLimited {
@@ -312,7 +314,7 @@ fn marks_that_protect_nothing_are_dropped() {
     assert_eq!(r.kept_bytes, 50);
     assert!(r.marks.iter().all(|m| m.name != n(1, 2)));
     // The forget's day ends: below the floor nothing is kept, kept or not.
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     r.drop_spent_marks(due);
     assert_eq!(r.kept_bytes, 0);
     assert_eq!(
@@ -330,7 +332,7 @@ fn marks_that_protect_nothing_are_dropped() {
 fn a_new_mark_past_the_limit_is_refused() {
     let mut r = record();
     for s in 0..MAX_MARKS as u64 {
-        r.mark_of(n(1, s + 1), T0).unwrap();
+        r.mark_of(n(1, s + 1), T0).unwrap().keep_until_ms = Some(T0 + HOUR);
     }
     assert_eq!(r.mark_of(n(2, 1), T0).err(), Some(MarksFull));
     assert_eq!(
@@ -339,4 +341,162 @@ fn a_new_mark_past_the_limit_is_refused() {
     );
     // An existing mark is still found.
     assert!(r.mark_of(n(1, 1), T0).is_ok());
+    // Once those protect nothing, they make room.
+    r.mark_of(n(2, 1), T0 + HOUR).unwrap();
+    assert_eq!(r.marks.len(), 1);
+}
+
+#[test]
+fn a_keep_after_an_expired_keeper_counts_only_the_live_keep() {
+    let mut r = record();
+    let set = Keeper {
+        until_ms: Some(T0 + HOUR),
+        ..keeper(KeeperId::Set(Uuid::now_v7()))
+    };
+    r.keep(n(1, 4), set, 10, T0).unwrap();
+    assert_eq!(r.kept_bytes, 10);
+    // The set's time is over, and no writer dropped it yet.
+    let user = KeeperId::User(UserId::from_uuid(Uuid::now_v7()));
+    r.keep(n(1, 4), keeper(user), 50, T0 + 2 * HOUR).unwrap();
+    assert_eq!(r.kept_bytes, 50, "only the live keep counts");
+    assert_eq!(r.marks[0].keepers.len(), 1);
+    r.release(n(1, 4), user, T0 + 2 * HOUR);
+    assert_eq!(r.kept_bytes, 0);
+    assert!(r.marks.is_empty());
+    // A keeper whose time is over already counts nothing.
+    let late = Keeper {
+        until_ms: Some(T0),
+        ..keeper(KeeperId::Set(Uuid::now_v7()))
+    };
+    r.keep(n(1, 5), late, 70, T0 + MIN).unwrap();
+    assert_eq!(r.kept_bytes, 0);
+    // The same keeper keeping again for a shorter time that is over gives the bytes back.
+    r.keep(n(1, 6), keeper(user), 20, T0).unwrap();
+    let ended = Keeper {
+        until_ms: Some(T0 + MIN),
+        ..keeper(user)
+    };
+    r.keep(n(1, 6), ended, 20, T0 + 2 * MIN).unwrap();
+    assert_eq!(r.kept_bytes, 0);
+}
+
+#[test]
+fn a_manual_snapshot_stays_manual_through_later_restores() {
+    let mut r = record();
+    let manual = r.mark_of(n(1, 9), T0).unwrap();
+    manual.kind = MarkKind::Manual;
+    manual.keep_until_ms = Some(T0 + 7 * DAY);
+    let mut now = T0 + MIN;
+    for g in 2..=5 {
+        let a = ask(n(1, 3));
+        r.begin_restore(&a, now).unwrap();
+        let before = r.newest.unwrap();
+        r.finish_restore(a.id, n(g, 1), Some(before), 0, now, 7)
+            .unwrap();
+        r.newest = Some(n(g, 1));
+        now += 10 * MIN;
+    }
+    let mark = r.marks.iter().find(|m| m.name == n(1, 9)).unwrap();
+    assert_eq!(
+        (mark.kind, mark.marked_ms, mark.keep_until_ms),
+        (MarkKind::Manual, T0, Some(T0 + MIN + 7 * DAY))
+    );
+    let mut held: Vec<Newest> = r
+        .marks
+        .iter()
+        .filter(|m| m.kind == MarkKind::BeforeRestore)
+        .map(|m| m.name)
+        .collect();
+    held.sort();
+    assert_eq!(held, [n(2, 1), n(3, 1), n(4, 1)]);
+}
+
+#[test]
+fn an_undo_undoes_only_the_last_done_restore_back_to_its_before() {
+    let done = |r: &mut StoreRecord, at: i64| {
+        let a = ask(n(1, 3));
+        r.begin_restore(&a, at).unwrap();
+        r.note_open(n(2, 1), true);
+        r.finish_restore(a.id, n(2, 1), Some(n(1, 9)), 0, at, 7)
+            .unwrap();
+        r.newest = Some(n(2, 1));
+        a.id
+    };
+    let undo = |id, target| RestoreAsk {
+        undoes: Some(id),
+        ..ask(target)
+    };
+    // Not done: cancelled.
+    let mut r = record();
+    let a = ask(n(1, 3));
+    r.begin_restore(&a, T0).unwrap();
+    r.cancel_restore(Some(T0));
+    assert_eq!(
+        r.begin_restore(&undo(a.id, n(1, 9)), T0 + MIN),
+        Err(BeginRefused::NotAnUndo)
+    );
+    // Done, but the target is not its before.
+    let mut r = record();
+    let id = done(&mut r, T0);
+    assert_eq!(
+        r.clone().begin_restore(&undo(id, n(1, 2)), T0 + MIN),
+        Err(BeginRefused::NotAnUndo)
+    );
+    // Not the store's last: a retry after the undo.
+    let first = undo(id, n(1, 9));
+    r.begin_restore(&first, T0 + MIN).unwrap();
+    r.note_open(n(3, 1), true);
+    r.finish_restore(first.id, n(3, 1), Some(n(2, 1)), 0, T0 + MIN, 7)
+        .unwrap();
+    assert_eq!(
+        r.begin_restore(&undo(id, n(1, 9)), T0 + 2 * MIN),
+        Err(BeginRefused::NotAnUndo)
+    );
+    // The undo of the undo is one.
+    r.begin_restore(&undo(first.id, n(2, 1)), T0 + 3 * MIN)
+        .unwrap();
+}
+
+#[test]
+fn an_api_key_is_never_a_person() {
+    let mut r = record();
+    r.note_forget(n(1, 5), 1, T0);
+    let key = RestoreAsk {
+        by: Actor::Key(Uuid::now_v7()),
+        person: true,
+        undo_forgets: true,
+        ..ask(n(1, 3))
+    };
+    assert_eq!(
+        r.begin_restore(&key, T0 + MIN),
+        Err(BeginRefused::PersonNeeded)
+    );
+    assert_eq!(r.restore, None);
+}
+
+#[test]
+fn the_operators_restore_and_a_commit_keep_both_fields_together() {
+    // The operator's restore is the store's last restore too, and counts toward the rate.
+    let mut r = record();
+    r.ask_restore(n(1, 3), false, false, T0).unwrap();
+    let last = r.last_restore.clone().unwrap();
+    assert_eq!(
+        (last.by, last.target, last.state, last.recent_ms),
+        (Actor::Operator, n(1, 3), RestoreState::Waiting, vec![T0])
+    );
+    r.note_open(n(2, 1), true);
+    // A commit that matches the restore by its target finishes the last restore.
+    r.restore_committed(n(1, 3), n(2, 1), 1, T0 + MIN);
+    assert_eq!(r.restore, None);
+    assert_eq!(r.last_restore.clone().unwrap().state, RestoreState::Done);
+    assert!(matches!(
+        r.begin_restore(&ask(n(1, 4)), T0 + 2 * MIN),
+        Err(BeginRefused::RateLimited { .. })
+    ));
+    // And an operator's restore is finished by the ID it was given.
+    r.ask_restore(n(1, 4), false, false, T0 + HOUR).unwrap();
+    let id = r.last_restore.as_ref().unwrap().id;
+    r.finish_restore(id, n(3, 1), Some(n(2, 1)), 1, T0 + HOUR, 7)
+        .unwrap();
+    assert_eq!(r.last_restore.unwrap().state, RestoreState::Done);
 }

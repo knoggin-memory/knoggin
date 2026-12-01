@@ -189,7 +189,8 @@ serve_tls(listener, tls, router, move |peer| {
   `undo_forgets`) and answers the record's `forgetEpoch`. Every open calls
   `StoreRecord::note_open(first new name, loads restore)`: the open that loads a restore notes
   where its uploads begin (`Restore.opened_after`), and a restore cleared without its commit
-  (`StoreRecord::abandon_restore`: at that drop, at `--cancel`, at that refused commit) becomes
+  (`StoreRecord::expire_restore` or `fail_restore` at that drop or that refused commit,
+  `cancel_restore` at `--cancel`) becomes
   an `AbandonedRange` that the store's next open closes at its own first name. `open` never
   loads a name in one (`StoreRecord::abandoned`); thinning removes them when the forgets their
   target held fall due (`StoreRecord::abandoned_names`), and `admin snapshots` and `admin
