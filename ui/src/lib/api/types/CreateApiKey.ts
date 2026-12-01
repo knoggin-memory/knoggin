@@ -6,7 +6,8 @@
  */
 export type CreateApiKey = { name: string, 
 /**
- * `["memory:read"]` or both (the default).
+ * `["memory:read"]`, both memory permissions (the default), or both and
+ * `snapshots:manage` (rename, keep, delete and restore the store's snapshots).
  */
 permissions: Array<string> | null, 
 /**
