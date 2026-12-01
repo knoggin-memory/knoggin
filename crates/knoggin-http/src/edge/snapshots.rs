@@ -1339,7 +1339,10 @@ impl<'a> Listing<'a> {
         let floor = self.record.floor_at(self.now).and_then(Newest::name);
         order.retain(|&i| {
             let name = self.files[i].name;
-            complete_restore_point(&files, name, floor)
+            // A waiting entry stays visible while its path is incomplete. Restore
+            // selection still requires a complete path.
+            (self.labels[i] == Some(RetainedBecause::Waiting)
+                || complete_restore_point(&files, name, floor))
                 && !self.record.marks.iter().any(|m| {
                     m.name == name.into()
                         && m.delete_due_ms.is_some_and(|due| due <= self.now)
