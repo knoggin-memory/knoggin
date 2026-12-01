@@ -3446,7 +3446,7 @@
               "object",
               "null"
             ],
-            "description": "`{ target }` on a server."
+            "description": "`{ target, launchesStopped }` on a server. `launchesStopped` is true from\n`admin retire-before --stop-all` until `admin retire-before clear`: no router\nlaunches a user container meanwhile."
           },
           "retireBefore": {
             "oneOf": [

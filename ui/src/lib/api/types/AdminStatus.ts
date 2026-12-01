@@ -21,7 +21,9 @@ storage: JsonValue | null, dataDir: string | null,
  */
 containers: JsonValue | null, 
 /**
- * `{ target }` on a server.
+ * `{ target, launchesStopped }` on a server. `launchesStopped` is true from
+ * `admin retire-before --stop-all` until `admin retire-before clear`: no router
+ * launches a user container meanwhile.
  */
 pool: JsonValue | null, 
 /**
