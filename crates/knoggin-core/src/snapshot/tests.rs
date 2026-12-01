@@ -826,7 +826,9 @@ mod thinning {
 
     #[test]
     fn a_file_that_is_not_on_a_complete_path_waits_a_day() {
-        // 3 names a missing 2; two files are named 5. Neither is a point.
+        // 3 names a missing 2; two files are named 5. Neither is a point. They hold an hour
+        // that no point holds, so they wait while it lasts, and one 5 keeps the full copy 1
+        // it is built on.
         let objects = [
             file(1, None, NOW - 30 * DAY),
             file(3, Some(2), NOW - HOUR),
@@ -841,7 +843,7 @@ mod thinning {
         assert_eq!(
             with_rules(&objects, &rules, NOW),
             [
-                None,
+                Some("chain"),
                 Some("waiting"),
                 Some("waiting"),
                 Some("waiting"),
@@ -936,10 +938,63 @@ mod thinning {
     }
 
     #[test]
+    fn a_chain_missing_its_full_copy_keeps_its_window_points_while_the_windows_last() {
+        // Full copy 1, change 2 on it, change 3 on 2: each the daily point of its day and
+        // older than a day. Full copy 4 is the recorded newest.
+        let objects = [
+            file(1, None, NOW - 3 * DAY),
+            file(2, Some(1), NOW - 2 * DAY),
+            file(3, Some(2), NOW - DAY - HOUR),
+            file(4, None, NOW - HOUR),
+        ];
+        let rules = ThinRules {
+            newest: Some(name(4)),
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [Some("daily"), Some("daily"), Some("daily"), Some("newest")]
+        );
+        // A listing without 1: 2 and 3 are no points, and nothing that was one is removed.
+        let listed = &objects[1..];
+        assert_eq!(
+            with_rules(listed, &rules, NOW),
+            [Some("waiting"), Some("waiting"), Some("newest")]
+        );
+        // 1 is gone for good: each waits as long as its day would have kept it, 2 longer
+        // while 3 is built on it, then both go.
+        assert_eq!(
+            with_rules(listed, &rules, NOW + 4 * DAY),
+            [Some("waiting"), Some("waiting"), Some("newest")]
+        );
+        assert_eq!(
+            with_rules(listed, &rules, NOW + 5 * DAY),
+            [Some("chain"), Some("waiting"), Some("newest")]
+        );
+        assert_eq!(
+            with_rules(listed, &rules, NOW + 6 * DAY),
+            [None, None, Some("newest")]
+        );
+        // A file that is no point never pushes a point out of its window: 5 is built on a
+        // missing file, newer than 4 in 4's hour, and waits only its day.
+        let late = [
+            file(4, None, NOW - HOUR),
+            file(5, Some(3), NOW - HOUR + MIN),
+        ];
+        assert_eq!(
+            with_rules(&late, &rules, NOW),
+            [Some("newest"), Some("waiting")]
+        );
+        assert_eq!(with_rules(&late, &rules, NOW + DAY), [Some("newest"), None]);
+    }
+
+    #[test]
     fn one_full_copy_missing_from_one_listing_deletes_nothing() {
-        // Two chains, all of it older than any window: full copy 1 with 2 and kept 3; full
-        // copy 4 with 5 and the recorded newest 6. Whichever full copy one listing misses,
-        // no file of it is removed.
+        // Three chains: full copy 1 with 2 and kept 3; full copy 4 with 5 and the recorded
+        // newest 6, all of it older than any window; full copy 7 with 8 and 9, the daily
+        // points of three days, each older than a day. Whichever full copy one listing
+        // misses, no file of it is removed.
         let old = NOW - 30 * DAY;
         let all = [
             file(1, None, old),
@@ -948,6 +1003,9 @@ mod thinning {
             file(4, None, old),
             file(5, Some(4), old),
             file(6, Some(5), old),
+            file(7, None, NOW - 3 * DAY),
+            file(8, Some(7), NOW - 2 * DAY),
+            file(9, Some(8), NOW - DAY - HOUR),
         ];
         let mut marks = [mark(3, MarkKind::Auto)];
         marks[0].kept = true;
@@ -958,7 +1016,7 @@ mod thinning {
             ..ThinRules::default()
         };
         assert!(with_rules(&all, &rules, NOW).iter().all(Option::is_some));
-        for missing in [1, 4] {
+        for missing in [1, 4, 7] {
             let listed: Vec<SnapshotObject> = all
                 .iter()
                 .filter(|o| o.name != name(missing))

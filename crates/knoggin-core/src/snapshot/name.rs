@@ -204,7 +204,7 @@ pub enum RetainedBecause {
     /// A retained snapshot is built on it.
     Chain,
     /// It cannot be placed on a path yet (a file it was built on is missing, or its name is
-    /// listed twice), and it is less than 24 hours old.
+    /// listed twice), and it is less than 24 hours old or holds a window that no point holds.
     Waiting,
     /// The highest name of a 10-minute window within the last hour.
     LastHour,
@@ -455,11 +455,13 @@ fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
 ///
 /// Step 2. Every file on the path of a retained point that has no label gets `chain`.
 ///
-/// Step 3. Safety rules that override "removed": every listed file the recorded newest, a
-/// retained restore target or another retained file that is not a point is built on gets
-/// `chain`, whether or not its path is complete; a file that is not a point, and no rule
-/// removed, gets `waiting` until it is 24 hours old. The caller deletes the removed files highest name first, so a pass that
-/// stops half-way leaves no file that a remaining one is built on missing.
+/// Step 3. Safety rules that override "removed", for a file that is not a point and that no
+/// rule removed: it gets `waiting` while a window lasts that it would win as a point without
+/// pushing out a point (one that holds no point), up to `retention_days`, and otherwise
+/// until it is 24 hours old. Every listed file the recorded newest, a retained restore
+/// target or another retained file that is not a point is built on gets `chain`, whether or
+/// not its path is complete. The caller deletes the removed files highest name first, so a
+/// pass that stops half-way leaves no file that a remaining one is built on missing.
 ///
 /// Windows follow the UTC clock. `last_modified` only places a file in a window; within a
 /// window the highest name wins, so a late upload never pushes out a higher name. A
@@ -499,18 +501,39 @@ pub fn thin(
             *top = (*top).max(o.name);
         }
     }
+    // The windows that a file no rule decided, and that is not a point, would win as one
+    // without pushing out a point: those that hold no point. Such a file waits while the
+    // window lasts, so a full copy missing from one listing removes none of its chain's
+    // window points.
+    let mut orphans: BTreeMap<(RetainedBecause, i64), SnapshotName> = BTreeMap::new();
+    for o in objects
+        .iter()
+        .zip(points.iter().zip(&decided))
+        .filter(|(_, (p, d))| !**p && d.is_none())
+        .map(|(o, _)| o)
+    {
+        for key in windows(o.last_modified.millis()).into_iter().flatten() {
+            if !best.contains_key(&key) {
+                let top = orphans.entry(key).or_insert(o.name);
+                *top = (*top).max(o.name);
+            }
+        }
+    }
+    let wins = |top: &BTreeMap<(RetainedBecause, i64), SnapshotName>, o: &SnapshotObject| {
+        windows(o.last_modified.millis())
+            .into_iter()
+            .flatten()
+            .find(|key| top.get(key) == Some(&o.name))
+            .map(|(why, _)| why)
+    };
     let mut labels: Vec<Option<RetainedBecause>> = objects
         .iter()
         .zip(&decided)
         .zip(&points)
         .map(|((o, decided), point)| match decided {
             Some(label) => *label,
-            None if *point => windows(o.last_modified.millis())
-                .into_iter()
-                .flatten()
-                .find(|key| best.get(key) == Some(&o.name))
-                .map(|(why, _)| why),
-            None => None,
+            None if *point => wins(&best, o),
+            None => wins(&orphans, o).map(|_| RetainedBecause::Waiting),
         })
         .collect();
     // Step 2: the paths of retained points.
@@ -523,8 +546,8 @@ pub fn thin(
         }
     }
     // Step 3: what the recorded newest, a retained restore target and every other retained
-    // file that is not a point (a kept one whose full copy is missing from this listing)
-    // are built on.
+    // file that is not a point (a kept or waiting one whose full copy is missing from this
+    // listing) are built on.
     let restore = rules.restore.filter(|r| {
         names
             .iter()
