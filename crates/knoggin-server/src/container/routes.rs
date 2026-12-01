@@ -25,9 +25,7 @@ use knoggin_core::StoreId;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_http::ctx::{self, RequestContext, headers};
 use knoggin_http::error::{ApiError, Code, LockReason};
-use knoggin_http::host::{
-    BackendError, EmbedWaits, Embedder, HostConfig, SnapshotTiming, StoreHost,
-};
+use knoggin_http::host::{EmbedWaits, Embedder, HostConfig, SnapshotTiming, StoreHost};
 use knoggin_http::mcp::McpConfig;
 use knoggin_http::settings::{IMPORT_LINE_BYTES, StoreLimits};
 use knoggin_http::store_api::store_layer;
@@ -253,37 +251,35 @@ async fn store_call(State(s): S, body: Body) -> Response {
     }
     let host = &claim.host;
     let id = call.store_id;
-    let saved = |r: Result<Option<SnapshotName>, BackendError>, state| match r {
-        Ok(committed) => json(&answer(state, committed, None)),
-        Err(e) => {
-            tracing::warn!(store_id = %id, kind = e.kind(), "a store call's save failed");
-            ApiError::unavailable(2).into_response()
-        }
-    };
-    match call.verb {
+    let (saved, state) = match call.verb {
         StoreVerb::Save => {
             let state = if host.is_open(id) {
                 StoreCallState::Open
             } else {
                 StoreCallState::Closed
             };
-            saved(host.save(id).await, state)
+            (host.save(id).await, state)
         }
-        StoreVerb::Close => saved(host.close(id).await, StoreCallState::Closed),
+        StoreVerb::Close => (host.close(id).await, StoreCallState::Closed),
         StoreVerb::Open | StoreVerb::Compact => {
             // A restore opens the store: why it could not be opened before (an unreadable
             // or too large snapshot) may not hold for the snapshot the restore loads.
             if call.verb == StoreVerb::Open {
                 host.clear_lock(id);
             }
-            match host.open(id).await {
+            return match host.open(id).await {
                 Ok(committed) => json(&answer(StoreCallState::Open, committed, None)),
                 Err(e) => match host.lock_of(id) {
                     Some(reason) => json(&answer(StoreCallState::Locked, None, Some(reason))),
                     None => e.into_response(),
                 },
-            }
+            };
         }
+    };
+    match saved {
+        Ok(committed) => json(&answer(state, committed, None)),
+        // The storage allowance and the upload budget answer as such: the caller says why.
+        Err(e) => host.save_error(id, e).await.into_response(),
     }
 }
 

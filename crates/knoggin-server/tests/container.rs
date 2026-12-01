@@ -1652,6 +1652,51 @@ async fn a_container_whose_account_is_full_refuses_rest_and_mcp_writes_until_a_f
     );
 }
 
+/// A store call's save that the account has no room for answers `quota`, as a write does,
+/// so a restore that needs it can say why; the store stays open with its changes.
+#[tokio::test]
+async fn a_store_calls_save_over_the_allowance_answers_quota() {
+    use knoggin_server::link::api::StoreVerb;
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(1 << 20),
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, GIB)).await;
+    assert_eq!(
+        save_big(&c, a.user, a.store, 0).await.0,
+        StatusCode::CREATED
+    );
+    // Since the write, what the store counts was given back and kept snapshots fill the
+    // account past its hard line.
+    rig.stores
+        .update(a.user, a.store, |r| {
+            (r.snapshot_bytes, r.reserved_bytes, r.kept_bytes) = (0, 0, 256 << 20);
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    for verb in [StoreVerb::Save, StoreVerb::Close] {
+        let (status, body) = store_call(&c, a.store, verb).await;
+        assert_eq!(
+            status,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{verb:?}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(reason(&body), ("resource_exhausted".into(), "quota".into()));
+    }
+    let (status, _, body) = c
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(memories_of(&body), ["memory 0"]);
+}
+
 #[tokio::test]
 async fn two_containers_of_one_user_share_one_allowance() {
     let limit: u64 = 2 << 20;

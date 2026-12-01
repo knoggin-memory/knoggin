@@ -1548,7 +1548,7 @@ impl StoreRecord {
     }
 
     // The restore methods: `begin_restore`, `finish_restore`, `fail_restore`,
-    // `expire_restore` and `cancel_restore`, with the operator's `ask_restore` and the
+    // `expire_restore`, `cancel_restore` and `withdraw_restore`, with the operator's `ask_restore` and the
     // commit's `restore_committed` under them, are the only writers of `restore` and
     // `last_restore`, always together; `note_open` only marks the last restore running.
 
@@ -1691,6 +1691,24 @@ impl StoreRecord {
     /// at a restore's commit.
     pub fn cancel_restore(&mut self, now_ms: Option<i64>) {
         self.end_restore(RestoreState::Cancelled, None, now_ms);
+    }
+
+    /// The unfinished restore `id` is cancelled before its store was closed for it: the
+    /// save before the close failed, or its snapshot was just removed. It never started, so
+    /// it no longer counts toward the store's rate of restores.
+    pub fn withdraw_restore(&mut self, id: Uuid, now_ms: i64) {
+        let Some(last) = self
+            .last_restore
+            .as_mut()
+            .filter(|l| l.id == id && l.state.unfinished())
+        else {
+            return;
+        };
+        let at = last.at_ms;
+        if let Some(i) = last.recent_ms.iter().rposition(|&t| t == at) {
+            last.recent_ms.remove(i);
+        }
+        self.cancel_restore(Some(now_ms));
     }
 
     fn end_restore(&mut self, state: RestoreState, reason: Option<&str>, now_ms: Option<i64>) {

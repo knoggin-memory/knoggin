@@ -1555,12 +1555,12 @@ async fn begin(
                 .map_err(|why| Refused(begin_refused(why)))
         })
         .await?;
+    // Ended before the store was closed for it: it never started, and a retry is not held
+    // back by it.
     let end = |reason: ApiError| async move {
         let now = edge.now();
         edge.change(record, |r| {
-            if r.last_restore.as_ref().is_some_and(|l| l.id == ask.id) {
-                r.cancel_restore(Some(now));
-            }
+            r.withdraw_restore(ask.id, now);
             Ok(())
         })
         .await?;
@@ -1584,8 +1584,14 @@ async fn begin(
             "a restore brings forgotten memories back"
         );
     }
-    if place.call(record.id, StoreVerb::Close).await.is_err() {
-        return end(ApiError::unavailable(5)).await;
+    if let Err(e) = place.call(record.id, StoreVerb::Close).await {
+        // The storage allowance and the upload budget say why the save failed.
+        let why = if e.reason == Some(crate::error::QUOTA) || e.code == Code::RateLimited {
+            e
+        } else {
+            ApiError::unavailable(5)
+        };
+        return end(why).await;
     }
     let edge2 = edge.clone();
     let id = record.id;

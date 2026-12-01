@@ -125,6 +125,33 @@ fn one_restore_in_five_minutes_and_six_an_hour() {
     assert_eq!(r.last_restore.unwrap().recent_ms.len(), 6);
 }
 
+/// A restore withdrawn before its store was closed never started: it ends cancelled, and a
+/// retry right away is not held back by it. One that started still counts.
+#[test]
+fn a_withdrawn_restore_leaves_the_rate_as_it_was() {
+    let mut r = record();
+    let first = ask(n(1, 3));
+    r.begin_restore(&first, T0).unwrap();
+    r.withdraw_restore(first.id, T0 + MIN);
+    let last = r.last_restore.clone().unwrap();
+    assert_eq!(
+        (last.state, last.finished_ms, r.restore),
+        (RestoreState::Cancelled, Some(T0 + MIN), None)
+    );
+    assert!(last.recent_ms.is_empty(), "{:?}", last.recent_ms);
+    let again = ask(n(1, 3));
+    r.begin_restore(&again, T0 + MIN).unwrap();
+    // Another restore's ID, or one that has ended, is left alone.
+    r.withdraw_restore(first.id, T0 + MIN);
+    assert_eq!(
+        r.last_restore.as_ref().unwrap().state,
+        RestoreState::Waiting
+    );
+    r.cancel_restore(Some(T0 + 2 * MIN));
+    r.withdraw_restore(again.id, T0 + 2 * MIN);
+    assert_eq!(r.last_restore.unwrap().recent_ms, vec![T0 + MIN]);
+}
+
 #[test]
 fn only_a_person_brings_forgotten_memories_back() {
     let mut r = record();

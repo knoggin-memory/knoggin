@@ -1123,6 +1123,17 @@ impl Fleet {
             {
                 Err(StoreCallFailed::Parking)
             }
+            // A save refused for the storage allowance or the upload budget: the caller
+            // learns why.
+            Ok((status, h, body))
+                if matches!(verb, StoreVerb::Save | StoreVerb::Close)
+                    && matches!(
+                        status,
+                        StatusCode::INSUFFICIENT_STORAGE | StatusCode::TOO_MANY_REQUESTS
+                    ) =>
+            {
+                Err(save_refused(status, &h, &body).into())
+            }
             Ok((status, _, _)) => {
                 tracing::warn!(
                     kind = "store_call",
@@ -1155,6 +1166,31 @@ impl Fleet {
             Ok((StatusCode::ACCEPTED | StatusCode::OK, _, _))
         )
     }
+}
+
+/// A container's refusal of a store call's save, for the storage allowance (507, reason
+/// `quota`) or the upload budget (429 with `Retry-After`), with the container's message.
+fn save_refused(status: StatusCode, headers: &HeaderMap, body: &[u8]) -> ApiError {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        error: Message,
+    }
+    #[derive(serde::Deserialize)]
+    struct Message {
+        message: String,
+    }
+    let message = serde_json::from_slice::<Envelope>(body)
+        .map(|e| e.error.message)
+        .unwrap_or_default();
+    if status == StatusCode::INSUFFICIENT_STORAGE {
+        return ApiError::new(Code::ResourceExhausted, message)
+            .with_reason(knoggin_http::error::QUOTA);
+    }
+    let retry_after = headers
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+        .unwrap_or(60);
+    ApiError::new(Code::RateLimited, message).with_retry_after(retry_after)
 }
 
 /// Whether the launcher reports a container as still running (or about to).
