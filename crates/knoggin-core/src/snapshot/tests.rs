@@ -53,7 +53,7 @@ fn populated() -> Store {
 
 /// The six sections of format-1 content.
 fn split(content: &[u8]) -> [Vec<u8>; 6] {
-    sections(content).unwrap().map(<[u8]>::to_vec)
+    sections(content, &SECTIONS).unwrap().map(<[u8]>::to_vec)
 }
 
 /// Format-1 content from six sections.

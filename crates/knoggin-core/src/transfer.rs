@@ -448,6 +448,7 @@ impl Store {
             // The policy feeds no index, so it is set in place.
             if let Some(n) = self.namespaces.get_mut(&id) {
                 n.policy = policy;
+                self.dirty.namespace(id);
             }
             return Ok(ImportOutcome::Imported);
         }

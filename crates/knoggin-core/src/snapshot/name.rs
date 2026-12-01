@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Snapshot names (`<generation:010>-<sequence:010>`) and `thin`, the rule for which
-//! snapshots of a store are retained.
+//! Snapshot names (`<generation:010>-<sequence:010>`), the file names of full copies and
+//! change files, the path of a point, and `thin`, the rule for which snapshots of a store
+//! are retained.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,11 +18,14 @@ const DIGITS: usize = 10;
 const EXTENSION: &str = ".kgs";
 /// The extension of a snapshot file that is still being written.
 const TEMP_EXTENSION: &str = ".kgs.tmp";
+/// The extension of a change file.
+const CHANGE_EXTENSION: &str = ".kgc";
 
 /// Why a text or a number is not a snapshot name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
-    /// Not two groups of 10 decimal digits joined by `-` (with `.kgs` for a file name).
+    /// Not two groups of 10 decimal digits joined by `-` (with `.kgs` for a file name, or
+    /// two such names joined by `.` with `.kgc`).
     #[error("not a snapshot name")]
     Malformed,
     /// A generation or a sequence of 10,000,000,000 or more.
@@ -101,6 +105,67 @@ impl FromStr for SnapshotName {
         };
         Self::new(number(g)?, number(s)?)
     }
+}
+
+/// A snapshot file as its name tells it: a full copy, `<name>.kgs`, or a change file built
+/// on `prev`, `<name>.<prev>.kgc`. A listing alone gives every file's place in a chain,
+/// without reading anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SnapshotFile {
+    /// Its name; unique across both kinds.
+    pub name: SnapshotName,
+    /// The file it is built on; `None` for a full copy.
+    pub prev: Option<SnapshotName>,
+}
+
+impl SnapshotFile {
+    /// The local file name, and the last part of the object key.
+    pub fn file_name(self) -> String {
+        match self.prev {
+            None => self.name.file_name(),
+            Some(prev) => format!("{}.{prev}{CHANGE_EXTENSION}", self.name),
+        }
+    }
+
+    /// Parses either shape strictly; anything else is `Malformed`. Whether `prev` lies
+    /// below the name is for [`path`] to judge.
+    pub fn from_file_name(file_name: &str) -> Result<Self, NameError> {
+        let Some(rest) = file_name.strip_suffix(CHANGE_EXTENSION) else {
+            return Ok(Self {
+                name: SnapshotName::from_file_name(file_name)?,
+                prev: None,
+            });
+        };
+        let (name, prev) = rest.split_once('.').ok_or(NameError::Malformed)?;
+        Ok(Self {
+            name: name.parse()?,
+            prev: Some(prev.parse()?),
+        })
+    }
+}
+
+/// The path of `point` in `files`, full copy first: the full copy, then each change file up
+/// to `point`, in the order they apply. `None` when a file on the way is missing or its
+/// name is listed twice, or a `prev` is not below its file's name.
+pub fn path(files: &[SnapshotFile], point: SnapshotName) -> Option<Vec<SnapshotFile>> {
+    let mut by_name: BTreeMap<SnapshotName, Option<SnapshotFile>> = BTreeMap::new();
+    for f in files {
+        by_name
+            .entry(f.name)
+            .and_modify(|twice| *twice = None)
+            .or_insert(Some(*f));
+    }
+    let mut at = (*by_name.get(&point)?)?;
+    let mut out = vec![at];
+    while let Some(prev) = at.prev {
+        if prev >= at.name {
+            return None;
+        }
+        at = (*by_name.get(&prev)?)?;
+        out.push(at);
+    }
+    out.reverse();
+    Some(out)
 }
 
 /// One stored snapshot file as a listing shows it.
