@@ -37,11 +37,6 @@ __pycache__/
 /fuzz/artifacts/
 /fuzz/coverage/
 
-# OpenTofu (deploy/aws/); .terraform.lock.hcl is committed
-.terraform/
-*.tfstate
-*.tfstate.*
-
 # One-host deployment: a deployer's own secrets and settings
 /deploy/docker/secrets/
 /deploy/docker/.env

@@ -113,7 +113,7 @@ One host has no compute rows of its own: its user containers take `containers.me
 A user's container never changes build in place. It parks, and the user's next request gets a container of the new build.
 
 - **One host:** set the new digest in `.env`, then `docker compose pull && docker compose up -d`. Everyone is parked; users see `unavailable` for about a minute.
-- **AWS:** copy the new image into ECR, set `image` and run `tofu apply`. Routers roll one at a time. New claims switch to the new build as soon as one of its containers is ready. Containers of the old build park when idle, and at the latest after `containers.max_lifetime_hours` (24).
+- **AWS:** copy the new image into ECR, set `image` and apply the module. Routers roll one at a time. New claims switch to the new build as soon as one of its containers is ready. Containers of the old build park when idle, and at the latest after `containers.max_lifetime_hours` (24).
 - **Kubernetes:** run `helm upgrade` with the new chart, then `helm test`. Routers roll one at a time, and containers of the old build park as on AWS ([Deploy on Kubernetes](deploy-kubernetes.md#upgrades-admin-commands-uninstall)).
 
 During a rollout on AWS, watch `knoggin_claims_total` with a failed `outcome`. A build that starts but fails its first claim takes every new claim until you roll back, and `knoggin_rollout_stalled` stays 0 because its containers do become ready. To roll back, apply the previous digest. To move everyone to a new build sooner, run `admin retire-before now`.

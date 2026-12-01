@@ -55,7 +55,7 @@ fn moto_config(endpoint: &str) -> aws_sdk_dynamodb::config::Builder {
         .endpoint_url(endpoint)
 }
 
-/// A moto container with the table as `deploy/aws` makes it: on demand, `pk` and `sk`,
+/// A moto container with the table as the AWS module (`knoggin-memory/terraform-aws-knoggin`) makes it: on demand, `pk` and `sk`,
 /// time-to-live on `expires`.
 struct Moto {
     container: ContainerAsync<GenericImage>,

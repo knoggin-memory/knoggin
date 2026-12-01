@@ -37,6 +37,10 @@ These are GitHub settings, not files. All of them were set on 2026-11-27, after 
 
 The CI job `deps` (dependency review) runs only on a public repository: on a private one GitHub requires Advanced Security for it, and the job is skipped.
 
+## Cloud permissions
+
+The AWS and Google modules live in their own repositories, `knoggin-memory/terraform-aws-knoggin` and `knoggin-memory/terraform-google-knoggin`, and the Helm chart in `knoggin-memory/helm-charts`. A change that needs a new cloud permission lands in the module repositories in the same step: the server and the modules must not drift apart on what the roles may do.
+
 ## The repository name
 
 The repository is `knoggin-memory/knoggin`. Every file that names it writes exactly that string, alone or inside `github.com/knoggin-memory/knoggin` or `ghcr.io/knoggin-memory/knoggin`, so one search finds every place. Rust code reads it from one place, the `repository` field of the root `Cargo.toml`.
@@ -181,7 +185,7 @@ What follows (all of it applied; the changes are listed below):
 - **Size estimate: no change.** At 15,000 the engine's estimate is 127 MiB; the store adds 60 MiB to a ready container, and 1 MiB at 1,500, because the heap of a ready container holds about 6 MiB that the model load freed. Taken together, the store uses about 66 MiB (about 4.5 KiB per memory) at 15,000, half the estimate, so the estimate is never below the real use. The factor 0.4 also holds: a snapshot of the 15,000 store adds about 140 MiB at its peak, the second copy, which is within the 60% of the budget that the factor leaves.
 - **Upload budget:** with 1,536 and 928, the store budget is (1,536 - 928) × 0.4 = 243.2 MiB, and the default `limits.upload_bytes_per_hour` becomes 720 times that, about 171 GiB (about 108 GiB before).
 
-The changes, all made: `default_memory_mib` and its doc comments in `crates/knoggin-server/src/settings.rs` and `memory_mib: 1024` in `crates/knoggin/src/config.rs` become 1,536; `MODEL_RESERVE_BYTES` (and the `640 MiB` in its doc comment) becomes 928 MiB, together with `const MODEL` in `crates/knoggin-server/tests/container.rs`, the formula in `crates/knoggin-http/CONTRACT.md`, and the `budgets` test in `settings.rs` (153.6 MiB becomes 243.2 MiB, "About 108 GiB" becomes about 171 GiB). `deploy/docker/config.example.toml` gets `memory_mib = 1536` and "4 fits a host with 8 GiB"; `docs/deploy-one-host.md` the same; `deploy/aws/variables.tf` the default 1536, with the assertions on 1024 in `deploy/aws/tests/module.tftest.hcl`; `docs/deploy-aws.md` the default and its table (containers at 1,536 MiB: 4, 10 and 20 on the three hosts, $0.023, $0.018 and $0.018 per container-hour).
+The changes, all made: `default_memory_mib` and its doc comments in `crates/knoggin-server/src/settings.rs` and `memory_mib: 1024` in `crates/knoggin/src/config.rs` become 1,536; `MODEL_RESERVE_BYTES` (and the `640 MiB` in its doc comment) becomes 928 MiB, together with `const MODEL` in `crates/knoggin-server/tests/container.rs`, the formula in `crates/knoggin-http/CONTRACT.md`, and the `budgets` test in `settings.rs` (153.6 MiB becomes 243.2 MiB, "About 108 GiB" becomes about 171 GiB). `deploy/docker/config.example.toml` gets `memory_mib = 1536` and "4 fits a host with 8 GiB"; `docs/deploy-one-host.md` the same; the AWS module's `variables.tf` the default 1536, with its tests; `docs/deploy-aws.md` the default and its table (containers at 1,536 MiB: 4, 10 and 20 on the three hosts, $0.023, $0.018 and $0.018 per container-hour).
 
 ### Snapshot size and duration
 
