@@ -63,6 +63,17 @@ export function containersPerUser(owner: boolean): string {
     : 'Too many of this app owner’s apps are open at once. Try again in a few minutes.';
 }
 
+/** `unavailable` for `not_saved`: the memory is forgotten, but no snapshot without it is
+ *  saved yet. Forgetting it again waits for that save. */
+export const NOT_SAVED = 'Forgotten, but not saved yet. Knoggin keeps trying; forget it again to wait for the save.';
+
+/** What the Forget dialog says forgetting does. */
+export function forgetEffect(server: boolean): string {
+  return server
+    ? 'This memory is removed from the store now. Older snapshots keep it for a day, in which whoever runs this server can bring it back; then they are removed.'
+    : 'This memory is removed from the store now. Older snapshot files keep it for a day; then they are removed.';
+}
+
 /** A storage size as the server writes it: MiB below 1 GiB, else GiB, one decimal. */
 function storageSize(bytes: number): string {
   const mib = bytes / (1024 * 1024);

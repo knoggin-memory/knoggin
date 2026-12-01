@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { containersPerUser, lockSentence, modelCause, signInError, usedOf } from './sentences';
+import { containersPerUser, forgetEffect, lockSentence, modelCause, NOT_SAVED, signInError, usedOf } from './sentences';
 import { appConnect, setupSteps, TABS, type Tab } from './setup';
 import { dayLabel, safeReturnTo, who } from './session.svelte';
 import { resolveTheme } from './prefs.svelte';
@@ -32,6 +32,11 @@ describe('fixed sentences', () => {
   it('too many app containers, to the owner and to anyone else', () => {
     expect(containersPerUser(true)).toBe('Too many of your isolated and shared apps are open at once. Try again in a few minutes.');
     expect(containersPerUser(false)).toBe('Too many of this app owner’s apps are open at once. Try again in a few minutes.');
+  });
+  it('a forget: what it does, and one not saved yet', () => {
+    expect(forgetEffect(true)).toBe('This memory is removed from the store now. Older snapshots keep it for a day, in which whoever runs this server can bring it back; then they are removed.');
+    expect(forgetEffect(false)).toBe('This memory is removed from the store now. Older snapshot files keep it for a day; then they are removed.');
+    expect(NOT_SAVED).toBe('Forgotten, but not saved yet. Knoggin keeps trying; forget it again to wait for the save.');
   });
   it('one short cause for a model that is not available', () => {
     expect(modelCause('hash_mismatch')).toBe('The model files are missing or damaged. ');
