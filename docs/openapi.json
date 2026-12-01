@@ -7614,6 +7614,7 @@
           "takenAt",
           "restoreBytes",
           "kept",
+          "releaseRemoves",
           "setIds",
           "stays",
           "holdsForgotten",
@@ -7697,6 +7698,10 @@
               "string",
               "null"
             ]
+          },
+          "releaseRemoves": {
+            "type": "boolean",
+            "description": "Kept, and once the caller stops keeping it nothing else holds it: it is then removed\n24 hours later."
           },
           "removeBecause": {
             "type": [

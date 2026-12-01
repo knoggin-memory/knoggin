@@ -29,6 +29,11 @@ restoreBytes: number,
  */
 kept: boolean, keptBy: WhoView | null, keptAt: string | null, 
 /**
+ * Kept, and once the caller stops keeping it nothing else holds it: it is then removed
+ * 24 hours later.
+ */
+releaseRemoves: boolean, 
+/**
  * Who made a manual snapshot.
  */
 createdBy: WhoView | null, 
