@@ -186,9 +186,8 @@ impl EdgeState {
     /// `not_found`, the answer for a store that does not exist; a role below `least` is
     /// `permission_denied`. On a route whose row lets server admins through
     /// (`Caller::server_admin_route`), a server admin acts as an app admin there, and with
-    /// no role in the store as an operator ([`EdgeState::access_as`]). Read on every
-    /// request, with no cache. A store marked deleted is returned too: the route decides
-    /// what that means.
+    /// no role in the store as an operator. Read on every request, with no cache.
+    /// A store marked deleted is returned too: the route decides what that means.
     pub async fn store_access(
         &self,
         caller: &Caller,

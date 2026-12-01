@@ -1382,7 +1382,7 @@ pub(crate) async fn last_restore(
     Ok(Some(restore_view(record, last, &files)))
 }
 
-/// [`last_restore`] as JSON, for a store status built by hand.
+/// The store's last restore as JSON, for a store status built by hand.
 pub async fn last_restore_json(
     edge: &EdgeState,
     record: &StoreRecord,
