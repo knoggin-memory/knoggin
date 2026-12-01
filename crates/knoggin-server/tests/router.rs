@@ -2065,26 +2065,38 @@ async fn normal_stores_share_the_users_container() {
     assert_eq!(claimed.value.claimed_ms, Some(w.clock.now()));
 }
 
+/// Two people in a shared app and one of its keys all land in the app's own container.
 #[tokio::test]
-async fn requests_from_two_people_for_one_shared_app_reach_one_container() {
+async fn two_members_and_a_key_reach_one_container() {
     let w = World::new().await;
     let f = w.fleet(BUILD, true, |_| {});
     let owner = user();
     let shared = w.app(owner, false, true).await;
     assert_eq!(shared.slot(), Slot::Store(shared.id));
     let (p1, p2) = (user(), user());
+    // A key acts for its store, and so for the store's owner.
+    let key = RequestContext {
+        credential: CredentialRef {
+            kind: CredentialKind::ApiKey,
+            id: Some(Uuid::now_v7()),
+        },
+        ..ctx_for(owner, shared.id)
+    };
     let mut seen = Vec::new();
-    for person in [p1, p2] {
+    for ctx in [ctx_for(p1, shared.id), ctx_for(p2, shared.id), key] {
         let r = send_as(
             &f,
-            ctx_for(person, shared.id),
+            ctx,
             serving(&shared),
             Request::get("/v1/memories").body(Body::empty()).unwrap(),
         )
         .await;
         seen.push(echoed_container(r).await);
     }
-    assert_eq!(seen[0], seen[1], "both reach the app's own container");
+    assert!(
+        seen.iter().all(|c| *c == seen[0]),
+        "all reach the app's own container: {seen:?}"
+    );
     let claimed: Vec<_> = w
         .containers()
         .list()
@@ -2106,6 +2118,37 @@ async fn requests_from_two_people_for_one_shared_app_reach_one_container() {
     assert_eq!(
         w.lease_of(Slot::Store(shared.id)).await.state,
         LeaseState::Warm
+    );
+}
+
+/// A shared app's container, started by a member's request, counts toward its owner's
+/// limit: with room for one app beside the owner's own container, the owner's isolated app
+/// is then refused.
+#[tokio::test]
+async fn the_container_cap_counts_a_shared_app_toward_its_owner() {
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |c| c.containers.max_per_user = 2);
+    let owner = user();
+    let (shared, isolated) = (
+        w.app(owner, false, true).await,
+        w.app(owner, true, false).await,
+    );
+    let r = send_as(
+        &f,
+        ctx_for(user(), shared.id),
+        serving(&shared),
+        Request::get("/v1/memories").body(Body::empty()).unwrap(),
+    )
+    .await;
+    echoed_container(r).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let e = f
+        .acquire(isolated.slot(), owner, Duration::from_secs(8))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.reason),
+        (Code::RateLimited, Some("containers_per_user"))
     );
 }
 
