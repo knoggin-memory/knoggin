@@ -26,8 +26,8 @@ use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
 use knoggin_http::RequestContext;
 use knoggin_http::error::{Code, LockReason};
 use knoggin_http::host::{
-    BackendError, EmbedWaits, HostConfig, LocalBackend, OpenedStore, Reserved, SealedSnapshot,
-    StoreBackend,
+    BackendError, EmbedWaits, HostConfig, LocalBackend, OpenedStore, Reserved, RestoreRef,
+    SealedSnapshot, StoreBackend,
 };
 use knoggin_http::store_layer;
 use knoggin_http::testing::{TestHost, fake_config};
@@ -165,6 +165,8 @@ pub struct Counting {
     pub open_delay: Mutex<Duration>,
     /// Opens answer this lock while it is set.
     pub lock_with: Mutex<Option<LockReason>>,
+    /// The next fallback announces that it started and waits for release.
+    pub stall_fallback: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// Notified when a save starts.
     pub save_entered: Notify,
     /// The next save waits until this is sent (or dropped).
@@ -186,6 +188,7 @@ impl Counting {
             opens: AtomicU32::new(0),
             open_delay: Mutex::new(Duration::ZERO),
             lock_with: Mutex::new(None),
+            stall_fallback: Mutex::new(None),
             save_entered: Notify::new(),
             stall_save: Mutex::new(None),
             reserves: Mutex::new(Vec::new()),
@@ -209,6 +212,19 @@ impl StoreBackend for Counting {
         self.inner.chain_policy()
     }
 
+    async fn lock_open(&self, store: StoreId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.inner.lock_open(store).await
+    }
+
+    fn open_result(
+        &self,
+        store: StoreId,
+        result: Result<Option<SnapshotName>, SnapshotName>,
+        restore: Option<RestoreRef>,
+    ) {
+        self.inner.open_result(store, result, restore);
+    }
+
     async fn open(
         &self,
         store: StoreId,
@@ -220,6 +236,13 @@ impl StoreBackend for Counting {
         let locked = *self.lock_with.lock().unwrap();
         if let Some(reason) = locked {
             return Err(BackendError::Locked(reason));
+        }
+        if after.is_some() {
+            let stall = self.stall_fallback.lock().unwrap().take();
+            if let Some((entered, resume)) = stall {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
         }
         self.inner.open(store, after).await
     }

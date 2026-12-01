@@ -1627,6 +1627,223 @@ async fn a_cold_restore_can_undo_to_a_change_saved_before_the_record_flush() {
     assert!(!record.pending_purges.is_empty());
 }
 
+type PausedCommit = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+/// Pause at the durable record write, after the real backend has published its file.
+#[derive(Debug)]
+struct PauseRestoreCommit {
+    inner: knoggin_state::LocalFileDb,
+    next: std::sync::Mutex<Option<PausedCommit>>,
+}
+
+impl PauseRestoreCommit {
+    fn pause_next(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (ready, published) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        *self.next.lock().unwrap() = Some((ready, wait));
+        (published, resume)
+    }
+}
+
+#[async_trait::async_trait]
+impl knoggin_state::StateDb for PauseRestoreCommit {
+    async fn get(
+        &self,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        sk_prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.query(pk, sk_prefix, limit, after).await
+    }
+
+    async fn write(
+        &self,
+        writes: Vec<knoggin_state::Write>,
+    ) -> Result<(), knoggin_state::StateError> {
+        let commits = writes.iter().any(|write| {
+            matches!(write, knoggin_state::Write::Put { item, .. } if item.doc["last_restore"]["state"] == "done")
+        });
+        if commits {
+            let pause = self.next.lock().unwrap().take();
+            if let Some((ready, wait)) = pause {
+                ready.send(()).unwrap();
+                wait.await.map_err(|_| {
+                    knoggin_state::StateError::Unavailable("restore interrupted".into())
+                })?;
+            }
+        }
+        self.inner.write(writes).await
+    }
+}
+
+#[tokio::test]
+async fn minute_thinning_keeps_the_undo_path_across_an_interrupted_restore() {
+    use knoggin_core::Sensitive;
+    use knoggin_http::host::{Embedder, LocalBackend};
+    use knoggin_state::{LocalFileDb, NewStore, NewUser, StateError, Stores, Users};
+    use std::sync::Arc;
+
+    let (env, base) = chain_env(26).await;
+    let store = env.t.store;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let middle = append_change(&env, base, "first unflushed change").await;
+    let tip = append_change(&env, middle.name, "latest unflushed change").await;
+    let expected = exported_records(&env.t.host, &ctx).await;
+    env.t.host.close(store).await.unwrap();
+    let id = begin_restore(&env, base).await;
+    let waiting = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(waiting.newest, Some(base.into()));
+    env.t.host.shutdown();
+
+    let now = env.t.clock.now();
+    let db = Arc::new(PauseRestoreCommit {
+        inner: LocalFileDb::in_memory(env.t.clock.clock()),
+        next: Default::default(),
+    });
+    let fields = Arc::new(knoggin_state::testing::test_field_keys());
+    let records = Stores::new(db.clone(), fields.clone());
+    Users::new(db.clone(), fields)
+        .create(
+            NewUser {
+                id: env.t.user,
+                issuer: "local".into(),
+                subject: Sensitive::new("local".into()),
+                email: None,
+                email_verified: false,
+                name: None,
+            },
+            NewStore {
+                id: store,
+                name: waiting.name.clone(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    records
+        .update(env.t.user, store, |r| {
+            *r = waiting.clone();
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+
+    let dir = env.t.backend.store_dir(store);
+    let restart = || {
+        let backend = Arc::new(LocalBackend::new(
+            dir.parent().unwrap().parent().unwrap(),
+            env.t.keys.clone(),
+            records.clone(),
+            7,
+            env.t.clock.clock(),
+        ));
+        let embedder = Embedder::new(env.t.model.subscribe(), Default::default(), WAITS);
+        (
+            knoggin_http::StoreHost::new(fake_config(), backend.clone(), embedder),
+            backend,
+        )
+    };
+    let (first, backend) = restart();
+    let (published, interrupt) = db.pause_next();
+    first.open(store).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), published)
+        .await
+        .unwrap()
+        .unwrap();
+    let files = backend.files(store).await.unwrap();
+    let interrupted_output = files[0].name;
+    assert!(interrupted_output > tip.name);
+    assert!(files[0].prev.is_none());
+    assert!(file_holds(&env, interrupted_output, "base memory 0"));
+    first.shutdown();
+    drop(interrupt);
+
+    // A cold minute pass sees the prior attempt's published file. All these files share
+    // the same retention windows, so the output would otherwise beat the normal tip.
+    let (retry, backend) = restart();
+    backend.thin_all(now).await;
+    assert!(dir.join(interrupted_output.file_name()).is_file());
+    assert!(dir.join(middle.file_name()).is_file());
+    assert!(dir.join(tip.file_name()).is_file());
+
+    let (published, commit) = db.pause_next();
+    retry.open(store).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), published)
+        .await
+        .unwrap()
+        .unwrap();
+    let running = records.get(store).await.unwrap().unwrap().value;
+    let last = running.last_restore.unwrap();
+    assert_eq!(
+        (last.id, last.state, last.before),
+        (id, RestoreState::Running, None)
+    );
+    assert_eq!(running.newest, Some(base.into()));
+    let output = backend.files(store).await.unwrap()[0].name;
+    assert!(output > interrupted_output);
+    tokio::time::timeout(Duration::from_secs(10), backend.thin_all(now))
+        .await
+        .unwrap();
+    assert!(dir.join(middle.file_name()).is_file());
+    assert!(dir.join(tip.file_name()).is_file());
+    assert!(dir.join(output.file_name()).is_file());
+    commit.send(()).unwrap();
+    assert_eq!(retry.save(store).await.unwrap(), Some(output));
+    let done = records.get(store).await.unwrap().unwrap().value;
+    let last = done.last_restore.unwrap();
+    assert_eq!(
+        (last.id, last.state, last.before),
+        (id, RestoreState::Done, Some(tip.name.into()))
+    );
+    assert!(
+        done.marks.iter().any(|m| m.name == tip.name.into()
+            && m.kind == knoggin_state::record::MarkKind::BeforeRestore)
+    );
+    backend.thin_all(now).await;
+    assert!(dir.join(middle.file_name()).is_file());
+    assert!(dir.join(tip.file_name()).is_file());
+
+    retry.close(store).await.unwrap();
+    records
+        .update(env.t.user, store, |r| {
+            r.begin_restore(
+                &knoggin_state::record::RestoreAsk {
+                    id: uuid::Uuid::now_v7(),
+                    target: tip.name.into(),
+                    by: knoggin_state::record::Actor::Local,
+                    person: true,
+                    undo_forgets: false,
+                    below_floor: false,
+                    undoes: Some(id),
+                    scope_restore: None,
+                },
+                now,
+            )
+            .unwrap();
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(exported_records(&retry, &ctx).await, expected);
+}
+
 #[tokio::test]
 async fn an_incomplete_unflushed_tip_is_not_written_to_the_record_after_reopen() {
     let (env, base) = chain_env(26).await;
@@ -1653,6 +1870,118 @@ async fn an_incomplete_unflushed_tip_is_not_written_to_the_record_after_reopen()
     assert_eq!(
         exported_records(&restarted_host(&env), &ctx).await,
         expected
+    );
+}
+
+#[tokio::test]
+async fn a_corrupt_newer_candidate_does_not_discard_the_loaded_saves_record() {
+    let (env, base) = chain_env(26).await;
+    let store = env.t.store;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let good = append_change(&env, base, "unflushed but readable").await;
+    let expected = exported_records(&env.t.host, &ctx).await;
+    env.t.host.close(store).await.unwrap();
+
+    // A separate process publishes a newer change without handing its metadata to the
+    // backend that still tracks the good save.
+    let writer = restarted_host(&env);
+    writer
+        .store_memory(&ctx, mem("unreadable"), None)
+        .await
+        .unwrap();
+    let bad = writer.save(store).await.unwrap().unwrap();
+    writer.shutdown();
+    let bad = SnapshotFile {
+        name: bad,
+        prev: Some(good.name),
+    };
+    damage_body(&env, bad);
+    assert_eq!(
+        env.t.stores.get(store).await.unwrap().unwrap().value.newest,
+        Some(base.into())
+    );
+
+    let (entered, falling_back) = tokio::sync::oneshot::channel();
+    let (finish, resume) = tokio::sync::oneshot::channel();
+    *env.counting.stall_fallback.lock().unwrap() = Some((entered, resume));
+    let host = env.t.host.clone();
+    let opening = tokio::spawn(async move { host.open(store).await });
+    tokio::time::timeout(Duration::from_secs(10), falling_back)
+        .await
+        .unwrap()
+        .unwrap();
+    let flushing = env.t.backend.flush_store(store);
+    tokio::pin!(flushing);
+    assert!(futures_util::poll!(&mut flushing).is_pending());
+    finish.send(()).unwrap();
+    opening.await.unwrap().unwrap();
+    flushing.await.unwrap();
+    assert_eq!(exported_records(&env.t.host, &ctx).await, expected);
+    let files = env.t.backend.files(store).await.unwrap();
+    let good_bytes = files
+        .iter()
+        .filter(|f| f.name == base || f.name == good.name)
+        .map(|f| f.size_bytes)
+        .sum();
+    let record = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(
+        (record.newest, record.snapshot_bytes, record.memory_count),
+        (Some(good.name.into()), good_bytes, 27)
+    );
+    env.t.host.shutdown();
+    assert_eq!(
+        exported_records(&restarted_host(&env), &ctx).await,
+        expected
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_restore_can_recover_when_the_normal_line_has_an_io_error() {
+    let env = Env::new(false).await;
+    let store = env.t.store;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "recovery point").await;
+    let target = env.t.host.save(store).await.unwrap().unwrap();
+    hold(&env, target).await;
+    let expected = exported_records(&env.t.host, &ctx).await;
+    save(&env, &ctx, "later").await;
+    let newest = env.t.host.close(store).await.unwrap().unwrap();
+    env.t.backend.flush_store(store).await.unwrap();
+
+    // A directory remains in the listing and deterministically fails the header read.
+    let dir = env.t.backend.store_dir(store);
+    let normal = dir.join(newest.file_name());
+    std::fs::remove_file(&normal).unwrap();
+    std::fs::create_dir(&normal).unwrap();
+    let chosen = dir.join(target.file_name());
+    let bytes = std::fs::read(&chosen).unwrap();
+    std::fs::remove_file(&chosen).unwrap();
+    std::fs::create_dir(&chosen).unwrap();
+    let id = begin_restore(&env, target).await;
+    assert_eq!(
+        env.t.host.open(store).await.unwrap_err().code,
+        Code::Unavailable
+    );
+    let running = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(running.waiting_restore(), Some((id, target.into())));
+    assert_eq!(running.newest, Some(newest.into()));
+
+    std::fs::remove_dir(&chosen).unwrap();
+    std::fs::write(&chosen, bytes).unwrap();
+    env.t.host.open(store).await.unwrap();
+    assert!(env.t.host.save(store).await.unwrap().unwrap() > newest);
+    assert_eq!(exported_records(&env.t.host, &ctx).await, expected);
+    let record = env.t.stores.get(store).await.unwrap().unwrap().value;
+    let last = record.last_restore.unwrap();
+    assert_eq!(
+        (last.id, last.state, last.before),
+        (id, RestoreState::Done, None)
+    );
+    assert!(
+        record
+            .marks
+            .iter()
+            .all(|m| m.kind != knoggin_state::record::MarkKind::BeforeRestore)
     );
 }
 

@@ -25,6 +25,22 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Held by the host across snapshot selection, authentication and any fallback,
+    /// for backends that reconcile a pending record write before it can be flushed.
+    async fn lock_open(&self, _store: StoreId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        None
+    }
+
+    /// Reconcile a pending record write under the open lock. The result names the loaded
+    /// tip (empty for a new store), or a corrupt file that limits subsequent fallback.
+    fn open_result(
+        &self,
+        _store: StoreId,
+        _result: Result<Option<SnapshotName>, SnapshotName>,
+        _restore: Option<RestoreRef>,
+    ) {
+    }
+
     /// A new data key for this open's snapshots, the generation, the next sequence, the
     /// path to load and the keys that read it. With `after`, a file at that name could
     /// not be read. Pick a point below it, at or above the store's recorded newest.

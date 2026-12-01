@@ -747,6 +747,7 @@ impl StoreHost {
 
     /// Loads a store.
     async fn load(&self, id: StoreId) -> Result<Arc<OpenStore>, OpenFailure> {
+        let open_lock = self.backend.lock_open(id).await;
         let mut after = None;
         let mut tries = 0;
         loop {
@@ -833,6 +834,9 @@ impl StoreHost {
             }
             match loaded {
                 Ok(decoded) => {
+                    self.backend
+                        .open_result(id, Ok(decoded.chain.map(|chain| chain.tip)), restore);
+                    drop(open_lock);
                     let open = self.install(
                         id,
                         decoded,
@@ -855,6 +859,7 @@ impl StoreHost {
                     return Err(OpenFailure::Other(ApiError::unavailable(2)));
                 }
                 Err(LoadError::Corrupt(name)) => {
+                    self.backend.open_result(id, Err(name), restore);
                     tracing::warn!(
                         store_id = %id,
                         snapshot = %name,

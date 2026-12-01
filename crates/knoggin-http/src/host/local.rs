@@ -53,7 +53,8 @@ pub struct LocalBackend {
     /// `limits.stored_bytes_per_user`; 0 is no limit.
     quota: AtomicU64,
     saves: Mutex<HashMap<StoreId, Tracked>>,
-    /// A flush must take its pending save after any in-progress open reconciles it.
+    /// A flush waits for an open to reconcile its pending save. A thinning pass reads
+    /// the record under the same lock so it sees the restore's allocation before upload.
     record_flushes: Mutex<HashMap<StoreId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
@@ -311,13 +312,7 @@ impl LocalBackend {
 
     /// Notes an open, which counts the store at the size of the file it loads with nothing
     /// reserved.
-    fn remember_open(
-        &self,
-        record: &StoreRecord,
-        size: u64,
-        selected: Option<SnapshotName>,
-        before_restore: Option<SnapshotName>,
-    ) {
+    fn remember_open(&self, record: &StoreRecord, size: u64, before_restore: Option<SnapshotName>) {
         let recorded = record.newest.and_then(Newest::name);
         let mut saves = self.saves();
         let t = saves.entry(record.id).or_insert(Tracked {
@@ -332,12 +327,6 @@ impl LocalBackend {
         t.user = record.user_id;
         t.recorded = t.recorded.max(recorded);
         t.forget_epoch = t.forget_epoch.max(record.forget_epoch);
-        if t.last
-            .as_ref()
-            .is_some_and(|last| Some(last.name) != selected)
-        {
-            t.last = None;
-        }
         t.before_restore = before_restore;
         (t.snapshot_bytes, t.reserved) = (size, 0);
     }
@@ -402,11 +391,8 @@ impl LocalBackend {
     ) -> Result<Option<SnapshotName>, BackendError> {
         let store = record.id;
         let recorded = record.newest.and_then(Newest::name);
-        let opened_after = record.restore.and_then(|r| r.opened_after);
-        let skip = |name: SnapshotName| {
-            let name = Newest::from(name);
-            record.abandoned(name) || opened_after.is_some_and(|after| name > after)
-        };
+        let skip =
+            |name: SnapshotName| record.abandoned(name.into()) || restore_upload(record, name);
         let mut after = None;
         for _ in 0..MAX_SNAPSHOT_TRIES {
             let Ok(path) = pick(files, recorded, floor, after, None, &skip) else {
@@ -447,23 +433,54 @@ impl LocalBackend {
         let record = record.clone();
         let retention_days = self.retention_days;
         let thinned = tokio::task::spawn_blocking(move || {
+            let mut objects = list(&dir)?;
             let pending = record.not_due_firsts(now_ms);
-            let marks = record.thin_marks(now_ms);
-            let names: Vec<_> = snapshot_files(&dir)?
-                .into_iter()
-                .map(|file| file.name)
-                .collect();
+            let mut marks = record.thin_marks(now_ms);
+            let newest = record.newest.and_then(Newest::name);
+            let floor = record.floor_at(now_ms).and_then(Newest::name);
+            // A restore's uploads wait for commit or abandonment. They cannot win the
+            // normal line's retention windows while the restore is unfinished.
+            objects.retain(|o| !restore_upload(&record, o.name));
+            if record.restore.is_some_and(|r| r.opened_after.is_some())
+                || record
+                    .restore_to_load(|_| true, now_ms, retention_days)
+                    .is_ok_and(|restore| restore.is_some())
+            {
+                let files: Vec<_> = objects
+                    .iter()
+                    .map(|o| SnapshotFile {
+                        name: o.name,
+                        prev: o.prev,
+                    })
+                    .collect();
+                // The listing cannot tell which candidate authenticates. Keep the
+                // normal line's possible Undo points and their paths until commit.
+                // The usual rules for due deletes and the forget floor still apply.
+                marks.extend(
+                    normal_paths(&files, newest, floor, None, &|n| record.abandoned(n.into()))
+                        .filter_map(|path| path.last().map(|f| f.name))
+                        .filter(|&name| newest != Some(name))
+                        .map(|name| snapshot::Mark {
+                            name,
+                            kind: snapshot::MarkKind::Manual,
+                            kept: false,
+                            keep_until_ms: Some(i64::MAX),
+                            delete_due_ms: None,
+                        }),
+                );
+            }
+            let names: Vec<_> = objects.iter().map(|o| o.name).collect();
             let abandoned = record.abandoned_names(&names, now_ms);
             let rules = ThinRules {
-                newest: record.newest.and_then(Newest::name),
+                newest,
                 restore: record.restore.and_then(|r| r.target.name()),
-                floor: record.floor_at(now_ms).and_then(Newest::name),
+                floor,
                 pending: &pending,
                 marks: &marks,
                 abandoned: &abandoned,
                 retention_days,
             };
-            thin(&dir, &rules, now_ms)
+            thin(&dir, &objects, &rules, now_ms)
         })
         .await;
         match thinned {
@@ -471,6 +488,20 @@ impl LocalBackend {
             Ok(Err(e)) => tracing::warn!(kind = ?e.kind(), "removing old snapshot files failed"),
             Err(e) => {
                 joined(&e);
+            }
+        }
+    }
+
+    async fn thin_current(&self, store: StoreId, now_ms: i64) {
+        let _open = self.lock_record_flush(store).await;
+        match self.records.get(store).await {
+            Ok(Some(r)) if r.value.deleted_at_ms.is_none() => {
+                self.thin_store(&r.value, now_ms).await;
+            }
+            // No record, or marked deleted: erasing takes care of those files.
+            Ok(_) => {}
+            Err(e) => {
+                state_error(&e);
             }
         }
     }
@@ -508,16 +539,7 @@ impl LocalBackend {
             }
         };
         for id in ids {
-            match self.records.get(id).await {
-                Ok(Some(r)) if r.value.deleted_at_ms.is_none() => {
-                    self.thin_store(&r.value, now_ms).await;
-                }
-                // No record, or marked deleted: erasing takes care of those files.
-                Ok(_) => {}
-                Err(e) => {
-                    state_error(&e);
-                }
-            }
+            self.thin_current(id, now_ms).await;
         }
     }
 }
@@ -573,12 +595,43 @@ impl super::backend::StoreBackend for LocalBackend {
         Some(ChainPolicy::LOCAL)
     }
 
+    async fn lock_open(&self, store: StoreId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Some(self.lock_record_flush(store).await)
+    }
+
+    fn open_result(
+        &self,
+        store: StoreId,
+        result: Result<Option<SnapshotName>, SnapshotName>,
+        restore: Option<RestoreRef>,
+    ) {
+        let mut saves = self.saves();
+        let Some(t) = saves.get_mut(&store) else {
+            return;
+        };
+        let discard = match result {
+            Ok(tip) => {
+                let selected = if restore.is_some() {
+                    t.before_restore
+                } else {
+                    tip
+                };
+                t.last
+                    .as_ref()
+                    .is_some_and(|last| Some(last.name) != selected)
+            }
+            Err(name) => restore.is_none() && t.last.as_ref().is_some_and(|last| last.name >= name),
+        };
+        if discard {
+            t.last = None;
+        }
+    }
+
     async fn open(
         &self,
         store: StoreId,
         after: Option<SnapshotName>,
     ) -> Result<OpenedStore, BackendError> {
-        let flush = self.lock_record_flush(store).await;
         let record = self
             .records
             .get(store)
@@ -637,10 +690,17 @@ impl super::backend::StoreBackend for LocalBackend {
             restore.map(|(_, from)| from),
             &|n| next.abandoned(n.into()),
         )?;
-        let tip = path.last().map(|file| file.name);
         let before_restore = if restore.is_some() {
             self.readable_before_restore(&next, &dir, &files, floor)
-                .await?
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        store_id = %store,
+                        kind = error.kind(),
+                        "the snapshot from before the restore could not be read"
+                    );
+                    None
+                })
         } else {
             None
         };
@@ -675,7 +735,6 @@ impl super::backend::StoreBackend for LocalBackend {
             {
                 self.restore_failed(store, RestoreRef { id, from }, "key_unavailable")
                     .await?;
-                drop(flush);
                 return self.open(store, None).await;
             }
             result => result?,
@@ -689,12 +748,7 @@ impl super::backend::StoreBackend for LocalBackend {
                     && can_anchor(size)
                     && recorded.is_some_and(|n| n < base.file.name))
         });
-        let selected = if restore.is_some() {
-            before_restore
-        } else {
-            tip
-        };
-        self.remember_open(&next, size, selected, before_restore);
+        self.remember_open(&next, size, before_restore);
         Ok(OpenedStore {
             key,
             wrapped,
@@ -772,9 +826,7 @@ impl super::backend::StoreBackend for LocalBackend {
                 return Err(state_error(&e));
             }
         }
-        if let Ok(Some(record)) = self.records.get(store).await {
-            self.thin_store(&record.value, (self.clock)()).await;
-        }
+        self.thin_current(store, (self.clock)()).await;
         Ok(())
     }
 
@@ -933,6 +985,13 @@ fn can_anchor(len: u64) -> bool {
     len >= 2 * PER_FILE_BYTES
 }
 
+fn restore_upload(record: &StoreRecord, name: SnapshotName) -> bool {
+    record
+        .restore
+        .and_then(|r| r.opened_after)
+        .is_some_and(|after| Newest::from(name) > after)
+}
+
 /// A range remains unavailable for writes after thinning removes its files. Include its
 /// boundaries and unfinished restore allocations when picking a fresh generation.
 fn next_generation(files: &[SnapshotFile], record: &StoreRecord) -> Result<u64, BackendError> {
@@ -964,22 +1023,7 @@ fn pick(
     let chosen = if let Some(target) = target {
         snapshot::path(files, target).filter(|path| floor.is_none_or(|f| path[0].name >= f))
     } else {
-        files
-            .iter()
-            .filter(|file| {
-                recorded.is_none_or(|n| file.name >= n)
-                    && floor.is_none_or(|f| file.name >= f)
-                    && after.is_none_or(|a| file.name < a)
-                    && !skip(file.name)
-            })
-            .find_map(|file| {
-                let path = snapshot::path(files, file.name)?;
-                let legal_path = path.iter().all(|part| !skip(part.name))
-                    && (recorded == Some(file.name) || floor.is_none_or(|f| path[0].name >= f));
-                let continues = file.prev.is_none()
-                    || recorded.is_none_or(|n| path.iter().any(|part| part.name == n));
-                (legal_path && continues).then_some(path)
-            })
+        normal_paths(files, recorded, floor, after, skip).next()
     };
     match chosen {
         Some(path) => Ok(path),
@@ -993,6 +1037,31 @@ fn pick(
         }
         None => Err(BackendError::Locked(LockReason::SnapshotUnreadable)),
     }
+}
+
+fn normal_paths<'a>(
+    files: &'a [SnapshotFile],
+    recorded: Option<SnapshotName>,
+    floor: Option<SnapshotName>,
+    after: Option<SnapshotName>,
+    skip: &'a dyn Fn(SnapshotName) -> bool,
+) -> impl Iterator<Item = Vec<SnapshotFile>> + 'a {
+    files
+        .iter()
+        .filter(move |file| {
+            recorded.is_none_or(|n| file.name >= n)
+                && floor.is_none_or(|f| file.name >= f)
+                && after.is_none_or(|a| file.name < a)
+                && !skip(file.name)
+        })
+        .filter_map(move |file| {
+            let path = snapshot::path(files, file.name)?;
+            let legal_path = path.iter().all(|part| !skip(part.name))
+                && (recorded == Some(file.name) || floor.is_none_or(|f| path[0].name >= f));
+            let continues = file.prev.is_none()
+                || recorded.is_none_or(|n| path.iter().any(|part| part.name == n));
+            (legal_path && continues).then_some(path)
+        })
 }
 
 fn read_header(dir: &Path, file: SnapshotFile) -> Result<(Option<Header>, u64), BackendError> {
@@ -1103,9 +1172,13 @@ pub(crate) fn list(dir: &Path) -> io::Result<Vec<SnapshotObject>> {
 /// Local retention: the server's `thin`, over the store's files. Removed files go highest
 /// name first; a file another pass removed first is skipped. Returns what was removed, in
 /// that order.
-fn thin(dir: &Path, rules: &ThinRules<'_>, now_ms: i64) -> io::Result<Vec<SnapshotName>> {
-    let all = list(dir)?;
-    let labels = snapshot::thin(&all, rules, Timestamp::from_millis(now_ms));
+fn thin(
+    dir: &Path,
+    all: &[SnapshotObject],
+    rules: &ThinRules<'_>,
+    now_ms: i64,
+) -> io::Result<Vec<SnapshotName>> {
+    let labels = snapshot::thin(all, rules, Timestamp::from_millis(now_ms));
     let mut removed = Vec::new();
     for (o, label) in all.iter().zip(labels) {
         if label.is_some() {
@@ -1418,7 +1491,7 @@ mod tests {
             .into_iter()
             .map(|chunk| {
                 if chunk == b"second" {
-                    thin(dir, &rules, now).unwrap();
+                    thin(dir, &list(dir).unwrap(), &rules, now).unwrap();
                     thinned = true;
                 }
                 Ok(chunk)
@@ -1490,7 +1563,7 @@ mod tests {
             .map(|(o, _)| o.name)
             .collect();
         expected.sort();
-        thin(dir, &rules, now).unwrap();
+        thin(dir, &list(dir).unwrap(), &rules, now).unwrap();
         let mut left = listed_names(dir);
         left.sort();
         assert_eq!(left, expected);
@@ -1546,13 +1619,13 @@ mod tests {
                 (base, Some(RetainedBecause::Chain)),
             ]
         );
-        assert_eq!(thin(dir, &rules, now).unwrap(), vec![obsolete]);
+        assert_eq!(thin(dir, &files, &rules, now).unwrap(), vec![obsolete]);
         assert_eq!(
             listed_names(dir),
             vec![highest, waiting, newest, floor, base]
         );
         assert!(
-            thin(dir, &rules, now + 7 * MILLIS_PER_DAY)
+            thin(dir, &list(dir).unwrap(), &rules, now + 7 * MILLIS_PER_DAY)
                 .unwrap()
                 .contains(&waiting)
         );
@@ -1572,7 +1645,7 @@ mod tests {
             retention_days: 7,
             ..ThinRules::default()
         };
-        let removed = thin(dir, &rules, now).unwrap();
+        let removed = thin(dir, &list(dir).unwrap(), &rules, now).unwrap();
         assert_eq!(removed, vec![names[3], names[2], names[1], names[0]]);
         assert_eq!(listed_names(dir), vec![names[4]]);
         // A floor removes what is below it; the highest always stays.
@@ -1582,7 +1655,7 @@ mod tests {
             newest: None,
             ..rules
         };
-        thin(dir, &floored, now).unwrap();
+        thin(dir, &list(dir).unwrap(), &floored, now).unwrap();
         assert_eq!(listed_names(dir), vec![SnapshotName::new(2, 1).unwrap()]);
     }
 }
