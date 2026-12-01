@@ -94,7 +94,7 @@ The chart sets these for you from its values. Set one by hand in the router's co
 
 `containers.user_net_cidr` is ignored on Kubernetes. `containers.memory_mib` becomes both the memory request and the limit of a user pod, so it holds the model as well as the memories: 1,024 to 65,536 on Kubernetes. A router refuses any other value at start.
 
-**Sign-in.** Say who may use Knoggin with `auth.allowedEmails` or `auth.allowedEmailDomains` in the chart. With both empty the routers do not start: `sign-in is on but nobody may use it: set auth.allowed_emails or auth.allowed_email_domains, or set auth.open_sign_up = true to give everyone your identity provider admits an account`. The chart has no value for open sign-up; to give everyone your identity provider admits an account, set `KNOGGIN_AUTH__OPEN_SIGN_UP` to `true` in `router.extraEnv` and leave both lists empty, since a list and open sign-up cannot both be set ([Sign-in](sign-in.md)).
+**Sign-in.** Say who may use Knoggin with `auth.allowedEmails` or `auth.allowedEmailDomains` in the chart. With both empty the routers do not start: `sign-in is on but nobody may use it: set auth.allowed_emails or auth.allowed_email_domains, or set auth.open_sign_up = true to give everyone your identity provider admits an account`. To give everyone your identity provider admits an account, set `auth.openSignUp: true` and leave both lists empty, since a list and open sign-up cannot both be set ([Sign-in](sign-in.md)).
 
 **Refused when the config loads:**
 
@@ -136,10 +136,10 @@ kubectl -n <namespace> exec deploy/<name>-router -- knoggin admin <command>
 **Commands that need the routers stopped,** such as key rotation. Some also need the lifecycle CronJob stopped, and key rotation is one of them ([Operations](operations.md#rotating-keys)):
 
 1. Park everyone: `kubectl -n <namespace> exec deploy/<name>-router -- knoggin admin retire-before now --wait 300`.
-2. Suspend the lifecycle CronJob with `kubectl -n <namespace> patch cronjob <name>-lifecycle -p '{"spec":{"suspend":true}}'`, and wait for a lifecycle pass that is already running to end. The chart has no value for this.
+2. Suspend the lifecycle CronJob with `helm upgrade <release> <chart> --reuse-values --set lifecycle.suspend=true`, and wait for a lifecycle pass that is already running to end. A value, unlike `kubectl patch`, is not undone by a GitOps tool.
 3. Run `helm upgrade <release> <chart> --reuse-values --set router.replicas=0 --set-json 'admin.args=["admin","<command>"]'`. The chart then runs `knoggin <args>` as a Job with the routers' config and Secret.
 4. Wait for the Job and read its log.
-5. Run `helm upgrade <release> <chart> --reuse-values --set router.replicas=2 --set-json 'admin.args=[]'`, then resume the CronJob with `"suspend":false`.
+5. Run `helm upgrade <release> <chart> --reuse-values --set router.replicas=2 --set-json 'admin.args=[]'`, then resume the CronJob with `--set lifecycle.suspend=false`.
 
 Under Argo CD or Flux, commit the change, sync, then revert it. The Secret is read-only in that Job, so key rotation uses its two steps, `--prepare` and `--prepared`. Two Secrets hold keys: the router's Secret (the master key and the state key) and the lifecycle Secret (`state_key`). Put the new master key file into the router's Secret and the new state key into both Secrets before `--prepared` runs. After it has finished, remove the replaced state keys it lists from both ([Operations](operations.md#rotating-keys)). A lifecycle job that keeps the old state key cannot open the state database.
 
