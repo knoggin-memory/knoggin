@@ -1019,7 +1019,10 @@ async fn users_with_email(
     users: &knoggin_state::Users,
     email: &str,
 ) -> anyhow::Result<Vec<knoggin_state::Versioned<knoggin_state::record::User>>> {
-    // ponytail: reads every user record; add an email index if a server ever holds more than a few thousand people
+    // ponytail: reads every user record. The email index (`Users::find_by_email`) holds a
+    // user only once their record has been written since the index came, at their next
+    // sign-in, so it would miss someone who has not signed in since; switch to it once
+    // every record is in the index.
     let mut out = Vec::new();
     let mut after = None;
     loop {
