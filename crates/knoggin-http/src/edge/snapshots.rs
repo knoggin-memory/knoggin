@@ -2144,11 +2144,11 @@ pub const RESTORE_REDRIVE_MS: i64 = 5 * 60 * 1000;
 
 /// Opens the store so that its open loads the restore `id`. While that restore still
 /// waits after a failed open (the container that held the store is still parking, say),
-/// the open is tried again; one still waiting `ends_ms` after it was asked for ends as
-/// failed. An open refused because the save before it was (a park that failed, and the
-/// store closed where its container serves again) ends the restore as a close whose save
-/// failed does: it never started, and `earlier`, the last restore before it, is the store's
-/// last restore again. A failed read or write of the record is tried again; the loop ends
+/// the open is tried again. One still waiting `ends_ms` after it was asked for, and one
+/// whose open is refused because the save before it was (a park that failed, and the store
+/// closed where its container serves again), end as a restore whose close failed does:
+/// it never started, and `earlier`, the last restore before it, is the store's last
+/// restore again, so that one can still be undone. A failed read or write of the record is tried again; the loop ends
 /// only with the restore's wait, or with the store. One task of a process drives a restore.
 async fn open_for_restore(
     edge: EdgeState,
@@ -2185,16 +2185,11 @@ async fn open_for_restore(
         if edge.now() - asked >= ends_ms {
             let now = edge.now();
             if settle(&edge, &record, |r| {
-                let ours = waits(r).is_some();
-                if ours {
-                    r.fail_restore("unknown", Some(now));
-                }
-                ours
+                r.withdraw_restore(id, earlier.clone(), now)
             })
             .await
             {
-                counted_restore("failed");
-                tracing::warn!(store_id = %record.id, "a restore whose store could not be opened ended");
+                tracing::warn!(store_id = %record.id, reason = "not_opened", "a restore ended: its store could not be opened");
             }
             return;
         }

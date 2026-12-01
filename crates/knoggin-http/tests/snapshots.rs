@@ -759,7 +759,8 @@ async fn a_restore_refused_for_storage_can_be_asked_again_once_there_is_room() {
 }
 
 /// A restore whose open fails while it waits is opened again until it loads; one whose
-/// store still cannot be opened three hours after it was asked for ends as failed.
+/// store still cannot be opened three hours after it was asked for ends as one whose close
+/// failed does: it never started, and the restore before it can still be undone.
 #[tokio::test]
 async fn a_restores_open_is_tried_again_while_it_waits() {
     let env = env().await;
@@ -773,7 +774,8 @@ async fn a_restores_open_is_tried_again_while_it_waits() {
         .local(Method::POST, &restore_path(&env), Some(ask.clone()))
         .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
-    assert_eq!(finished(&env).await["state"], "done");
+    let done = finished(&env).await;
+    assert_eq!(done["state"], "done");
     assert_eq!(*env.place.refuse_opens.lock().unwrap(), 0);
     assert_eq!(summaries(&env).await, ["first"]);
 
@@ -787,12 +789,20 @@ async fn a_restores_open_is_tried_again_while_it_waits() {
     let r = env.local(Method::GET, &restore_path(&env), None).await;
     assert_eq!(r.json["state"], "waiting", "{}", r.json);
     env.clock.advance(3 * HOUR);
-    let failed = finished(&env).await;
+    let last = finished(&env).await;
     assert_eq!(
-        (&failed["state"], &failed["reason"]),
-        (&json!("failed"), &json!("unknown")),
-        "{failed}"
+        (&last["id"], &last["state"]),
+        (&done["id"], &json!("done")),
+        "{last}"
     );
+    *env.place.refuse_opens.lock().unwrap() = 0;
+    let undo = format!("{}/undo", restore_path(&env));
+    let r = env
+        .local(Method::POST, &undo, Some(json!({ "restore": done["id"] })))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
 }
 
 /// A restore whose open is refused because the save before it was (the container's park
@@ -890,6 +900,37 @@ async fn a_restore_left_waiting_by_a_router_that_stopped_is_opened_by_the_leader
         "{done}"
     );
     assert_eq!(summaries(&env).await, ["first"]);
+}
+
+/// A restore left waiting by a router that stopped, whose store cannot be opened, ends 5
+/// minutes after its own router's loop would have ended it: that loop knew the restore
+/// before it, the leader's does not, so the store is left with no last restore.
+#[tokio::test]
+async fn a_restore_left_waiting_that_never_opens_ends_after_its_own_routers_loop_would_have() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    left_waiting(&env, first).await;
+    *env.place.refuse_opens.lock().unwrap() = u32::MAX;
+    env.clock.advance(5 * MINUTE);
+    drive_waiting_restores(&env.edge).await;
+    env.clock.advance(3 * HOUR - 5 * MINUTE);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    env.clock.advance(5 * MINUTE);
+    for _ in 0..1000 {
+        let r = env.local(Method::GET, &restore_path(&env), None).await;
+        if r.status == StatusCode::NOT_FOUND {
+            return;
+        }
+        assert_eq!(r.json["state"], "waiting", "{}", r.json);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the restore did not end");
 }
 
 /// An undo whose save before the close is refused for storage leaves the restore it undoes as

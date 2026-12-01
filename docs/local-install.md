@@ -150,7 +150,7 @@ knoggin restore --cancel             # a restore that is not finished
 | `forgot_meanwhile` | A memory was forgotten after you asked, and restoring would bring it back |
 | `unknown` | Any other cause: the snapshot could not be used |
 
-A restore whose snapshot was removed first is dropped.
+A restore whose snapshot was removed first is dropped. So is one whose store still cannot be opened 3 hours after you asked: it never took effect, and the restore you made before it stays the last one, so you can still undo it.
 
 ## When your data is locked
 
