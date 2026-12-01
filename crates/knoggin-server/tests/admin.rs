@@ -29,7 +29,8 @@ use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_server::admin::{
     Admin, AdminError, BucketStep, CONTAINERS_RUN, ItemKey, MasterKey, NOT_PREPARED, RestoreFlags,
     RestoreOutcome, RetireBefore, Rotated, STOP_ALL_WAIT, StopAll, bucket_selftest, cannot_write,
-    finish_key_set, prepare_rotation, replace_key_set, rotate_master_key, selftest, stop_all,
+    finish_key_set, nothing_to_clear, prepare_rotation, replace_key_set, rotate_master_key,
+    selftest, stop_all,
 };
 use knoggin_server::launcher::{ContainerEnv, ContainerSpec, Launcher, LogLevel};
 use knoggin_server::link::{CertPin, InternalSecret};
@@ -434,6 +435,54 @@ async fn stop_launches_holds_until_retire_before_clear() {
     let record = read().await;
     assert!(!record.launches_stopped);
     assert_eq!(record.retire_before_ms, None);
+}
+
+/// `retire-before clear` before any router has started (the chart runs it on every install,
+/// maybe before the routers): nothing to clear, and nothing is written, in memory and in a
+/// state file. A time still needs a router's record.
+#[tokio::test]
+async fn retire_before_clear_before_any_router_has_nothing_to_clear_and_writes_nothing() {
+    let clock = TestClock::new();
+    let dir = tempfile::tempdir().unwrap();
+    let keys = knoggin_crypto::testing::test_provider();
+    let file = LocalFileDb::create(dir.path(), &keys, clock.clock())
+        .await
+        .unwrap();
+    let file_sequence = file.sequence();
+    let in_memory: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+    for (db, sequence) in [
+        (in_memory, None),
+        (Arc::new(file) as Arc<dyn StateDb>, Some(file_sequence)),
+    ] {
+        let before = sequence.as_ref().map(|s| *s.borrow());
+        assert!(nothing_to_clear(db.clone()).await.unwrap());
+        let storage = MemoryStorage::start(clock.clock()).await.unwrap();
+        let admin = Admin::new(
+            db.clone(),
+            Arc::new(knoggin_state::testing::test_field_keys()),
+            Arc::new(storage.without_delete()),
+            clock.clock(),
+        );
+        assert_eq!(admin.retire_before(RetireBefore::Clear).await.unwrap(), 0);
+        for sk in ["rollout", "schema", "field-key"] {
+            assert!(db.get("meta", sk).await.unwrap().is_none(), "{sk}");
+        }
+        assert!(matches!(
+            admin.retire_before(RetireBefore::Now).await,
+            Err(AdminError::Refused(_))
+        ));
+        // No new state file.
+        assert_eq!(sequence.as_ref().map(|s| *s.borrow()), before);
+        let meta = Meta::new(db.clone());
+        let own = BuildSpec {
+            build: "0.1.0".into(),
+            spec: String::new(),
+        };
+        knoggin_server::rollout::at_start(&meta, &own, false)
+            .await
+            .unwrap();
+        assert!(!nothing_to_clear(db).await.unwrap());
+    }
 }
 
 /// `retire-before --stop-all` as the command runs it: launches stop before the wait, so

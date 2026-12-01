@@ -677,7 +677,10 @@ fn the_launch_spec_is_canonical_and_checked() {
             "an upper-case digest",
             with(&|v| v["image"] = json!(format!("{REPO}@sha256:{}", DIGEST.to_uppercase()))),
         ),
-        ("too little memory", with(&|v| v["memory_mib"] = json!(511))),
+        (
+            "too little memory",
+            with(&|v| v["memory_mib"] = json!(1023)),
+        ),
         (
             "too much memory",
             with(&|v| v["memory_mib"] = json!(65_537)),
@@ -708,7 +711,7 @@ fn the_launch_spec_is_canonical_and_checked() {
     }
     // The edges are allowed.
     for edge in [
-        with(&|v| v["memory_mib"] = json!(512)),
+        with(&|v| v["memory_mib"] = json!(1024)),
         with(&|v| v["memory_mib"] = json!(65_536)),
         with(&|v| {
             v["cpu_request_millis"] = json!(10);
@@ -1896,9 +1899,22 @@ fn the_launcher_refuses_settings_it_cannot_start_with() {
         KubernetesLauncher::new(api(), s, memory, runtime, false, Arc::new(|| NOW)).map(drop)
     };
     assert_eq!(make(settings(), 1536, ""), Ok(()));
-    assert_eq!(
-        make(settings(), 511, ""),
-        Err("containers.memory_mib must be between 512 and 65536 on Kubernetes".to_owned())
+    let too_little = "containers.memory_mib must be between 1024 and 65536 on Kubernetes: a \
+                      user pod's limit holds the model's 928 MiB too, and 1024 MiB is the \
+                      least that leaves its memories a working budget";
+    for memory in [512, 927, 928, 1000, 1023] {
+        assert_eq!(
+            make(settings(), memory, ""),
+            Err(too_little.to_owned()),
+            "{memory}"
+        );
+    }
+    assert_eq!(make(settings(), 1024, ""), Ok(()));
+    // The least a pod may have still leaves its stores some memory.
+    assert!(
+        knoggin_server::settings::store_budget(
+            knoggin_server::launcher::kubernetes::MEMORY_MIB.start() * 1024 * 1024
+        ) > 0
     );
     assert!(
         make(settings(), 1536, "Not_A_Label")

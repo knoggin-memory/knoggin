@@ -43,8 +43,9 @@ pub const CONTAINER_NAME: &str = "store";
 pub const PORT: u16 = 8443;
 /// The label that carries the Knoggin container ID.
 pub const ID_LABEL: &str = "knoggin.dev/container-id";
-/// The range of `memory_mib` in a launch spec.
-pub const MEMORY_MIB: RangeInclusive<u64> = 512..=65_536;
+/// The range of `memory_mib` in a launch spec. The pod's limit holds the model too, so the
+/// least leaves a store budget above the model's reserve.
+pub const MEMORY_MIB: RangeInclusive<u64> = 1024..=65_536;
 /// A pod's name is this and the container's UUID; it is also the launch handle.
 const NAME_PREFIX: &str = "knoggin-user-";
 /// The one key of a pod's launch Secret.
@@ -207,9 +208,13 @@ impl KubernetesLauncher {
         let own = LaunchSpec::new(&settings, memory_mib, runtime);
         if LaunchSpec::parse(&own.to_string(), &repository, runtime).is_none() {
             return Err(format!(
-                "containers.memory_mib must be between {} and {} on Kubernetes",
+                "containers.memory_mib must be between {} and {} on Kubernetes: a user pod's \
+                 limit holds the model's {} MiB too, and {} MiB is the least that leaves its \
+                 memories a working budget",
                 MEMORY_MIB.start(),
-                MEMORY_MIB.end()
+                MEMORY_MIB.end(),
+                crate::settings::MODEL_RESERVE_BYTES / (1024 * 1024),
+                MEMORY_MIB.start()
             ));
         }
         Ok(Self(Arc::new(Inner {

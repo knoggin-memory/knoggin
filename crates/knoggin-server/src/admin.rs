@@ -284,7 +284,8 @@ impl Admin {
     /// `admin retire-before`: sets or clears the rollout record's `retire_before_ms`
     /// (the leader then parks the older containers in batches) and returns how many
     /// leases are still active. `clear` also lets the routers launch again after
-    /// [`Self::stop_launches`].
+    /// [`Self::stop_launches`]. Before any router has written the record, `clear` has
+    /// nothing to clear and writes nothing; a time is refused.
     pub async fn retire_before(&self, at: RetireBefore) -> Result<usize, AdminError> {
         let value = match at {
             RetireBefore::Now => Some(self.now()),
@@ -298,7 +299,7 @@ impl Admin {
             }
         })
         .await?;
-        if !set {
+        if !set && value.is_some() {
             return Err(no_router());
         }
         let leases = Leases::new(self.db.clone());
@@ -465,6 +466,13 @@ pub async fn stop_all(launcher: &dyn Launcher, wait: Duration) -> StopAll {
         }
         tokio::time::sleep(RETIRE_POLL.min(deadline - now)).await;
     }
+}
+
+/// `admin retire-before clear` before any router has written the rollout record: nothing
+/// to clear. It only reads, so the command can ask it before it reads the field key, which
+/// on an empty database would be made.
+pub async fn nothing_to_clear(db: Arc<dyn StateDb>) -> Result<bool, AdminError> {
+    Ok(Meta::new(db).rollout().await?.is_none())
 }
 
 /// The refusal of a rollout record change before any router has written the record.

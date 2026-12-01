@@ -5,7 +5,7 @@
 //! key; `knoggin admin rotate-master-key` replaces the state key and the field key there. The
 //! child process finds moto through `AWS_ENDPOINT_URL` alone, with dummy keys, no shared
 //! config or credentials file and no instance metadata. An admin command never makes a state
-//! key: on a table without one it stops.
+//! key: on a table without one it stops, and `retire-before clear` finds nothing to clear.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -230,6 +230,39 @@ async fn admin_selftest_on_dynamodb_and_kms() {
         .unwrap();
     assert_eq!(schema.doc["version"], 1);
 
+    m.container.rm().await.unwrap();
+}
+
+/// `admin retire-before clear` on a table no router has opened yet, as the chart runs it on
+/// every install: nothing to clear, exit 0, and the table stays empty (no state key).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn retire_before_clear_on_a_table_no_router_opened_has_nothing_to_clear() {
+    let m = moto().await;
+    let (config, home) = write_config(m.home(), &m.arn, &m.endpoint);
+    let o = tokio::task::spawn_blocking(move || {
+        home.run(&[
+            "--json",
+            "--config",
+            config.to_str().unwrap(),
+            "admin",
+            "retire-before",
+            "clear",
+        ])
+    })
+    .await
+    .unwrap();
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json(), json!({ "nothingToClear": true }));
+    let scan = call(
+        &m.http,
+        &m.endpoint,
+        "dynamodb",
+        "DynamoDB_20120810.Scan",
+        json!({ "TableName": "knoggin-state" }),
+    )
+    .await;
+    assert_eq!(scan["Count"], 0, "{scan}");
     m.container.rm().await.unwrap();
 }
 

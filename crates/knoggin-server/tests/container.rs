@@ -1342,6 +1342,55 @@ async fn a_store_that_just_moved_away_is_unavailable_not_deleting() {
     assert_eq!(v["error"]["code"], "store_deleting");
 }
 
+/// An open whose download is refused because another container opened the store in
+/// between (the app moved there) is told to try again, not that the app is being deleted:
+/// the store is live, and the client's next try opens it.
+#[tokio::test]
+async fn a_download_refused_for_a_store_opened_elsewhere_is_unavailable_not_deleting() {
+    use knoggin_state::record::{Holder, Slot};
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let x = rig.app(a.user, "moving").await;
+    let mut c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, GIB)).await;
+    let body = serde_json::json!({ "summary": "kept" }).to_string();
+    let (status, _, _) = c
+        .forward(a.user, x, Method::POST, "/v1/memories", body)
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    c.park(ParkReason::Moved).await;
+    assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
+    assert_eq!(snapshots(&rig, x).len(), 1);
+
+    rig.clock.advance(5_000);
+    let c2 = rig.container(quick()).await;
+    let g2 = rig.generation();
+    rig.lease(a.slot(), &c2, g2).await;
+    c2.claim(a.slot(), g2, settings(600, GIB)).await;
+    *rig.holder_before_download.lock().unwrap() = Some((
+        x,
+        Holder {
+            slot: Slot::Store(x),
+            generation: g2,
+        },
+    ));
+    let (status, headers, body) = c2
+        .forward(a.user, x, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "unavailable", "{v}");
+    assert_eq!(headers[http::header::RETRY_AFTER], "2");
+    // Nothing holds it now (that slot has no lease): the next try opens it.
+    let (status, _, body) = c2
+        .forward(a.user, x, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(memories_of(&body), ["kept"]);
+}
+
 /// A write that reaches a container whose open store another container holds now (the app
 /// moved, and its new container opened it) is told to try again when its room cannot be
 /// reserved, not that the app is being deleted.

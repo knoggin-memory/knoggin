@@ -53,6 +53,7 @@ const DELETE_ANY: &str = "DELETE FROM knoggin_state WHERE pk = $1 AND sk = $2";
 const DELETE_VERSION: &str = "DELETE FROM knoggin_state WHERE pk = $1 AND sk = $2 AND version = $3";
 const CHECK: &str = "SELECT version FROM knoggin_state WHERE pk = $1 AND sk = $2 FOR UPDATE";
 const HOLDS_ITEMS: &str = "SELECT EXISTS (SELECT 1 FROM knoggin_state)";
+const MIGRATED: &str = "SELECT to_regclass('knoggin_state') IS NOT NULL";
 const SCAN: &str = "SELECT pk, sk, version, expires_ms, doc FROM knoggin_state \
      WHERE ($1::text IS NULL OR (pk, sk) > ($1, $2)) AND (expires_ms IS NULL OR expires_ms > $3) \
      ORDER BY pk, sk LIMIT $4";
@@ -151,6 +152,17 @@ impl PostgresDb {
             item_keys,
             clock,
         })
+    }
+
+    /// Whether the table is there: a router has migrated the database. Reads only.
+    pub async fn migrated(&self) -> Result<bool, StateError> {
+        timed(async {
+            sqlx::query_scalar(MIGRATED)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(db_err)
+        })
+        .await
     }
 
     /// Applies `migrations/` (the router does this at start; its login owns the table).
