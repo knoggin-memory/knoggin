@@ -4541,7 +4541,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/UserId",
-                "description": "The person who did it; `null` for the system."
+                "description": "The person who did it; `null` for the system and for a key."
               },
               {
                 "type": "null"
@@ -4614,7 +4614,7 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/UserId",
-                      "description": "The person who did it; `null` for the system."
+                      "description": "The person who did it; `null` for the system and for a key."
                     },
                     {
                       "type": "null"
