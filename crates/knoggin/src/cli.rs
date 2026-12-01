@@ -1914,6 +1914,18 @@ const UNDOES_FORGETS: &str = "This snapshot is from before a forget. Restoring i
                               forgotten memories back. Add --undo-forgets to go ahead.";
 
 /// The sentence for a restore that did not go through.
+/// What `knoggin restore` says of a restore dropped before it began.
+const RESTORE_DROPPED: &str = "The restore was dropped before it began: the store could not be saved or opened \
+     for it (on a server, its account may be over its storage allowance or upload budget). The store is \
+     unchanged; ask again later.";
+
+/// Whether the restore `started` (as the restore route answered it) was dropped before it
+/// began, by the store's last restore as `GET …/restore` now answers it (`status`, `now`):
+/// that leaves the last restore as it was, another one or none (404).
+fn dropped(started: &Value, status: http::StatusCode, now: &Value) -> bool {
+    status == http::StatusCode::NOT_FOUND || now["id"] != started["id"]
+}
+
 fn restore_failure(r: &Value) -> String {
     let why = match r["reason"].as_str() {
         Some("snapshot_unreadable") => "it could not be read",
@@ -2044,15 +2056,30 @@ async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
             Err(e) => return Err(e.into()),
         }
     };
-    // It waits until the restore is done.
+    // It waits until the restore is done. One dropped before it began leaves the store's
+    // last restore as it was: another one, or none.
     let deadline = std::time::Instant::now() + Duration::from_secs(180);
-    let mut last = started;
+    let mut last = started.clone();
     while matches!(last["state"].as_str(), Some("waiting" | "running")) {
         if std::time::Instant::now() > deadline {
             bail!("the restore of {label} is still running; `knoggin restore` shows it");
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-        last = client.json(Method::GET, &path, None).await?;
+        let reply = client
+            .call(Method::GET, &path, &[], None)
+            .await
+            .map_err(Failure::from)?;
+        let status = reply.status;
+        if status != http::StatusCode::NOT_FOUND {
+            last = reply.ok()?;
+        }
+        if dropped(&started, status, &last) {
+            return Err(Failure {
+                exit: 1,
+                message: RESTORE_DROPPED.into(),
+            }
+            .into());
+        }
     }
     if last["state"] != "done" {
         let text = restore_failure(&last);
@@ -2394,6 +2421,18 @@ async fn healthcheck(ctx: &Ctx<'_>, url: Option<String>) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    #[test]
+    fn a_restore_is_dropped_when_the_last_restore_is_another_or_none() {
+        use http::StatusCode;
+        use serde_json::json;
+        let started = json!({ "id": "b", "state": "waiting" });
+        let ours = json!({ "id": "b", "state": "done" });
+        let earlier = json!({ "id": "a", "state": "done" });
+        assert!(!super::dropped(&started, StatusCode::OK, &ours));
+        assert!(super::dropped(&started, StatusCode::OK, &earlier));
+        assert!(super::dropped(&started, StatusCode::NOT_FOUND, &started));
+    }
 
     use knoggin_core::{Sensitive, StoreId, UserId};
     use knoggin_state::testing::{TestClock, test_field_keys};

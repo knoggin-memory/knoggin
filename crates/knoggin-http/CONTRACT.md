@@ -134,7 +134,9 @@ hours after it was asked for (past a server's 2-hour park limit) is withdrawn
 (`withdraw_restore`), as a failed close's is: the last restore before it is the store's last
 restore again. So is one whose open is refused for the storage allowance or the upload budget
 (`edge::snapshots::save_refused`: the save of a close sent again after a park failed). Each
-such end counts as `failed` in `knoggin_restores_total`.
+such end counts as `failed` in `knoggin_restores_total`. It keeps no reason: `GET …/restore` then
+answers the restore before it (another `id`) or 404, so a client that watches a restore it
+started compares the `id` (`knoggin restore` does, and says the restore was dropped).
 A failed read or write of the record in that loop is tried again; the loop ends only with the
 restore's wait or with the store, and then calls `SnapshotPlace::restore_ended(store)`, as a
 cancel does after its close: on a server it takes back a park a close with no answer asked for,
