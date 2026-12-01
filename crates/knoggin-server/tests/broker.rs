@@ -607,12 +607,14 @@ async fn an_open_while_the_key_service_is_down_is_an_outage() {
             (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
         );
     };
+    let before = record_of(&rig, a).await;
     // No snapshot yet: making the write key fails.
     unavailable().await;
     // A snapshot: reading its key from its header fails first.
     put_sealed(&rig, a.store, g - 1, 1, b"a's".to_vec()).await;
     unavailable().await;
     // Nothing was written meanwhile, and the store opens once the service is back.
+    assert_eq!(record_of(&rig, a).await, before);
     let (status, body) = open(&rig, id, a, "").await;
     assert_eq!(status, StatusCode::OK);
     assert!(opened(&body).read_key.is_some());

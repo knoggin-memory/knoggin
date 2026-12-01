@@ -658,6 +658,13 @@ async fn stopped(mut rx: watch::Receiver<bool>) {
     let _ = rx.wait_for(|s| *s).await;
 }
 
+/// The start warning for `auth.open_sign_up` set while sign-in is off, which the edge's
+/// own checks never see: with sign-in off it has no sign-in settings.
+fn ignored_sign_up(config: &Config) -> Option<&'static str> {
+    (config.auth_mode() == crate::config::AuthMode::None && config.auth.open_sign_up)
+        .then_some("auth.open_sign_up does nothing while sign-in is off (auth.mode = \"none\")")
+}
+
 /// `knoggin router`.
 pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
     // Every setting first, then the connections.
@@ -682,11 +689,8 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         Role::Router,
     )?;
     edge.role = edge::Role::Server;
-    if config.auth_mode() == crate::config::AuthMode::None && config.auth.open_sign_up {
-        tracing::warn!(
-            kind = "start",
-            "auth.open_sign_up does nothing while sign-in is off (auth.mode = \"none\")"
-        );
+    if let Some(warning) = ignored_sign_up(config) {
+        tracing::warn!(kind = "start", "{warning}");
     }
     // `run_router` sets the rates per address and per user, and the idle time, from
     // `settings`.
@@ -998,6 +1002,19 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    #[test]
+    fn open_sign_up_with_sign_in_off_warns_at_start() {
+        let mut config = Config::default();
+        assert_eq!(ignored_sign_up(&config), None);
+        config.auth.open_sign_up = true;
+        assert_eq!(
+            ignored_sign_up(&config),
+            Some("auth.open_sign_up does nothing while sign-in is off (auth.mode = \"none\")")
+        );
+        config.auth.mode = Some(crate::config::AuthMode::Oauth);
+        assert_eq!(ignored_sign_up(&config), None);
+    }
 
     /// A launcher whose API server answers each pod create with `answer(n, body)`, `n` the
     /// call's number from 0.
