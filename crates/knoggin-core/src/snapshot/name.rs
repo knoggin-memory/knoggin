@@ -148,23 +148,46 @@ impl SnapshotFile {
 /// to `point`, in the order they apply. `None` when a file on the way is missing or its
 /// name is listed twice, or a `prev` is not below its file's name.
 pub fn path(files: &[SnapshotFile], point: SnapshotName) -> Option<Vec<SnapshotFile>> {
-    let mut by_name: BTreeMap<SnapshotName, Option<SnapshotFile>> = BTreeMap::new();
-    for f in files {
-        by_name
-            .entry(f.name)
-            .and_modify(|twice| *twice = None)
-            .or_insert(Some(*f));
+    let mut out: Vec<SnapshotFile> = path_indexes(files, &files_by_name(files), point)?
+        .into_iter()
+        .map(|i| files[i])
+        .collect();
+    out.reverse();
+    Some(out)
+}
+
+/// The indexes of a listing's files, by name.
+type FilesByName = BTreeMap<SnapshotName, Vec<usize>>;
+
+fn files_by_name(files: &[SnapshotFile]) -> FilesByName {
+    let mut by_name = FilesByName::new();
+    for (i, f) in files.iter().enumerate() {
+        by_name.entry(f.name).or_default().push(i);
     }
-    let mut at = (*by_name.get(&point)?)?;
+    by_name
+}
+
+/// The indexes of the path of `point`, from it down to its full copy: the file named
+/// `point`, the file it names as `prev`, and so on. `None` under the same conditions as
+/// [`path`].
+fn path_indexes(
+    files: &[SnapshotFile],
+    by_name: &FilesByName,
+    point: SnapshotName,
+) -> Option<Vec<usize>> {
+    let one = |name: SnapshotName| match by_name.get(&name).map(Vec::as_slice) {
+        Some(&[i]) => Some(i),
+        _ => None,
+    };
+    let mut at = one(point)?;
     let mut out = vec![at];
-    while let Some(prev) = at.prev {
-        if prev >= at.name {
+    while let Some(prev) = files[at].prev {
+        if prev >= files[at].name {
             return None;
         }
-        at = (*by_name.get(&prev)?)?;
+        at = one(prev)?;
         out.push(at);
     }
-    out.reverse();
     Some(out)
 }
 
@@ -392,37 +415,21 @@ impl ThinRules<'_> {
     }
 }
 
-/// The indexes of a listing's files, by name.
-type FilesByName = BTreeMap<SnapshotName, Vec<usize>>;
-
-/// The files of a listing by name, and the path of each file that is a point: its own
-/// index, then the file it names as `prev`, and so on down to a full copy. A file is a
-/// point when every file on that path is listed exactly once and each `prev` names a lower
-/// name.
+/// The files of a listing by name, and the path of each file that is a point (see
+/// [`path_indexes`]). A file is a point when every file on that path is listed exactly once
+/// and each `prev` names a lower name.
 fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
-    let mut by_name = FilesByName::new();
-    for (i, o) in objects.iter().enumerate() {
-        by_name.entry(o.name).or_default().push(i);
-    }
-    let one = |name: SnapshotName| match by_name.get(&name).map(Vec::as_slice) {
-        Some(&[i]) => Some(i),
-        _ => None,
-    };
-    let paths = objects
+    let files: Vec<SnapshotFile> = objects
         .iter()
-        .map(|o| {
-            let mut path = vec![one(o.name)?];
-            let mut at = o;
-            while let Some(prev) = at.prev {
-                if prev >= at.name {
-                    return None;
-                }
-                let i = one(prev)?;
-                path.push(i);
-                at = &objects[i];
-            }
-            Some(path)
+        .map(|o| SnapshotFile {
+            name: o.name,
+            prev: o.prev,
         })
+        .collect();
+    let by_name = files_by_name(&files);
+    let paths = files
+        .iter()
+        .map(|f| path_indexes(&files, &by_name, f.name))
         .collect();
     (by_name, paths)
 }
