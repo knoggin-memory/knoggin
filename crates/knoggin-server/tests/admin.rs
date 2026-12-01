@@ -39,8 +39,8 @@ use knoggin_server::storage::{
 };
 use knoggin_server::testing::{FakeLauncher, StubControl, stub_runner};
 use knoggin_state::record::{
-    AbandonedRange, ApiKey, BuildSpec, Container, ContainerState, LeaseState, ParkReason,
-    Permission, StoreRecord, User,
+    AbandonedRange, Actor, ApiKey, BuildSpec, Container, ContainerState, LeaseState, ParkReason,
+    Permission, RestoreState, StoreRecord, User,
 };
 use knoggin_state::testing::{StopsAfter, TestClock};
 use knoggin_state::{
@@ -1536,6 +1536,12 @@ async fn a_restore_opens_the_chosen_snapshot_and_saves_it_before_any_write() {
     );
     // Cancelled and asked again, with the lease parked the command returns at once.
     admin.cancel_restore(a.store).await.unwrap();
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    let last = record.value.last_restore.unwrap();
+    assert_eq!(
+        (record.value.restore, last.by, last.state),
+        (None, Actor::Operator, RestoreState::Cancelled)
+    );
     assert_eq!(
         admin
             .restore(a.store, chosen, NO_FLAGS, SECONDS)
@@ -1859,7 +1865,8 @@ async fn a_restore_from_before_a_forget_needs_the_flag_and_none_after_the_window
         .unwrap()
         .value
         .pending_purges[0]
-        .due_ms;
+        .due_ms
+        .unwrap();
     assert_eq!(items[1]["name"], before.to_string());
     assert_eq!(items[1]["retainedBecause"], "undo");
     assert_eq!(
@@ -1916,7 +1923,7 @@ async fn a_restore_from_before_a_forget_needs_the_flag_and_none_after_the_window
     let purges = &record.value.pending_purges;
     assert_eq!(purges.len(), 1);
     assert_eq!(
-        (purges[0].first, purges[0].below, purges[0].due_ms),
+        (purges[0].first, purges[0].below, purges[0].due_ms.unwrap()),
         (newest(7, 1), newest(7, 1), due)
     );
     let floor_again = record.value.floor_again.unwrap();
@@ -1924,7 +1931,7 @@ async fn a_restore_from_before_a_forget_needs_the_flag_and_none_after_the_window
         (floor_again.first, floor_again.below),
         (newest(7, 2), newest(7, 2))
     );
-    let again = floor_again.due_ms;
+    let again = floor_again.due_ms.unwrap();
     assert!(again > rig.clock.now() + 24 * HOUR_MS && again <= rig.clock.now() + 25 * HOUR_MS);
     lifecycle_of(&rig)
         .run_once(Timestamp::from_millis(rig.clock.now()))
@@ -2577,13 +2584,18 @@ async fn an_undo_restore_asked_before_a_forget_is_dropped_and_can_be_asked_again
     assert_eq!(listed(&c3, a).await, ["kept"], "both stay forgotten");
     let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
     assert_eq!(record.value.restore, None, "dropped at open");
+    let last = record.value.last_restore.clone().unwrap();
+    assert_eq!(
+        (last.state, last.reason.as_deref()),
+        (RestoreState::Failed, Some("forgot_meanwhile"))
+    );
     assert_eq!(record.value.newest, Some(second));
     assert!(
         record
             .value
             .pending_purges
             .iter()
-            .any(|p| p.below >= second && p.due_ms > rig.clock.now()),
+            .any(|p| p.below >= second && p.due_ms.unwrap() > rig.clock.now()),
         "{:?}",
         record.value.pending_purges
     );
@@ -2606,6 +2618,7 @@ async fn an_undo_restore_asked_before_a_forget_is_dropped_and_can_be_asked_again
     );
     let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
     assert!(record.value.pending_purges.is_empty());
+    assert_eq!(record.value.last_restore.unwrap().state, RestoreState::Done);
 }
 
 /// A restore whose container uploaded the restored copy and died, then dropped at the
@@ -2626,6 +2639,10 @@ async fn a_restore_dropped_at_open_after_its_upload_is_never_loaded() {
     );
     let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
     assert_eq!(record.value.restore, None, "dropped as expired");
+    assert_eq!(
+        record.value.last_restore.clone().unwrap().state,
+        RestoreState::Expired
+    );
     let [range] = record.value.abandoned[..] else {
         panic!("{:?}", record.value.abandoned);
     };

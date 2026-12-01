@@ -37,6 +37,36 @@ fn record() -> StoreRecord {
 }
 
 #[test]
+fn a_purge_that_waits_for_its_full_copy_is_never_due_and_can_be_undone() {
+    let mut r = record();
+    r.newest = Some(n(1, 6));
+    r.pending_purges.push(PendingPurge {
+        first: n(1, 4),
+        below: n(1, 5),
+        due_ms: None,
+        last_epoch: 1,
+    });
+    r.forget_epoch = 1;
+    let later = T0 + 30 * DAY;
+    assert!(!r.pending_purges[0].due_by(later));
+    assert_eq!(r.floor_at(later), None);
+    assert_eq!(r.not_due_firsts(later), [n(1, 4).name().unwrap()]);
+    assert_eq!(r.newest_forget(), Some(n(1, 5)));
+    assert!(r.holds_forgotten(n(1, 3)));
+    assert_eq!(r.remove_at(n(1, 3), later), None);
+    // Folding keeps it; a restore below it needs a person's yes, and its commit undoes it.
+    assert_eq!(r.fold_due(later), None);
+    assert_eq!(r.pending_purges.len(), 1);
+    assert_eq!(
+        r.clone().ask_restore(n(1, 3), false, false, later),
+        Err(RestoreRefused::UndoesForgets)
+    );
+    r.ask_restore(n(1, 3), true, false, later).unwrap();
+    assert!(r.restore_committed(n(1, 3), n(2, 1), 2, later));
+    assert!(r.pending_purges.is_empty());
+}
+
+#[test]
 fn t0_is_ten_minutes_into_an_hour() {
     assert_eq!(T0.rem_euclid(HOUR), 10 * MIN);
 }
@@ -50,11 +80,15 @@ fn a_higher_forget_counter_schedules_a_purge_a_day_later() {
     let p = r.pending_purges[0];
     assert_eq!((p.first, p.below), (n(1, 2), n(1, 2)));
     assert!(
-        p.due_ms > T0 + DAY && p.due_ms <= T0 + DAY + HOUR,
+        p.due_ms.unwrap() > T0 + DAY && p.due_ms.unwrap() <= T0 + DAY + HOUR,
         "{}",
-        p.due_ms - T0
+        p.due_ms.unwrap() - T0
     );
-    assert_eq!(p.due_ms.rem_euclid(HOUR), 0, "due at the end of an hour");
+    assert_eq!(
+        p.due_ms.unwrap().rem_euclid(HOUR),
+        0,
+        "due at the end of an hour"
+    );
     // A lower or equal counter changes nothing, also on a higher name.
     let before = r.clone();
     r.note_forget(n(1, 3), 1, T0 + MIN);
@@ -81,7 +115,7 @@ fn forgets_in_one_hour_share_an_entry_and_the_next_hour_adds_one() {
     r.note_forget(n(1, 7), 4, T0 + HOUR);
     assert_eq!(r.pending_purges.len(), 2);
     assert_eq!(
-        r.pending_purges[1].due_ms - r.pending_purges[0].due_ms,
+        r.pending_purges[1].due_ms.unwrap() - r.pending_purges[0].due_ms.unwrap(),
         HOUR
     );
 }
@@ -91,7 +125,7 @@ fn the_floor_is_set_from_the_due_time_on() {
     let mut r = record();
     assert_eq!(r.floor_at(T0), None);
     r.note_forget(n(1, 4), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     assert_eq!(r.floor_at(due - 1), None);
     assert_eq!(r.floor_at(due), Some(n(1, 4)));
     assert_eq!(r.floor_at(due + DAY), Some(n(1, 4)));
@@ -105,7 +139,7 @@ fn due_purges_fold_into_one_floor() {
     let mut r = record();
     r.note_forget(n(1, 4), 1, T0);
     r.note_forget(n(1, 6), 2, T0 + 2 * HOUR);
-    let first_due = r.pending_purges[0].due_ms;
+    let first_due = r.pending_purges[0].due_ms.unwrap();
     // The next forget comes after the first purge is due: it folds into `purge_below`.
     r.note_forget(n(1, 9), 3, first_due + MIN);
     assert_eq!(r.purge_below, Some(n(1, 4)));
@@ -182,7 +216,7 @@ fn a_restore_into_a_remembered_range_schedules_a_purge_below_its_commit() {
     assert_eq!(r.pending_purges.len(), 1);
     let p = r.pending_purges[0];
     assert_eq!((p.first, p.below), (n(3, 1), n(3, 1)));
-    assert!(p.due_ms > now + DAY && p.due_ms <= now + DAY + HOUR);
+    assert!(p.due_ms.unwrap() > now + DAY && p.due_ms.unwrap() <= now + DAY + HOUR);
     // A target outside every range schedules nothing.
     let mut other = record();
     other.note_forget(n(1, 5), 1, T0);
@@ -228,7 +262,7 @@ fn a_ninth_range_merges_the_two_oldest() {
 fn lowering_the_floor_drops_due_purges_to_the_target_and_never_raises_it() {
     let mut r = record();
     r.note_forget(n(1, 6), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     r.lower_floor(n(1, 2), due);
     assert_eq!(r.purge_below, None, "nothing folded");
     assert_eq!(r.floor_at(due), Some(n(1, 2)));
@@ -240,13 +274,13 @@ fn lowering_the_floor_drops_due_purges_to_the_target_and_never_raises_it() {
         [PendingPurge {
             first: n(1, 2),
             below: n(1, 2),
-            due_ms: due,
+            due_ms: Some(due),
             last_epoch: 1,
         }]
     );
     let p = r.floor_again.unwrap();
     assert_eq!((p.first, p.below), (n(1, 6), n(1, 6)));
-    assert!(p.due_ms > due + DAY && p.due_ms <= due + DAY + HOUR);
+    assert!(p.due_ms.unwrap() > due + DAY && p.due_ms.unwrap() <= due + DAY + HOUR);
     assert_eq!(r.newest_forget(), Some(n(1, 6)));
     assert_eq!(r.not_due_firsts(due), [n(1, 6).name().unwrap()]);
     // A target above the floor leaves it where it is.
@@ -257,7 +291,7 @@ fn lowering_the_floor_drops_due_purges_to_the_target_and_never_raises_it() {
     r.lower_floor(n(1, 1), due + 2 * HOUR);
     let again = r.floor_again.unwrap();
     assert_eq!(again.below, n(1, 6));
-    assert_eq!(again.due_ms, p.due_ms + 2 * HOUR);
+    assert_eq!(again.due_ms.unwrap(), p.due_ms.unwrap() + 2 * HOUR);
     let mut none = record();
     none.lower_floor(n(1, 2), T0);
     assert_eq!(none.purge_below, None);
@@ -271,14 +305,15 @@ fn a_restore_above_a_lowered_floor_leaves_the_old_floor_to_come_back() {
     let mut r = record();
     r.note_forget(n(1, 2), 1, T0);
     r.note_forget(n(1, 4), 2, T0 + MIN);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     r.lower_floor(n(1, 1), due);
     // (1, 3) is after the first forget: restoring it undoes only the second.
     assert!(r.restore_committed(n(1, 3), n(2, 1), 3, due + MIN));
     let back = r
         .floor_again
         .expect("the old floor still comes back")
-        .due_ms;
+        .due_ms
+        .unwrap();
     assert_eq!(r.floor_at(back), Some(n(1, 4)));
 }
 
@@ -286,7 +321,7 @@ fn a_restore_above_a_lowered_floor_leaves_the_old_floor_to_come_back() {
 fn a_restore_below_a_lowered_floor_undoes_the_forgets_and_going_back_is_a_forget() {
     let mut r = record();
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     let now = due + HOUR;
     r.lower_floor(n(1, 3), now);
     // The target holds the forgotten memory: it is below the newest forget snapshot.
@@ -309,19 +344,19 @@ fn a_restore_below_a_lowered_floor_undoes_the_forgets_and_going_back_is_a_forget
     assert_eq!(r.pending_purges.len(), 1);
     let p = r.pending_purges[0];
     assert_eq!((p.first, p.below), (n(3, 1), n(3, 1)));
-    assert!(p.due_ms > later + DAY && p.due_ms <= later + DAY + HOUR);
+    assert!(p.due_ms.unwrap() > later + DAY && p.due_ms.unwrap() <= later + DAY + HOUR);
 }
 
 #[test]
 fn a_restore_below_the_floor_that_never_commits_leaves_its_target_to_go_a_day_later() {
     let mut r = record();
     r.note_forget(n(1, 5), 1, T0);
-    let now = r.pending_purges[0].due_ms + HOUR;
+    let now = r.pending_purges[0].due_ms.unwrap() + HOUR;
     r.lower_floor(n(1, 3), now);
     // Cancelled or dropped: nothing commits. The target is still from before a forget...
     assert!(r.newest_forget().is_some_and(|f| n(1, 3) < f));
     // ...and below the floor again once the day is over.
-    let again = r.floor_again.unwrap().due_ms;
+    let again = r.floor_again.unwrap().due_ms.unwrap();
     assert!(again > now + DAY && again <= now + DAY + HOUR);
     assert_eq!(r.floor_at(again - 1), Some(n(1, 3)));
     assert_eq!(r.floor_at(again), Some(n(1, 5)));
@@ -331,7 +366,7 @@ fn a_restore_below_the_floor_that_never_commits_leaves_its_target_to_go_a_day_la
 fn a_restore_that_commits_after_a_purge_fell_due_keeps_the_floor() {
     let mut r = record();
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     // Checked at open before the purge fell due, committed just after.
     assert!(r.restore_committed(n(1, 3), n(2, 1), 2, due + MIN));
     assert_eq!(r.floor_at(due + MIN), Some(n(1, 5)));
@@ -348,7 +383,7 @@ fn a_remembered_range_outlives_the_floor_that_passed_it() {
         r.note_forget(n(1, 5), 1, T0);
         assert!(r.restore_committed(n(1, 3), n(2, 1), 2, T0 + MIN));
         r.note_forget(n(2, 4), 3, T0 + HOUR);
-        let due = r.pending_purges[0].due_ms;
+        let due = r.pending_purges[0].due_ms.unwrap();
         let mut now = due;
         if ordinary_forget_after_the_due_time {
             now += MIN;
@@ -369,8 +404,8 @@ fn a_remembered_range_outlives_the_floor_that_passed_it() {
             .find(|p| p.below == n(3, 1))
             .copied()
             .expect("a purge below the commit");
-        assert!(p.due_ms > now + DAY && p.due_ms <= now + DAY + HOUR);
-        assert_eq!(r.floor_at(p.due_ms), Some(n(3, 1)));
+        assert!(p.due_ms.unwrap() > now + DAY && p.due_ms.unwrap() <= now + DAY + HOUR);
+        assert_eq!(r.floor_at(p.due_ms.unwrap()), Some(n(3, 1)));
     }
 }
 
@@ -422,7 +457,7 @@ fn an_undo_restore_leaves_the_purge_of_a_forget_made_after_it_was_asked_for() {
 fn lowering_the_floor_keeps_the_undo_point_of_a_forget_in_the_same_hour() {
     let mut r = record();
     r.note_forget(n(1, 2), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     // A forget in the hour after the first fell due, and the floor lowered in that hour.
     r.note_forget(n(1, 6), 2, due + MIN);
     r.lower_floor(n(1, 1), due + 2 * MIN);
@@ -439,22 +474,25 @@ fn lowering_the_floor_keeps_the_undo_point_of_a_forget_in_the_same_hour() {
         [n(1, 6).name().unwrap(), n(1, 2).name().unwrap()]
     );
     // The old floor comes back in the same hour.
-    assert_eq!(r.floor_again.map(|a| a.due_ms), Some(p.due_ms));
-    assert_eq!(r.floor_at(p.due_ms), Some(n(1, 6)));
+    assert_eq!(
+        r.floor_again.map(|a| a.due_ms.unwrap()),
+        Some(p.due_ms.unwrap())
+    );
+    assert_eq!(r.floor_at(p.due_ms.unwrap()), Some(n(1, 6)));
 }
 
 #[test]
 fn an_operators_restore_never_folds_purges_by_the_operators_clock() {
     let mut r = record();
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     let before = r.clone();
     // The operator's machine is an hour past the due time; the routers' clocks are not.
     r.ask_restore(n(1, 5), false, false, due + HOUR).unwrap();
     assert_eq!(r.pending_purges, before.pending_purges);
     assert_eq!(r.purge_below, before.purge_below);
     // Cancelled; an undo asked two hours before the due time is still allowed.
-    r.abandon_restore(None);
+    r.cancel_restore(None);
     assert_eq!(r.ask_restore(n(1, 3), true, false, due - 2 * HOUR), Ok(()));
 }
 
@@ -465,7 +503,7 @@ fn an_operators_restore_never_folds_purges_by_the_operators_clock() {
 fn a_floor_lowered_by_a_fast_operator_clock_moves_no_purge_sooner() {
     let mut r = record();
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     let router = due - 3 * HOUR;
     let before = r.clone();
     // The operator's clock sees the target below the floor and follows the runbook.
@@ -476,7 +514,7 @@ fn a_floor_lowered_by_a_fast_operator_clock_moves_no_purge_sooner() {
     r.ask_restore(n(1, 3), true, true, due + HOUR).unwrap();
     assert_eq!(r.purge_below, None, "nothing folded");
     assert_eq!(r.pending_purges.len(), 1, "the purge keeps its place");
-    assert_eq!(r.pending_purges[0].due_ms, due);
+    assert_eq!(r.pending_purges[0].due_ms.unwrap(), due);
     assert_eq!(r.floor_at(router), None);
     assert_eq!(r.floor_at(due), Some(n(1, 3)));
     for name in [n(1, 1), n(1, 2)] {
@@ -489,7 +527,7 @@ fn a_floor_lowered_by_a_fast_operator_clock_moves_no_purge_sooner() {
     assert!(!r.restore_expired(router));
     // Cancelled: the older snapshots still go at the due time, and an undo asked two hours
     // before it is still allowed.
-    r.abandon_restore(None);
+    r.cancel_restore(None);
     assert_eq!(r.floor_at(due), Some(n(1, 3)));
     assert_eq!(r.ask_restore(n(1, 2), true, false, due - 2 * HOUR), Ok(()));
 }
@@ -502,14 +540,14 @@ fn a_floor_lowered_by_a_fast_operator_clock_moves_no_purge_sooner() {
 fn a_second_lowered_floor_takes_an_earlier_runbooks_due_floor_with_it() {
     let mut r = record();
     r.note_forget(n(1, 8), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     r.ask_restore(n(1, 2), true, true, due + HOUR).unwrap();
-    r.abandon_restore(None);
-    let t2 = r.floor_again.unwrap().due_ms + HOUR;
+    r.cancel_restore(None);
+    let t2 = r.floor_again.unwrap().due_ms.unwrap() + HOUR;
     assert_eq!(r.floor_at(t2), Some(n(1, 8)));
     let before = r.clone();
     r.ask_restore(n(1, 5), true, true, t2).unwrap();
-    r.abandon_restore(None);
+    r.cancel_restore(None);
     for t in (0..60).map(|k| t2 - 2 * HOUR + k * HOUR) {
         assert!(r.floor_at(t) <= before.floor_at(t), "raised at {}", t - t2);
     }
@@ -529,10 +567,10 @@ fn a_second_lowered_floor_takes_an_earlier_runbooks_due_floor_with_it() {
 fn a_clock_that_goes_back_adds_no_entry_and_never_brings_a_purge_forward() {
     let mut r = record();
     r.note_forget(n(1, 2), 1, T0 + 5 * HOUR);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     r.note_forget(n(1, 3), 2, T0);
     assert_eq!(r.pending_purges.len(), 1);
-    assert_eq!(r.pending_purges[0].due_ms, due);
+    assert_eq!(r.pending_purges[0].due_ms.unwrap(), due);
     assert_eq!(r.pending_purges[0].below, n(1, 3));
 }
 
@@ -564,7 +602,7 @@ fn the_record_round_trips_with_and_without_the_new_fields() {
     full.lower_floor(n(1, 1), later);
     full.restore = Some(restore_of(n(1, 1)));
     full.note_open(n(2, 1), true);
-    full.abandon_restore(Some(T0));
+    full.cancel_restore(Some(T0));
     full.restore = Some(Restore {
         undo_forgets: true,
         opened_after: Some(n(3, 0)),
@@ -610,7 +648,7 @@ fn a_restore_cleared_without_its_commit_keeps_exactly_what_its_open_could_write(
     r.newest = Some(n(2, 3));
     // Never opened: nothing was uploaded for it.
     r.restore = Some(restore_of(n(2, 1)));
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     assert_eq!(r.restore, None);
     assert!(r.abandoned.is_empty());
     assert!(!r.abandoned(n(2, 4)));
@@ -619,7 +657,7 @@ fn a_restore_cleared_without_its_commit_keeps_exactly_what_its_open_could_write(
     r.restore = Some(restore_of(n(2, 1)));
     r.note_open(n(4, 2), true);
     assert_eq!(r.restore.unwrap().opened_after, Some(n(4, 1)));
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     assert_eq!(
         r.abandoned,
         [AbandonedRange {
@@ -656,7 +694,7 @@ fn a_restore_cleared_without_its_commit_keeps_exactly_what_its_open_could_write(
     r.note_open(n(6, 1), true);
     r.note_open(n(7, 1), true);
     assert_eq!(r.restore.unwrap().opened_after, Some(n(6, 0)));
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     assert_eq!(
         r.abandoned[1],
         AbandonedRange {
@@ -684,7 +722,7 @@ fn an_open_never_writes_a_name_an_abandoned_range_holds() {
         3,
         "above the waiting restore's open"
     );
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     assert_eq!(
         r.first_sequence(2, None),
         3,
@@ -703,10 +741,10 @@ fn an_abandoned_upload_counts_as_its_target_and_goes_when_its_target_would() {
     let mut r = record();
     r.newest = Some(n(1, 5));
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     r.ask_restore(n(1, 3), true, false, T0 + MIN).unwrap();
     r.note_open(n(2, 1), true);
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     // The successor opens without writing.
     r.note_open(n(3, 1), false);
     let copy = n(2, 1);
@@ -752,10 +790,10 @@ fn an_abandoned_range_stays_until_no_rule_needs_it() {
     r.note_forget(n(1, 5), 1, T0);
     r.ask_restore(n(1, 3), true, false, T0).unwrap();
     r.note_open(n(2, 1), true);
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     r.note_open(n(3, 1), false);
     r.newest = Some(n(3, 1));
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     r.fold_due(due + DAY);
     assert_eq!(
         r.abandoned.len(),
@@ -764,7 +802,7 @@ fn an_abandoned_range_stays_until_no_rule_needs_it() {
     );
     // A later forget above it falls due: everything in it is below the floor.
     r.note_forget(n(3, 2), 2, due + DAY);
-    let later = r.pending_purges[0].due_ms;
+    let later = r.pending_purges[0].due_ms.unwrap();
     r.fold_due(later - 1);
     assert_eq!(r.abandoned.len(), 1);
     r.fold_due(later);
@@ -775,7 +813,7 @@ fn an_abandoned_range_stays_until_no_rule_needs_it() {
     r.newest = Some(n(1, 5));
     r.ask_restore(n(1, 3), false, false, T0).unwrap();
     r.note_open(n(2, 1), true);
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     r.fold_due(T0);
     assert_eq!(r.abandoned.len(), 1, "open-ended");
     r.note_open(n(3, 1), false);
@@ -795,11 +833,11 @@ fn a_ninth_abandoned_range_evicts_the_oldest_and_restores_go_on() {
     let mut r = record();
     r.newest = Some(n(1, 5));
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     for g in 2..11 {
         assert_eq!(r.ask_restore(n(1, 3), true, false, T0), Ok(()), "{g}");
         r.note_open(n(g, 1), true);
-        r.abandon_restore(Some(T0));
+        r.cancel_restore(Some(T0));
     }
     r.note_open(n(11, 1), false);
     let evicted: Vec<bool> = r.abandoned.iter().map(AbandonedRange::evicted).collect();
@@ -850,7 +888,7 @@ fn a_ninth_abandoned_range_evicts_the_oldest_and_restores_go_on() {
     // A tenth evicts the next oldest; the newest copy restores as its target.
     r.ask_restore(n(1, 3), true, false, T0).unwrap();
     r.note_open(n(12, 1), true);
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     assert!(r.abandoned[0].evicted() && r.abandoned[0].from == n(3, 0));
     assert_eq!(r.abandoned.iter().filter(|a| !a.evicted()).count(), 8);
     assert_eq!(
@@ -878,7 +916,7 @@ fn a_range_pushed_out_off_the_router_waits_from_the_routers_next_open() {
     for g in 2..11 {
         r.ask_restore(n(1, 3), true, false, T0).unwrap();
         r.note_open(n(g, 1), true);
-        r.abandon_restore(None);
+        r.cancel_restore(None);
     }
     let oldest = n(2, 1);
     assert!(r.abandoned[0].evicted() && r.evicted(oldest));
@@ -916,11 +954,11 @@ fn a_copy_a_ninth_range_pushed_out_is_never_a_restore_target() {
     let mut r = record();
     r.newest = Some(n(1, 5));
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     for g in 2..11 {
         r.ask_restore(n(1, 3), true, false, T0).unwrap();
         r.note_open(n(g, 1), true);
-        r.abandon_restore(Some(T0));
+        r.cancel_restore(Some(T0));
     }
     r.note_open(n(11, 1), false);
     let copy = n(2, 1);
@@ -953,7 +991,7 @@ fn a_copy_a_ninth_range_pushed_out_is_never_a_restore_target() {
         .iter()
         .map(|x| x.name().unwrap())
         .collect();
-    r.abandon_restore(Some(T0 + HOUR));
+    r.cancel_restore(Some(T0 + HOUR));
     r.drop_evicted(&listed, T0 + HOUR, LINK_TTL_MS);
     r.note_open(n(13, 1), false);
     assert!(!r.evicted(copy) && !r.abandoned(copy), "dropped");
@@ -990,7 +1028,7 @@ fn a_cancelled_copy_of_a_snapshot_inside_a_remembered_range_still_goes_back() {
     // and cancelled; the next open saves above its copy.
     r.ask_restore(n(1, 2), false, false, T0 + 2 * MIN).unwrap();
     r.note_open(n(3, 1), true);
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     r.note_open(n(4, 1), false);
     r.newest = Some(n(4, 1));
     r.fold_due(T0 + 3 * MIN);
@@ -1011,7 +1049,7 @@ fn a_cancelled_copy_of_a_snapshot_inside_a_remembered_range_still_goes_back() {
             .find(|p| p.below == n(5, 1))
             .copied()
             .unwrap_or_else(|| panic!("a purge below the commit of {target:?}"));
-        assert!(p.due_ms > now + DAY && p.due_ms <= now + DAY + HOUR);
+        assert!(p.due_ms.unwrap() > now + DAY && p.due_ms.unwrap() <= now + DAY + HOUR);
     }
 }
 
@@ -1019,7 +1057,7 @@ fn a_cancelled_copy_of_a_snapshot_inside_a_remembered_range_still_goes_back() {
 fn a_restore_whose_target_fell_below_the_floor_has_expired() {
     let mut r = record();
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     assert!(!r.restore_expired(T0));
     r.ask_restore(n(1, 3), true, false, T0).unwrap();
     assert!(!r.restore_expired(due - 1));
@@ -1054,10 +1092,10 @@ fn a_restore_of_a_cancelled_copy_expires_with_the_copys_target() {
     let mut r = record();
     r.newest = Some(n(1, 5));
     r.note_forget(n(1, 5), 1, T0);
-    let due = r.pending_purges[0].due_ms;
+    let due = r.pending_purges[0].due_ms.unwrap();
     r.ask_restore(n(1, 3), true, false, T0 + MIN).unwrap();
     r.note_open(n(2, 1), true);
-    r.abandon_restore(Some(T0));
+    r.cancel_restore(Some(T0));
     r.note_open(n(3, 1), false);
     let copy = n(2, 1);
     r.ask_restore(copy, true, false, T0 + 2 * MIN).unwrap();
@@ -1284,7 +1322,7 @@ mod walk {
                     below_floor,
                     skew,
                 } => self.ask(pick, undo, below_floor, skew)?,
-                Step::Cancel => self.r.abandon_restore(None),
+                Step::Cancel => self.r.cancel_restore(None),
                 Step::Open { new } => self.open_store(new)?,
                 Step::CommitRestore => self.commit_restore()?,
             }
@@ -1368,7 +1406,7 @@ mod walk {
                 .pending_purges
                 .iter()
                 .filter(|p| p.below >= name)
-                .map(|p| p.due_ms)
+                .map(|p| p.due_ms.unwrap())
                 .min()
                 .ok_or_else(|| format!("no purge below {name:?}"))?;
             if due < at + DAY {
@@ -1468,7 +1506,7 @@ mod walk {
                     || self.now - w.requested_ms > 7 * DAY
                     || self.r.forgot_meanwhile();
                 if dropped {
-                    self.r.abandon_restore(Some(self.now));
+                    self.r.cancel_restore(Some(self.now));
                 } else {
                     loaded = Some(w);
                 }
@@ -1525,7 +1563,7 @@ mod walk {
             if changed || self.r.restore_expired(self.now) || self.r.forgot_meanwhile() {
                 if !changed {
                     // Dropped as expired or forgot_meanwhile.
-                    self.r.abandon_restore(Some(self.now));
+                    self.r.cancel_restore(Some(self.now));
                 }
                 // 409: the container drops the store.
                 self.restoring = None;
@@ -1597,7 +1635,9 @@ mod walk {
                 .iter()
                 .map(|(k, o)| SnapshotObject {
                     name: k.name().unwrap(),
+                    prev: None,
                     last_modified: Timestamp::from_millis(o.at),
+                    size_bytes: 0,
                 })
                 .collect();
             let pending = self.r.not_due_firsts(now);

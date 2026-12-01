@@ -5,8 +5,11 @@
 use std::fmt;
 use std::str::FromStr;
 
-use knoggin_core::snapshot::{AbandonedName, HOUR_MS, SnapshotName, UNDO_WINDOW_MS};
-use knoggin_core::time::Timestamp;
+pub use knoggin_core::snapshot::MarkKind;
+use knoggin_core::snapshot::{
+    AbandonedName, BEFORE_RESTORE_HELD, HOUR_MS, Mark as ThinMark, SnapshotName, UNDO_WINDOW_MS,
+};
+use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -215,19 +218,28 @@ impl From<SnapshotName> for Newest {
 }
 
 /// A purge that is not due yet: at `due_ms`, everything below `below` goes. One entry per
-/// hour of forgets, so every forget gets at least 24 hours and at most 25.
+/// hour of forgets, so every forget gets at least 24 hours and at most 25. A purge with no
+/// due time waits for a full copy without the forgotten memories: it is not due, and its
+/// forgets can be undone until it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingPurge {
     /// The first forget snapshot of this hour. Anything below it is from before the forget.
     pub first: Newest,
     /// The last forget snapshot of this hour. Everything below it is deleted when due.
     pub below: Newest,
-    /// When the purge takes effect, in milliseconds.
-    pub due_ms: i64,
+    /// When the purge takes effect, in milliseconds; unset while it waits for its full copy.
+    pub due_ms: Option<i64>,
     /// The highest forget counter among its forgets. A restore asked for while the
     /// record's counter was below it does not undo it: one of its forgets came after.
     #[serde(default)]
     pub last_epoch: u64,
+}
+
+impl PendingPurge {
+    /// Whether it is due at `now_ms`; never while it waits for its full copy.
+    pub fn due_by(&self, now_ms: i64) -> bool {
+        self.due_ms.is_some_and(|d| d <= now_ms)
+    }
 }
 
 /// Names strictly between `from` and `to`.
@@ -343,7 +355,7 @@ impl ForgetFields<'_> {
     /// `StoreRecord::floor_at`.
     pub(crate) fn floor_at(&self, now_ms: i64) -> Option<Newest> {
         self.purges()
-            .filter(|p| p.due_ms <= now_ms)
+            .filter(|p| p.due_by(now_ms))
             .map(|p| p.below)
             .chain(self.purge_below)
             .max()
@@ -352,7 +364,7 @@ impl ForgetFields<'_> {
     /// `StoreRecord::not_due_firsts`.
     pub(crate) fn not_due_firsts(&self, now_ms: i64) -> Vec<SnapshotName> {
         self.purges()
-            .filter(|p| p.due_ms > now_ms)
+            .filter(|p| !p.due_by(now_ms))
             .filter_map(|p| p.first.name())
             .collect()
     }
@@ -408,8 +420,8 @@ impl ForgetFields<'_> {
             return Some(now_ms);
         }
         self.purges()
-            .filter(|p| held < p.below && p.due_ms > now_ms)
-            .map(|p| p.due_ms)
+            .filter(|p| held < p.below && !p.due_by(now_ms))
+            .filter_map(|p| p.due_ms)
             .min()
     }
 
@@ -456,6 +468,269 @@ pub enum RestoreRefused {
     Evicted,
     /// The target brings forgotten memories back, and nobody confirmed that.
     UndoesForgets,
+}
+
+/// Why `StoreRecord::begin_restore` refuses a restore, besides the checks of
+/// `ask_restore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeginRefused {
+    /// The store is marked deleted: undo the deletion first.
+    Deleted,
+    /// Past one restore in 5 minutes or 6 in an hour; try again after this long.
+    RateLimited {
+        /// Milliseconds until a restore is taken again.
+        retry_after_ms: i64,
+    },
+    /// The target brings forgotten memories back, and only a person may ask for that.
+    PersonNeeded,
+    /// It names a restore to undo that is not the store's last, is not done, or whose
+    /// `before` is not the target.
+    NotAnUndo,
+    /// One of the checks of `ask_restore`.
+    Refused(RestoreRefused),
+}
+
+impl From<RestoreRefused> for BeginRefused {
+    fn from(why: RestoreRefused) -> Self {
+        Self::Refused(why)
+    }
+}
+
+/// A restore that `StoreRecord::finish_restore` was asked to finish is not the store's
+/// unfinished restore: it was cancelled, ended or replaced since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherRestore;
+
+/// The store record holds `MAX_MARKS` marks already, or `MAX_KEEPERS` keepers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarksFull;
+
+/// At most this many marks on one store record.
+pub const MAX_MARKS: usize = 96;
+/// At most this many keepers on one store record, over all its marks. The store record is
+/// one item, of at most 400 KB in DynamoDB, written whole at every commit. As JSON a keeper
+/// takes at most about 120 bytes (a UUID and two 13-digit times) and a mark about 250
+/// besides its keepers, so 97 marks (`MAX_MARKS` and a restore's undo point) and 256
+/// keepers take at most 97 x 250 + 256 x 120 = about 55 KB, and the rest of the record a
+/// few KB more: well under a quarter of the item. The count is for the whole record, not
+/// per mark: an idle store's one newest snapshot can sit in every set of its user and of
+/// the server (10 and 20) and still be kept by people besides.
+pub const MAX_KEEPERS: usize = 256;
+/// The reasons `StoreRecord::fail_restore` stores; any other is stored as
+/// `UNKNOWN_FAILURE`.
+const RESTORE_FAILURES: &[&str] = &[
+    "snapshot_unreadable",
+    "snapshot_missing",
+    "out_of_memory",
+    "format_too_new",
+    "key_unavailable",
+    "forgot_meanwhile",
+];
+/// What `fail_restore` stores for a reason it does not know.
+const UNKNOWN_FAILURE: &str = "unknown";
+/// At most one restore of a store in this long (an undo of its last restore excepted).
+pub const RESTORE_GAP_MS: i64 = 5 * 60 * 1000;
+/// At most this many restores of a store in an hour.
+pub const RESTORES_PER_HOUR: usize = 6;
+
+/// A mark on a snapshot that thinning respects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Mark {
+    /// The snapshot.
+    pub name: Newest,
+    /// What kind.
+    pub kind: MarkKind,
+    /// When the mark was made: the click, or the commit.
+    pub marked_ms: i64,
+    /// `Manual` and `BeforeRestore`: retained until then.
+    pub keep_until_ms: Option<i64>,
+    /// Set by a delete: the snapshot goes from then on.
+    pub delete_due_ms: Option<i64>,
+    /// Who keeps it. It is kept while any of them is live.
+    pub keepers: Vec<Keeper>,
+    /// What this mark adds to the record's `kept_bytes` while it is kept.
+    pub counted_bytes: u64,
+    /// A key made this manual mark.
+    pub by_key: bool,
+}
+
+impl Mark {
+    /// Whether someone keeps the snapshot at `now_ms`.
+    pub fn kept_at(&self, now_ms: i64) -> bool {
+        self.keepers.iter().any(|k| k.live_at(now_ms))
+    }
+}
+
+/// Someone who keeps a snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Keeper {
+    /// Who.
+    pub by: KeeperId,
+    /// A server admin acting on someone else's store or scope.
+    pub operator: bool,
+    /// When they started keeping it.
+    pub at_ms: i64,
+    /// `None`: until released. Set for a snapshot set that is not kept.
+    pub until_ms: Option<i64>,
+}
+
+impl Keeper {
+    /// Whether it still keeps the snapshot at `now_ms`.
+    pub fn live_at(&self, now_ms: i64) -> bool {
+        self.until_ms.is_none_or(|t| now_ms < t)
+    }
+}
+
+/// Who a keeper is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeeperId {
+    /// A person.
+    User(UserId),
+    /// An API key.
+    Key(Uuid),
+    /// A snapshot set.
+    Set(Uuid),
+    /// The one user of a local install.
+    Local,
+}
+
+/// Who asked for a restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Actor {
+    /// A person, or an access token acting for one.
+    User(UserId),
+    /// An API key.
+    Key(Uuid),
+    /// The one user of a local install.
+    Local,
+    /// A server operator (`knoggin admin`).
+    Operator,
+}
+
+/// Where a restore stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreState {
+    /// Asked for; waits for the store's next open.
+    Waiting,
+    /// An open loaded its target; waits for its commit.
+    Running,
+    /// Committed.
+    Done,
+    /// The target could not be used, or a forget landed meanwhile; `reason` says which.
+    Failed,
+    /// Cancelled before its commit.
+    Cancelled,
+    /// Its target fell below a forget's floor, or it waited longer than `retention.days`.
+    Expired,
+    /// Undone by a later restore.
+    Undone,
+}
+
+impl RestoreState {
+    /// Waiting or running: `StoreRecord::restore` is set exactly then.
+    pub fn unfinished(self) -> bool {
+        matches!(self, Self::Waiting | Self::Running)
+    }
+}
+
+/// The store's last restore, finished or not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreRestore {
+    /// Its ID, a UUIDv7.
+    pub id: Uuid,
+    /// The snapshot it loads.
+    pub target: Newest,
+    /// The snapshot that undoes it: the newest before it, set at its commit.
+    pub before: Option<Newest>,
+    /// Who asked.
+    pub by: Actor,
+    /// When it was asked for.
+    pub at_ms: i64,
+    /// Where it stands.
+    pub state: RestoreState,
+    /// For `Failed`: a `snake_case` reason.
+    pub reason: Option<String>,
+    /// The record's forget counter when it was asked for.
+    pub forget_epoch_at_request: u64,
+    /// A person confirmed that forgotten memories may come back.
+    pub undo_forgets: bool,
+    /// This restore is the undo of that one.
+    pub undoes: Option<Uuid>,
+    /// The scope restore it is part of.
+    pub scope_restore: Option<Uuid>,
+    /// When the last restores of the store (this one included) were asked for, at most 6,
+    /// for the rate limit.
+    pub recent_ms: Vec<i64>,
+}
+
+/// A restore as asked for, for `StoreRecord::begin_restore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreAsk {
+    /// Its new ID, a UUIDv7.
+    pub id: Uuid,
+    /// The snapshot to load.
+    pub target: Newest,
+    /// Who asks.
+    pub by: Actor,
+    /// A person asks: signed in, or on the local command line. False for an API key and
+    /// for an access token, which may never bring forgotten memories back.
+    pub person: bool,
+    /// The person confirmed that forgotten memories may come back.
+    pub undo_forgets: bool,
+    /// The operator's restore of a snapshot below the floor (`lower_floor`).
+    pub below_floor: bool,
+    /// It undoes that restore.
+    pub undoes: Option<Uuid>,
+    /// The scope restore it is part of.
+    pub scope_restore: Option<Uuid>,
+}
+
+/// Figures of a store's newest chain, updated at every commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainFigures {
+    /// The full copy the chain starts at.
+    pub base: Newest,
+    /// The chain's newest file.
+    pub tip: Newest,
+    /// The full copy's size.
+    pub base_bytes: u64,
+    /// The sizes of the change files on the path from the full copy to the tip.
+    pub change_bytes: u64,
+    /// How many change files.
+    pub change_files: u32,
+    /// How many generations the path spans.
+    pub generations: u32,
+}
+
+/// A full copy that a forget waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseDue {
+    /// Since when it waits.
+    pub since_ms: i64,
+    /// Tries of the full-copy job so far.
+    pub attempts: u8,
+    /// The job's next try.
+    pub next_try_ms: i64,
+}
+
+/// The marks as thinning reads them at `now_ms`; a mark on a name no snapshot can have is
+/// left out.
+pub(crate) fn thin_marks(marks: &[Mark], now_ms: i64) -> Vec<ThinMark> {
+    marks
+        .iter()
+        .filter_map(|m| {
+            Some(ThinMark {
+                name: m.name.name()?,
+                kind: m.kind,
+                kept: m.kept_at(now_ms),
+                keep_until_ms: m.keep_until_ms,
+                delete_due_ms: m.delete_due_ms,
+            })
+        })
+        .collect()
 }
 
 /// What one container serves. Written `user:<uuid>` and `store:<uuid>` in keys, the link
@@ -582,6 +857,20 @@ pub struct StoreRecord {
     /// The sizes of the store's kept snapshots; they count as used.
     #[serde(default)]
     pub kept_bytes: u64,
+    /// Marks on snapshots that thinning respects. At most `MAX_MARKS`, and one more while a
+    /// restore's undo point holds a place over (`StoreRecord::mark_before_restore`).
+    #[serde(default)]
+    pub marks: Vec<Mark>,
+    /// The store's last restore, finished or not. Unfinished exactly while `restore` is
+    /// set; only the restore methods write either.
+    #[serde(default)]
+    pub last_restore: Option<StoreRestore>,
+    /// Figures of the newest chain, updated at every commit.
+    #[serde(default)]
+    pub chain: Option<ChainFigures>,
+    /// Set while a forget waits for its full copy.
+    #[serde(default)]
+    pub rebase: Option<RebaseDue>,
 }
 
 /// Whose storage allowance a store counts toward.
@@ -625,6 +914,10 @@ impl StoreRecord {
             snapshot_bytes: 0,
             reserved_bytes: 0,
             kept_bytes: 0,
+            marks: Vec::new(),
+            last_restore: None,
+            chain: None,
+            rebase: None,
         }
     }
 
@@ -690,7 +983,7 @@ impl StoreRecord {
             .pending_purges
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.due_ms >= due_ms)
+            .filter(|(_, p)| p.due_ms.is_some_and(|d| d >= due_ms))
             .min_by_key(|(_, p)| p.due_ms)
             .map(|(i, _)| i);
         let epoch = self.forget_epoch;
@@ -698,7 +991,7 @@ impl StoreRecord {
             self.pending_purges.push(PendingPurge {
                 first: name,
                 below: name,
-                due_ms,
+                due_ms: Some(due_ms),
                 last_epoch: epoch,
             });
             self.pending_purges.len() - 1
@@ -723,8 +1016,8 @@ impl StoreRecord {
     fn fold_purges(&mut self, now_ms: i64) -> Option<Newest> {
         let floor = self.floor_at(now_ms);
         self.purge_below = floor;
-        self.pending_purges.retain(|p| p.due_ms > now_ms);
-        self.floor_again = self.floor_again.filter(|p| p.due_ms > now_ms);
+        self.pending_purges.retain(|p| !p.due_by(now_ms));
+        self.floor_again = self.floor_again.filter(|p| !p.due_by(now_ms));
         floor
     }
 
@@ -804,7 +1097,8 @@ impl StoreRecord {
 
     /// When the forget rules remove snapshot `name` (`removeAt`): at `now_ms` when it
     /// counts as a name below the floor or lies in an evicted abandoned range, else when
-    /// the first purge that covers it falls due; `None` when no purge covers it.
+    /// the first purge that covers it falls due; `None` when no purge covers it, or only
+    /// purges that wait for their full copy.
     /// Thinning's rule that keeps the highest name comes first, except for an abandoned
     /// upload.
     pub fn remove_at(&self, name: Newest, now_ms: i64) -> Option<i64> {
@@ -853,7 +1147,38 @@ impl StoreRecord {
     ///    brought back from bucket versions), which lower the floor to it (`lower_floor`);
     /// 4. it holds forgotten memories: refused without `undo_forgets`;
     /// 5. else the restore is written, with the record's forget counter and the time.
+    ///
+    /// This is the operator's restore (`knoggin admin restore`): it is written as the
+    /// store's last restore too, by `Actor::Operator`, with a new ID, and counts toward
+    /// the store's rate. A restore anyone else asks for goes through `begin_restore`.
     pub fn ask_restore(
+        &mut self,
+        target: Newest,
+        undo_forgets: bool,
+        below_floor: bool,
+        now_ms: i64,
+    ) -> Result<(), RestoreRefused> {
+        self.write_restore(target, undo_forgets, below_floor, now_ms)?;
+        let recent = self.recent_restores(now_ms);
+        self.note_asked(
+            &RestoreAsk {
+                id: Uuid::now_v7(),
+                target,
+                by: Actor::Operator,
+                person: true,
+                undo_forgets,
+                below_floor,
+                undoes: None,
+                scope_restore: None,
+            },
+            recent,
+            now_ms,
+        );
+        Ok(())
+    }
+
+    /// The checks of `ask_restore`; writes `restore` only.
+    fn write_restore(
         &mut self,
         target: Newest,
         undo_forgets: bool,
@@ -924,11 +1249,15 @@ impl StoreRecord {
                 sequence: first.sequence.saturating_sub(1),
             };
             r.opened_after = Some(r.opened_after.map_or(after, |a| a.min(after)));
+            if let Some(last) = self.last_restore.as_mut().filter(|l| l.state.unfinished()) {
+                last.state = RestoreState::Running;
+            }
         }
     }
 
     /// A restore from `target` was committed as `name` with forget counter `epoch`; the
-    /// restore is cleared. Returns whether it undid a forget. An abandoned upload as the
+    /// restore is cleared and the store's last restore is done. Returns whether it undid a
+    /// forget. An abandoned upload as the
     /// target counts as its own target.
     ///
     /// The purges of forgets made after `target` (`first` above it) and committed before
@@ -964,17 +1293,20 @@ impl StoreRecord {
             self.schedule_purge(name, now_ms);
         }
         self.restore = None;
+        if let Some(last) = self.last_restore.as_mut().filter(|l| l.state.unfinished()) {
+            last.state = RestoreState::Done;
+        }
         // Ranges whose forgets this undid may no longer matter.
         self.fold_due(now_ms);
         undid
     }
 
-    /// Clears the waiting restore without its commit: cancelled, dropped at open, or refused
-    /// at its commit. If an open loaded it, the names that open's container may have
+    /// Clears the waiting restore without its commit, for `end_restore`. If an open loaded
+    /// it, the names that open's container may have
     /// uploaded for it become an abandoned range, open-ended until the store's next open; a
     /// ninth range evicts the oldest (`evict_oldest`) at `now_ms`, the router's clock, or
     /// `None` off the router (the operator's cancel).
-    pub fn abandon_restore(&mut self, now_ms: Option<i64>) {
+    fn abandon_restore(&mut self, now_ms: Option<i64>) {
         let Some(r) = self.restore.take() else {
             return;
         };
@@ -1070,12 +1402,12 @@ impl StoreRecord {
         };
         self.purge_below = self.purge_below.map(|b| b.min(target));
         for p in &mut self.pending_purges {
-            if p.due_ms <= now_ms && p.below > target {
+            if p.due_by(now_ms) && p.below > target {
                 p.below = target;
                 p.first = p.first.min(target);
             }
         }
-        if let Some(fa) = self.floor_again.take_if(|p| p.due_ms <= now_ms) {
+        if let Some(fa) = self.floor_again.take_if(|p| p.due_by(now_ms)) {
             self.pending_purges.push(PendingPurge {
                 first: fa.first.min(target),
                 below: fa.below.min(target),
@@ -1089,13 +1421,357 @@ impl StoreRecord {
         let again = self.floor_again.get_or_insert(PendingPurge {
             first: floor,
             below: floor,
-            due_ms,
+            due_ms: Some(due_ms),
             last_epoch: self.forget_epoch,
         });
         again.below = again.below.max(floor);
         again.first = again.below;
-        again.due_ms = again.due_ms.max(due_ms);
+        again.due_ms = again.due_ms.max(Some(due_ms));
     }
+
+    // The restore methods: `begin_restore`, `finish_restore`, `fail_restore`,
+    // `expire_restore` and `cancel_restore`, with the operator's `ask_restore` and the
+    // commit's `restore_committed` under them, are the only writers of `restore` and
+    // `last_restore`, always together; `note_open` only marks the last restore running.
+
+    /// A restore asked for at `now_ms`, with the checks of a restore request, in this order:
+    /// the store is marked deleted; a restore is unfinished (`RestoreRefused::Waiting`); an
+    /// undo that does not undo the store's last restore (`NotAnUndo`); past the rate (one in
+    /// 5 minutes, except such an undo, and 6 an hour); then the checks of `ask_restore`,
+    /// where a target that brings forgotten memories back is refused to anyone but a person
+    /// (never an API key, whatever `RestoreAsk::person` says). Nothing is written when
+    /// refused.
+    pub fn begin_restore(&mut self, ask: &RestoreAsk, now_ms: i64) -> Result<(), BeginRefused> {
+        if self.deleted_at_ms.is_some() {
+            return Err(BeginRefused::Deleted);
+        }
+        if self.restore.is_some() {
+            return Err(RestoreRefused::Waiting.into());
+        }
+        if let Some(undoes) = ask.undoes
+            && !self.last_restore.as_ref().is_some_and(|l| {
+                l.id == undoes && l.state == RestoreState::Done && l.before == Some(ask.target)
+            })
+        {
+            return Err(BeginRefused::NotAnUndo);
+        }
+        let recent = self.recent_restores(now_ms);
+        let mut wait = 0;
+        if ask.undoes.is_none()
+            && let Some(last) = recent.iter().max()
+        {
+            wait = wait.max(last.saturating_add(RESTORE_GAP_MS).saturating_sub(now_ms));
+        }
+        if recent.len() >= RESTORES_PER_HOUR
+            && let Some(first) = recent.iter().min()
+        {
+            wait = wait.max(first.saturating_add(HOUR_MS).saturating_sub(now_ms));
+        }
+        if wait > 0 {
+            return Err(BeginRefused::RateLimited {
+                retry_after_ms: wait,
+            });
+        }
+        let person = ask.person && !matches!(ask.by, Actor::Key(_));
+        let mut next = self.clone();
+        let asked = next.write_restore(ask.target, ask.undo_forgets, ask.below_floor, now_ms);
+        if !person
+            && matches!(asked, Ok(()) | Err(RestoreRefused::UndoesForgets))
+            && next.holds_forgotten(ask.target)
+        {
+            return Err(BeginRefused::PersonNeeded);
+        }
+        asked?;
+        next.note_asked(ask, recent, now_ms);
+        *self = next;
+        Ok(())
+    }
+
+    /// The times of the store's restores in the hour before `now_ms`.
+    fn recent_restores(&self, now_ms: i64) -> Vec<i64> {
+        self.last_restore
+            .iter()
+            .flat_map(|r| r.recent_ms.iter().copied())
+            .filter(|&t| now_ms.saturating_sub(t) < HOUR_MS)
+            .collect()
+    }
+
+    /// Writes `ask`, just written as `restore`, as the store's last restore, waiting.
+    /// `recent` are the times of the restores before it (`recent_restores`).
+    fn note_asked(&mut self, ask: &RestoreAsk, mut recent: Vec<i64>, now_ms: i64) {
+        recent.push(now_ms);
+        recent.drain(..recent.len().saturating_sub(RESTORES_PER_HOUR));
+        self.last_restore = Some(StoreRestore {
+            id: ask.id,
+            target: ask.target,
+            before: None,
+            by: ask.by,
+            at_ms: now_ms,
+            state: RestoreState::Waiting,
+            reason: None,
+            forget_epoch_at_request: self.forget_epoch,
+            undo_forgets: ask.undo_forgets,
+            undoes: ask.undoes,
+            scope_restore: ask.scope_restore,
+            recent_ms: recent,
+        });
+    }
+
+    /// The unfinished restore `id` was committed as `name` with forget counter `epoch`;
+    /// `before` is the snapshot that was newest until then. In one update: `before` is
+    /// marked before-restore for `retention_days` (only the 3 newest such marks stay; the
+    /// oldest goes back to an ordinary snapshot), the restore is done, and the undo rules
+    /// of `restore_committed` apply. Returns whether it undid a forget. The before-restore
+    /// mark is never refused for a full list. Refused when `id` is not the unfinished
+    /// restore.
+    pub fn finish_restore(
+        &mut self,
+        id: Uuid,
+        name: Newest,
+        before: Option<Newest>,
+        epoch: u64,
+        now_ms: i64,
+        retention_days: u32,
+    ) -> Result<bool, OtherRestore> {
+        let target = match (self.restore, &self.last_restore) {
+            (Some(r), Some(last)) if last.id == id && last.state.unfinished() => r.target,
+            _ => return Err(OtherRestore),
+        };
+        if let Some(before) = before {
+            let until =
+                now_ms.saturating_add(i64::from(retention_days).saturating_mul(MILLIS_PER_DAY));
+            self.mark_before_restore(before, until, now_ms);
+        }
+        let undid = self.restore_committed(target, name, epoch, now_ms);
+        if let Some(last) = self.last_restore.as_mut() {
+            last.before = before;
+        }
+        self.drop_spent_marks(now_ms);
+        Ok(undid)
+    }
+
+    /// The unfinished restore ends without its commit, as `Failed` with `reason`: one of
+    /// `snapshot_unreadable`, `snapshot_missing`, `out_of_memory`, `format_too_new`,
+    /// `key_unavailable` or `forgot_meanwhile`, and `unknown` for anything else. The text
+    /// given is never stored: a container reports the reason. What the restore may have
+    /// uploaded is abandoned (`abandon_restore`, at `now_ms` of the router's clock, `None`
+    /// off the router).
+    pub fn fail_restore(&mut self, reason: &str, now_ms: Option<i64>) {
+        let known = RESTORE_FAILURES.iter().find(|&&r| r == reason);
+        let reason = known.copied().unwrap_or(UNKNOWN_FAILURE);
+        self.end_restore(RestoreState::Failed, Some(reason), now_ms);
+    }
+
+    /// The unfinished restore ends without its commit as `Expired`: its target fell below
+    /// a forget's floor, or it waited longer than `retention.days`.
+    pub fn expire_restore(&mut self, now_ms: Option<i64>) {
+        self.end_restore(RestoreState::Expired, None, now_ms);
+    }
+
+    /// The unfinished restore is cancelled. Pending purges are untouched: they change only
+    /// at a restore's commit.
+    pub fn cancel_restore(&mut self, now_ms: Option<i64>) {
+        self.end_restore(RestoreState::Cancelled, None, now_ms);
+    }
+
+    fn end_restore(&mut self, state: RestoreState, reason: Option<&str>, now_ms: Option<i64>) {
+        self.abandon_restore(now_ms);
+        if let Some(last) = self.last_restore.as_mut().filter(|l| l.state.unfinished()) {
+            last.state = state;
+            last.reason = reason.map(str::to_owned);
+        }
+    }
+
+    // The marks. `kept_bytes` counts what kept marks hold; only these methods change it.
+
+    /// The marks as thinning reads them at `now_ms`.
+    pub fn thin_marks(&self, now_ms: i64) -> Vec<ThinMark> {
+        thin_marks(&self.marks, now_ms)
+    }
+
+    /// The mark on `name`, made (`Auto`, marked at `now_ms`) when there is none, after the
+    /// marks that protect nothing are dropped (`drop_spent_marks`). Refused when the record
+    /// holds `MAX_MARKS` marks or more. While it holds more (a restore's undo point took one
+    /// place over, see `mark_before_restore`), a mark that could make room again (`makes_room`)
+    /// is refused too, so that it stays able to; a kept or deleted mark still changes (Undo
+    /// delete, a second keeper). Change keepers only through `keep` and `release`, which
+    /// count `kept_bytes`.
+    pub fn mark_of(&mut self, name: Newest, now_ms: i64) -> Result<&mut Mark, MarksFull> {
+        self.drop_spent_marks(now_ms);
+        let over = self.marks.len() > MAX_MARKS;
+        match self.marks.iter().position(|m| m.name == name) {
+            Some(i) if over && makes_room(&self.marks[i], now_ms) => Err(MarksFull),
+            Some(i) => Ok(&mut self.marks[i]),
+            None if self.marks.len() >= MAX_MARKS => Err(MarksFull),
+            None => Ok(self.push_mark(name, now_ms)),
+        }
+    }
+
+    fn push_mark(&mut self, name: Newest, now_ms: i64) -> &mut Mark {
+        let i = self.marks.len();
+        self.marks.push(Mark {
+            name,
+            kind: MarkKind::Auto,
+            marked_ms: now_ms,
+            keep_until_ms: None,
+            delete_due_ms: None,
+            keepers: Vec::new(),
+            counted_bytes: 0,
+            by_key: false,
+        });
+        &mut self.marks[i]
+    }
+
+    /// `keeper` keeps snapshot `name` (replacing an earlier keep by the same one); refused
+    /// when the record holds `MAX_KEEPERS` other keepers, or there is no room for it. When
+    /// nobody kept it before (keepers whose time is over are dropped first, with what they
+    /// counted), it counts `counted_bytes` (what restoring it needs that no other kept
+    /// snapshot holds already) toward `kept_bytes` from now on.
+    pub fn keep(
+        &mut self,
+        name: Newest,
+        keeper: Keeper,
+        counted_bytes: u64,
+        now_ms: i64,
+    ) -> Result<(), MarksFull> {
+        self.drop_spent_marks(now_ms);
+        let held: usize = self.marks.iter().map(|m| m.keepers.len()).sum();
+        let again = self
+            .marks
+            .iter()
+            .any(|m| m.name == name && m.keepers.iter().any(|k| k.by == keeper.by));
+        if held >= MAX_KEEPERS && !again {
+            return Err(MarksFull);
+        }
+        let mark = self.mark_of(name, now_ms)?;
+        let was_kept = mark.kept_at(now_ms);
+        mark.keepers.retain(|k| k.by != keeper.by);
+        mark.keepers.push(keeper);
+        if !was_kept && mark.kept_at(now_ms) {
+            mark.counted_bytes = counted_bytes;
+            self.kept_bytes = self.kept_bytes.saturating_add(counted_bytes);
+        }
+        // A keeper whose time is over already, or the one it replaced, frees what it counted.
+        self.drop_spent_marks(now_ms);
+        Ok(())
+    }
+
+    /// `by` no longer keeps snapshot `name`; marks that protect nothing now are dropped.
+    pub fn release(&mut self, name: Newest, by: KeeperId, now_ms: i64) {
+        if let Some(m) = self.marks.iter_mut().find(|m| m.name == name) {
+            m.keepers.retain(|k| k.by != by);
+        }
+        self.drop_spent_marks(now_ms);
+    }
+
+    /// Drops the marks that protect nothing at `now_ms`: below the floor; deleted more than
+    /// an hour ago; or not deleted, kept by nobody, and past their keep-until time. Keepers
+    /// whose time is over are dropped, and a mark nobody keeps no longer counts toward
+    /// `kept_bytes`. Every writer of the record calls it.
+    pub fn drop_spent_marks(&mut self, now_ms: i64) {
+        let floor = self.floor_at(now_ms);
+        let mut freed = 0u64;
+        self.marks.retain_mut(|m| {
+            m.keepers.retain(|k| k.live_at(now_ms));
+            let protects = !floor.is_some_and(|f| m.name < f)
+                && match m.delete_due_ms {
+                    Some(t) => now_ms <= t.saturating_add(HOUR_MS),
+                    None => !m.keepers.is_empty() || m.keep_until_ms.is_some_and(|t| now_ms < t),
+                };
+            if !protects || m.keepers.is_empty() {
+                freed = freed.saturating_add(m.counted_bytes);
+                m.counted_bytes = 0;
+            }
+            protects
+        });
+        self.kept_bytes = self.kept_bytes.saturating_sub(freed);
+    }
+
+    /// Marks `name` before-restore until `until_ms`; past `BEFORE_RESTORE_HELD` such marks
+    /// the lowest names go back to `Auto`. A manual snapshot stays manual, with its own
+    /// count and retention (held at least until `until_ms`): it never goes back to `Auto`.
+    ///
+    /// The commit never loses its undo point. Marks that protect nothing are dropped first.
+    /// A new mark on a list still full takes the place of the oldest mark that is neither
+    /// kept, nor due for delete, nor before-restore (a manual one goes back to thinning like
+    /// an automatic one). When there is none, it takes one place over `MAX_MARKS`. While
+    /// the list is over, `mark_of` refuses new marks and every change of a mark that could
+    /// make room, so the new undo point stays one. The list is back at its limit when a
+    /// mark stops protecting anything (any writer drops it), or at the next restore commit,
+    /// which takes the place of a mark that could make room (any before-restore mark nobody
+    /// keeps or deletes, oldest first, after every other). An ordinary commit does not. So
+    /// the list holds at most `MAX_MARKS + 1` marks.
+    fn mark_before_restore(&mut self, name: Newest, until_ms: i64, now_ms: i64) {
+        // A mark that protects nothing goes first, so it makes room before a live one does.
+        self.drop_spent_marks(now_ms);
+        let mark = match self.marks.iter().position(|m| m.name == name) {
+            Some(i) => &mut self.marks[i],
+            None => {
+                self.make_room(now_ms);
+                self.push_mark(name, now_ms)
+            }
+        };
+        if mark.kind != MarkKind::Manual {
+            mark.kind = MarkKind::BeforeRestore;
+            mark.marked_ms = now_ms;
+        }
+        mark.keep_until_ms = Some(mark.keep_until_ms.map_or(until_ms, |t| t.max(until_ms)));
+        let mut held: Vec<Newest> = self
+            .marks
+            .iter()
+            .filter(|m| m.kind == MarkKind::BeforeRestore)
+            .map(|m| m.name)
+            .collect();
+        held.sort_unstable_by(|a, b| b.cmp(a));
+        for old in held.into_iter().skip(BEFORE_RESTORE_HELD) {
+            if let Some(m) = self.marks.iter_mut().find(|m| m.name == old) {
+                m.kind = MarkKind::Auto;
+                m.keep_until_ms = None;
+            }
+        }
+    }
+
+    /// For `mark_before_restore`: on a full list, drops the oldest mark that nobody keeps,
+    /// that is not due for delete and that is not before-restore; over the list's limit,
+    /// before-restore marks may go too, after every other.
+    fn make_room(&mut self, now_ms: i64) {
+        if self.marks.len() < MAX_MARKS {
+            return;
+        }
+        let over = self.marks.len() > MAX_MARKS;
+        let oldest = self
+            .marks
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| makes_room(m, now_ms))
+            .filter(|(_, m)| over || m.kind != MarkKind::BeforeRestore)
+            .min_by_key(|(_, m)| (m.kind == MarkKind::BeforeRestore, m.name))
+            .map(|(i, _)| i);
+        if let Some(i) = oldest {
+            let gone = self.marks.remove(i);
+            self.kept_bytes = self.kept_bytes.saturating_sub(gone.counted_bytes);
+        }
+    }
+}
+
+/// Whether a restore commit may take the place of `m` on a full list (`make_room`): nobody
+/// keeps it and it is not due for delete.
+fn makes_room(m: &Mark, now_ms: i64) -> bool {
+    !m.kept_at(now_ms) && m.delete_due_ms.is_none()
+}
+
+/// `snapshots#<store id>` / `<snapshot name>`: a snapshot's own name and note. The item
+/// exists only while either is set. The lifecycle task never reads it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotText {
+    /// Sealed.
+    pub name: Option<Sensitive<String>>,
+    /// Sealed.
+    pub note: Option<Sensitive<String>>,
+}
+
+impl Record for SnapshotText {
+    const SEALED: &'static [&'static str] = &["name", "note"];
 }
 
 /// The two permissions of an API key.

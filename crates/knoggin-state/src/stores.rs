@@ -3,11 +3,14 @@
 
 use std::sync::Arc;
 
+use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{Sensitive, StoreId, UserId};
 
 use crate::db::{Cond, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
-use crate::record::{Account, StoreKind, StoreRecord, StoreRef, UserRef, Versioned, decode};
+use crate::record::{
+    Account, SnapshotText, StoreKind, StoreRecord, StoreRef, UserRef, Versioned, decode,
+};
 use crate::seal::FieldKeys;
 use crate::typed::{self, RETRIES, after_put, put, read, read_all};
 use crate::users::NewStore;
@@ -49,6 +52,52 @@ impl Stores {
             &id.to_string(),
         )
         .await
+    }
+
+    /// The name and note set on snapshot `name` of `store`, if any.
+    pub async fn snapshot_text(
+        &self,
+        store: StoreId,
+        name: SnapshotName,
+    ) -> Result<Option<Versioned<SnapshotText>>, StateError> {
+        read(
+            &*self.db,
+            Some(&self.keys),
+            &keys::snapshot_texts(store),
+            &name.to_string(),
+        )
+        .await
+    }
+
+    /// The names and notes set on snapshots of `store`, in name order. An item whose key
+    /// is no snapshot name is skipped.
+    pub async fn snapshot_texts(
+        &self,
+        store: StoreId,
+    ) -> Result<Vec<(SnapshotName, Versioned<SnapshotText>)>, StateError> {
+        read_all(&*self.db, &keys::snapshot_texts(store), "")
+            .await?
+            .into_iter()
+            .filter_map(|i| Some((i.sk.parse().ok()?, i)))
+            .map(|(name, i)| Ok((name, decode(Some(&self.keys), i)?)))
+            .collect()
+    }
+
+    /// Sets the name and note of snapshot `name` of `store`; with neither set, the item
+    /// is deleted. The last write wins.
+    pub async fn set_snapshot_text(
+        &self,
+        store: StoreId,
+        name: SnapshotName,
+        text: &SnapshotText,
+    ) -> Result<(), StateError> {
+        let (pk, sk) = (keys::snapshot_texts(store), name.to_string());
+        let write = if text.name.is_none() && text.note.is_none() {
+            Write::delete(pk, sk, Cond::Any)
+        } else {
+            put(Some(&self.keys), pk, sk, text, None, Cond::Any, None)?
+        };
+        self.db.write(vec![write]).await
     }
 
     /// Every store of a user, deleted ones included, in ID order.

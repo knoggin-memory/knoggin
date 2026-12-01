@@ -33,8 +33,8 @@ use crate::store::{IdempotencyEntry, Store};
 use crate::time::Timestamp;
 
 pub use name::{
-    AbandonedName, HOUR_MS, Mark, MarkKind, NameError, RetainedBecause, SnapshotName,
-    SnapshotObject, ThinRules, UNDO_WINDOW_MS, thin,
+    AbandonedName, BEFORE_RESTORE_HELD, HOUR_MS, Mark, MarkKind, NameError, RetainedBecause,
+    SnapshotName, SnapshotObject, ThinRules, UNDO_WINDOW_MS, thin,
 };
 
 /// The content format this build writes.

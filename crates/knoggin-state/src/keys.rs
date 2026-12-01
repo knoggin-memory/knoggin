@@ -35,6 +35,10 @@ pub(crate) fn key(hash: &str) -> String {
 pub(crate) fn store_keys(store: impl Display) -> String {
     format!("store-keys#{store}")
 }
+/// `snapshots#<store id>` / `<snapshot name>`: a snapshot's own name and note.
+pub(crate) fn snapshot_texts(store: impl Display) -> String {
+    format!("snapshots#{store}")
+}
 pub(crate) fn session(hash: &str) -> String {
     format!("session#{hash}")
 }

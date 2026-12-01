@@ -12,8 +12,8 @@ export type Snapshot = {
 name: string, generation: number, sequence: number, sizeBytes: number, lastModified: string, 
 /**
  * Why it is retained: `newest`, `restore`, `pinned`, `manual`, `before_restore`,
- * `deleted`, `undo`, `chain`, `last_hour`, `hourly`, `daily`; `null` when the next
- * lifecycle pass removes it.
+ * `deleted`, `undo`, `chain`, `waiting`, `last_hour`, `hourly`, `daily`; `null` when
+ * the next lifecycle pass removes it.
  */
 retainedBecause: string | null, 
 /**
