@@ -59,7 +59,7 @@ pub enum StoreVerb {
 /// Where a mode keeps a store's snapshots, and how it saves, closes and opens one store.
 #[async_trait]
 pub trait SnapshotPlace: Send + Sync {
-    /// The store's snapshot files.
+    /// The store's snapshot files. Afterwards the store's record names its newest.
     async fn files(&self, store: StoreId) -> Result<Vec<SnapshotObject>, ApiError>;
     /// Whether the store is open with changes no snapshot holds yet.
     async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError>;
@@ -525,6 +525,17 @@ impl EdgeState {
             Role::Local => Actor::Local,
             Role::Server => Actor::User(c.user.value.id),
         }
+    }
+
+    /// The store's record as it is now: listing the files may have written it.
+    async fn reread(&self, record: &StoreRecord) -> Result<StoreRecord, ApiError> {
+        self.inner()
+            .stores
+            .get_of(record.user_id, record.id)
+            .await
+            .map_err(state_error)?
+            .map(|r| r.value)
+            .ok_or_else(|| ApiError::not_found("No such store"))
     }
 
     fn retention_ms(&self) -> i64 {
@@ -1011,8 +1022,8 @@ pub(crate) async fn list_snapshots(
         .transpose()?;
     q.finish()?;
     let place = edge.place()?;
-    let record = &store.value;
-    let files = place.files(record.id).await?;
+    let files = place.files(store.value.id).await?;
+    let record = &edge.reread(&store.value).await?;
     let stores = &edge.inner().stores;
     let mut texts = stores
         .snapshot_texts(record.id)
@@ -1375,8 +1386,8 @@ pub(crate) async fn restore(
         .await?;
     owner_only(&edge, &c)?;
     let place = edge.place()?;
-    let record = &store.value;
-    let files = place.files(record.id).await?;
+    let files = place.files(store.value.id).await?;
+    let record = &edge.reread(&store.value).await?;
     let target = match (&body.snapshot, body.at) {
         (Some(s), None) => {
             let name: SnapshotName = s

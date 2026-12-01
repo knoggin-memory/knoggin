@@ -179,6 +179,11 @@ impl std::fmt::Debug for LocalPlace {
 #[async_trait::async_trait]
 impl SnapshotPlace for LocalPlace {
     async fn files(&self, store: StoreId) -> Result<Vec<SnapshotObject>, ApiError> {
+        // The record names the newest save too, which reaches it within a minute otherwise.
+        self.backend.flush_store(store).await.map_err(|e| {
+            tracing::warn!(store_id = %store, error = %e, "the store record could not be written");
+            ApiError::unavailable(1)
+        })?;
         self.backend.files(store).await.map_err(|e| {
             tracing::warn!(kind = ?e.kind(), "reading the store folder failed");
             ApiError::unavailable(1)
