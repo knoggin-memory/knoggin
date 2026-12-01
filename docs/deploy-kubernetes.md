@@ -92,7 +92,7 @@ The chart sets these for you from its values. Set one by hand in the router's co
 | `containers.start_seconds` | 120 | 30 to 1800. How long a container may take from launch to ready. The chart sets 300, because a new node may have to join and the image be pulled. Holds on every launcher |
 | `internal.router_url` | required | `https://<internal Service>.<namespace>.svc:8443`. How user pods reach the routers |
 
-`containers.user_net_cidr` is ignored on Kubernetes. `containers.memory_mib` becomes both the memory request and the limit of a user pod.
+`containers.user_net_cidr` is ignored on Kubernetes. `containers.memory_mib` becomes both the memory request and the limit of a user pod, so it holds the model as well as the memories: 1,024 to 65,536 on Kubernetes. A router refuses any other value at start.
 
 **Sign-in.** Say who may use Knoggin with `auth.allowedEmails` or `auth.allowedEmailDomains` in the chart. With both empty the routers do not start: `sign-in is on but nobody may use it: set auth.allowed_emails or auth.allowed_email_domains, or set auth.open_sign_up = true to give everyone your identity provider admits an account`. The chart has no value for open sign-up; to give everyone your identity provider admits an account, set `KNOGGIN_AUTH__OPEN_SIGN_UP` to `true` in `router.extraEnv` and leave both lists empty, since a list and open sign-up cannot both be set ([Sign-in](sign-in.md)).
 
