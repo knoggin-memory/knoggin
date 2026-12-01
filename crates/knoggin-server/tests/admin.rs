@@ -436,6 +436,74 @@ async fn stop_launches_holds_until_retire_before_clear() {
     assert_eq!(record.retire_before_ms, None);
 }
 
+/// `retire-before --stop-all` as the command runs it: launches stop before the wait, so
+/// no pool pod appears while users park, then every listed pod is stopped and launches
+/// stay stopped. Without `--stop-all` launches go on.
+#[tokio::test(start_paused = true)]
+async fn retire_and_stop_stops_launches_before_the_wait_and_the_pods() {
+    let clock = TestClock::new();
+    let (admin, containers) = bare_admin(&clock).await;
+    let meta = Meta::new(admin.db.clone());
+    let stopped = || async {
+        meta.rollout()
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .launches_stopped
+    };
+    let own = BuildSpec {
+        build: "0.1.0".into(),
+        spec: String::new(),
+    };
+    knoggin_server::rollout::at_start(&meta, &own, false)
+        .await
+        .unwrap();
+    let control = Arc::new(StubControl::default());
+    let fake = FakeLauncher::new(stub_runner("0.1.0", true, control), clock.clock());
+    for _ in 0..2 {
+        fake.launch(&user_container()).await.unwrap();
+    }
+
+    let done = admin
+        .retire_and_stop(RetireBefore::Now, Some(Duration::from_secs(1)), None)
+        .await
+        .unwrap();
+    assert!(done.stopped.is_none());
+    assert!(!stopped().await);
+    assert_eq!(fake.running(), 2);
+
+    let older = container_record(&containers, ContainerState::Claimed, 0).await;
+    let at = RetireBefore::At(Timestamp::from_millis(1_000_000));
+    let (done, ()) = tokio::join!(
+        admin.retire_and_stop(at, Some(Duration::from_secs(300)), Some(&*fake)),
+        async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            // Still waiting: launches have stopped, and no pod has been stopped yet.
+            assert!(stopped().await);
+            assert_eq!(fake.running(), 2);
+            let c = containers.get(older).await.unwrap().unwrap();
+            let mut gone = c.value.clone();
+            gone.state = ContainerState::Gone;
+            containers.put(&gone, c.cond()).await.unwrap();
+        }
+    );
+    let done = done.unwrap();
+    assert!(matches!(done.running, Some(Ok(0))));
+    assert_eq!(
+        done.stopped,
+        Some(StopAll {
+            stopped: 2,
+            left: Some(0)
+        })
+    );
+    assert_eq!(fake.running(), 0);
+    assert!(stopped().await);
+
+    admin.retire_before(RetireBefore::Clear).await.unwrap();
+    assert!(!stopped().await);
+}
+
 /// A database whose reads fail while `down` is set: a failover or a dropped connection.
 #[derive(Debug)]
 struct Flaky {

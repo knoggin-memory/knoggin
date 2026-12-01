@@ -771,29 +771,25 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 }
                 at => at,
             };
-            // Before the time and the wait, so that no router launches a container the stop
-            // would miss; parking goes on.
-            if pods.is_some() {
-                admin.stop_launches().await?;
-            }
-            let active = admin.retire_before(at).await?;
-            let waited = match (wait, at) {
-                (Some(seconds), admin::RetireBefore::At(t)) => {
-                    let running = admin
-                        .wait_retired(t, Duration::from_secs(seconds))
-                        .await
-                        // `--stop-all` still runs.
+            let done = admin
+                .retire_and_stop(
+                    at,
+                    wait.map(Duration::from_secs),
+                    pods.as_ref()
+                        .map(|p| p as &dyn knoggin_server::launcher::Launcher),
+                )
+                .await?;
+            let waited = match (wait, at, done.running) {
+                (Some(seconds), admin::RetireBefore::At(t), Some(running)) => {
+                    // `--stop-all` still ran.
+                    let running = running
                         .inspect_err(|e| eprintln!("knoggin: waiting for the containers: {e}"))
                         .ok();
                     Some((t, seconds, running))
                 }
                 _ => None,
             };
-            let stopped = match pods {
-                Some(pods) => Some(admin::stop_all(&pods, admin::STOP_ALL_WAIT).await),
-                None => None,
-            };
-            let (value, text, code) = retire_report(active, waited, stopped);
+            let (value, text, code) = retire_report(done.active, waited, done.stopped);
             ctx.print(&value, || text);
             Ok(code)
         }

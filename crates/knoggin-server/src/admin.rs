@@ -359,6 +359,37 @@ impl Admin {
         }
     }
 
+    /// `admin retire-before <at> [--wait] [--stop-all]`, in its order. With `pods`
+    /// (`--stop-all`) it first stops router launches ([`Self::stop_launches`]), before the
+    /// time and the wait, so that no router launches a container the stop would miss while
+    /// users still park. Then it sets the time ([`Self::retire_before`]), waits for the
+    /// older containers when `wait` is given and `at` is a time, and, whatever the wait
+    /// found, stops every user container `pods` lists ([`stop_all`]).
+    pub async fn retire_and_stop(
+        &self,
+        at: RetireBefore,
+        wait: Option<Duration>,
+        pods: Option<&dyn Launcher>,
+    ) -> Result<Retired, AdminError> {
+        if pods.is_some() {
+            self.stop_launches().await?;
+        }
+        let active = self.retire_before(at).await?;
+        let running = match (wait, at) {
+            (Some(wait), RetireBefore::At(t)) => Some(self.wait_retired(t, wait).await),
+            _ => None,
+        };
+        let stopped = match pods {
+            Some(pods) => Some(stop_all(pods, STOP_ALL_WAIT).await),
+            None => None,
+        };
+        Ok(Retired {
+            active,
+            running,
+            stopped,
+        })
+    }
+
     /// `admin snapshots --store <id>`: the shape of `GET /v1/admin/stores/{id}/snapshots`.
     pub async fn snapshots(
         &self,
@@ -374,6 +405,17 @@ impl Admin {
         )
         .await?)
     }
+}
+
+/// What [`Admin::retire_and_stop`] did.
+#[derive(Debug)]
+pub struct Retired {
+    /// The leases still active.
+    pub active: usize,
+    /// `--wait`: the older containers still running at the end, or the last look's error.
+    pub running: Option<Result<usize, AdminError>>,
+    /// `--stop-all`.
+    pub stopped: Option<StopAll>,
 }
 
 /// What `retire-before --stop-all` did.
