@@ -489,6 +489,37 @@ async fn an_import_reserves_per_batch_and_stops_line_by_line() {
     assert_eq!(count(&t).await, result.imported as usize);
 }
 
+/// An import refused for the quota before any reserve, while the account's figures cannot
+/// be read: the request fails as a whole, and no line is answered `unavailable` alone.
+#[tokio::test]
+async fn an_import_whose_figures_cannot_be_read_fails_as_a_whole() {
+    let (_dir, t, s) = host(Some(LIMIT), false).await;
+    let id = save(&t, "saved").await.unwrap();
+    t.host.close(t.store).await.unwrap();
+    let open = opened(&t).await;
+    // Only bookkeeping, then its save refused.
+    let ctx = t.ctx(Permissions::READ_WRITE);
+    let req = serde_json::from_value(json!({ "id": id.to_string() })).unwrap();
+    t.host.get_memory(&ctx, req).await.unwrap();
+    lock(&s.refuse).push_back(BackendError::OverQuota);
+    assert_eq!(
+        schedule::snapshot(&t.host, &open).await,
+        Err(BackendError::OverQuota)
+    );
+    s.fail_reserve.store(true, Ordering::SeqCst);
+    let e = t
+        .host
+        .import(
+            &ctx,
+            OnConflict::Error,
+            axum::body::Body::from(export(3, 100)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, Code::Unavailable);
+    assert_eq!(count(&t).await, 1);
+}
+
 #[tokio::test]
 async fn no_limit_means_no_reserve_calls() {
     let (_dir, t, s) = host(None, false).await;

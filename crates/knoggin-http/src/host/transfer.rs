@@ -507,7 +507,13 @@ impl StoreHost {
                         state.base.saturating_add(state.granted)
                     }
                 };
-                Some((bound, self.quota_error(open).await))
+                // The refusal lines get; when the account's figures cannot be read, the
+                // batch fails as a whole, before any line is applied.
+                let refusal = self.quota_error(open).await;
+                if refusal.code != Code::ResourceExhausted {
+                    return Err(refusal);
+                }
+                Some((bound, refusal))
             }
         };
         let outcomes = self
