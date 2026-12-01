@@ -1222,10 +1222,10 @@ impl StoreHost {
     // locally): `save`, `close` and `open`. Nothing else in the host pauses.
 
     /// Saves one open store now if it has unsaved changes and waits for the commit; a store
-    /// that is not open is left alone. Returns the newest snapshot this open of it
-    /// committed.
+    /// that is not open is left alone. A load in flight is waited for first. Returns the
+    /// newest snapshot this open of it committed.
     pub async fn save(&self, id: StoreId) -> Result<Option<SnapshotName>, BackendError> {
-        let Some(open) = lock(&self.entries).get(&id).and_then(|e| e.open()) else {
+        let Some(open) = self.loaded(id).await else {
             return Ok(None);
         };
         schedule::snapshot(self, &open).await?;
@@ -1233,10 +1233,11 @@ impl StoreHost {
     }
 
     /// Writes a final snapshot of one store if it has unsaved changes, then drops it.
-    /// A store whose save fails stays open. Returns the newest snapshot that open of it
-    /// committed.
+    /// A store whose save fails stays open. A load in flight is waited for first, so a
+    /// store is never left to open after it was answered closed. Returns the newest
+    /// snapshot that open of it committed.
     pub async fn close(&self, id: StoreId) -> Result<Option<SnapshotName>, BackendError> {
-        let Some(open) = lock(&self.entries).get(&id).and_then(|e| e.open()) else {
+        let Some(open) = self.loaded(id).await else {
             return Ok(None);
         };
         self.close_open(&open).await?;
@@ -1248,6 +1249,14 @@ impl StoreHost {
     /// `store_locked` (`lock_of` says why).
     pub async fn open(&self, id: StoreId) -> Result<Option<SnapshotName>, ApiError> {
         Ok(self.open_store(id).await?.committed())
+    }
+
+    /// The open store once its load in flight, if any, has ended; `None` when it is not
+    /// open then.
+    async fn loaded(&self, id: StoreId) -> Option<Arc<OpenStore>> {
+        let mut state = lock(&self.entries).get(&id)?.state.clone();
+        let loaded = state.wait_for(Option::is_some).await.ok()?;
+        loaded.as_ref()?.as_ref().ok().cloned()
     }
 
     /// Why a store cannot be opened, while that holds.

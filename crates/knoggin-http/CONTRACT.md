@@ -112,7 +112,7 @@ goes through (`SealedSnapshot::restored`). A restore's save writes the record at
 for is refused as `BackendError::Deleted`, and the host drops the store.
 
 The store call's verbs on one store: `StoreHost::save(id)` and `close(id)` (the newest
-snapshot that open committed), `open(id)` (`store_locked` when it cannot be opened;
+snapshot that open committed; both wait for a load in flight first), `open(id)` (`store_locked` when it cannot be opened;
 `lock_of(id)` says why). Nothing else in the host pauses.
 
 `LocalBackend::set_quota(limit)` sets `limits.stored_bytes_per_user` (`None`, the default, is no

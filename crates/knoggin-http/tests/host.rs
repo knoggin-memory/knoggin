@@ -1416,3 +1416,59 @@ async fn a_local_restore_whose_snapshot_is_gone_fails_and_the_store_opens() {
         )
     );
 }
+
+/// The store call's `close` while the store's load still runs waits for the load and
+/// closes what it opened: a store answered closed never opens afterwards, so a restore
+/// asked before the close is what the next open loads.
+#[tokio::test(start_paused = true)]
+async fn a_close_during_a_load_waits_for_it_and_the_store_stays_closed() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "one").await;
+    env.t.host.close(env.t.store).await.unwrap();
+    *env.counting.open_delay.lock().unwrap() = Duration::from_secs(5);
+    let (host, store) = (env.t.host.clone(), env.t.store);
+    let opening = tokio::spawn(async move { host.open(store).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(env.t.host.store_status(store).state, StoreState::Waking);
+    env.t.host.close(store).await.unwrap();
+    assert!(!env.t.host.is_open(store), "closed after its load");
+    opening.await.unwrap().unwrap();
+    assert!(!env.t.host.is_open(store));
+    // `save` waits for a load the same way, and leaves the store open.
+    let (host, store) = (env.t.host.clone(), env.t.store);
+    let opening = tokio::spawn(async move { host.open(store).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    env.t.host.save(store).await.unwrap();
+    assert!(env.t.host.is_open(store));
+    opening.await.unwrap().unwrap();
+}
+
+/// A local restore whose open before it was never flushed into the record keeps that
+/// open's last save as the snapshot from before the restore, not the record's older
+/// newest.
+#[tokio::test]
+async fn a_local_restore_keeps_an_unflushed_last_save_as_the_one_from_before() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "first").await;
+    let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    env.t.backend.flush_records().await.unwrap();
+    save(&env, &ctx, "second").await;
+    let second = env.t.host.close(env.t.store).await.unwrap().unwrap();
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(record.newest, Some(first.into()), "not flushed");
+    ask_restore(&env, first).await;
+    assert_eq!(listed(&env, &ctx).await, 1, "the restore is loaded");
+    env.t.host.save(env.t.store).await.unwrap();
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    let last = record.last_restore.unwrap();
+    assert_eq!(
+        (last.state, last.before),
+        (
+            knoggin_state::record::RestoreState::Done,
+            Some(second.into())
+        )
+    );
+    assert!(record.newest > Some(second.into()));
+}
