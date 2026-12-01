@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The storage cap on the one-host stack (`config.test.toml` gives each person 4 MiB): one
+//! The storage cap on the one-host stack (lowered to 4 MiB for this test): one
 //! person fills their allowance and is refused, another is not; an isolated app of the
 //! first counts toward them and is refused at once; a shared app of theirs fills its own
 //! allowance while theirs stays as it was; a forget makes room; and no object in the
@@ -26,7 +26,7 @@ use reqwest::Method;
 use serde_json::json;
 use stack::{Answer, Cred, Stack, text};
 
-/// The cap of `config.test.toml`, and its hard line.
+/// The cap this test gives the stack, and its hard line.
 const LIMIT: u64 = 4 << 20;
 const HARD_LINE: u64 = LIMIT + (64 << 20);
 
@@ -136,7 +136,12 @@ fn sizes(s: &Stack, store: &str) -> Vec<u64> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs docker"]
 async fn an_account_fills_to_its_cap_and_a_forget_makes_room() {
-    let s = Stack::up().await;
+    let limit = LIMIT.to_string();
+    let s = Stack::up_with_env(&[
+        ("KNOGGIN_LIMITS__STORED_BYTES_PER_USER", &limit),
+        ("KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP", &limit),
+    ])
+    .await;
     let u = s.sign_in("quota-a").await;
     let other = s.sign_in("quota-b").await;
 

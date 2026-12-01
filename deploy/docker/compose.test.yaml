@@ -19,6 +19,9 @@ services:
       KNOGGIN_SERVER__PUBLIC_URL: http://127.0.0.1:${KNOGGIN_TEST_PORT:-18080}
       # Requests through the published port arrive from the host's address on edge.
       KNOGGIN_SERVER__TRUSTED_PROXIES: ${KNOGGIN_NET_PREFIX:-10.200}.0.1/32
+      # Passed on only when set: stack_quota.rs lowers the storage caps through them.
+      KNOGGIN_LIMITS__STORED_BYTES_PER_USER:
+      KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP:
     ports:
       - "127.0.0.1:${KNOGGIN_TEST_PORT:-18080}:8080"
     depends_on:
