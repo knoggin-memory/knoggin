@@ -4,6 +4,7 @@
 //! of them and left a [`Caller`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use axum::extract::{Path, State};
@@ -664,8 +665,8 @@ pub(crate) async fn update_store(
             edge.may_isolate()?;
         }
     }
-    if let Some(shared) = body.shared {
-        edge.sharing_change(&store.value, shared).await?;
+    if name.is_none() && body.isolated.is_none() && body.shared.is_none() {
+        return ok(&edge.store_view(&store.value, role));
     }
     // The name and the setting go in one write, so a refusal changes neither.
     let set = |s: &mut StoreRecord| -> Result<bool, ApiError> {
@@ -683,32 +684,59 @@ pub(crate) async fn update_store(
         Ok(s.slot() != slot)
     };
     let noted = Mutex::new(Vec::new());
-    let extra = edge.noting(&c, &noted);
     let (user, stores) = (store.value.user_id, &edge.inner().stores);
-    let (moved, after) = match name {
-        Some(name) => stores
-            .rename_with(
-                user,
-                store.value.id,
-                Sensitive::new(name),
-                |s| set(s).map_err(Renaming),
-                extra,
-            )
+    // Sharing turns off only while nobody else is in the app. An add writes the store
+    // record too, so the write is made over the version the people were looked up after,
+    // and over a newer one (someone added meanwhile) they are looked up again.
+    let mut checked = store;
+    for _ in 0..5 {
+        if let Some(shared) = body.shared {
+            edge.sharing_change(&checked.value, shared).await?;
+        }
+        let changed = AtomicBool::new(false);
+        let noting = edge.noting(&c, &noted);
+        let extra = |old: &Versioned<StoreRecord>, new: &StoreRecord| {
+            if body.shared == Some(false) && old.version != checked.version {
+                changed.store(true, Ordering::Relaxed);
+                return Err(StateError::Conflict);
+            }
+            noting(old, new)
+        };
+        let id = checked.value.id;
+        let done = match name.clone() {
+            Some(name) => stores
+                .rename_with(
+                    user,
+                    id,
+                    Sensitive::new(name),
+                    |s| set(s).map_err(Renaming),
+                    extra,
+                )
+                .await
+                .map_err(|r| r.0),
+            None => stores
+                .update_with(user, id, |s| set(s).map_err(Refused), extra)
+                .await
+                .map_err(|r| r.0),
+        };
+        if !changed.load(Ordering::Relaxed) {
+            let (moved, after) = done?;
+            for event in std::mem::take(&mut *noted.lock().unwrap_or_else(PoisonError::into_inner))
+            {
+                audit(after.value.id, &event);
+            }
+            if moved {
+                edge.ask_old_holder_to_park(&after.value).await;
+            }
+            return ok(&edge.store_view(&after.value, role));
+        }
+        checked = stores
+            .get_of(user, id)
             .await
-            .map_err(|r| r.0)?,
-        None if body.isolated.is_some() || body.shared.is_some() => stores
-            .update_with(user, store.value.id, |s| set(s).map_err(Refused), extra)
-            .await
-            .map_err(|r| r.0)?,
-        None => (false, store),
-    };
-    for event in std::mem::take(&mut *noted.lock().unwrap_or_else(PoisonError::into_inner)) {
-        audit(after.value.id, &event);
+            .map_err(state_error)?
+            .ok_or_else(not_found_store)?;
     }
-    if moved {
-        edge.ask_old_holder_to_park(&after.value).await;
-    }
-    ok(&edge.store_view(&after.value, role))
+    Err(ApiError::unavailable(2))
 }
 
 impl EdgeState {
@@ -750,9 +778,6 @@ impl EdgeState {
                 .with_reason("shared_app_limit"));
             }
         } else if !inner
-            // ponytail: someone added between this read and the write stays on as a
-            // member of an app that is not shared, which grants nothing until it is shared
-            // again; the write cannot check that the list is empty.
             .members
             .list(store.id)
             .await

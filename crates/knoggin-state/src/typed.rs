@@ -74,8 +74,8 @@ pub(crate) fn after_put<T>(value: T, write: &Write, prev_version: Option<u64>) -
 }
 
 /// Reads the record, lets `decide` change it, and writes it with `Version(n)`, with the
-/// writes `extra` makes from the record as read and as decided in the same all-or-nothing
-/// write; on a conflict reads and decides again, at most 5 times, then `Unavailable`.
+/// writes `extra` makes from the record as read (with its version) and as decided in the
+/// same all-or-nothing write; on a conflict reads and decides again, at most 5 times, then `Unavailable`.
 /// `decide` may refuse by returning an error, which ends the loop.
 pub(crate) async fn update_with<T, R, E>(
     db: &dyn StateDb,
@@ -83,7 +83,7 @@ pub(crate) async fn update_with<T, R, E>(
     pk: &str,
     sk: &str,
     mut decide: impl FnMut(&mut T) -> Result<R, E>,
-    extra: impl Fn(&T, &T) -> Result<Vec<Write>, StateError>,
+    extra: impl Fn(&Versioned<T>, &T) -> Result<Vec<Write>, StateError>,
 ) -> Result<(R, Versioned<T>), E>
 where
     T: Record + Clone,
@@ -93,7 +93,7 @@ where
         let current: Versioned<T> = read(db, keys, pk, sk).await?.ok_or(StateError::NotFound)?;
         let mut value = current.value.clone();
         let result = decide(&mut value)?;
-        let more = extra(&current.value, &value)?;
+        let more = extra(&current, &value)?;
         let w = put(
             keys,
             pk.to_owned(),

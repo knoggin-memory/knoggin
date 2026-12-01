@@ -226,7 +226,7 @@ impl EdgeState {
         &'a self,
         c: &'a Caller,
         noted: &'a Mutex<Vec<AppEvent>>,
-    ) -> impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError> + 'a {
+    ) -> impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError> + 'a {
         self.noting_with(noted, move |old, new| self.record_changes(c, old, new))
     }
 
@@ -238,8 +238,9 @@ impl EdgeState {
         &'a self,
         noted: &'a Mutex<Vec<AppEvent>>,
         events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent> + 'a,
-    ) -> impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError> + 'a {
+    ) -> impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError> + 'a {
         move |old, new| {
+            let old = &old.value;
             let found = events(old, new);
             let writes = if old.shared || new.shared {
                 found

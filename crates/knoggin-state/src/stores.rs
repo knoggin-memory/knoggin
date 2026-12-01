@@ -177,14 +177,15 @@ impl Stores {
             .await
     }
 
-    /// [`Self::update`], with the writes `extra` makes from the record as read and as
-    /// decided (an entry of a shared app's changes) in the same write.
+    /// [`Self::update`], with the writes `extra` makes from the record as read (with its
+    /// version, which the write is made over) and as decided (an entry of a shared app's
+    /// changes) in the same write. An error of `extra` ends the update.
     pub async fn update_with<R, E: From<StateError>>(
         &self,
         user: UserId,
         id: StoreId,
         decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
-        extra: impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError>,
+        extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
     ) -> Result<(R, Versioned<StoreRecord>), E> {
         typed::update_with(
             &*self.db,
@@ -192,7 +193,8 @@ impl Stores {
             &keys::user_stores(user),
             &id.to_string(),
             decide,
-            |old, new| {
+            |current, new| {
+                let old = &current.value;
                 if old.id != new.id
                     || old.user_id != new.user_id
                     || old.kind != new.kind
@@ -202,7 +204,7 @@ impl Stores {
                         "a store's identity or name changed outside rename",
                     ));
                 }
-                extra(old, new)
+                extra(current, new)
             },
         )
         .await
@@ -226,7 +228,7 @@ impl Stores {
         user: UserId,
         id: StoreId,
         at: i64,
-        extra: impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError>,
+        extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
     ) -> Result<Versioned<StoreRecord>, StateError> {
         self.update_with(
             user,
@@ -270,7 +272,7 @@ impl Stores {
         id: StoreId,
         name: Sensitive<String>,
         mut decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
-        extra: impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError>,
+        extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
     ) -> Result<(R, Versioned<StoreRecord>), E> {
         let names = keys::user_store_names(user);
         for _ in 0..RETRIES {
@@ -283,7 +285,7 @@ impl Stores {
                 return Err(StateError::Invalid("a store's identity changed in a rename").into());
             }
             value.name = name.clone();
-            let more = extra(&current.value, &value)?;
+            let more = extra(&current, &value)?;
             let w = put(
                 Some(&self.keys),
                 keys::user_stores(user),

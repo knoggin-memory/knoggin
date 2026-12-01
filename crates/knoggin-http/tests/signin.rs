@@ -29,6 +29,7 @@ use knoggin_http::error::Code;
 use knoggin_http::local::{LocalState, mode_routes};
 use knoggin_http::store_layer;
 use knoggin_http::testing::issuer::{TEST_SECRET, TestIssuer};
+use knoggin_state::record::{AppAction, AppEvent, Member, MemberRole};
 use serde_json::{Value, json};
 use support::Resp;
 use support::edge::{EdgeEnv, PORT, send};
@@ -157,11 +158,16 @@ impl S {
         let mut config = self.config.clone();
         f(config.oauth.as_mut().unwrap());
         settle(config.oauth.as_mut().unwrap());
+        self.serve(config, self.e.db.clone()).await;
+    }
+
+    /// The same process restarted with `config` over `db`.
+    async fn serve(&mut self, config: EdgeConfig, db: std::sync::Arc<dyn knoggin_state::StateDb>) {
         let e = &self.e;
         let edge = EdgeState::new(
             config.clone(),
             EdgeParts {
-                db: e.db.clone(),
+                db,
                 field_keys: e.fields.clone(),
                 clock: e.clock.clock(),
                 host: Some(e.host.clone()),
@@ -2855,6 +2861,120 @@ async fn owning_more_shared_apps_than_the_limit_is_refused_and_sharing_off_needs
     assert_eq!(s.set_shared(&bob, &two, true).await.status, StatusCode::OK);
 }
 
+/// A database that, at the first write that puts an item under `pk`, first lets `add` land
+/// on the database under it: an add from another request, between the read and the write.
+#[derive(Debug)]
+struct AddsFirst {
+    inner: std::sync::Arc<dyn knoggin_state::StateDb>,
+    members: knoggin_state::Members,
+    pk: String,
+    add: std::sync::Mutex<Option<(Member, AppEvent)>>,
+}
+
+#[async_trait::async_trait]
+impl knoggin_state::StateDb for AddsFirst {
+    async fn get(
+        &self,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        sk_prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.query(pk, sk_prefix, limit, after).await
+    }
+
+    async fn write(
+        &self,
+        writes: Vec<knoggin_state::Write>,
+    ) -> Result<(), knoggin_state::StateError> {
+        let ours = writes
+            .iter()
+            .any(|w| matches!(w, knoggin_state::Write::Put { item, .. } if item.pk == self.pk));
+        let add = if ours {
+            self.add.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some((member, event)) = add {
+            self.members.add(&member, &event).await.unwrap();
+        }
+        self.inner.write(writes).await
+    }
+}
+
+/// Someone added while sharing is being turned off is seen: the turn-off is refused, as it
+/// is when they were in before, and the app stays shared with them in it.
+#[tokio::test]
+async fn an_add_landing_while_sharing_is_turned_off_refuses_it() {
+    let (mut s, _, bob, bob_id, _) = with_bob().await;
+    let alice = s.sign_in("alice").await.unwrap();
+    let alice_id = id_of(&s, &alice).await;
+    let app = s.new_app(&bob, "Team").await;
+    assert_eq!(s.set_shared(&bob, &app, true).await.status, StatusCode::OK);
+    let now = s.e.clock.now();
+    let (owner, person) = (user_id(&bob_id), user_id(&alice_id));
+    let member = Member {
+        store_id: store_id(&app),
+        user_id: person,
+        role: MemberRole::Viewer,
+        joined_ms: now,
+        role_since_ms: now,
+        added_by: Some(owner),
+    };
+    let event = AppEvent {
+        id: uuid::Uuid::now_v7(),
+        at_ms: now,
+        actor: Some(owner),
+        actor_key: None,
+        as_server_admin: false,
+        action: AppAction::MemberAdded,
+        subject: Some(person),
+        detail: None,
+    };
+    // The add lands right before the write of sharing off, the entry of that change being
+    // the only item it puts under the app's changes.
+    let db = std::sync::Arc::new(AddsFirst {
+        inner: s.e.db.clone(),
+        members: knoggin_state::Members::new(s.e.db.clone(), s.e.fields.clone()),
+        pk: format!("store-events#{app}"),
+        add: std::sync::Mutex::new(Some((member, event))),
+    });
+    s.serve(s.config.clone(), db.clone()).await;
+    let r = s.set_shared(&bob, &app, false).await;
+    assert!(db.add.lock().unwrap().is_none(), "the add landed");
+    assert_eq!(r.error(), Code::Conflict, "{}", r.json);
+    assert_eq!(r.json["error"]["message"], "Remove everyone first.");
+    let record = s.e.stores.get(store_id(&app)).await.unwrap().unwrap();
+    assert!(record.value.shared);
+    let r = s
+        .cookie(
+            &bob,
+            Method::GET,
+            &format!("/v1/stores/{app}/members"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        r.json["items"][1]["userId"],
+        alice_id.as_str(),
+        "{}",
+        r.json
+    );
+    assert_eq!(
+        s.changes(&bob, &app).await,
+        ["sharing_on", "member_added"],
+        "no sharing_off was written"
+    );
+}
+
 #[tokio::test]
 async fn sharing_is_refused_with_sign_in_off_and_on_a_local_install() {
     let local = S::new(Role::Local, |_| {}).await;
@@ -3016,8 +3136,8 @@ async fn a_removed_member_gets_not_found_and_their_stream_ends() {
     assert_eq!(end, Some(true), "the stream ends at its check");
 }
 
-/// A member record left on an app that is no longer shared (sharing turned off while
-/// someone was being added) gives nothing: not the app, its list entry or its people.
+/// A member record left on an app that is no longer shared (written past the routes, which
+/// never leave one) gives nothing: not the app, its list entry or its people.
 #[tokio::test]
 async fn a_member_record_on_an_unshared_store_grants_nothing() {
     let t = team().await;
