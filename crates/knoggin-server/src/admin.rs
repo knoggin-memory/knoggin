@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The `knoggin admin` commands that act on a server: restore, key rotation,
-//! `retire-before`, the snapshot list and the self-test with its six bucket checks. They
+//! `retire-before` with its wait and stop, the snapshot list and the self-test with its six bucket checks. They
 //! read and write the state
 //! database, the bucket and the key provider directly; where a running router must act,
 //! they write a request that the reconcile loop carries out. The binary prints.
@@ -15,14 +15,25 @@ use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
-use knoggin_state::record::{LeaseState, Newest, ParkReason, RestoreRefused, Slot, StoreRecord};
-use knoggin_state::{Clock, FieldKeys, Leases, Meta, StateDb, StateError, Stores, reseal};
+use knoggin_state::record::{
+    ContainerState, LeaseState, Newest, ParkReason, RestoreRefused, Slot, StoreRecord,
+};
+use knoggin_state::{
+    Clock, Containers, FieldKeys, Leases, Meta, StateDb, StateError, Stores, reseal,
+};
 use serde_json::{Value, json};
 
+use crate::launcher::{LaunchHandle, Launcher};
 use crate::storage::{ObjectStorage, SignedRequest, StorageError, names};
 
 /// How long `restore` waits for the owner's lease to be parked.
 pub const RESTORE_WAIT: Duration = Duration::from_secs(150);
+
+/// How often `retire-before --wait` and `--stop-all` look again.
+pub const RETIRE_POLL: Duration = Duration::from_secs(2);
+
+/// How long `retire-before --stop-all` waits for the stopped user containers to go.
+pub const STOP_ALL_WAIT: Duration = Duration::from_secs(150);
 
 /// The refusal of a second restore.
 pub const RESTORE_WAITING: &str =
@@ -297,6 +308,40 @@ impl Admin {
         }
     }
 
+    /// `admin retire-before --wait`: looks every 2 s, for up to `wait`, until no container
+    /// record that started before `before` is starting, ready or claimed (a parking
+    /// container stays claimed until its park ends). Returns how many still are: 0 once
+    /// none is. A look that cannot read the records is tried again at the next one; only
+    /// a failed last look is an error.
+    pub async fn wait_retired(
+        &self,
+        before: Timestamp,
+        wait: Duration,
+    ) -> Result<usize, AdminError> {
+        let containers = Containers::new(self.db.clone());
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let looked = containers.list().await.map(|list| {
+                list.iter()
+                    .filter(|c| {
+                        c.value.state != ContainerState::Gone
+                            && c.value.started_ms < before.millis()
+                    })
+                    .count()
+            });
+            let now = tokio::time::Instant::now();
+            match looked {
+                Ok(n) if n == 0 || now >= deadline => return Ok(n),
+                Err(e) if now >= deadline => return Err(e.into()),
+                Err(e) => {
+                    tracing::warn!(kind = "state", error = %e, "the container records cannot be read; trying again");
+                }
+                Ok(_) => {}
+            }
+            tokio::time::sleep(RETIRE_POLL.min(deadline - now)).await;
+        }
+    }
+
     /// `admin snapshots --store <id>`: the shape of `GET /v1/admin/stores/{id}/snapshots`.
     pub async fn snapshots(
         &self,
@@ -311,6 +356,55 @@ impl Admin {
             Timestamp::from_millis(self.now()),
         )
         .await?)
+    }
+}
+
+/// What `retire-before --stop-all` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopAll {
+    /// The user containers it stopped.
+    pub stopped: usize,
+    /// How many the launcher still listed at the last look: 0 once they are all gone,
+    /// `None` when the launcher could not be reached then.
+    pub left: Option<usize>,
+}
+
+/// `admin retire-before --stop-all`: stops every user container `launcher` lists, and one
+/// listed later too, and looks every 2 s until it lists none, for up to `wait`. A stop is
+/// the launcher's graceful one, so a container that holds data parks and saves first.
+pub async fn stop_all(launcher: &dyn Launcher, wait: Duration) -> StopAll {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut stopped = std::collections::HashSet::<LaunchHandle>::new();
+    loop {
+        let left = match launcher.list().await {
+            Ok(listed) => {
+                for c in &listed {
+                    if !stopped.contains(&c.handle) {
+                        match launcher.stop(&c.handle, "retire_before").await {
+                            Ok(()) => {
+                                stopped.insert(c.handle.clone());
+                            }
+                            Err(e) => {
+                                tracing::warn!(kind = "stop", handle = %c.handle.0, error = %e, "a user container was not stopped yet");
+                            }
+                        }
+                    }
+                }
+                Some(listed.len())
+            }
+            Err(e) => {
+                tracing::warn!(kind = "launcher", error = %e, "the launcher cannot be reached");
+                None
+            }
+        };
+        let now = tokio::time::Instant::now();
+        if left == Some(0) || now >= deadline {
+            return StopAll {
+                stopped: stopped.len(),
+                left,
+            };
+        }
+        tokio::time::sleep(RETIRE_POLL.min(deadline - now)).await;
     }
 }
 

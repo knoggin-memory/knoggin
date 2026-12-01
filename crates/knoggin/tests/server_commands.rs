@@ -259,6 +259,14 @@ fn the_router_on_kubernetes_refuses_each_missing_setting_and_to_run_outside_a_cl
         1,
         "launcher.kind = \"kubernetes\" needs to run inside a cluster (KUBERNETES_SERVICE_PORT is not set)",
     );
+    // `admin retire-before --stop-all` builds the router's launcher, before it connects.
+    refused(
+        &home,
+        &config,
+        &["admin", "retire-before", "now", "--wait", "5", "--stop-all"],
+        1,
+        "launcher.kind = \"kubernetes\" needs to run inside a cluster (KUBERNETES_SERVICE_HOST is not set)",
+    );
 }
 
 #[test]
@@ -334,6 +342,30 @@ fn the_other_roles_refuse_what_they_miss_and_wrong_usage_exits_2() {
         "--undo-forgets",
     );
     refused(&home, "", &["admin", "retire-before"], 2, "<WHEN>");
+    // The wait and the stop: their ranges, and the stop only on Kubernetes, refused before
+    // any connection.
+    let retire = |args: &[&str], code, needle| {
+        let mut all = vec!["admin", "retire-before"];
+        all.extend_from_slice(args);
+        refused(&home, "", &all, code, needle);
+    };
+    retire(&["now", "--stop-all"], 2, "--wait");
+    retire(&["now", "--wait", "0"], 2, "--wait");
+    retire(&["now", "--wait", "3601"], 2, "--wait");
+    retire(&["clear", "--wait", "5"], 1, "--wait is not for clear");
+    for config in [
+        "",
+        "[launcher]\nkind = \"docker\"\n",
+        "[launcher]\nkind = \"ecs\"\n",
+    ] {
+        refused(
+            &home,
+            config,
+            &["admin", "retire-before", "now", "--wait", "5", "--stop-all"],
+            1,
+            "--stop-all is only for Kubernetes, where ended pods stay until they are deleted",
+        );
+    }
     refused(
         &home,
         "[keys]\nprovider = \"kms\"\nkms_key_id = \"arn\"\n",

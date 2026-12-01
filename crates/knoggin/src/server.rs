@@ -556,8 +556,12 @@ fn ecs_settings(config: &Config) -> anyhow::Result<EcsSettings> {
     })
 }
 
-/// `launcher.kubernetes.*` with the cluster's API server from the pod's environment.
-fn kubernetes_launcher(config: &Config, env: &Env) -> anyhow::Result<KubernetesLauncher> {
+/// `launcher.kubernetes.*` with the cluster's API server from the pod's environment, for
+/// the router and for `admin retire-before --stop-all`.
+pub(crate) fn kubernetes_launcher(
+    config: &Config,
+    env: &Env,
+) -> anyhow::Result<KubernetesLauncher> {
     let inside = |name: &str, value: &Option<String>| {
         value.clone().ok_or_else(|| {
             anyhow!(

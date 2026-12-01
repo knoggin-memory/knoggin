@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 
 use crate::bridge::{self, Bridge, Target, ToolSet};
 use crate::client::{Client, EXIT_LOCKED, EXIT_UNREACHABLE, Failure};
-use crate::config::{Config, Env, Flags, Home, LogLevel, Role};
+use crate::config::{Config, Env, Flags, Home, LauncherKind, LogLevel, Role};
 use crate::logging::{self, Sink};
 use crate::{daemon, keys, model, transfer};
 
@@ -305,7 +305,17 @@ enum AdminCommand {
         prepared: bool,
     },
     /// Park containers started before a time: `now`, an RFC 3339 time, or `clear`.
-    RetireBefore { when: String },
+    RetireBefore {
+        when: String,
+        /// Then wait up to this many seconds (1 to 3600) until none of those containers
+        /// runs; exit 1 if some still do.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        wait: Option<u64>,
+        /// After the wait, stop every user pod and wait up to 150 seconds until none is
+        /// left (Kubernetes only).
+        #[arg(long, requires = "wait")]
+        stop_all: bool,
+    },
     /// Make the routers' shared internal certificate and key.
     InternalCert {
         #[arg(long)]
@@ -599,6 +609,26 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     if let AdminCommand::RotateMasterKey { prepare, prepared } = c {
         return rotate_master_key(ctx, config, prepare, prepared).await;
     }
+    // `retire-before`'s refusals and its launcher come before the connections.
+    let mut pods = None;
+    if let AdminCommand::RetireBefore {
+        when,
+        wait,
+        stop_all,
+    } = &c
+    {
+        if wait.is_some() && when.parse::<admin::RetireBefore>()? == admin::RetireBefore::Clear {
+            bail!("--wait is not for clear: it waits for containers started before a time");
+        }
+        if *stop_all {
+            if config.launcher.kind != Some(LauncherKind::Kubernetes) {
+                bail!(
+                    "--stop-all is only for Kubernetes, where ended pods stay until they are deleted"
+                );
+            }
+            pods = Some(server::kubernetes_launcher(config, ctx.env)?);
+        }
+    }
     let keys = server::keys_setting(config)?;
     let state = server::state_setting(config, Role::Admin)?;
     let storage_settings = server::storage_settings(config)?;
@@ -733,12 +763,34 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 }
             }
         }
-        AdminCommand::RetireBefore { when } => {
-            let active = admin.retire_before(when.parse()?).await?;
-            ctx.print(&json!({ "activeLeases": active }), || {
-                format!("{active} leases are still active.")
-            });
-            Ok(0)
+        AdminCommand::RetireBefore { when, wait, .. } => {
+            // `now` is read here, so that the wait counts from the time that was set.
+            let at = match when.parse()? {
+                admin::RetireBefore::Now => {
+                    admin::RetireBefore::At(knoggin_core::Timestamp::from_millis((admin.clock)()))
+                }
+                at => at,
+            };
+            let active = admin.retire_before(at).await?;
+            let waited = match (wait, at) {
+                (Some(seconds), admin::RetireBefore::At(t)) => {
+                    let running = admin
+                        .wait_retired(t, Duration::from_secs(seconds))
+                        .await
+                        // `--stop-all` still runs.
+                        .inspect_err(|e| eprintln!("knoggin: waiting for the containers: {e}"))
+                        .ok();
+                    Some((t, seconds, running))
+                }
+                _ => None,
+            };
+            let stopped = match pods {
+                Some(pods) => Some(admin::stop_all(&pods, admin::STOP_ALL_WAIT).await),
+                None => None,
+            };
+            let (value, text, code) = retire_report(active, waited, stopped);
+            ctx.print(&value, || text);
+            Ok(code)
         }
         AdminCommand::Snapshot(_)
         | AdminCommand::Selftest
@@ -746,6 +798,49 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         | AdminCommand::InternalCert { .. }
         | AdminCommand::Users(_) => Ok(0),
     }
+}
+
+/// `admin retire-before`'s one JSON document, its text and its exit code, from the leases
+/// still active, `--wait`'s time, seconds and older containers still running (`None` when
+/// the last look failed), and what `--stop-all` did. 1 when the wait failed or pods remain.
+fn retire_report(
+    active: usize,
+    waited: Option<(knoggin_core::Timestamp, u64, Option<usize>)>,
+    stopped: Option<knoggin_server::admin::StopAll>,
+) -> (Value, String, u8) {
+    let mut value = json!({ "activeLeases": active });
+    let mut lines = vec![format!("{active} leases are still active.")];
+    let mut code = 0;
+    if let Some((t, seconds, running)) = waited {
+        value["running"] = json!(running);
+        match running {
+            Some(0) => lines.push(format!("no container started before {t} is running")),
+            Some(n) => {
+                code = 1;
+                lines.push(format!(
+                    "{n} containers started before {t} are still running after {seconds} s"
+                ));
+            }
+            None => code = 1,
+        }
+    }
+    if let Some(done) = stopped {
+        value["stoppedPods"] = json!(done.stopped);
+        value["podsLeft"] = json!(done.left);
+        lines.push(format!("stopped {} user pods", done.stopped));
+        let wait = knoggin_server::admin::STOP_ALL_WAIT.as_secs();
+        match done.left {
+            Some(0) => {}
+            Some(n) => lines.push(format!("{n} user pods are still there after {wait} s")),
+            None => lines.push(format!(
+                "the cluster API could not be reached to see whether user pods are left after {wait} s"
+            )),
+        }
+        if done.left != Some(0) {
+            code = 1;
+        }
+    }
+    (value, lines.join("\n"), code)
 }
 
 /// `knoggin admin rotate-master-key [--prepare | --prepared]`. It connects in re-seal mode,
@@ -1779,5 +1874,78 @@ mod tests {
             "0193b7c2  Agent (app, active, isolated), 3 memories"
         );
         assert_eq!(app(false), "0193b7c2  Agent (app, active), 3 memories");
+    }
+
+    #[test]
+    fn retire_before_prints_one_document_and_exits_1_when_the_wait_or_the_stop_falls_short() {
+        use knoggin_core::Timestamp;
+        use knoggin_server::admin::StopAll;
+        use serde_json::json;
+
+        use super::retire_report;
+        let t = Timestamp::from_millis(1_700_000_000_000);
+        let at = t.to_string();
+        let stop = |stopped, left| Some(StopAll { stopped, left });
+
+        assert_eq!(
+            retire_report(2, None, None),
+            (
+                json!({ "activeLeases": 2 }),
+                "2 leases are still active.".into(),
+                0
+            )
+        );
+        assert_eq!(
+            retire_report(0, Some((t, 300, Some(0))), None),
+            (
+                json!({ "activeLeases": 0, "running": 0 }),
+                format!("0 leases are still active.\nno container started before {at} is running"),
+                0
+            )
+        );
+        assert_eq!(
+            retire_report(1, Some((t, 300, Some(3))), None),
+            (
+                json!({ "activeLeases": 1, "running": 3 }),
+                format!(
+                    "1 leases are still active.\n3 containers started before {at} are still running after 300 s"
+                ),
+                1
+            )
+        );
+        // The last look failed (the error went to stderr).
+        assert_eq!(
+            retire_report(1, Some((t, 5, None)), None),
+            (
+                json!({ "activeLeases": 1, "running": null }),
+                "1 leases are still active.".into(),
+                1
+            )
+        );
+        assert_eq!(
+            retire_report(0, Some((t, 300, Some(0))), stop(2, Some(0))),
+            (
+                json!({ "activeLeases": 0, "running": 0, "stoppedPods": 2, "podsLeft": 0 }),
+                format!(
+                    "0 leases are still active.\nno container started before {at} is running\nstopped 2 user pods"
+                ),
+                0
+            )
+        );
+        // A failed wait still fails the command when the stop goes well.
+        assert_eq!(
+            retire_report(0, Some((t, 300, Some(1))), stop(3, Some(0))).2,
+            1
+        );
+        let (value, text, code) = retire_report(0, Some((t, 300, Some(0))), stop(1, Some(2)));
+        assert_eq!(code, 1);
+        assert_eq!(value["podsLeft"], 2);
+        assert!(text.ends_with("stopped 1 user pods\n2 user pods are still there after 150 s"));
+        let (value, text, code) = retire_report(0, Some((t, 300, Some(0))), stop(1, None));
+        assert_eq!(code, 1);
+        assert_eq!(value["podsLeft"], json!(null));
+        assert!(text.ends_with(
+            "stopped 1 user pods\nthe cluster API could not be reached to see whether user pods are left after 150 s"
+        ));
     }
 }
