@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
-use crate::record::{ApiKey, Record, SnapshotText, StoreKey, StoreRecord, User};
+use crate::record::{ApiKey, AppEvent, Record, SnapshotText, StoreKey, StoreRecord, User};
 use crate::seal::FieldKeys;
 use crate::typed::PAGE;
 
@@ -98,6 +98,9 @@ const TABLE: &[Row] = &[
         "SnapshotText",
         Action::Reseal(SnapshotText::SEALED),
     ),
+    row("store-members", "Member", Action::Rewrite),
+    row("user-apps", "Member", Action::Rewrite),
+    row("store-events", "AppEvent", Action::Reseal(AppEvent::SEALED)),
     row("session", "Session", Action::Drop),
     row("user-sessions", "SessionIndex", Action::Drop),
     row("lease", "Lease", Action::Rewrite),
@@ -378,6 +381,9 @@ mod tests {
         );
         assert_eq!(at("user-store-names#1", "ab"), Some("StoreRef"));
         assert_eq!(at("user-emails#ab", "1"), Some("UserRef"));
+        assert_eq!(at("store-members#1", "2"), Some("Member"));
+        assert_eq!(at("user-apps#2", "1"), Some("Member"));
+        assert_eq!(at("store-events#1", "3"), Some("AppEvent"));
         assert_eq!(at("lease#user:1", "-"), Some("Lease"));
         assert_eq!(at("leader", "reconcile"), Some("Leader"));
         assert_eq!(at("meta", "schema"), Some("Schema"));

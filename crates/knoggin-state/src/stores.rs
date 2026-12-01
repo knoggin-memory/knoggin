@@ -173,7 +173,20 @@ impl Stores {
         id: StoreId,
         decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
     ) -> Result<(R, Versioned<StoreRecord>), E> {
-        typed::update(
+        self.update_with(user, id, decide, |_, _| Ok(Vec::new()))
+            .await
+    }
+
+    /// [`Self::update`], with the writes `extra` makes from the record as read and as
+    /// decided (an entry of a shared app's changes) in the same write.
+    pub async fn update_with<R, E: From<StateError>>(
+        &self,
+        user: UserId,
+        id: StoreId,
+        decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
+        extra: impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError>,
+    ) -> Result<(R, Versioned<StoreRecord>), E> {
+        typed::update_with(
             &*self.db,
             Some(&self.keys),
             &keys::user_stores(user),
@@ -189,7 +202,7 @@ impl Stores {
                         "a store's identity or name changed outside rename",
                     ));
                 }
-                Ok(())
+                extra(old, new)
             },
         )
         .await
@@ -203,11 +216,28 @@ impl Stores {
         id: StoreId,
         at: i64,
     ) -> Result<Versioned<StoreRecord>, StateError> {
-        self.update(user, id, |s| {
-            s.deleted_at_ms.get_or_insert(at);
-            s.reserved_bytes = 0;
-            Ok::<_, StateError>(())
-        })
+        self.mark_deleted_with(user, id, at, |_, _| Ok(Vec::new()))
+            .await
+    }
+
+    /// [`Self::mark_deleted`], with the writes `extra` makes, as in [`Self::update_with`].
+    pub async fn mark_deleted_with(
+        &self,
+        user: UserId,
+        id: StoreId,
+        at: i64,
+        extra: impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError>,
+    ) -> Result<Versioned<StoreRecord>, StateError> {
+        self.update_with(
+            user,
+            id,
+            |s| {
+                s.deleted_at_ms.get_or_insert(at);
+                s.reserved_bytes = 0;
+                Ok::<_, StateError>(())
+            },
+            extra,
+        )
         .await
         .map(|(_, after)| after)
     }
@@ -220,19 +250,27 @@ impl Stores {
         id: StoreId,
         name: Sensitive<String>,
     ) -> Result<Versioned<StoreRecord>, StateError> {
-        self.rename_with(user, id, name, |_| Ok::<_, StateError>(()))
-            .await
-            .map(|(_, after)| after)
+        self.rename_with(
+            user,
+            id,
+            name,
+            |_| Ok::<_, StateError>(()),
+            |_, _| Ok(Vec::new()),
+        )
+        .await
+        .map(|(_, after)| after)
     }
 
     /// [`Self::rename`], with `decide` changing the record in the same write, as in
-    /// [`Self::update`]; it runs again on every retry.
+    /// [`Self::update`]; it runs again on every retry. `extra` adds writes, as in
+    /// [`Self::update_with`].
     pub async fn rename_with<R, E: From<StateError>>(
         &self,
         user: UserId,
         id: StoreId,
         name: Sensitive<String>,
         mut decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
+        extra: impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError>,
     ) -> Result<(R, Versioned<StoreRecord>), E> {
         let names = keys::user_store_names(user);
         for _ in 0..RETRIES {
@@ -245,6 +283,7 @@ impl Stores {
                 return Err(StateError::Invalid("a store's identity changed in a rename").into());
             }
             value.name = name.clone();
+            let more = extra(&current.value, &value)?;
             let w = put(
                 Some(&self.keys),
                 keys::user_stores(user),
@@ -256,6 +295,7 @@ impl Stores {
             )?;
             let after = after_put(value, &w, Some(current.version));
             let mut writes = vec![w];
+            writes.extend(more);
             if old_hash != new_hash {
                 writes.push(Write::delete(&names, &old_hash, Cond::Any));
                 writes.push(put(

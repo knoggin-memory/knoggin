@@ -73,29 +73,10 @@ pub(crate) fn after_put<T>(value: T, write: &Write, prev_version: Option<u64>) -
     }
 }
 
-/// Reads the record, lets `decide` change it, and writes it with `Version(n)`; on a
-/// conflict reads and decides again, at most 5 times, then `Unavailable`. `decide` may
-/// refuse by returning an error, which ends the loop.
-pub(crate) async fn update<T, R, E>(
-    db: &dyn StateDb,
-    keys: Option<&FieldKeys>,
-    pk: &str,
-    sk: &str,
-    decide: impl FnMut(&mut T) -> Result<R, E>,
-    guard: impl Fn(&T, &T) -> Result<(), StateError>,
-) -> Result<(R, Versioned<T>), E>
-where
-    T: Record + Clone,
-    E: From<StateError>,
-{
-    update_with(db, keys, pk, sk, decide, |old, new| {
-        guard(old, new).map(|()| Vec::new())
-    })
-    .await
-}
-
-/// As [`update`], with the writes `extra` makes from the record as read and as decided
-/// in the same all-or-nothing write.
+/// Reads the record, lets `decide` change it, and writes it with `Version(n)`, with the
+/// writes `extra` makes from the record as read and as decided in the same all-or-nothing
+/// write; on a conflict reads and decides again, at most 5 times, then `Unavailable`.
+/// `decide` may refuse by returning an error, which ends the loop.
 pub(crate) async fn update_with<T, R, E>(
     db: &dyn StateDb,
     keys: Option<&FieldKeys>,

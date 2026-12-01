@@ -77,12 +77,33 @@ impl ApiKeys {
         permissions: Vec<Permission>,
         now: i64,
     ) -> Result<ApiKey, StateError> {
+        self.create_noted(user, created_by, store, new, name, permissions, now, None)
+            .await
+    }
+
+    /// [`Self::create`], with `event` (the entry of a shared app's changes) in the same write.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one new key, who makes it and its entry"
+    )]
+    pub async fn create_noted(
+        &self,
+        user: UserId,
+        created_by: UserId,
+        store: StoreId,
+        new: NewApiKey,
+        name: Sensitive<String>,
+        permissions: Vec<Permission>,
+        now: i64,
+        event: Option<&Write>,
+    ) -> Result<ApiKey, StateError> {
         self.check_bound(store).await?;
         let key = new_key(user, created_by, store, &new, name, permissions, now);
         let hash = keys::secret_hash(&new.hash);
         for _ in 0..RETRIES {
             let mut writes = self.key_writes(&hash, &key, None, None)?;
             writes.push(self.store_check(user, store).await?);
+            writes.extend(event.cloned());
             match self.db.write(writes).await {
                 Ok(()) => return Ok(key),
                 Err(StateError::Conflict) => {}
@@ -105,6 +126,25 @@ impl ApiKeys {
         old_id: Uuid,
         new: NewApiKey,
         now: i64,
+    ) -> Result<ApiKey, StateError> {
+        self.rotate_noted(user, created_by, store, old_id, new, now, None)
+            .await
+    }
+
+    /// [`Self::rotate`], with `event` (the entry of a shared app's changes) in the same write.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the rotation, who does it and its entry"
+    )]
+    pub async fn rotate_noted(
+        &self,
+        user: UserId,
+        created_by: UserId,
+        store: StoreId,
+        old_id: Uuid,
+        new: NewApiKey,
+        now: i64,
+        event: Option<&Write>,
     ) -> Result<ApiKey, StateError> {
         self.check_bound(store).await?;
         let hash = keys::secret_hash(&new.hash);
@@ -132,6 +172,7 @@ impl ApiKeys {
                 Some(&old_store),
             )?);
             writes.push(self.store_check(user, store).await?);
+            writes.extend(event.cloned());
             match self.db.write(writes).await {
                 Ok(()) => return Ok(key),
                 Err(StateError::Conflict) => {}
@@ -151,6 +192,18 @@ impl ApiKeys {
         key_id: Uuid,
         now: i64,
     ) -> Result<ApiKey, StateError> {
+        self.revoke_noted(store, key_id, now, None).await
+    }
+
+    /// [`Self::revoke`], with `event` (the entry of a shared app's changes) in the same
+    /// write; a key revoked already writes nothing.
+    pub async fn revoke_noted(
+        &self,
+        store: StoreId,
+        key_id: Uuid,
+        now: i64,
+        event: Option<&Write>,
+    ) -> Result<ApiKey, StateError> {
         for _ in 0..RETRIES {
             let (in_store, by_hash) = self.read_pair(store, key_id).await?;
             if by_hash.value.revoked_ms.is_some() {
@@ -158,8 +211,9 @@ impl ApiKeys {
             }
             let mut key = by_hash.value.clone();
             key.revoked_ms = Some(now);
-            let writes =
+            let mut writes =
                 self.key_writes(&in_store.value.hash, &key, Some(&by_hash), Some(&in_store))?;
+            writes.extend(event.cloned());
             match self.db.write(writes).await {
                 Ok(()) => return Ok(key),
                 Err(StateError::Conflict) => {}
@@ -185,6 +239,26 @@ impl ApiKeys {
             }
         }
         Ok(())
+    }
+
+    /// The writes that revoke key `key_id` of `store`, conditional on both copies as read
+    /// now; none for a key that is revoked or gone.
+    pub(crate) async fn revoke_writes(
+        &self,
+        store: StoreId,
+        key_id: Uuid,
+        now: i64,
+    ) -> Result<Vec<Write>, StateError> {
+        let (in_store, by_hash) = match self.read_pair(store, key_id).await {
+            Err(StateError::NotFound) => return Ok(Vec::new()),
+            other => other?,
+        };
+        if by_hash.value.revoked_ms.is_some() {
+            return Ok(Vec::new());
+        }
+        let mut key = by_hash.value.clone();
+        key.revoked_ms = Some(now);
+        self.key_writes(&in_store.value.hash, &key, Some(&by_hash), Some(&in_store))
     }
 
     /// The listing copy (`store-keys#<store>`) of `key`, if it exists.

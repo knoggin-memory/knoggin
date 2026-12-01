@@ -179,8 +179,8 @@ fn marks<T: DeserializeOwned>(item: &Item) -> Result<T, StateError> {
 /// `soft_delete_days` plus 10 minutes old: first its snapshots through
 /// `delete_snapshots`, then its API-key records, then its name item, ID item, record and
 /// the lease of its own slot in one write conditional on the record as read. Then erases every user whose mark is
-/// that old and who has no store left: sessions, lease, sign-in index, email index item
-/// and user records.
+/// that old and who has no store left: sessions, memberships (both copies), lease, sign-in
+/// index, email index item and user records.
 /// The user with issuer `local` is never erased. A run that stops part-way leaves records
 /// that the next run finishes.
 ///
@@ -265,6 +265,19 @@ where
             if user_due && left == 0 && user_marks.issuer != LOCAL_IDENTITY {
                 let sessions = read_all(&*db, &keys::user_sessions(user), "").await?;
                 delete_session_pairs(&*db, user, sessions.into_iter().map(|i| i.sk)).await?;
+                // The person's memberships, both copies of each.
+                let mut memberships = Vec::new();
+                for app in read_all(&*db, &keys::user_apps(user), "").await? {
+                    memberships.push(Write::delete(
+                        keys::store_members(&app.sk),
+                        user.to_string(),
+                        Cond::Any,
+                    ));
+                    memberships.push(Write::delete(app.pk, app.sk, Cond::Any));
+                }
+                for chunk in memberships.chunks(24) {
+                    db.write(chunk.to_vec()).await?;
+                }
                 let mut writes = lease_deletes(Slot::User(user));
                 if let Some(hash) = &user_marks.email_hash {
                     writes.push(Write::delete(
@@ -292,7 +305,8 @@ where
     }
 }
 
-/// Deletes a store's key records and snapshot texts, then its name item, ID item, record and the lease of
+/// Deletes a store's key records, snapshot texts, changes and people (both copies of each
+/// membership), then its name item, ID item, record and the lease of
 /// its own slot (`lease#store:<id>`, there only if it was isolated or shared). Returns false
 /// if the record changed since it was read (an undo got in first).
 async fn erase_store_records(
@@ -318,12 +332,25 @@ async fn erase_store_records(
     for chunk in key_writes.chunks(24) {
         db.write(chunk.to_vec()).await?;
     }
-    let texts: Vec<Write> = read_all(db, &keys::snapshot_texts(store), "")
-        .await?
-        .into_iter()
-        .map(|i| Write::delete(i.pk, i.sk, Cond::Any))
-        .collect();
-    for chunk in texts.chunks(24) {
+    let mut items: Vec<Write> = Vec::new();
+    for pk in [keys::snapshot_texts(store), keys::store_events(store)] {
+        items.extend(
+            read_all(db, &pk, "")
+                .await?
+                .into_iter()
+                .map(|i| Write::delete(i.pk, i.sk, Cond::Any)),
+        );
+    }
+    // Each person's copy of their membership goes with the app's.
+    for member in read_all(db, &keys::store_members(store), "").await? {
+        items.push(Write::delete(
+            keys::user_apps(&member.sk),
+            store.to_string(),
+            Cond::Any,
+        ));
+        items.push(Write::delete(member.pk, member.sk, Cond::Any));
+    }
+    for chunk in items.chunks(24) {
         db.write(chunk.to_vec()).await?;
     }
     let names_pk = keys::user_store_names(user);
