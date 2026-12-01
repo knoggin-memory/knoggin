@@ -2568,10 +2568,14 @@ async fn store_views_show_isolated() {
     // A rename alone keeps the setting.
     let r = patch(&env, normal, json!({ "name": "Renamed" })).await;
     assert_eq!(r.json["isolated"], true);
-    for bad in [json!({ "isolated": "yes" }), json!({ "shared": true })] {
+    for bad in [json!({ "isolated": "yes" }), json!({ "colour": "red" })] {
         let r = patch(&env, normal, bad.clone()).await;
         assert_eq!(r.error(), Code::InvalidArgument, "{bad}");
     }
+    // Sharing needs sign-in, which this server has off.
+    let r = patch(&env, normal, json!({ "shared": true })).await;
+    assert_eq!(r.error(), Code::Conflict, "{}", r.json);
+    assert_eq!(r.json["error"]["reason"], "sharing_unavailable");
 }
 
 #[tokio::test]
@@ -2676,6 +2680,7 @@ async fn a_name_and_the_isolated_setting_are_written_together() {
             plain,
             knoggin_core::Sensitive::new("Refused".into()),
             |_| Err::<(), _>(knoggin_state::StateError::Invalid("refused")),
+            |_, _| Ok(Vec::new()),
         )
         .await;
     assert!(r.is_err());

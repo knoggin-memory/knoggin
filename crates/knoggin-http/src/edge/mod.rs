@@ -36,6 +36,7 @@ mod control;
 pub mod guard;
 pub mod limits;
 pub mod listen;
+mod members;
 pub mod oauth;
 pub mod openapi;
 pub(crate) mod shapes;
@@ -55,7 +56,8 @@ use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::UserId;
 use knoggin_state::{
-    ApiKeys, Clock, FieldKeys, Leases, Removal, Sessions, StateDb, StateError, Stores, Users,
+    ApiKeys, Clock, FieldKeys, Leases, Members, Removal, Sessions, StateDb, StateError, Stores,
+    Users,
 };
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::request_id::RequestId;
@@ -177,6 +179,8 @@ pub struct EdgeConfig {
     pub stored_bytes_per_shared_app: Option<u64>,
     /// `limits.kept_snapshots_per_store`: 0 refuses new keeps.
     pub kept_snapshots_per_store: u32,
+    /// `limits.shared_apps_per_user`: the shared apps one person may own; 0 turns sharing off.
+    pub shared_apps_per_user: u32,
 }
 
 impl EdgeConfig {
@@ -209,6 +213,7 @@ impl EdgeConfig {
             stored_bytes_per_user: None,
             stored_bytes_per_shared_app: None,
             kept_snapshots_per_store: 10,
+            shared_apps_per_user: 5,
         }
     }
 }
@@ -226,6 +231,7 @@ pub(crate) struct Inner {
     pub(crate) sessions: Sessions,
     pub(crate) leases: Leases,
     pub(crate) removal: Removal,
+    pub(crate) members: Members,
     pub(crate) fields: Arc<FieldKeys>,
     pub(crate) oauth: Option<Arc<Provider>>,
     pub(crate) clock: Clock,
@@ -238,6 +244,8 @@ pub(crate) struct Inner {
     pub(crate) address_ceiling: Option<Buckets<IpAddr>>,
     pub(crate) per_user: Option<Buckets<UserId>>,
     pub(crate) caps: Caps,
+    /// Attempts to add someone to an app, per person asking: 30 an hour.
+    pub(crate) adds: Buckets<UserId>,
     pub(crate) ready: AtomicBool,
     /// How a container is asked to park at once; the router sets it.
     pub(crate) ask_park: OnceLock<AskPark>,
@@ -336,6 +344,7 @@ impl EdgeState {
             sessions: Sessions::new(parts.db.clone(), parts.field_keys.clone()),
             leases: Leases::new(parts.db.clone()),
             removal: Removal::new(parts.db.clone(), parts.field_keys.clone()),
+            members: Members::new(parts.db.clone(), parts.field_keys.clone()),
             users,
             clock: parts.clock,
             host: parts.host,
@@ -352,6 +361,10 @@ impl EdgeState {
             }),
             per_user: config.per_user.map(Buckets::new),
             caps: Caps::default(),
+            adds: Buckets::new(Rate {
+                per_second: members::ADDS_PER_HOUR / 3600.0,
+                burst: members::ADDS_PER_HOUR,
+            }),
             ready: AtomicBool::new(true),
             ask_park: OnceLock::new(),
             snapshots: OnceLock::new(),
@@ -438,6 +451,7 @@ pub fn edge_layer(edge: EdgeState, store_routes: Router, mode_routes: Router) ->
     let control = control::routes(edge.clone())
         .merge(signin::routes(edge.clone()))
         .merge(snapshots::routes(edge.clone()))
+        .merge(members::routes(edge.clone()))
         .merge(mode_routes)
         .layer(DefaultBodyLimit::max(DEFAULT_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(DEFAULT_BODY_BYTES))

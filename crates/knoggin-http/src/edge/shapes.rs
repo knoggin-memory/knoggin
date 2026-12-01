@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use super::access::StoreRole;
 use crate::error::LockReason;
 use crate::host::{StoreState, StoreStatus};
 
@@ -57,6 +58,34 @@ pub(crate) struct StoreView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub(crate) quota: Option<QuotaView>,
+    /// What the caller is in the store.
+    pub(crate) role: StoreRole,
+    /// Shared with other people.
+    pub(crate) shared: bool,
+    /// The user the store sits under.
+    pub(crate) owner: OwnerView,
+    /// Who added the caller to the app; `null` for the owner.
+    pub(crate) added_by: Option<UserId>,
+    /// When the caller was added; `null` for the owner.
+    pub(crate) added_at: Option<Timestamp>,
+    /// `GET /v1/stores/{id}` of a shared app only: how many people are in it, the owner
+    /// included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) people: Option<u64>,
+}
+
+/// The owner of a store.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = StoreOwner)]
+#[ts(rename = "StoreOwner")]
+pub(crate) struct OwnerView {
+    pub(crate) id: UserId,
+    /// `GET /v1/stores/{id}` only: the owner's name, or `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) name: Option<Option<String>>,
 }
 
 /// An account's storage allowance.
@@ -73,10 +102,12 @@ pub(crate) struct QuotaView {
 }
 
 impl StoreView {
-    /// The record's view. `live_count` is the open store's memory count on the daemon;
-    /// `shared_app_limit` is `limits.stored_bytes_per_shared_app`.
+    /// The record's view for someone who is `role` in it. `live_count` is the open store's
+    /// memory count on the daemon; `shared_app_limit` is
+    /// `limits.stored_bytes_per_shared_app`.
     pub(crate) fn new(
         r: &StoreRecord,
+        role: StoreRole,
         soft_delete_days: u32,
         live_count: Option<u64>,
         shared_app_limit: Option<u64>,
@@ -108,6 +139,15 @@ impl StoreView {
                     limit_bytes: limit,
                     used_bytes: r.used_bytes(),
                 }),
+            role,
+            shared: r.shared,
+            owner: OwnerView {
+                id: r.user_id,
+                name: None,
+            },
+            added_by: None,
+            added_at: None,
+            people: None,
         }
     }
 }
@@ -194,6 +234,74 @@ pub(crate) struct UpdateStore {
     /// Serve the app from a container of its own (a server only).
     #[ts(optional)]
     pub(crate) isolated: Option<bool>,
+    /// Share the app with other people on this server, or stop (the owner only).
+    #[ts(optional)]
+    pub(crate) shared: Option<bool>,
+}
+
+/// One person of `GET /v1/stores/{id}/members`.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = Member)]
+#[ts(rename = "Member")]
+pub(crate) struct MemberView {
+    pub(crate) user_id: UserId,
+    pub(crate) name: Option<String>,
+    pub(crate) email: Option<String>,
+    pub(crate) role: StoreRole,
+    pub(crate) joined_at: Timestamp,
+    pub(crate) role_since: Timestamp,
+    pub(crate) added_by: Option<UserId>,
+    /// `active`, or `deleted` while the person's account is scheduled for deletion.
+    pub(crate) status: &'static str,
+}
+
+/// The body of `POST /v1/stores/{id}/members`.
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+#[schema(as = AddMember)]
+#[ts(rename = "AddMember")]
+pub(crate) struct AddMember {
+    /// The address the person signs in with.
+    pub(crate) email: String,
+    /// `admin`, `editor` or `viewer`.
+    pub(crate) role: String,
+}
+
+/// The body of `PATCH /v1/stores/{id}/members/{userId}`.
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+#[schema(as = ChangeMember)]
+#[ts(rename = "ChangeMember")]
+pub(crate) struct ChangeMember {
+    /// `admin`, `editor` or `viewer`.
+    pub(crate) role: String,
+}
+
+/// One entry of `GET /v1/stores/{id}/changes`.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = AppChange)]
+#[ts(rename = "AppChange")]
+pub(crate) struct ChangeView {
+    pub(crate) id: Uuid,
+    pub(crate) at: Timestamp,
+    /// The person who did it; `null` for the system.
+    pub(crate) actor: Option<UserId>,
+    /// The key that did it.
+    pub(crate) actor_key: Option<Uuid>,
+    /// A server admin who is not in the app did it.
+    pub(crate) as_server_admin: bool,
+    /// `sharing_on`, `sharing_off`, `member_added`, `member_role_changed`,
+    /// `member_removed`, `member_left`, `owner_changed`, `key_created`, `key_rotated`,
+    /// `key_revoked`, `app_renamed`, `app_deleted`, `app_undeleted`, and the snapshot and
+    /// restore actions.
+    pub(crate) action: &'static str,
+    /// The person it was done to.
+    pub(crate) subject: Option<UserId>,
+    /// What changed: a key's name, the old and new role or name.
+    #[schema(value_type = Option<Object>)]
+    pub(crate) detail: Option<serde_json::Value>,
 }
 
 /// The body of `POST /v1/stores/{id}/keys`.
@@ -302,7 +410,7 @@ pub(crate) struct SessionCredential {
     #[ts(optional)]
     pub(crate) app: Option<Option<SessionApp>>,
     /// An API key only: `true` when the app is shared and the person who made the key is
-    /// no longer its owner or an admin of it. Apps are not shared yet, so `false`.
+    /// no longer its owner or an admin of it. Not worked out yet, so `false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub(crate) maker_left: Option<bool>,
@@ -315,7 +423,7 @@ pub(crate) struct SessionCredential {
 pub(crate) struct SessionApp {
     /// The app's name.
     pub(crate) name: String,
-    /// Whether the app is shared with other people. Apps are not shared yet, so `false`.
+    /// Whether the app is shared with other people.
     pub(crate) shared: bool,
 }
 

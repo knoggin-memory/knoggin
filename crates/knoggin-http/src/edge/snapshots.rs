@@ -584,6 +584,23 @@ fn labels(
     thin(files, &rules, Timestamp::from_millis(now))
 }
 
+/// Whose keeps of snapshot `at` go when `by` stops keeping it. In a shared app a keep is
+/// the app's, not one person's: stopping it releases every person's keep, also that of
+/// someone who has left (a server admin's keep stays).
+fn released_with(record: &StoreRecord, at: Newest, by: KeeperId) -> Vec<KeeperId> {
+    if !record.shared {
+        return vec![by];
+    }
+    record
+        .marks
+        .iter()
+        .filter(|m| m.name == at)
+        .flat_map(|m| &m.keepers)
+        .filter(|k| !k.operator && matches!(k.by, KeeperId::User(_)))
+        .map(|k| k.by)
+        .collect()
+}
+
 /// Whether thinning holds `files[i]` no more once `by` stops keeping it: stopping then
 /// removes it 24 hours later.
 fn unheld_after_release(
@@ -595,7 +612,10 @@ fn unheld_after_release(
     now: i64,
 ) -> bool {
     let mut r = record.clone();
-    r.release(Newest::from(files[i].name), by, now);
+    let at = Newest::from(files[i].name);
+    for k in released_with(record, at, by) {
+        r.release(at, k, now);
+    }
     labels(&r, files, retention_days, now)[i].is_none()
 }
 
@@ -1423,7 +1443,9 @@ async fn change_marks(
                     let i = files.iter().position(|o| o.name == name);
                     let unheld =
                         i.is_some_and(|i| unheld_after_release(r, &files, i, keeper.by, days, now));
-                    r.release(at, keeper.by, now);
+                    for by in released_with(r, at, keeper.by) {
+                        r.release(at, by, now);
+                    }
                     if unheld {
                         let mark = r.mark_of(at, now).map_err(marks_full)?;
                         mark.delete_due_ms = Some(now.saturating_add(UNDO_WINDOW_MS));

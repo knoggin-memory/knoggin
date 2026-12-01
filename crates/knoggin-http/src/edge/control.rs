@@ -4,6 +4,7 @@
 //! of them and left a [`Caller`].
 
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
@@ -15,8 +16,8 @@ use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::new_api_key;
 use knoggin_state::record::{
-    Account, ApiKey, DeletedBy, LeaseState, ParkReason, Permission, Slot, StoreKind, StoreRecord,
-    User,
+    Account, ApiKey, AppAction, DeletedBy, LeaseState, Member, ParkReason, Permission, Slot,
+    StoreKind, StoreRecord, User,
 };
 use knoggin_state::removal::{self, request_deleted_park, serving_slots};
 use knoggin_state::users::LOCAL_IDENTITY;
@@ -26,6 +27,7 @@ use uuid::Uuid;
 
 use super::access::StoreRole;
 use super::check::{Caller, Credential, SessionSeen, state_error};
+use super::members::audit;
 use super::shapes::{
     AccountDeleted, ContainerView, CreateKey, CreateStore, CreatedKey, DeleteAccount, Health,
     KeyView, Provider, QuotaView, Ready, RotateKey, SessionApp, SessionCredential, SessionUser,
@@ -35,7 +37,7 @@ use super::{Arrival, EdgeState, Role};
 use crate::error::{ApiError, Code};
 use crate::store_api::extract::{JsonBody, QueryMap};
 
-type Answer = Result<Response, ApiError>;
+pub(super) type Answer = Result<Response, ApiError>;
 type Edge = State<EdgeState>;
 
 /// The routes, over `edge`.
@@ -66,7 +68,7 @@ pub(crate) fn routes(edge: EdgeState) -> Router {
         .with_state(edge)
 }
 
-fn json<T: Serialize>(status: StatusCode, value: &T) -> Answer {
+pub(super) fn json<T: Serialize>(status: StatusCode, value: &T) -> Answer {
     let body = serde_json::to_vec(value).map_err(|_| ApiError::internal())?;
     let mut r = (status, body).into_response();
     r.headers_mut().insert(
@@ -76,7 +78,7 @@ fn json<T: Serialize>(status: StatusCode, value: &T) -> Answer {
     Ok(r)
 }
 
-fn ok<T: Serialize>(value: &T) -> Answer {
+pub(super) fn ok<T: Serialize>(value: &T) -> Answer {
     json(StatusCode::OK, value)
 }
 
@@ -101,7 +103,7 @@ fn checked_name(field: &str, name: &str) -> Result<String, ApiError> {
     Ok(name.to_owned())
 }
 
-fn path_id(text: &str) -> Result<Uuid, ApiError> {
+pub(super) fn path_id(text: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(text).map_err(|_| ApiError::invalid_argument("id", "the ID must be a UUID"))
 }
 
@@ -122,7 +124,7 @@ fn not_found_store() -> ApiError {
 }
 
 /// A store ID from the path.
-fn store_id(text: &str) -> Result<StoreId, ApiError> {
+pub(super) fn store_id(text: &str) -> Result<StoreId, ApiError> {
     path_id(text).map(StoreId::from_uuid)
 }
 
@@ -142,10 +144,16 @@ impl EdgeState {
             .unwrap_or_default()
     }
 
-    fn store_view(&self, r: &StoreRecord) -> StoreView {
+    fn store_view(&self, r: &StoreRecord, role: StoreRole) -> StoreView {
         let live = self.live_counts().get(&r.id).copied();
         let c = &self.inner().config;
-        StoreView::new(r, c.soft_delete_days, live, c.stored_bytes_per_shared_app)
+        StoreView::new(
+            r,
+            role,
+            c.soft_delete_days,
+            live,
+            c.stored_bytes_per_shared_app,
+        )
     }
 
     /// An account's allowance and usage, from the store records; `None` without a cap.
@@ -309,7 +317,7 @@ impl EdgeState {
         Ok(Some(store.and_then(|s| match s.value.kind {
             StoreKind::App => Some(SessionApp {
                 name: s.value.name.expose().clone(),
-                shared: false,
+                shared: s.value.shared,
             }),
             StoreKind::Personal => None,
         })))
@@ -490,33 +498,52 @@ pub(crate) async fn list_stores(
 ) -> Answer {
     let include_deleted = q.flag("includeDeleted", true)?;
     q.finish()?;
-    let mut stores: Vec<StoreRecord> = edge
-        .inner()
+    let inner = edge.inner();
+    let user = c.user.value.id;
+    let mut stores: Vec<(StoreRecord, StoreRole, Option<Member>)> = inner
         .stores
-        .list(c.user.value.id)
+        .list(user)
         .await
         .map_err(state_error)?
         .into_iter()
-        .map(|s| s.value)
-        .filter(|s| include_deleted || s.deleted_at_ms.is_none())
+        .map(|s| (s.value, StoreRole::Owner, None))
         .collect();
-    stores.sort_by_cached_key(|s| {
+    // The apps others share with the caller: a membership counts while the app is shared.
+    for m in inner.members.apps_of(user).await.map_err(state_error)? {
+        if let Some(s) = inner
+            .stores
+            .get(m.value.store_id)
+            .await
+            .map_err(state_error)?
+            .filter(|s| s.value.shared)
+        {
+            stores.push((s.value, m.value.role.into(), Some(m.value)));
+        }
+    }
+    stores.retain(|(s, _, _)| include_deleted || s.deleted_at_ms.is_none());
+    stores.sort_by_cached_key(|(s, _, _)| {
         (
             s.kind != StoreKind::Personal,
             s.name.expose().to_lowercase(),
         )
     });
     let live = edge.live_counts();
-    let c = &edge.inner().config;
+    let config = &inner.config;
     let items = stores
         .iter()
-        .map(|s| {
-            StoreView::new(
+        .map(|(s, role, member)| {
+            let mut view = StoreView::new(
                 s,
-                c.soft_delete_days,
+                *role,
+                config.soft_delete_days,
                 live.get(&s.id).copied(),
-                c.stored_bytes_per_shared_app,
-            )
+                config.stored_bytes_per_shared_app,
+            );
+            if let Some(m) = member {
+                view.added_by = m.added_by;
+                view.added_at = Some(Timestamp::from_millis(m.joined_ms));
+            }
+            view
         })
         .collect();
     ok(&Items { items })
@@ -547,7 +574,10 @@ pub(crate) async fn create_store(
         .create_app_isolated(c.user.value.id, store, isolated, edge.now())
         .await
     {
-        Ok(r) => json(StatusCode::CREATED, &edge.store_view(&r.value)),
+        Ok(r) => json(
+            StatusCode::CREATED,
+            &edge.store_view(&r.value, StoreRole::Owner),
+        ),
         Err(StateError::AlreadyExists) => Err(ApiError::new(Code::AlreadyExists, ALREADY_EXISTS)),
         Err(StateError::LimitReached) => Err(ApiError::new(
             Code::Conflict,
@@ -566,10 +596,35 @@ pub(crate) async fn get_store(
     q: QueryMap,
 ) -> Answer {
     q.finish()?;
-    let (store, _) = edge
+    let (store, role) = edge
         .store_access(&c, store_id(&id)?, StoreRole::Viewer)
         .await?;
-    ok(&edge.store_view(&store.value))
+    let store = store.value;
+    let inner = edge.inner();
+    let mut view = edge.store_view(&store, role);
+    view.owner.name = Some(
+        inner
+            .users
+            .get(store.user_id)
+            .await
+            .map_err(state_error)?
+            .and_then(|u| u.value.name.map(Sensitive::into_inner)),
+    );
+    if let Some(m) = inner
+        .members
+        .get(store.id, c.user.value.id)
+        .await
+        .map_err(state_error)?
+        .filter(|_| role != StoreRole::Owner)
+    {
+        view.added_by = m.value.added_by;
+        view.added_at = Some(Timestamp::from_millis(m.value.joined_ms));
+    }
+    if store.shared {
+        let members = inner.members.list(store.id).await.map_err(state_error)?;
+        view.people = Some(members.len() as u64 + 1);
+    }
+    ok(&view)
 }
 
 #[utoipa::path(patch, path = "/v1/stores/{id}", tag = "stores", request_body = UpdateStore,
@@ -582,13 +637,22 @@ pub(crate) async fn update_store(
     JsonBody(body): JsonBody<UpdateStore>,
 ) -> Answer {
     q.finish()?;
-    // Where the app runs is the owner's choice.
-    let least = if body.isolated.is_some() {
+    if body.isolated.is_some() && body.shared.is_some() {
+        return Err(ApiError::invalid_argument(
+            "shared",
+            "Change isolated and shared one at a time",
+        ));
+    }
+    if body.shared.is_some() {
+        edge.may_share()?;
+    }
+    // Where the app runs, and who else may use it, are the owner's choice.
+    let least = if body.isolated.is_some() || body.shared.is_some() {
         StoreRole::Owner
     } else {
         StoreRole::Admin
     };
-    let (store, _) = edge.store_access(&c, store_id(&id)?, least).await?;
+    let (store, role) = edge.store_access(&c, store_id(&id)?, least).await?;
     let name = body
         .name
         .as_deref()
@@ -600,34 +664,104 @@ pub(crate) async fn update_store(
             edge.may_isolate()?;
         }
     }
+    if let Some(shared) = body.shared {
+        edge.sharing_change(&store.value, shared).await?;
+    }
     // The name and the setting go in one write, so a refusal changes neither.
     let set = |s: &mut StoreRecord| -> Result<bool, ApiError> {
-        let Some(isolated) = body.isolated else {
-            return Ok(false);
-        };
-        isolation_change(s)?;
-        let changed = s.isolated != isolated;
-        s.isolated = isolated;
-        Ok(changed)
+        let slot = s.slot();
+        if let Some(isolated) = body.isolated {
+            isolation_change(s)?;
+            s.isolated = isolated;
+        }
+        if let Some(shared) = body.shared {
+            if s.deleted_at_ms.is_some() {
+                return Err(ApiError::store_deleting());
+            }
+            s.shared = shared;
+        }
+        Ok(s.slot() != slot)
     };
+    let noted = Mutex::new(Vec::new());
+    let extra = edge.noting(&c, &noted);
     let (user, stores) = (store.value.user_id, &edge.inner().stores);
     let (moved, after) = match name {
         Some(name) => stores
-            .rename_with(user, store.value.id, Sensitive::new(name), |s| {
-                set(s).map_err(Renaming)
-            })
+            .rename_with(
+                user,
+                store.value.id,
+                Sensitive::new(name),
+                |s| set(s).map_err(Renaming),
+                extra,
+            )
             .await
             .map_err(|r| r.0)?,
-        None if body.isolated.is_some() => stores
-            .update(user, store.value.id, |s| set(s).map_err(Refused))
+        None if body.isolated.is_some() || body.shared.is_some() => stores
+            .update_with(user, store.value.id, |s| set(s).map_err(Refused), extra)
             .await
             .map_err(|r| r.0)?,
         None => (false, store),
     };
+    for event in std::mem::take(&mut *noted.lock().unwrap_or_else(PoisonError::into_inner)) {
+        audit(after.value.id, &event);
+    }
     if moved {
         edge.ask_old_holder_to_park(&after.value).await;
     }
-    ok(&edge.store_view(&after.value))
+    ok(&edge.store_view(&after.value, role))
+}
+
+impl EdgeState {
+    /// Whether the owner may turn sharing of `store` on or off: only for an app; on, while
+    /// they own fewer shared apps than `limits.shared_apps_per_user`; off, once nobody else
+    /// is in it.
+    async fn sharing_change(&self, store: &StoreRecord, shared: bool) -> Result<(), ApiError> {
+        if store.kind == StoreKind::Personal {
+            return Err(ApiError::invalid_argument(
+                "shared",
+                "The personal store cannot be shared",
+            ));
+        }
+        if store.shared == shared {
+            return Ok(());
+        }
+        let inner = self.inner();
+        if shared {
+            let limit = inner.config.shared_apps_per_user;
+            // ponytail: two apps shared at the same moment can both pass the count and end
+            // one over the limit; the limit is about fairness, so that is accepted.
+            let owned = inner
+                .stores
+                .list(store.user_id)
+                .await
+                .map_err(state_error)?
+                .iter()
+                .filter(|s| s.value.shared && s.value.deleted_at_ms.is_none())
+                .count();
+            if owned >= limit as usize {
+                return Err(ApiError::new(
+                    Code::ResourceExhausted,
+                    format!(
+                        "You already own {limit} shared {}.",
+                        if limit == 1 { "app" } else { "apps" }
+                    ),
+                )
+                .with_reason("shared_app_limit"));
+            }
+        } else if !inner
+            // ponytail: someone added between this read and the write stays on as a
+            // member of an app that is not shared, which grants nothing until it is shared
+            // again; the write cannot check that the list is empty.
+            .members
+            .list(store.id)
+            .await
+            .map_err(state_error)?
+            .is_empty()
+        {
+            return Err(ApiError::new(Code::Conflict, "Remove everyone first."));
+        }
+        Ok(())
+    }
 }
 
 /// A refusal of a rename: a name another app has, and a store that is gone, have answers
@@ -715,11 +849,20 @@ pub(crate) async fn delete_store(
     }
     let now = edge.now();
     let inner = edge.inner();
+    let noted = Mutex::new(Vec::new());
     let after = inner
         .stores
-        .mark_deleted(store.value.user_id, store.value.id, now)
+        .mark_deleted_with(
+            store.value.user_id,
+            store.value.id,
+            now,
+            edge.noting(&c, &noted),
+        )
         .await
         .map_err(state_error)?;
+    for event in noted.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        audit(after.value.id, &event);
+    }
     edge.drop_open(store.value.id);
     // ponytail: no "close one store" call to the container; add one if a deleted normal
     // app's key must leave the shared container sooner than its next save or park.
@@ -731,7 +874,7 @@ pub(crate) async fn delete_store(
             .await
             .map_err(state_error)?;
     }
-    ok(&edge.store_view(&after.value))
+    ok(&edge.store_view(&after.value, StoreRole::Owner))
 }
 
 #[utoipa::path(post, path = "/v1/stores/{id}/undelete", tag = "stores",
@@ -746,11 +889,14 @@ pub(crate) async fn undelete_store(
     let (store, _) = edge
         .store_access(&c, store_id(&id)?, StoreRole::Owner)
         .await?;
+    let noted = Mutex::new(Vec::new());
     let (_, after) = edge
         .inner()
         .stores
-        .update(store.value.user_id, store.value.id, |s| {
-            match s.deleted_at_ms {
+        .update_with(
+            store.value.user_id,
+            store.value.id,
+            |s| match s.deleted_at_ms {
                 None => Err(Refused(ApiError::new(
                     Code::Conflict,
                     "The store is not deleted",
@@ -763,11 +909,15 @@ pub(crate) async fn undelete_store(
                     s.deleted_at_ms = None;
                     Ok(())
                 }
-            }
-        })
+            },
+            edge.noting(&c, &noted),
+        )
         .await
         .map_err(|r| r.0)?;
-    ok(&edge.store_view(&after.value))
+    for event in noted.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        audit(after.value.id, &event);
+    }
+    ok(&edge.store_view(&after.value, StoreRole::Owner))
 }
 
 /// A refusal decided inside a record update, which then writes nothing.
@@ -893,10 +1043,16 @@ pub(crate) async fn create_key(
     }
     let now = edge.now();
     let (secret, new) = new_key(now, days)?;
+    let event = edge.app_event(
+        &c,
+        AppAction::KeyCreated,
+        None,
+        Some(serde_json::json!({ "key": new.id, "name": name })),
+    );
     let key = edge
         .inner()
         .api_keys
-        .create(
+        .create_noted(
             store.value.user_id,
             c.user.value.id,
             store.value.id,
@@ -904,9 +1060,11 @@ pub(crate) async fn create_key(
             Sensitive::new(name),
             permissions,
             now,
+            edge.event_write(&store.value, &event)?.as_ref(),
         )
         .await
         .map_err(key_error)?;
+    audit(store.value.id, &event);
     json(
         StatusCode::CREATED,
         &CreatedKey {
@@ -954,16 +1112,27 @@ pub(crate) async fn rotate_key(
     }
     let now = edge.now();
     let (secret, new) = new_key(now, days)?;
+    let event = edge.app_event(
+        &c,
+        AppAction::KeyRotated,
+        None,
+        Some(serde_json::json!({
+            "key": new.id,
+            "replaces": key_id,
+            "name": old.value.key.name.expose(),
+        })),
+    );
     let key = match edge
         .inner()
         .api_keys
-        .rotate(
+        .rotate_noted(
             store.value.user_id,
             c.user.value.id,
             store.value.id,
             key_id,
             new,
             now,
+            edge.event_write(&store.value, &event)?.as_ref(),
         )
         .await
     {
@@ -973,6 +1142,7 @@ pub(crate) async fn rotate_key(
         }
         other => other.map_err(key_error)?,
     };
+    audit(store.value.id, &event);
     json(
         StatusCode::CREATED,
         &CreatedKey {
@@ -996,11 +1166,37 @@ pub(crate) async fn revoke_key(
         .store_access(&c, store_id(&id)?, StoreRole::Admin)
         .await?;
     let key_id = path_id(&key_id)?;
-    edge.inner()
-        .api_keys
-        .revoke(store.value.id, key_id, edge.now())
+    let api_keys = &edge.inner().api_keys;
+    let Some(key) = api_keys
+        .list(store.value.id)
         .await
-        .map_err(key_error)?;
+        .map_err(state_error)?
+        .into_iter()
+        .find(|k| k.value.key.id == key_id)
+    else {
+        return Err(key_error(StateError::NotFound));
+    };
+    // Revoking a revoked key changes nothing and records nothing.
+    if key.value.key.revoked_ms.is_none() {
+        let event = edge.app_event(
+            &c,
+            AppAction::KeyRevoked,
+            None,
+            Some(serde_json::json!({ "key": key_id, "name": key.value.key.name.expose() })),
+        );
+        let revoked = api_keys
+            .revoke_noted(
+                store.value.id,
+                key_id,
+                edge.now(),
+                edge.event_write(&store.value, &event)?.as_ref(),
+            )
+            .await
+            .map_err(key_error)?;
+        if revoked.revoked_ms == Some(event.at_ms) {
+            audit(store.value.id, &event);
+        }
+    }
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1180,7 +1376,10 @@ pub(crate) async fn user_stores(State(edge): Edge, Path(id): Path<String>, q: Qu
             s.name.expose().to_lowercase(),
         )
     });
-    let items = stores.iter().map(|s| edge.store_view(s)).collect();
+    let items = stores
+        .iter()
+        .map(|s| edge.store_view(s, StoreRole::Owner))
+        .collect();
     ok(&Items { items })
 }
 

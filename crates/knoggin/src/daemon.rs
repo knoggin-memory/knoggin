@@ -546,6 +546,7 @@ pub(crate) fn edge_config(
     e.oauth = oauth_config(config, role)?;
     e.stored_bytes_per_user = config.stored_bytes_per_user();
     e.kept_snapshots_per_store = l.kept_snapshots_per_store;
+    e.shared_apps_per_user = l.shared_apps_per_user;
     // Shared apps exist only on a server.
     if role != Role::Local {
         e.stored_bytes_per_shared_app = config.stored_bytes_per_shared_app();
