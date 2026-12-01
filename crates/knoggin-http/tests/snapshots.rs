@@ -835,6 +835,63 @@ async fn a_restore_whose_save_is_refused_at_its_open_ends_and_keeps_the_last_res
     assert_eq!(summaries(&env).await, ["first", "second"]);
 }
 
+/// A restore of `target` written and its store closed, as by a route whose router then
+/// stopped: nothing opens the store for it.
+async fn left_waiting(env: &EdgeEnv, target: SnapshotName) -> Uuid {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    let id = Uuid::now_v7();
+    let now = env.clock.now();
+    env.stores
+        .update(env.user, env.personal, |r| {
+            let ask = RestoreAsk {
+                id,
+                target: target.into(),
+                by: Actor::Local,
+                person: true,
+                undo_forgets: false,
+                below_floor: false,
+                undoes: None,
+                scope_restore: None,
+            };
+            r.begin_restore(&ask, now).unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    env.place
+        .call(env.personal, StoreVerb::Close)
+        .await
+        .unwrap();
+    id
+}
+
+/// A restore left waiting by a router that stopped: once it has waited a few minutes, the
+/// reconcile leader's look for restores that still wait opens its store, and it loads.
+#[tokio::test]
+async fn a_restore_left_waiting_by_a_router_that_stopped_is_opened_by_the_leader() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    let id = left_waiting(&env, first).await;
+    // Its own router may still drive it: for a few minutes it is left alone.
+    drive_waiting_restores(&env.edge).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    env.clock.advance(5 * MINUTE);
+    drive_waiting_restores(&env.edge).await;
+    let done = finished(&env).await;
+    assert_eq!(
+        (&done["id"], &done["state"]),
+        (&json!(id), &json!("done")),
+        "{done}"
+    );
+    assert_eq!(summaries(&env).await, ["first"]);
+}
+
 /// An undo whose save before the close is refused for storage leaves the restore it undoes as
 /// the store's last finished one, so the same undo is asked again.
 #[tokio::test]

@@ -133,6 +133,13 @@ failed open is tried again every 2 s while that restore still waits, and one sti
 hours after it was asked for (past a server's 2-hour park limit) ends `failed`, reason `unknown`.
 An open refused for the storage allowance or the upload budget (`edge::snapshots::save_refused`:
 the save of a close sent again after a park failed) withdraws the restore, as a failed close does.
+A failed read or write of the record in that loop is tried again; the loop ends only with the
+restore's wait or with the store, and one task of a process drives a restore
+(`Inner::driving`). `edge::snapshots::drive_waiting_restores(edge)` drives, the same way, every
+restore still waiting `RESTORE_REDRIVE_MS` (5 minutes) after it was asked for that no task of this
+process drives (its router may have stopped); the reconcile leader runs it every 5 minutes. It
+knows no restore before the one it drives, and ends one that still waits 5 minutes after the
+route's own loop would have.
 
 `LocalBackend::set_quota(limit)` sets `limits.stored_bytes_per_user` (`None`, the default, is no
 cap). With a limit, `open` answers `quota_limit`, `reserve` grants up to the limit over every

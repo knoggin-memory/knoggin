@@ -922,9 +922,14 @@ async fn a_pass_longer_than_the_leader_record_keeps_it_renewed_and_ends_on_loss_
         }
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(knoggin_server::reconcile::run(a.clone(), None, async {
-        let _ = stopped.await;
-    }));
+    let task = tokio::spawn(knoggin_server::reconcile::run(
+        a.clone(),
+        None,
+        None,
+        async {
+            let _ = stopped.await;
+        },
+    ));
     // A pass of 45 seconds outlives the record's 30: it is renewed meanwhile.
     pass_time(35).await;
     assert_eq!(

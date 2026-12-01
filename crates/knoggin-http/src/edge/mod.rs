@@ -253,6 +253,10 @@ pub(crate) struct Inner {
     pub(crate) snapshots: OnceLock<Arc<dyn snapshots::SnapshotPlace>>,
     /// When Snapshot now last had to save each store.
     pub(crate) forced: std::sync::Mutex<std::collections::HashMap<knoggin_core::StoreId, i64>>,
+    /// The state database, for the scan of restores that still wait.
+    pub(crate) db: Arc<dyn knoggin_state::StateDb>,
+    /// The restores whose open a task of this process drives.
+    pub(crate) driving: std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
 }
 
 /// Asks a slot's container to park: records the request on its lease and sends `park` at
@@ -366,6 +370,8 @@ impl EdgeState {
             ask_park: OnceLock::new(),
             snapshots: OnceLock::new(),
             forced: std::sync::Mutex::default(),
+            db: parts.db.clone(),
+            driving: std::sync::Mutex::default(),
             config,
         })))
     }
