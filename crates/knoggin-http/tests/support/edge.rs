@@ -89,6 +89,27 @@ pub struct HookedPlace {
     pub refuse_open: Mutex<Option<ApiError>>,
     /// How many times a restore's end took back a park its close asked for.
     pub ended: AtomicUsize,
+    /// While set, every `open` answers this refusal (as a container whose park failed
+    /// refuses each save of the close sent before it).
+    pub refuse_saves: Mutex<Option<ApiError>>,
+}
+
+impl HookedPlace {
+    /// The daemon's place over `host` and `backend`, with no hook set.
+    fn over(host: &Arc<StoreHost>, backend: &Arc<LocalBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: LocalPlace {
+                host: host.clone(),
+                backend: backend.clone(),
+            },
+            after_files: Mutex::new(None),
+            refuse_close: Mutex::new(None),
+            refuse_opens: Mutex::new(0),
+            refuse_open: Mutex::new(None),
+            ended: AtomicUsize::new(0),
+            refuse_saves: Mutex::new(None),
+        })
+    }
 }
 
 #[async_trait::async_trait]
@@ -114,6 +135,11 @@ impl SnapshotPlace for HookedPlace {
         }
         if verb == StoreVerb::Open
             && let Some(e) = self.refuse_open.lock().unwrap().take()
+        {
+            return Err(e);
+        }
+        if verb == StoreVerb::Open
+            && let Some(e) = self.refuse_saves.lock().unwrap().clone()
         {
             return Err(e);
         }
@@ -222,17 +248,7 @@ impl EdgeEnv {
             local: Some(local.clone()),
         };
         let edge = EdgeState::new(config, parts).await.unwrap();
-        let place = Arc::new(HookedPlace {
-            inner: LocalPlace {
-                host: host.clone(),
-                backend: backend.clone(),
-            },
-            after_files: Mutex::new(None),
-            refuse_close: Mutex::new(None),
-            refuse_opens: Mutex::new(0),
-            refuse_open: Mutex::new(None),
-            ended: AtomicUsize::new(0),
-        });
+        let place = HookedPlace::over(&host, &backend);
         edge.set_snapshot_place(place.clone());
         let modes = mode_routes(LocalState {
             edge: edge.clone(),
@@ -262,6 +278,28 @@ impl EdgeEnv {
             dir,
             _model: model,
         }
+    }
+
+    /// Another edge over `db` (this one's state database, or a wrapper of it) and a place
+    /// of its own over the same stores, as a second router of the same server: it drives
+    /// restores of its own.
+    pub async fn another_edge(&self, db: Arc<dyn StateDb>) -> (EdgeState, Arc<HookedPlace>) {
+        let config = EdgeConfig::local(Some(format!("http://127.0.0.1:{PORT}")), "0.1.0".into());
+        let edge = EdgeState::new(
+            config,
+            EdgeParts {
+                db,
+                field_keys: self.fields.clone(),
+                clock: self.clock.clock(),
+                host: Some(self.host.clone()),
+                local: Some(self.local.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        let place = HookedPlace::over(&self.host, &self.backend);
+        edge.set_snapshot_place(place.clone());
+        (edge, place)
     }
 
     /// A request on `arrival`, with the `Host` of that listener unless `headers` names one.

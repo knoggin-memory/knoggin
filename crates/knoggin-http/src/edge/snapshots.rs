@@ -2118,7 +2118,8 @@ async fn begin(
         record.clone(),
         ask.id,
         earlier,
-        RESTORE_OPEN_MS,
+        now + RESTORE_OPEN_MS,
+        0,
     ));
     let files = place.files(record.id).await?;
     let last = after
@@ -2150,20 +2151,21 @@ pub const RESTORE_REDRIVE_MS: i64 = 5 * 60 * 1000;
 
 /// Opens the store so that its open loads the restore `id`. While that restore still
 /// waits after a failed open (the container that held the store is still parking, say),
-/// the open is tried again. One still waiting `ends_ms` after it was asked for, and one
-/// whose open is refused because the save before it was (a park that failed, and the store
-/// closed where its container serves again), end as a restore whose close failed does:
-/// it never started, and `earlier`, the last restore before it, is the store's last
-/// restore again, so that one can still be undone. A failed read or write of the record is
-/// tried again; the loop ends only with the restore's wait, or with the store, and then
-/// takes back a park its closes asked for (`SnapshotPlace::restore_ended`). One task of a
-/// process drives a restore.
+/// the open is tried again. One still waiting at `ends_at_ms`, and one whose open is
+/// refused because the save before it was (a park that failed, and the store closed where
+/// its container serves again) `refused_wait_ms` after that refusal, end as a restore whose
+/// close failed does: it never started, and `earlier`, the last restore before it, is the
+/// store's last restore again, so that one can still be undone. Such an end is counted as
+/// `failed`. A failed read or write of the record is tried again; the loop ends only with
+/// the restore's wait, or with the store, and then takes back a park its closes asked for
+/// (`SnapshotPlace::restore_ended`). One task of a process drives a restore.
 async fn open_for_restore(
     edge: EdgeState,
     record: StoreRecord,
     id: Uuid,
     earlier: Option<StoreRestore>,
-    ends_ms: i64,
+    ends_at_ms: i64,
+    refused_wait_ms: i64,
 ) {
     let Ok(place) = edge.place() else {
         return;
@@ -2174,48 +2176,47 @@ async fn open_for_restore(
     let waits = |r: &StoreRecord| {
         r.last_restore
             .as_ref()
-            .filter(|l| l.id == id && l.state == RestoreState::Waiting)
-            .map(|l| l.at_ms)
+            .is_some_and(|l| l.id == id && l.state == RestoreState::Waiting)
     };
+    // The refusal of the save before the open, and when it came.
+    let mut refused: Option<(i64, ApiError)> = None;
     loop {
-        let asked = match edge.reread(&record).await {
-            Ok(r) => match waits(&r) {
-                Some(asked) => asked,
-                None => break,
-            },
+        match edge.reread(&record).await {
+            Ok(r) if waits(&r) => {}
+            Ok(_) => break,
             Err(e) if e.code == Code::NotFound => break,
             Err(e) => {
                 tracing::debug!(store_id = %record.id, kind = ?e.code, "a waiting restore's record could not be read; it is read again");
                 tokio::time::sleep(RESTORE_OPEN_RETRY).await;
                 continue;
             }
+        }
+        let now = edge.now();
+        let end = match &refused {
+            Some((at, e)) => (now - at >= refused_wait_ms).then_some((e.code, e.reason)),
+            None => (now >= ends_at_ms).then_some((Code::Unavailable, Some("not_opened"))),
         };
-        if edge.now() - asked >= ends_ms {
-            let now = edge.now();
+        if let Some((kind, reason)) = end {
             if settle(&edge, &record, |r| {
                 r.withdraw_restore(id, earlier.clone(), now)
             })
             .await
             {
-                tracing::warn!(store_id = %record.id, reason = "not_opened", "a restore ended: its store could not be opened");
+                counted_restore("failed");
+                tracing::warn!(store_id = %record.id, kind = ?kind, reason, "a restore was dropped: its store could not be saved or opened for it");
             }
             break;
         }
-        match place.call(record.id, StoreVerb::Open).await {
-            Ok(()) => break,
-            Err(e) if save_refused(&e) => {
-                let now = edge.now();
-                if settle(&edge, &record, |r| {
-                    r.withdraw_restore(id, earlier.clone(), now)
-                })
-                .await
-                {
-                    tracing::warn!(store_id = %record.id, kind = ?e.code, reason = e.reason, "a restore ended: the save before it was refused");
+        if refused.is_none() {
+            match place.call(record.id, StoreVerb::Open).await {
+                Ok(()) => break,
+                Err(e) if save_refused(&e) => {
+                    refused = Some((now, e));
+                    continue;
                 }
-                break;
-            }
-            Err(e) => {
-                tracing::debug!(store_id = %record.id, kind = ?e.code, "a restore's open failed; it is tried again");
+                Err(e) => {
+                    tracing::debug!(store_id = %record.id, kind = ?e.code, "a restore's open failed; it is tried again");
+                }
             }
         }
         tokio::time::sleep(RESTORE_OPEN_RETRY).await;
@@ -2270,10 +2271,15 @@ impl Drop for Driving {
 
 /// Drives the open of every restore still waiting `RESTORE_REDRIVE_MS` after it was asked
 /// for that no task of this process drives yet, as the route that took it does: that
-/// router may have stopped. The reconcile leader runs it, one router at a time. It knows
-/// no restore before the one it drives, so one it ends early leaves the store with no last
-/// restore; it ends a restore that still waits only `RESTORE_REDRIVE_MS` after the route's
-/// own loop would have.
+/// router may have stopped. The reconcile leader runs it, one router at a time. It gives
+/// each such restore `RESTORE_OPEN_MS` plus `RESTORE_REDRIVE_MS` from when it starts
+/// driving it, so a restore left waiting through a long outage is still opened, and one
+/// whose route's loop runs is ended by that loop first. It knows no restore before the one
+/// it drives, so one it ends leaves the store with no last restore; it ends one whose
+/// save is refused only `RESTORE_REDRIVE_MS` after the refusal, by when the route's own
+/// loop, which knows the restore before, has ended it if it runs. A restore an operator
+/// asked for (`knoggin admin restore`) is left to the store's next open, as that command
+/// says.
 // ponytail: reads every store's record; an index of waiting restores if that gets slow
 pub async fn drive_waiting_restores(edge: &EdgeState) {
     let targets = match knoggin_state::thin_targets(&*edge.inner().db).await {
@@ -2292,7 +2298,11 @@ pub async fn drive_waiting_restores(edge: &EdgeState) {
         let Some(id) = record
             .last_restore
             .as_ref()
-            .filter(|l| l.state == RestoreState::Waiting && now - l.at_ms >= RESTORE_REDRIVE_MS)
+            .filter(|l| {
+                l.state == RestoreState::Waiting
+                    && l.by != Actor::Operator
+                    && now - l.at_ms >= RESTORE_REDRIVE_MS
+            })
             .map(|l| l.id)
         else {
             continue;
@@ -2309,7 +2319,8 @@ pub async fn drive_waiting_restores(edge: &EdgeState) {
                 record,
                 id,
                 None,
-                RESTORE_OPEN_MS + RESTORE_REDRIVE_MS,
+                now + RESTORE_OPEN_MS + RESTORE_REDRIVE_MS,
+                RESTORE_REDRIVE_MS,
             ));
         }
     }

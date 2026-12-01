@@ -133,16 +133,19 @@ failed open is tried again every 2 s while that restore still waits, and one sti
 hours after it was asked for (past a server's 2-hour park limit) is withdrawn
 (`withdraw_restore`), as a failed close's is: the last restore before it is the store's last
 restore again. So is one whose open is refused for the storage allowance or the upload budget
-(`edge::snapshots::save_refused`: the save of a close sent again after a park failed).
+(`edge::snapshots::save_refused`: the save of a close sent again after a park failed). Each
+such end counts as `failed` in `knoggin_restores_total`.
 A failed read or write of the record in that loop is tried again; the loop ends only with the
 restore's wait or with the store, and then calls `SnapshotPlace::restore_ended(store)`, as a
 cancel does after its close: on a server it takes back a park a close with no answer asked for,
 so a park that then fails leaves nothing that stops the container (a no-op by default). One task
 of a process drives a restore (`Inner::driving`). `edge::snapshots::drive_waiting_restores(edge)` drives, the same way, every
 restore still waiting `RESTORE_REDRIVE_MS` (5 minutes) after it was asked for that no task of this
-process drives (its router may have stopped); the reconcile leader runs it every 5 minutes. It
-knows no restore before the one it drives, and ends one that still waits 5 minutes after the
-route's own loop would have.
+process drives (its router may have stopped), except one an operator asked for (`Actor::Operator`,
+left to the store's next open); the reconcile leader runs it every 5 minutes. It knows no restore
+before the one it drives, so it gives up only 3 hours and 5 minutes after it began driving one
+(a restore left waiting through a long outage is still opened), and 5 minutes after a refused
+save: the route's own loop, which knows the restore before, ends it first if it runs.
 
 `LocalBackend::set_quota(limit)` sets `limits.stored_bytes_per_user` (`None`, the default, is no
 cap). With a limit, `open` answers `quota_limit`, `reserve` grants up to the limit over every
