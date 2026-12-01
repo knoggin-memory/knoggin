@@ -39,7 +39,7 @@ use knoggin_server::link::{
     server_config, write_container_call, write_router_call,
 };
 use knoggin_server::storage::MemoryStorage;
-use knoggin_state::record::{Lease, LeaseState, ParkReason, Slot};
+use knoggin_state::record::{Holder, Lease, LeaseState, ParkReason, Slot};
 use knoggin_state::testing::TestClock;
 use knoggin_state::{Cond, Leases, LocalFileDb, NewStore, NewUser, StateDb, Stores, Users};
 use tokio::sync::oneshot;
@@ -98,6 +98,10 @@ pub struct Rig {
     pub fail_commits: Arc<std::sync::atomic::AtomicUsize>,
     /// The body of every commit that reached the broker, in order.
     pub commits: Arc<Mutex<Vec<serde_json::Value>>>,
+    /// When set, the next download of that store through the blob route first makes the
+    /// store's record name that holder, as if another container opened the store between
+    /// the caller's open and its download.
+    pub holder_before_download: Arc<Mutex<Option<(StoreId, Holder)>>>,
     /// One pooled client to the broker, as a container has.
     client: RouterClient<Body>,
     _stop: oneshot::Sender<()>,
@@ -234,6 +238,9 @@ impl Rig {
         let failing = fail_commits.clone();
         let commits = Arc::new(Mutex::new(Vec::new()));
         let committed = commits.clone();
+        let holder_before_download = Arc::new(Mutex::new(None::<(StoreId, Holder)>));
+        let moving = holder_before_download.clone();
+        let records = stores.clone();
         let router = broker_router(config)
             .unwrap()
             .layer(axum::middleware::from_fn(
@@ -249,7 +256,22 @@ impl Rig {
                             )
                             .is_ok();
                     let committed = committed.clone();
+                    let moved = (req.method() == Method::GET
+                        && path.starts_with(knoggin_server::broker::api::paths::BLOB_PREFIX))
+                    .then(|| moving.lock().unwrap().take())
+                    .flatten();
+                    let records = records.clone();
                     async move {
+                        if let Some((store, holder)) = moved {
+                            let user = records.get(store).await.unwrap().unwrap().value.user_id;
+                            records
+                                .update(user, store, |r| {
+                                    r.holder = Some(holder);
+                                    Ok::<_, knoggin_state::StateError>(())
+                                })
+                                .await
+                                .unwrap();
+                        }
                         if fail {
                             return axum::response::IntoResponse::into_response(
                                 StatusCode::SERVICE_UNAVAILABLE,
@@ -296,6 +318,7 @@ impl Rig {
             keys_down,
             fail_commits,
             commits,
+            holder_before_download,
             client: router_client(identity.pin(), None).unwrap(),
             _stop: stop,
         }

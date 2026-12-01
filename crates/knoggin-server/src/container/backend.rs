@@ -68,9 +68,10 @@ impl std::fmt::Debug for Link {
 
 /// What a refused broker call means, by the broker's own error code in the body; never by
 /// the bare status, which a bucket's answer could carry. Only `lease_lost`,
-/// `store_deleting`, `not_found` and a commit of a restore that changed (`conflict`,
-/// `restore_changed`) end the lease or drop a store; an upload link refused for the storage
-/// line (`resource_exhausted`, `quota`) blocks client writes; anything unknown is an outage.
+/// `store_deleting` and a commit of a restore that changed (`conflict`, `restore_changed`)
+/// end the lease or drop a store; an upload link refused for the storage line
+/// (`resource_exhausted`, `quota`) blocks client writes; anything unknown is an outage.
+/// `not_found` never gets here: its callers decide by the route what it means.
 fn refusal(link: &Link, error: Option<ErrorBody>) -> BackendError {
     let Some(error) = error else {
         return BackendError::Unavailable;
@@ -81,9 +82,7 @@ fn refusal(link: &Link, error: Option<ErrorBody>) -> BackendError {
             link.lost.send_replace(true);
             BackendError::LeaseLost
         }
-        c if c == Code::StoreDeleting.as_str() || c == Code::NotFound.as_str() => {
-            BackendError::Deleted
-        }
+        c if c == Code::StoreDeleting.as_str() => BackendError::Deleted,
         c if c == Code::Conflict.as_str() && reason == Some(RESTORE_CHANGED) => {
             BackendError::Deleted
         }
@@ -229,7 +228,9 @@ impl Link {
 
     /// Sends a signed request exactly as given, with `body`. Returns the status (a success
     /// or 412) and the answer's bytes as a stream. Any other answer is an error: by the
-    /// broker's code from the blob route, `Unavailable` from a bucket.
+    /// broker's code from the blob route, `Unavailable` from a bucket. The blob route's
+    /// `not_found` (the store is held by another container now) becomes `not_found`, since
+    /// what it means depends on the transfer.
     async fn send_signed(
         &self,
         slot: Slot,
@@ -237,6 +238,7 @@ impl Link {
         url: &str,
         headers: &std::collections::BTreeMap<String, String>,
         body: Option<BodyStream>,
+        not_found: BackendError,
     ) -> Result<(StatusCode, BodyStream), BackendError> {
         if self.is_lost() {
             return Err(BackendError::LeaseLost);
@@ -274,6 +276,12 @@ impl Link {
                     status = status.as_u16(),
                     "the blob route refused a transfer"
                 );
+                if error
+                    .as_ref()
+                    .is_some_and(|e| e.code == Code::NotFound.as_str())
+                {
+                    return Err(not_found);
+                }
                 return Err(refusal(self, error));
             }
             let stream = answer
@@ -448,7 +456,16 @@ impl StoreBackend for RouterBackend {
                     .map_err(|_| BackendError::Unavailable)?;
                 let (status, stream) = self
                     .link
-                    .send_signed(self.slot, Method::GET, &link.url, &link.headers, None)
+                    // Another container opened the store since: it is live there, and the
+                    // client's next try reaches it.
+                    .send_signed(
+                        self.slot,
+                        Method::GET,
+                        &link.url,
+                        &link.headers,
+                        None,
+                        BackendError::Unavailable,
+                    )
                     .await?;
                 if !status.is_success() {
                     tracing::warn!(store_id = %store, status = status.as_u16(), "a snapshot download was refused");
@@ -545,6 +562,8 @@ impl StoreBackend for RouterBackend {
                 &link.url,
                 &link.headers,
                 Some(idle_limited(body)),
+                // Not the holder any more: drop the store.
+                BackendError::Deleted,
             )
             .await;
         if let Ok((_, answer)) = sent.as_mut() {
