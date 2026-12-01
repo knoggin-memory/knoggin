@@ -20,7 +20,7 @@ use knoggin_core::snapshot::SnapshotName;
 use knoggin_crypto::{DataKey, WrappedKey};
 use knoggin_http::error::{Code, LockReason, QUOTA};
 use knoggin_http::host::{
-    BackendError, OpenedStore, Reserved, SealedSnapshot, SnapshotSource, StoreBackend,
+    BackendError, OpenedStore, Reserved, RestoreRef, SealedSnapshot, SnapshotSource, StoreBackend,
 };
 use knoggin_state::record::Slot;
 use tokio::sync::watch;
@@ -30,7 +30,8 @@ use zeroize::Zeroizing;
 
 use crate::broker::api::{
     BrokerCode, CommitRequest, ErrorBody, ErrorEnvelope, NameParts, OpenAnswer, OpenRequest,
-    RESTORE_CHANGED, RoomAnswer, RoomRequest, SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
+    RESTORE_CHANGED, RestoreLink, RoomAnswer, RoomRequest, SnapshotsRequest, UPLOAD_BUDGET,
+    UploadLink, paths,
 };
 use crate::link::{
     LaunchSecret, MAX_ANSWER_BYTES, RouterClient, TRANSFER_IDLE, write_container_call,
@@ -488,7 +489,16 @@ impl StoreBackend for RouterBackend {
             read_key,
             generation: answer.generation,
             next_sequence: answer.next_sequence,
-            restore: answer.restore,
+            restore: answer
+                .restore
+                .as_ref()
+                .map(|r| {
+                    Ok::<_, BackendError>(RestoreRef {
+                        id: r.id,
+                        from: r.from.parse().map_err(|_| BackendError::Unavailable)?,
+                    })
+                })
+                .transpose()?,
             forget_epoch: answer.forget_epoch,
             quota_limit: answer.quota_limit_bytes,
             snapshot,
@@ -591,7 +601,10 @@ impl StoreBackend for RouterBackend {
             last_write_at: last_write_at.and_then(|t| t.to_rfc3339()),
             last_write_client,
             size_bytes: len,
-            restored: restored.map(|n| n.to_string()),
+            restored: restored.map(|r| RestoreLink {
+                id: r.id,
+                from: r.from.to_string(),
+            }),
             forget_epoch,
             keep_bytes: lock.as_ref().map_or(0, |l| l.keep()),
         };

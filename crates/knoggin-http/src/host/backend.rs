@@ -13,6 +13,7 @@ use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::time::Timestamp;
 use knoggin_crypto::container::{Header, Sealer};
 use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, WrappedKey};
+use uuid::Uuid;
 
 use crate::error::LockReason;
 
@@ -132,6 +133,15 @@ impl RoomLock<'_> {
     }
 }
 
+/// A restore an open loaded: its ID, which only its own commit names, and its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoreRef {
+    /// The restore's ID.
+    pub id: Uuid,
+    /// The snapshot it loads.
+    pub from: SnapshotName,
+}
+
 /// What `open` hands the host.
 pub struct OpenedStore {
     /// The data key of this open, new at every open: it seals every snapshot this open
@@ -146,8 +156,9 @@ pub struct OpenedStore {
     pub generation: u64,
     /// The first sequence to write.
     pub next_sequence: u64,
-    /// The snapshot is one an admin chose to restore: no fall-back on a failed read.
-    pub restore: bool,
+    /// The snapshot is a restore's target: no fall-back on a failed read, and every save
+    /// carries the restore until one goes through.
+    pub restore: Option<RestoreRef>,
     /// The store record's forget counter. The host raises the loaded store's counter to it
     /// (one more on a restore), so the counter never goes back.
     pub forget_epoch: u64,
@@ -229,8 +240,8 @@ pub struct SealedSnapshot {
     pub last_write_at: Option<Timestamp>,
     /// The client of the last client write. Sensitive.
     pub last_write_client: Option<String>,
-    /// The restored snapshot's name, until a save after the restore has gone through.
-    pub restored: Option<SnapshotName>,
+    /// The restore the open loaded, until a save after it has gone through.
+    pub restored: Option<RestoreRef>,
     /// The store's forget counter in this snapshot.
     pub forget_epoch: u64,
     /// With a cap: the room figures that the commit sends, under the store's room lock.

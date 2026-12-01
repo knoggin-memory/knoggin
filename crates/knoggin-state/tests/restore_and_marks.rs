@@ -6,8 +6,8 @@
 use knoggin_core::{StoreId, UserId};
 use knoggin_state::record::{
     AbandonedRange, Actor, BeginRefused, Keeper, KeeperId, MAX_KEEPERS, MAX_MARKS, Mark, MarkKind,
-    MarksFull, NameRange, Newest, OtherRestore, PendingPurge, RESTORE_GAP_MS, RestoreAsk,
-    RestoreRefused, RestoreState, StoreKind, StoreRecord,
+    MarksFull, NameRange, Newest, NotCommitted, OtherRestore, PendingPurge, RESTORE_GAP_MS,
+    RestoreAsk, RestoreDrop, RestoreRefused, RestoreState, StoreKind, StoreRecord,
 };
 use uuid::Uuid;
 
@@ -740,4 +740,110 @@ fn undo_delete_works_while_a_restore_holds_a_place_over_the_limit() {
     assert_eq!(r.marks.len(), MAX_MARKS + 1);
     assert!(r.marks.iter().all(|m| m.name != n(1, 20)));
     assert!(r.marks.iter().any(|m| m.name == n(5, 1)));
+}
+
+#[test]
+fn an_open_loads_a_restore_by_its_id_or_says_why_it_ends() {
+    let listed = |_: Newest| true;
+    let mut r = record();
+    assert_eq!(r.restore_to_load(listed, T0, 7), Ok(None));
+    let a = ask(n(1, 3));
+    r.begin_restore(&a, T0).unwrap();
+    let target = n(1, 3).name().unwrap();
+    assert_eq!(r.restore_to_load(listed, T0, 7), Ok(Some((a.id, target))));
+    // In this order: the day or the wait is over, a forget came after, the target is gone.
+    assert_eq!(
+        r.restore_to_load(listed, T0 + 7 * DAY + 1, 7),
+        Err(RestoreDrop::Expired)
+    );
+    let mut forgot = r.clone();
+    forgot.forget_epoch += 1;
+    assert_eq!(
+        forgot.restore_to_load(listed, T0, 7),
+        Err(RestoreDrop::ForgotMeanwhile)
+    );
+    assert_eq!(
+        forgot.restore_to_load(listed, T0 + 8 * DAY, 7),
+        Err(RestoreDrop::Expired)
+    );
+    assert_eq!(
+        r.restore_to_load(|name| name != n(1, 3), T0, 7),
+        Err(RestoreDrop::SnapshotMissing)
+    );
+    let mut floored = r.clone();
+    floored.purge_below = Some(n(1, 5));
+    assert_eq!(
+        floored.restore_to_load(listed, T0, 7),
+        Err(RestoreDrop::Expired)
+    );
+    // No ID a commit could name: it cannot be committed, so it ends.
+    let mut no_id = r.clone();
+    no_id.last_restore = None;
+    assert_eq!(
+        no_id.restore_to_load(listed, T0, 7),
+        Err(RestoreDrop::Expired)
+    );
+    // Each reason ends it as the open writes it.
+    for (why, state, reason) in [
+        (RestoreDrop::Expired, RestoreState::Expired, None),
+        (
+            RestoreDrop::ForgotMeanwhile,
+            RestoreState::Failed,
+            Some("forgot_meanwhile"),
+        ),
+        (
+            RestoreDrop::SnapshotMissing,
+            RestoreState::Failed,
+            Some("snapshot_missing"),
+        ),
+    ] {
+        let mut ended = r.clone();
+        ended.drop_restore(why, Some(T0));
+        let last = ended.last_restore.unwrap();
+        assert_eq!(ended.restore, None);
+        assert_eq!((last.state, last.reason.as_deref()), (state, reason));
+    }
+}
+
+#[test]
+fn a_restore_commit_counts_only_with_the_unfinished_restores_id() {
+    let mut r = record();
+    let a = ask(n(1, 3));
+    r.begin_restore(&a, T0).unwrap();
+    assert_eq!(r.restore_commit_check(a.id, n(1, 3), T0), Ok(()));
+    // Another ID for the same target, or the same ID for another target: refused.
+    assert_eq!(
+        r.restore_commit_check(Uuid::now_v7(), n(1, 3), T0),
+        Err(NotCommitted::Changed)
+    );
+    assert_eq!(
+        r.restore_commit_check(a.id, n(1, 4), T0),
+        Err(NotCommitted::Changed)
+    );
+    // Cancelled, then asked again for the same target: the first ID no longer counts.
+    r.cancel_restore(Some(T0));
+    assert_eq!(
+        r.restore_commit_check(a.id, n(1, 3), T0),
+        Err(NotCommitted::Changed)
+    );
+    let again = ask(n(1, 3));
+    r.begin_restore(&again, T0 + RESTORE_GAP_MS).unwrap();
+    assert_eq!(
+        r.restore_commit_check(a.id, n(1, 3), T0),
+        Err(NotCommitted::Changed)
+    );
+    assert_eq!(r.restore_commit_check(again.id, n(1, 3), T0), Ok(()));
+    // A forget after the request, or a floor over the target: it ends without the commit.
+    let mut forgot = r.clone();
+    forgot.forget_epoch += 1;
+    assert_eq!(
+        forgot.restore_commit_check(again.id, n(1, 3), T0),
+        Err(NotCommitted::Dropped(RestoreDrop::ForgotMeanwhile))
+    );
+    let mut floored = r.clone();
+    floored.purge_below = Some(n(1, 5));
+    assert_eq!(
+        floored.restore_commit_check(again.id, n(1, 3), T0),
+        Err(NotCommitted::Dropped(RestoreDrop::Expired))
+    );
 }

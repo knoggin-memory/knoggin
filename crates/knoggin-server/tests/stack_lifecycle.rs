@@ -164,7 +164,10 @@ async fn claim_serve_park_crash_and_restore() {
 
     // Restore the first snapshot, from before the forget, so it needs a person's yes: the
     // command parks the container and waits for it.
-    let oldest = snapshots(&s, &u.personal).last().unwrap().clone();
+    let listed = snapshots(&s, &u.personal);
+    let oldest = listed.last().unwrap().clone();
+    // The snapshot the restore replaces: its commit marks it as the before-restore one.
+    let replaced = listed[0].clone();
     let refused = s.knoggin(&[
         "admin",
         "restore",
@@ -289,7 +292,8 @@ async fn claim_serve_park_crash_and_restore() {
         text(&run)
     );
     // A forget holds back no routine thinning: of the snapshots from before it, the pass
-    // keeps its undo point (the highest of them) and what the windows keep, which for
+    // keeps its undo point (the highest of them), the snapshot the restore replaced
+    // (marked as the one from before the restore), and what the windows keep, which for
     // snapshots of the last hour is the highest name of each 10-minute window they were
     // written in. The forget undone by the restore keeps nothing. Exactly those are left,
     // each from before the forget removed about a day from now, and the bucket's own
@@ -307,6 +311,7 @@ async fn claim_serve_park_crash_and_restore() {
     let undo = older[0].clone();
     let mut expected: Vec<String> = windows.into_values().map(|n| n.to_string()).collect();
     expected.push(undo.clone());
+    expected.push(replaced.clone());
     expected.sort();
     expected.dedup();
     let v = listing(&s, &u.personal);
@@ -324,6 +329,9 @@ async fn claim_serve_park_crash_and_restore() {
     {
         if item["name"] == undo.as_str() {
             assert_eq!(item["retainedBecause"], "undo", "{item}");
+        }
+        if item["name"] == replaced.as_str() {
+            assert_eq!(item["retainedBecause"], "before_restore", "{item}");
         }
         assert_eq!(item["holdsForgotten"], true, "{item}");
         let at = knoggin_core::Timestamp::parse_rfc3339(item["removeAt"].as_str().unwrap())

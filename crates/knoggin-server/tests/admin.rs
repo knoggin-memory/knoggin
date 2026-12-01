@@ -2431,7 +2431,7 @@ async fn a_restore_whose_commit_is_refused_after_a_cancel_reopens_without_its_up
         .lock()
         .unwrap()
         .iter()
-        .any(|c| c["restored"].is_string());
+        .any(|c| c["restored"].is_object());
     assert!(refused, "the restore's commit reached the broker");
     let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
     assert_eq!(record.value.newest, Some(forget));
@@ -3024,4 +3024,286 @@ async fn an_upload_for_a_restore_of_a_pushed_out_copy_counts_as_the_snapshot_it_
         .await
         .unwrap_err();
     assert_eq!(refusal(e), RESTORE_UNDOES_FORGETS);
+}
+
+/// The account's user keeps snapshot `name` of its store until released.
+async fn keep(rig: &Rig, a: support::Account, name: knoggin_state::record::Newest) {
+    let now = rig.clock.now();
+    let keeper = knoggin_state::record::Keeper {
+        by: knoggin_state::record::KeeperId::User(a.user),
+        operator: false,
+        at_ms: now,
+        until_ms: None,
+    };
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.keep(name, keeper, 0, now).unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+}
+
+/// The store's object of snapshot `name` is still in the bucket.
+fn stored(rig: &Rig, a: support::Account, name: knoggin_state::record::Newest) -> bool {
+    rig.storage
+        .get(&names::snapshot_key(a.store, name.name().unwrap()))
+        .is_some()
+}
+
+/// Forget a memory, restore to before the forget, keep a snapshot from while the memory
+/// was back, then undo the restore (back to its undo point): 25 hours on, no stored file
+/// holds the memory, the kept one included.
+#[tokio::test]
+async fn forget_restore_keep_undo_leaves_nothing_after_25_hours() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    saved(&c1, a, "kept").await;
+    let marker = saved(&c1, a, "the marker").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let before = recorded(&rig, a).await;
+    let mut c2 = claimed(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &marker).await, StatusCode::OK);
+    let forget = recorded(&rig, a).await;
+    let mut c3 = restore_through(&rig, &admin, a, &mut c2, before, UNDO).await;
+    // The restore's commit names the snapshot newest until then as its undo point.
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    let last = record.value.last_restore.clone().unwrap();
+    assert_eq!(
+        (last.state, last.before),
+        (RestoreState::Done, Some(forget))
+    );
+    let restored = record.value.newest.unwrap();
+    assert!(restored > forget);
+    // Keep the restored snapshot, which holds the memory.
+    keep(&rig, a, restored).await;
+    // Undo: back to the undo point.
+    let mut c4 = restore_through(&rig, &admin, a, &mut c3, forget, NO_FLAGS).await;
+    parked(&mut c4, ParkReason::Drain).await;
+    // A pass right away removes nothing kept: the kept copy still holds the memory.
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(stored(&rig, a, restored));
+    assert!(!any_object_holds(&rig, a, &["the marker"]).is_empty());
+    rig.clock.advance(25 * HOUR_MS);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(!stored(&rig, a, restored), "a forget beats a kept snapshot");
+    assert_eq!(
+        any_object_holds(&rig, a, &["the marker"]),
+        Vec::<String>::new()
+    );
+}
+
+/// Two forgets in one hour share one purge; a restore to the snapshot between them undoes
+/// only the second, and its purge stays. The names it jumped over are still remembered,
+/// so going back to after both counts as a forget: 25 hours on, nothing holds the second
+/// memory, not even a snapshot kept while it was back.
+#[tokio::test]
+async fn a_restore_between_two_forgets_of_one_hour_is_still_remembered() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    let first = saved(&c1, a, "first marker").await;
+    let second = saved(&c1, a, "second marker").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let mut c2 = claimed(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &first).await, StatusCode::OK);
+    let between = recorded(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &second).await, StatusCode::OK);
+    let both = recorded(&rig, a).await;
+    let mut c3 = restore_through(&rig, &admin, a, &mut c2, between, UNDO).await;
+    assert!(listed(&c3, a).await.contains(&"second marker".to_owned()));
+    let record = rig
+        .stores
+        .get_of(a.user, a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    let restored = record.newest.unwrap();
+    assert_eq!(record.pending_purges.len(), 1, "the hour's purge stays");
+    assert_eq!(
+        record.left_behind,
+        [knoggin_state::record::NameRange {
+            from: between,
+            to: restored
+        }],
+        "remembered though no purge was removed"
+    );
+    keep(&rig, a, restored).await;
+    let mut c4 = restore_through(&rig, &admin, a, &mut c3, both, NO_FLAGS).await;
+    parked(&mut c4, ParkReason::Drain).await;
+    rig.clock.advance(25 * HOUR_MS);
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(!stored(&rig, a, restored));
+    assert_eq!(
+        any_object_holds(&rig, a, &["first marker", "second marker"]),
+        Vec::<String>::new()
+    );
+}
+
+/// A restore asked for inside the day on a closed store, whose next open comes only after
+/// the purge fell due: the open ends it as expired and the forgotten memory stays gone.
+#[tokio::test]
+async fn a_waiting_restore_never_brings_a_memory_back_after_the_purge_time() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    saved(&c1, a, "kept").await;
+    let marker = saved(&c1, a, "the marker").await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let before = recorded(&rig, a).await;
+    let mut c2 = claimed(&rig, a).await;
+    assert_eq!(forgot(&c2, a, &marker).await, StatusCode::OK);
+    parked(&mut c2, ParkReason::Drain).await;
+    // Closed: the restore waits for the next open.
+    admin
+        .restore(
+            a.store,
+            before.name().unwrap(),
+            UNDO,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    rig.clock.advance(25 * HOUR_MS);
+    let c3 = claimed(&rig, a).await;
+    assert_eq!(listed(&c3, a).await, ["kept"]);
+    let record = rig
+        .stores
+        .get_of(a.user, a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(record.restore, None);
+    assert_eq!(
+        record.last_restore.map(|l| l.state),
+        Some(RestoreState::Expired)
+    );
+    lifecycle_of(&rig)
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert_eq!(
+        any_object_holds(&rig, a, &["the marker"]),
+        Vec::<String>::new()
+    );
+}
+
+/// A restore cancelled while its container has loaded it: that container's commit is
+/// refused, it opens the store again, and the store is as it was before the restore.
+#[tokio::test]
+async fn cancel_during_a_load_keeps_the_state_from_before() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (c3, forget, _) = restore_uploaded_not_committed(&rig, &admin, a).await;
+    let asked = rig
+        .stores
+        .get_of(a.user, a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .last_restore
+        .unwrap()
+        .id;
+    admin.cancel_restore(a.store).await.unwrap();
+    rig.fail_commits.store(0, Ordering::SeqCst);
+    let reopened = || async {
+        let (status, _, body) = c3
+            .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+            .await;
+        status == StatusCode::OK && summaries(&body) == ["kept"]
+    };
+    assert!(eventually(Duration::from_secs(30), reopened).await);
+    let named = rig
+        .commits
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c["restored"]["id"] == asked.to_string());
+    assert!(named, "the loaded restore's commit reached the broker");
+    let record = rig
+        .stores
+        .get_of(a.user, a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(record.newest, Some(forget));
+    let last = record.last_restore.unwrap();
+    assert_eq!((last.id, last.state), (asked, RestoreState::Cancelled));
+}
+
+/// A restore loaded by a container, cancelled, and a second restore of the same snapshot
+/// asked before that container's commit: the commit names the first restore and is
+/// refused. The store keeps its state until the second restore is loaded afresh and
+/// committed under its own ID.
+#[tokio::test]
+async fn two_overlapping_restores_keep_the_state_from_before() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let (c3, forget, _) = restore_uploaded_not_committed(&rig, &admin, a).await;
+    let id_of = || async {
+        rig.stores
+            .get_of(a.user, a.store)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .last_restore
+            .unwrap()
+    };
+    let first = id_of().await;
+    admin.cancel_restore(a.store).await.unwrap();
+    admin
+        .restore(
+            a.store,
+            first.target.name().unwrap(),
+            UNDO,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    let second = id_of().await;
+    assert_ne!(first.id, second.id);
+    assert_eq!(first.target, second.target);
+    rig.fail_commits.store(0, Ordering::SeqCst);
+    let done = || async { id_of().await.state == RestoreState::Done };
+    let served = || async {
+        let (status, _, _) = c3
+            .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+            .await;
+        status == StatusCode::OK && done().await
+    };
+    assert!(eventually(Duration::from_secs(30), served).await);
+    let commits = rig.commits.lock().unwrap().clone();
+    let named = |id: Uuid| {
+        commits
+            .iter()
+            .filter(|c| c["restored"]["id"] == id.to_string())
+            .count()
+    };
+    assert!(named(first.id) >= 1, "the first restore's commit was sent");
+    let last = id_of().await;
+    assert_eq!(
+        (last.id, last.state, last.before),
+        (second.id, RestoreState::Done, Some(forget))
+    );
+    assert_eq!(listed(&c3, a).await, ["kept", "the marker"]);
 }

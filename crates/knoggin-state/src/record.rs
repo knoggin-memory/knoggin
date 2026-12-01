@@ -501,6 +501,38 @@ impl From<RestoreRefused> for BeginRefused {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OtherRestore;
 
+/// Why an open or a commit ends the unfinished restore without loading or committing it
+/// (`StoreRecord::restore_to_load`, `StoreRecord::restore_commit_check`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreDrop {
+    /// Its day is over or it waited too long: state `Expired`.
+    Expired,
+    /// A forget was committed after it was asked for: `Failed`, `forgot_meanwhile`.
+    ForgotMeanwhile,
+    /// Its target is not listed: `Failed`, `snapshot_missing`.
+    SnapshotMissing,
+}
+
+impl RestoreDrop {
+    /// The reason as logged and stored: `expired`, `forgot_meanwhile`, `snapshot_missing`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Expired => "expired",
+            Self::ForgotMeanwhile => "forgot_meanwhile",
+            Self::SnapshotMissing => "snapshot_missing",
+        }
+    }
+}
+
+/// Why a commit does not complete the restore it names (`StoreRecord::restore_commit_check`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotCommitted {
+    /// It names a restore that is not the unfinished one: the commit is refused.
+    Changed,
+    /// The restore ends without this commit.
+    Dropped(RestoreDrop),
+}
+
 /// The store record holds `MAX_MARKS` marks already, or `MAX_KEEPERS` keepers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarksFull;
@@ -1134,6 +1166,84 @@ impl StoreRecord {
     pub fn forgot_meanwhile(&self) -> bool {
         self.restore
             .is_some_and(|r| self.forget_epoch > r.forget_epoch)
+    }
+
+    /// The unfinished restore's ID and target: `restore` and an unfinished `last_restore`
+    /// together. A commit completes it only by that ID.
+    pub fn waiting_restore(&self) -> Option<(Uuid, Newest)> {
+        let r = self.restore?;
+        let last = self
+            .last_restore
+            .as_ref()
+            .filter(|l| l.state.unfinished())?;
+        Some((last.id, r.target))
+    }
+
+    /// The checks of an open (the broker's, or the local backend's) on the unfinished
+    /// restore, in this order: its target is below the floor at `now_ms` or lies in an
+    /// evicted abandoned range (`restore_expired`), it waited longer than `retention_days`,
+    /// or it has no ID a commit could name: `Expired`; a forget was committed after it was
+    /// asked for (`forgot_meanwhile`): `ForgotMeanwhile`; its target is not `listed`:
+    /// `SnapshotMissing`. Otherwise its ID and target, to load; `None` when no restore
+    /// waits. Pass the reason to `drop_restore` in the record update the open writes.
+    pub fn restore_to_load(
+        &self,
+        listed: impl Fn(Newest) -> bool,
+        now_ms: i64,
+        retention_days: u32,
+    ) -> Result<Option<(Uuid, SnapshotName)>, RestoreDrop> {
+        let Some(r) = self.restore else {
+            return Ok(None);
+        };
+        let too_old = now_ms.saturating_sub(r.requested_ms)
+            > i64::from(retention_days).saturating_mul(MILLIS_PER_DAY);
+        let (Some((id, _)), Some(target)) = (self.waiting_restore(), r.target.name()) else {
+            return Err(RestoreDrop::Expired);
+        };
+        if too_old || self.restore_expired(now_ms) {
+            return Err(RestoreDrop::Expired);
+        }
+        if self.forgot_meanwhile() {
+            return Err(RestoreDrop::ForgotMeanwhile);
+        }
+        if !listed(r.target) {
+            return Err(RestoreDrop::SnapshotMissing);
+        }
+        Ok(Some((id, target)))
+    }
+
+    /// Whether a commit that carries the restore `id` of `from` may complete it, at
+    /// `now_ms`: refused (`NotCommitted::Changed`) when that is not the unfinished restore
+    /// (it was cancelled, ended or replaced since its open: the container drops the store
+    /// and opens again); ended without the commit (`NotCommitted::Dropped`, to pass to
+    /// `drop_restore`) when its target fell below the floor after the open (`Expired`), or a
+    /// forget was committed after it was asked for, with or without a person's yes
+    /// (`ForgotMeanwhile`), so that forget is never undone.
+    pub fn restore_commit_check(
+        &self,
+        id: Uuid,
+        from: Newest,
+        now_ms: i64,
+    ) -> Result<(), NotCommitted> {
+        if self.waiting_restore() != Some((id, from)) {
+            return Err(NotCommitted::Changed);
+        }
+        if self.restore_expired(now_ms) {
+            return Err(NotCommitted::Dropped(RestoreDrop::Expired));
+        }
+        if self.forgot_meanwhile() {
+            return Err(NotCommitted::Dropped(RestoreDrop::ForgotMeanwhile));
+        }
+        Ok(())
+    }
+
+    /// Ends the unfinished restore without its commit for `why` (`expire_restore` or
+    /// `fail_restore`), at `now_ms` of the router's clock.
+    pub fn drop_restore(&mut self, why: RestoreDrop, now_ms: Option<i64>) {
+        match why {
+            RestoreDrop::Expired => self.expire_restore(now_ms),
+            other => self.fail_restore(other.as_str(), now_ms),
+        }
     }
 
     /// The checks of a restore of `target` asked for at `now_ms`, in this order:

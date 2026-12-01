@@ -26,7 +26,10 @@ use knoggin_crypto::{DataKey, KeyScope, WrappedKey};
 use knoggin_server::broker::api::{OpenAnswer, UploadLink, paths};
 use knoggin_server::link::write_container_call;
 use knoggin_server::storage::{ObjectStorage, names};
-use knoggin_state::record::{AbandonedRange, Lease, LeaseState, Newest, ParkReason, Restore, Slot};
+use knoggin_state::record::{
+    AbandonedRange, Actor, Lease, LeaseState, MarkKind, Newest, ParkReason, Restore, RestoreState,
+    Slot, StoreRecord, StoreRestore,
+};
 use knoggin_state::{Cond, StateError};
 use support::{Account, Options, Rig};
 use uuid::Uuid;
@@ -100,6 +103,33 @@ fn restore_of(g: u64, s: u64, now: i64) -> Restore {
         requested_ms: now,
         opened_after: None,
     }
+}
+
+/// Writes `restore` as the store's waiting restore, with a new ID, as a request does.
+fn waiting(r: &mut StoreRecord, restore: Restore) {
+    r.restore = Some(restore);
+    r.last_restore = Some(StoreRestore {
+        id: Uuid::now_v7(),
+        target: restore.target,
+        before: None,
+        by: Actor::Operator,
+        at_ms: restore.requested_ms,
+        state: RestoreState::Waiting,
+        reason: None,
+        forget_epoch_at_request: restore.forget_epoch,
+        undo_forgets: restore.undo_forgets,
+        undoes: None,
+        scope_restore: None,
+        recent_ms: Vec::new(),
+    });
+}
+
+/// `restored` of a commit that completes the restore of `(g, s)`: the ID of the store's
+/// last restore.
+async fn restored_of(rig: &Rig, store: StoreId, (g, s): (u64, u64)) -> serde_json::Value {
+    let record = rig.stores.get(store).await.unwrap().unwrap().value;
+    let id = record.last_restore.map_or(Uuid::nil(), |l| l.id);
+    serde_json::json!({ "id": id, "from": SnapshotName::new(g, s).unwrap().to_string() })
 }
 
 fn code(body: &Bytes) -> (String, Option<String>) {
@@ -303,7 +333,7 @@ async fn open_picks_the_snapshot_the_rules_name() {
     assert_eq!(status, StatusCode::OK);
     let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
     assert_eq!((answer.generation, answer.next_sequence), (g, 1));
-    assert!(answer.snapshot.is_none() && !answer.restore);
+    assert!(answer.snapshot.is_none() && answer.restore.is_none());
     assert!(answer.read_key.is_none());
     let scope = KeyScope {
         store: a.store,
@@ -348,14 +378,14 @@ async fn open_picks_the_snapshot_the_rules_name() {
     let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore = Some(restore_of(g, 1, now));
+            waiting(r, restore_of(g, 1, now));
             Ok::<(), StateError>(())
         })
         .await
         .unwrap();
     let (_, body) = open(&rig, id, a, "").await;
     let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
-    assert!(answer.restore);
+    assert!(answer.restore.is_some());
     assert_eq!(answer.snapshot.unwrap().sequence, 1);
     rig.stores
         .update(a.user, a.store, |r| {
@@ -722,11 +752,10 @@ async fn uploads_are_create_only_commits_only_raise_newest_and_the_budget_holds(
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
 
     // Commits.
-    let restore = SnapshotName::new(g - 1, 1).unwrap().to_string();
     let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore = Some(restore_of(g - 1, 1, now));
+            waiting(r, restore_of(g - 1, 1, now));
             Ok::<(), StateError>(())
         })
         .await
@@ -744,8 +773,9 @@ async fn uploads_are_create_only_commits_only_raise_newest_and_the_budget_holds(
             .await
         }
     };
+    let restore = restored_of(&rig, a.store, (g - 1, 1)).await;
     let body = format!(
-        r#"{{"memoryCount":7,"namespaceCount":2,"lastWriteAt":"2026-11-23T10:15:30.123Z","lastWriteClient":"claude","sizeBytes":5,"restored":"{restore}"}}"#
+        r#"{{"memoryCount":7,"namespaceCount":2,"lastWriteAt":"2026-11-23T10:15:30.123Z","lastWriteClient":"claude","sizeBytes":5,"restored":{restore}}}"#
     );
     assert_eq!(commit(2, body).await.0, StatusCode::OK);
     let record = rig
@@ -1614,8 +1644,8 @@ async fn commit_epoch(
     let mut body = serde_json::json!({
         "memoryCount": 1, "namespaceCount": 1, "sizeBytes": 5, "forgetEpoch": epoch,
     });
-    if let Some((g, s)) = restored {
-        body["restored"] = SnapshotName::new(g, s).unwrap().to_string().into();
+    if let Some(target) = restored {
+        body["restored"] = restored_of(rig, a.store, target).await;
     }
     put(rig, a.store, name.0, name.1, b"saved");
     let (status, _, bytes) = rig
@@ -1728,11 +1758,14 @@ async fn a_restore_commit_from_below_a_forget_removes_its_purge_and_a_changed_on
     let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore = Some(Restore {
-                forget_epoch: 1,
-                undo_forgets: true,
-                ..restore_of(g, 1, now)
-            });
+            waiting(
+                r,
+                Restore {
+                    forget_epoch: 1,
+                    undo_forgets: true,
+                    ..restore_of(g, 1, now)
+                },
+            );
             Ok::<(), StateError>(())
         })
         .await
@@ -1748,11 +1781,44 @@ async fn a_restore_commit_from_below_a_forget_removes_its_purge_and_a_changed_on
         )
     );
     assert_eq!(record_of(&rig, a).await, before);
+    // The same target under another restore's ID (one cancelled and asked again since the
+    // open): refused too.
+    put(&rig, a.store, g, 3, b"saved");
+    let other = serde_json::json!({
+        "memoryCount": 1, "namespaceCount": 1, "sizeBytes": 5, "forgetEpoch": 2,
+        "restored": { "id": Uuid::now_v7(), "from": SnapshotName::new(g, 1).unwrap().to_string() },
+    });
+    let (status, _, body) = rig
+        .broker_call(
+            id,
+            a.slot(),
+            Method::POST,
+            &paths::commit(a.store, 3),
+            other.to_string(),
+        )
+        .await;
+    assert_eq!(
+        (status, code(&body).1.as_deref()),
+        (StatusCode::CONFLICT, Some("restore_changed"))
+    );
+    assert_eq!(record_of(&rig, a).await, before);
     // The restore's own commit: the forget it undid has no purge any more, and the names
     // it jumped over are remembered.
     let (status, _) = commit_epoch(&rig, id, a, (g, 3), 2, Some((g, 1))).await;
     assert_eq!(status, StatusCode::OK);
     let record = record_of(&rig, a).await;
+    // In the same update: the snapshot newest until then is the restore's undo point,
+    // kept for `retention.days` (7) as before-restore, and the restore is done.
+    let last = record.last_restore.clone().unwrap();
+    assert_eq!(
+        (last.state, last.before),
+        (RestoreState::Done, Some(at(g, 2)))
+    );
+    let mark = record.marks.iter().find(|m| m.name == at(g, 2)).unwrap();
+    assert_eq!(
+        (mark.kind, mark.keep_until_ms),
+        (MarkKind::BeforeRestore, Some(now + 7 * DAY_MS))
+    );
     assert!(record.pending_purges.is_empty());
     assert_eq!(record.restore, None);
     assert_eq!(record.forget_epoch, 2);
@@ -1767,6 +1833,38 @@ async fn a_restore_commit_from_below_a_forget_removes_its_purge_and_a_changed_on
     // Once it is done, a commit that still names it is refused.
     let (status, _) = commit_epoch(&rig, id, a, (g, 4), 2, Some((g, 1))).await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+/// Every commit ends by dropping the marks that protect nothing, and keeps the others.
+#[tokio::test]
+async fn a_commit_drops_the_marks_that_protect_nothing() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    commit_epoch(&rig, id, a, (g, 1), 0, None).await;
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, move |r| {
+            for (s, until) in [(1, now - 1), (2, now + DAY_MS)] {
+                let m = r.mark_of(at(g, s), now - DAY_MS).unwrap();
+                m.kind = MarkKind::Manual;
+                m.keep_until_ms = Some(until);
+            }
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, _) = commit_epoch(&rig, id, a, (g, 3), 0, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let marks: Vec<Newest> = record_of(&rig, a)
+        .await
+        .marks
+        .iter()
+        .map(|m| m.name)
+        .collect();
+    assert_eq!(marks, [at(g, 2)]);
 }
 
 #[tokio::test]
@@ -1784,7 +1882,7 @@ async fn a_waiting_restore_is_dropped_at_open_when_it_may_not_happen() {
         async move {
             rig.stores
                 .update(a.user, a.store, move |r| {
-                    r.restore = Some(restore);
+                    waiting(r, restore);
                     r.forget_epoch = forget_epoch;
                     r.purge_below = purge_below;
                     r.newest = Some(at(g - 1, 3));
@@ -1801,21 +1899,30 @@ async fn a_waiting_restore_is_dropped_at_open_when_it_may_not_happen() {
             assert_eq!(status, StatusCode::OK);
             let answer = opened(&body);
             assert_eq!(
-                (answer.snapshot.unwrap().sequence, answer.restore),
+                (answer.snapshot.unwrap().sequence, answer.restore.is_some()),
                 (seq, restore)
             );
         }
     };
+    let ended = || async {
+        let last = record_of(&rig, a).await.last_restore.unwrap();
+        (last.state, last.reason)
+    };
+    let expired = (RestoreState::Expired, None);
+    let failed = |why: &str| (RestoreState::Failed, Some(why.to_owned()));
     // Below a floor that is due: dropped, and the store opens from its newest.
     set(restore_of(g - 1, 1, now), 0, Some(at(g - 1, 2))).await;
     opens_from(3, false).await;
     assert_eq!(record_of(&rig, a).await.restore, None, "cleared at open");
+    assert_eq!(ended().await, expired);
     // The target is not listed.
     set(restore_of(g - 1, 9, now), 0, None).await;
     opens_from(3, false).await;
+    assert_eq!(ended().await, failed("snapshot_missing"));
     // Asked for longer ago than `retention.days` (7).
     set(restore_of(g - 1, 1, now - 8 * DAY_MS), 0, None).await;
     opens_from(3, false).await;
+    assert_eq!(ended().await, expired);
     // A forget was committed after it was asked for: dropped, even when a person said
     // forgotten memories may come back.
     for undo_forgets in [false, true] {
@@ -1826,6 +1933,7 @@ async fn a_waiting_restore_is_dropped_at_open_when_it_may_not_happen() {
         set(asked, 1, None).await;
         opens_from(3, false).await;
         assert_eq!(record_of(&rig, a).await.restore, None, "{undo_forgets}");
+        assert_eq!(ended().await, failed("forgot_meanwhile"));
     }
     // With no forget since, a confirmed restore is loaded.
     let confirmed = Restore {
@@ -1839,6 +1947,18 @@ async fn a_waiting_restore_is_dropped_at_open_when_it_may_not_happen() {
         record_of(&rig, a).await.restore.is_some(),
         "kept until its commit"
     );
+    assert_eq!(ended().await, (RestoreState::Running, None));
+    // A restore with no ID a commit could name (a record from before restores had one)
+    // is dropped as expired.
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.last_restore = None;
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    opens_from(3, false).await;
+    assert_eq!(record_of(&rig, a).await.restore, None);
 }
 
 /// A restore cleared without its commit: the open that loaded it notes where its uploads
@@ -1866,13 +1986,13 @@ async fn an_upload_for_a_restore_cleared_without_its_commit_is_never_loaded() {
     let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore = Some(restore_of(g - 1, 1, now));
+            waiting(r, restore_of(g - 1, 1, now));
             Ok::<(), StateError>(())
         })
         .await
         .unwrap();
     let (_, body) = open(&rig, id, a, "").await;
-    assert!(opened(&body).restore);
+    assert!(opened(&body).restore.is_some());
     assert_eq!(
         record_of(&rig, a).await.restore.unwrap().opened_after,
         Some(at(g, 0)),
@@ -1891,7 +2011,7 @@ async fn an_upload_for_a_restore_cleared_without_its_commit_is_never_loaded() {
     let (status, body) = open(&rig, id, a, "").await;
     assert_eq!(status, StatusCode::OK);
     let answer = opened(&body);
-    assert!(!answer.restore);
+    assert!(answer.restore.is_none());
     let link = answer.snapshot.unwrap();
     assert_eq!(
         (link.generation, link.sequence),
@@ -1921,10 +2041,13 @@ async fn an_upload_for_a_restore_cleared_without_its_commit_is_never_loaded() {
     assert_eq!(record_of(&rig, a).await, record);
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore = Some(Restore {
-                forget_epoch: 1,
-                ..restore_of(g - 1, 1, now)
-            });
+            waiting(
+                r,
+                Restore {
+                    forget_epoch: 1,
+                    ..restore_of(g - 1, 1, now)
+                },
+            );
             Ok::<(), StateError>(())
         })
         .await
@@ -1981,17 +2104,20 @@ async fn a_restore_commit_after_its_target_fell_below_the_floor_is_refused() {
     let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore = Some(Restore {
-                forget_epoch: 1,
-                undo_forgets: true,
-                ..restore_of(g, 1, now)
-            });
+            waiting(
+                r,
+                Restore {
+                    forget_epoch: 1,
+                    undo_forgets: true,
+                    ..restore_of(g, 1, now)
+                },
+            );
             Ok::<(), StateError>(())
         })
         .await
         .unwrap();
     let (_, body) = open(&rig, id, a, "").await;
-    assert!(opened(&body).restore, "loaded inside the day");
+    assert!(opened(&body).restore.is_some(), "loaded inside the day");
     rig.clock.advance(due - now);
     let (status, body) = commit_epoch(&rig, id, a, (g, 3), 2, Some((g, 1))).await;
     assert_eq!(
@@ -2014,7 +2140,7 @@ async fn a_restore_commit_after_its_target_fell_below_the_floor_is_refused() {
     );
     let (_, body) = open(&rig, id, a, "").await;
     let answer = opened(&body);
-    assert!(!answer.restore);
+    assert!(answer.restore.is_none());
     let link = answer.snapshot.unwrap();
     assert_eq!((link.generation, link.sequence), (g, 2));
     assert_eq!(answer.next_sequence, 4);
@@ -2035,17 +2161,20 @@ async fn a_restore_commit_after_a_later_forget_is_refused() {
     let now = rig.clock.now();
     rig.stores
         .update(a.user, a.store, move |r| {
-            r.restore = Some(Restore {
-                forget_epoch: 1,
-                undo_forgets: true,
-                ..restore_of(g, 1, now)
-            });
+            waiting(
+                r,
+                Restore {
+                    forget_epoch: 1,
+                    undo_forgets: true,
+                    ..restore_of(g, 1, now)
+                },
+            );
             Ok::<(), StateError>(())
         })
         .await
         .unwrap();
     let (_, body) = open(&rig, id, a, "").await;
-    assert!(opened(&body).restore, "loaded");
+    assert!(opened(&body).restore.is_some(), "loaded");
     // A forget committed since the request.
     rig.stores
         .update(a.user, a.store, |r| {
@@ -2086,7 +2215,7 @@ async fn a_record_without_the_abandoned_restore_fields_still_opens() {
     rig.stores
         .update(a.user, a.store, move |r| {
             r.newest = Some(at(g - 1, 2));
-            r.restore = Some(restore_of(g - 1, 1, now));
+            waiting(r, restore_of(g - 1, 1, now));
             Ok::<(), StateError>(())
         })
         .await
@@ -2109,7 +2238,7 @@ async fn a_record_without_the_abandoned_restore_fields_still_opens() {
     let (status, body) = open(&rig, id, a, "").await;
     assert_eq!(status, StatusCode::OK);
     let answer = opened(&body);
-    assert!(answer.restore);
+    assert!(answer.restore.is_some());
     assert_eq!(answer.snapshot.unwrap().sequence, 1);
     let record = record_of(&rig, a).await;
     assert_eq!(record.restore.unwrap().opened_after, Some(at(g, 0)));
@@ -2459,7 +2588,7 @@ async fn a_restore_is_never_refused_for_the_quota() {
                 generation: g - 1,
                 sequence: 2,
             });
-            r.restore = Some(restore_of(g - 1, 1, now));
+            waiting(r, restore_of(g - 1, 1, now));
             Ok::<(), StateError>(())
         })
         .await
@@ -2467,7 +2596,7 @@ async fn a_restore_is_never_refused_for_the_quota() {
     let id = warm_lease(&rig, a.slot(), g).await;
     let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(opened(&body).restore);
+    assert!(opened(&body).restore.is_some());
     assert_eq!(record(&rig, a.store).await.snapshot_bytes, 3 * MIB);
     // The link for its first save is granted past the hard line too; its commit counts
     // only up to the larger of the counted size and the target, plus one room chunk.
@@ -2958,7 +3087,7 @@ async fn a_restore_waiting_spares_only_its_own_commit() {
                 generation: g - 1,
                 sequence: 2,
             });
-            r.restore = Some(restore_of(g - 1, 1, now));
+            waiting(r, restore_of(g - 1, 1, now));
             Ok::<(), StateError>(())
         })
         .await
@@ -2966,7 +3095,7 @@ async fn a_restore_waiting_spares_only_its_own_commit() {
     let id = warm_lease(&rig, a.slot(), g).await;
     let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(opened(&body).restore);
+    assert!(opened(&body).restore.is_some());
     // The account is far past its hard line through another store.
     let app = rig.app(a.user, "big").await;
     sizes(&rig, app, 500 * MIB, 0).await;
@@ -3007,8 +3136,8 @@ async fn restore_commit(
         "sizeBytes": size,
         "keepBytes": 0,
     });
-    if let Some((g, s)) = restored {
-        body["restored"] = SnapshotName::new(g, s).unwrap().to_string().into();
+    if let Some(target) = restored {
+        body["restored"] = restored_of(rig, a.store, target).await;
     }
     put_bytes(rig, a.store, name.0, name.1, vec![0; size as usize]);
     rig.broker_call(
@@ -3035,7 +3164,7 @@ async fn restore_opened_past_the_line(rig: &Rig, target: u64) -> (Account, Uuid)
                 generation: g - 1,
                 sequence: 2,
             });
-            r.restore = Some(restore_of(g - 1, 1, now));
+            waiting(r, restore_of(g - 1, 1, now));
             Ok::<(), StateError>(())
         })
         .await
@@ -3043,7 +3172,7 @@ async fn restore_opened_past_the_line(rig: &Rig, target: u64) -> (Account, Uuid)
     let id = warm_lease(rig, a.slot(), g).await;
     let (status, body) = open_as(rig, id, a.slot(), a.store).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(opened(&body).restore);
+    assert!(opened(&body).restore.is_some());
     let app = rig.app(a.user, "big").await;
     sizes(rig, app, 500 * MIB, 0).await;
     (a, id)

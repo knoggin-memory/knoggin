@@ -102,7 +102,7 @@ Count containers, not users: one for each active user, one more for each active 
 | Memory for a container's open stores, `(memory - 928 MiB) × 0.4` | 243 MiB | 448 MiB at 2,048 MiB |
 | Containers per heavy user | Up to 6: 9 GiB of container memory | Up to 6: 12 GiB at 2,048 MiB |
 | Storage per user | 256 MiB (`limits.stored_bytes_per_user`) for the personal store and every app they own that is not shared; a shared app has 256 MiB of its own (`limits.stored_bytes_per_shared_app`) | The same |
-| Bucket per store | About 38 full snapshots of a store that is written all the time (the newest, one per 10 minutes for an hour, one per hour for a day, one per day for `retention.days`), plus each forget's undo point for a day, a waiting restore's target, and up to eight restore copies set apart; a store that is not written keeps only its newest. With `undelete_days` set, deleted snapshots stay that many days more as old versions | The same |
+| Bucket per store | About 38 full snapshots of a store that is written all the time (the newest, one per 10 minutes for an hour, one per hour for a day, one per day for `retention.days`), plus each forget's undo point for a day, a waiting restore's target, the snapshots newest before the last three restores, and up to eight restore copies set apart; a store that is not written keeps only its newest. With `undelete_days` set, deleted snapshots stay that many days more as old versions | The same |
 
 One host has no compute rows of its own: its user containers take `containers.memory_mib` (1,536 MiB by default) each, and `containers.max` bounds how many run.
 
@@ -138,7 +138,7 @@ A restore takes effect when the store is next opened. Only one waits at a time; 
 
 **Undoing a forget.** A snapshot from before a forget (`holdsForgotten`) brings the forgotten memories back, so the command refuses it without `--undo-forgets`. Within the day that is the undo: the removal of the snapshots that forget scheduled is called off. An undo covers the forgets accepted before it was asked for. If a forget is accepted after that, the undo is dropped before it takes effect and nothing comes back; ask for it again, and the new restore undoes that forget too. After the day the snapshot is gone, and the command refuses it either way. Going back and forth cannot keep a forgotten memory: a later restore to a snapshot from the time the memory was forgotten counts as a new forget, and every snapshot made while the memory was back is removed a day later, kept ones included. Only a person can undo a forget: an API key or an access token never can.
 
-A restore itself deletes nothing, so you can undo it by restoring the snapshot that was newest before, unless that brings a forget back into force. If the chosen snapshot cannot be read, the store is locked; run `admin restore --store <id> --cancel` and pick another.
+A restore itself deletes nothing, so you can undo it by restoring the snapshot that was newest before, unless that brings a forget back into force. That snapshot is kept for `retention.days` after the restore (`retainedBecause` `before_restore`), for the three most recent restores of a store. If the chosen snapshot cannot be read, the store is locked; run `admin restore --store <id> --cancel` and pick another.
 
 ## Bring a deleted snapshot back from bucket versions
 

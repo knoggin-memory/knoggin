@@ -44,7 +44,8 @@ use crate::launcher::{
 };
 use crate::link::api::{self, ClaimRequest, ContainerPhase, Counters, HelloAnswer, StatusAnswer};
 use crate::link::{
-    LaunchSecret, Nonce, ServerIdentity, serve_tls, server_config, verify_router_call,
+    LaunchSecret, MAX_ANSWER_BYTES, Nonce, ServerIdentity, serve_tls, server_config,
+    verify_router_call,
 };
 
 /// What a container role returns: its exit code.
@@ -543,14 +544,21 @@ async fn hello(State(s): State<Stub>, Query(q): Query<HelloQuery>) -> Response {
     )
 }
 
-async fn claim(State(s): State<Stub>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+/// A request body read as `T`, at most [`MAX_ANSWER_BYTES`] of it, as the container reads
+/// its link routes' bodies.
+async fn json_body<T: serde::de::DeserializeOwned>(body: Body) -> Option<T> {
+    let bytes = axum::body::to_bytes(body, MAX_ANSWER_BYTES).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn claim(State(s): State<Stub>, headers: HeaderMap, body: Body) -> Response {
     if verify_router_call(&s.launch.router_token(), &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     if s.control.refuse_claim.load(Ordering::Relaxed) {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }
-    let Ok(req) = serde_json::from_slice::<ClaimRequest>(&body) else {
+    let Some(req) = json_body::<ClaimRequest>(body).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
     let mut claim = s.claim.lock().unwrap();
@@ -709,14 +717,7 @@ async fn store_route(State(s): State<Stub>, request: Request) -> Response {
             r
         }
         Behaviour::Unauthorized => json(StatusCode::UNAUTHORIZED, &serde_json::json!({})),
-        Behaviour::Parking => {
-            let mut r = StatusCode::SERVICE_UNAVAILABLE.into_response();
-            r.headers_mut().insert(
-                headers::INTERNAL_STATUS,
-                HeaderValue::from_static(api::paths::PARKING),
-            );
-            r
-        }
+        Behaviour::Parking => parking(),
         Behaviour::RateLimited => {
             let mut r = json(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -754,6 +755,51 @@ async fn store_route(State(s): State<Stub>, request: Request) -> Response {
     }
 }
 
+/// The 503 of a parking container.
+fn parking() -> Response {
+    let mut r = StatusCode::SERVICE_UNAVAILABLE.into_response();
+    r.headers_mut().insert(
+        headers::INTERNAL_STATUS,
+        HeaderValue::from_static(api::paths::PARKING),
+    );
+    r
+}
+
+/// The store call, by the behaviour of forwarded requests: `Echo` answers the store
+/// closed (`save`, `close`) or open (`open`, `compact`), `Parking` the parking 503, the
+/// hanging ones nothing, and every other a 503 `unavailable`, as a failed save.
+async fn store_call(State(s): State<Stub>, headers: HeaderMap, body: Body) -> Response {
+    if verify_router_call(&s.launch.router_token(), &headers).is_err() {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(call) = json_body::<api::StoreCall>(body).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let behaviour = *s.control.behaviour.lock().unwrap();
+    match behaviour {
+        Behaviour::Echo => json(
+            StatusCode::OK,
+            &api::StoreCallAnswer {
+                state: match call.verb {
+                    api::StoreVerb::Save | api::StoreVerb::Close => api::StoreCallState::Closed,
+                    api::StoreVerb::Open | api::StoreVerb::Compact => api::StoreCallState::Open,
+                },
+                committed: None,
+                reason: None,
+            },
+        ),
+        Behaviour::Parking => parking(),
+        Behaviour::Hang | Behaviour::Dead | Behaviour::BigStatus | Behaviour::DripStatus => {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
+        _ => json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({"error": {"code": "unavailable", "message": "try again"}}),
+        ),
+    }
+}
+
 /// A [`Runner`] of stub containers of `build`, all sharing `control`. A stub exits with
 /// code 0 when asked to park (unless told not to), and on the launcher's stop.
 pub fn stub_runner(build: &str, test_mode: bool, control: Arc<StubControl>) -> Runner {
@@ -779,7 +825,8 @@ pub fn stub_runner(build: &str, test_mode: bool, control: Arc<StubControl>) -> R
                     .route(api::paths::HELLO, get(hello))
                     .route(api::paths::CLAIM, post(claim))
                     .route(api::paths::PARK, post(park))
-                    .route(api::paths::STATUS, get(status));
+                    .route(api::paths::STATUS, get(status))
+                    .route(api::paths::STORE, post(store_call));
                 for p in crate::router::forward::STORE_ROUTES {
                     router = router.route(p, any(store_route));
                 }
