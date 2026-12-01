@@ -2793,6 +2793,120 @@ async fn an_open_keeps_counting_the_newest_committed_snapshot() {
     assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
 }
 
+/// A store that loaded a small upload above a large committed snapshot, deleted and the
+/// delete undone: clearing its reserved room leaves the committed snapshot counted, so no
+/// other store takes that room.
+#[tokio::test]
+async fn a_delete_undone_leaves_the_newest_committed_snapshot_counted() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(
+        &rig,
+        id,
+        a.slot(),
+        a.store,
+        (g, 1),
+        Some(60 * MIB),
+        60 * MIB,
+        0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 2, 10).await.0,
+        StatusCode::OK
+    );
+    put_bytes(&rig, a.store, g, 2, vec![0; 10]);
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 10);
+    rig.stores
+        .mark_deleted(a.user, a.store, rig.clock.now())
+        .await
+        .unwrap();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.deleted_at_ms = None;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+    let (status, _) = link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    let after = format!(r#"{{"after":{{"generation":{g},"sequence":2}}}}"#);
+    let (status, body) = open(&rig, id, a, &after).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+}
+
+/// However a store came to count less than its newest committed snapshot, an open that
+/// hands that snapshot out is checked against the hard line, and a refused open leaves the
+/// store counting what it did, so the next open is checked again.
+#[tokio::test]
+async fn an_open_that_raises_the_counted_size_is_checked_against_the_hard_line() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(
+        &rig,
+        id,
+        a.slot(),
+        a.store,
+        (g, 1),
+        Some(60 * MIB),
+        60 * MIB,
+        0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    put_bytes(&rig, a.store, g, 2, vec![0; 10]);
+    // The store counts only the small upload above its newest.
+    sizes(&rig, a.store, 10, 0).await;
+    assert_eq!(
+        link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) =
+        commit_sized(&rig, id, a.slot(), app, (g, 1), Some(60 * MIB), 60 * MIB, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let after = format!(r#"{{"after":{{"generation":{g},"sequence":2}}}}"#);
+    for _ in 0..2 {
+        let (status, body) = open(&rig, id, a, &after).await;
+        assert_eq!(
+            (status, code(&body)),
+            (
+                StatusCode::INSUFFICIENT_STORAGE,
+                ("resource_exhausted".into(), Some("quota".into()))
+            )
+        );
+        assert_eq!(record(&rig, a.store).await.counted_bytes(), 10);
+    }
+    // Once the other store is forgotten down, the committed snapshot is handed out.
+    sizes(&rig, app, 0, 0).await;
+    let (status, body) = open(&rig, id, a, &after).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+}
+
 /// While a restore waits, only the restore's own commit is spared the hard line.
 #[tokio::test]
 async fn a_restore_waiting_spares_only_its_own_commit() {
@@ -2948,9 +3062,9 @@ async fn an_honest_restore_of_a_large_target_is_accepted() {
 
 /// Container code that lies: it calls `room`, `snapshots`, `commit` and `open` directly
 /// across 50 stores, with false sizes and `keepBytes`, uploads it never commits, and opens
-/// from below its newest. What each store holds live (what its last open handed out, or
-/// its newest commit since) never passes the hard line together, and no granted object
-/// does.
+/// from below its newest, while the owner deletes stores and undoes it. The stores' newest
+/// committed objects, and what each holds live (what its last open handed out, or its
+/// newest commit since), never pass the hard line together, and no granted object does.
 #[tokio::test]
 async fn hostile_container_code_never_passes_the_hard_line() {
     for seed in 1..=8 {
@@ -3000,7 +3114,7 @@ async fn hostile_run(seed: u64) {
             _ => next(3),
         } as usize;
         let store = stores[i];
-        match next(5) {
+        match next(6) {
             0 => {
                 let ask = next(64 * MIB);
                 let (status, _, _) = rig
@@ -3048,6 +3162,20 @@ async fn hostile_run(seed: u64) {
                     live[i] = opened(&answer).snapshot.map_or(0, |s| s.size_bytes);
                 }
             }
+            // The owner deletes the store and undoes it.
+            5 => {
+                rig.stores
+                    .mark_deleted(a.user, store, rig.clock.now())
+                    .await
+                    .unwrap();
+                rig.stores
+                    .update(a.user, store, |r| {
+                        r.deleted_at_ms = None;
+                        Ok::<_, StateError>(())
+                    })
+                    .await
+                    .unwrap();
+            }
             // Any link still held is uploaded, and mostly committed, in any order, with a
             // false claim and a false keep.
             _ if !links[i].is_empty() => {
@@ -3077,7 +3205,19 @@ async fn hostile_run(seed: u64) {
                 }
             }
         }
-        let held: u64 = live.iter().sum();
+        // Per store, the larger of its newest committed object and what it holds live.
+        let mut held = 0;
+        for (k, s) in stores.iter().enumerate() {
+            let newest = match record(&rig, *s).await.newest {
+                Some(n) => {
+                    let name = SnapshotName::new(n.generation, n.sequence).unwrap();
+                    let key = names::snapshot_key(*s, name);
+                    rig.storage.get(&key).map_or(0, |b| b.len() as u64)
+                }
+                None => 0,
+            };
+            held += newest.max(live[k]);
+        }
         assert!(
             held <= hard,
             "seed {seed} round {round}: the stores hold {held}"

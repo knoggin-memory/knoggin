@@ -613,26 +613,25 @@ async fn open(
     };
     // Rule 1: the store counts at the size of what this open hands out, with nothing
     // reserved. Under a cap it also keeps counting its newest committed snapshot, which a
-    // later open may still hand out.
+    // later open may still hand out: as part of its snapshot size, which a deleted mark or
+    // a reservation given back never lowers.
     let limit = broker.limit_of(record.value.account());
     let committed_bytes = listed
         .iter()
         .find(|(n, _)| Some(*n) == floor)
         .map_or(0, |(_, size)| *size);
-    next.snapshot_bytes = chosen.map_or(0, |(_, size)| size);
-    next.reserved_bytes = match limit {
-        Some(_) => committed_bytes.saturating_sub(next.snapshot_bytes),
-        None => 0,
+    let chosen_bytes = chosen.map_or(0, |(_, size)| size);
+    next.snapshot_bytes = match limit {
+        Some(_) => chosen_bytes.max(committed_bytes),
+        None => chosen_bytes,
     };
-    // An upload above the newest that is larger than the store counts can only come from a
-    // link granted before the store's counted size fell: handing it out is checked against
-    // the hard line like a larger link, once the record is written. A restore is never
-    // refused.
+    next.reserved_bytes = 0;
+    // An open that makes the store count more than it did hands out something no check has
+    // counted yet (an upload granted before the store's counted size fell, say): it is
+    // checked against the hard line like a larger link, once the record is written. A
+    // restore is never refused.
     let hard = limit.filter(|_| {
-        restore_target.is_none()
-            && chosen.is_some_and(|(n, size)| {
-                floor.is_none_or(|f| n > f) && size > record.value.counted_bytes()
-            })
+        restore_target.is_none() && next.counted_bytes() > record.value.counted_bytes()
     });
     // The key that reads the chosen snapshot comes from its own header.
     let read_key = match chosen {
@@ -675,13 +674,15 @@ async fn open(
     if let Some(limit) = hard
         && broker.used(record.value.account()).await? > hard_line(limit)
     {
-        // Nothing was handed out: the store counts its newest committed snapshot.
+        // Nothing was handed out: the store counts what it did before, so the next open is
+        // checked again.
+        let before = (record.value.snapshot_bytes, record.value.reserved_bytes);
         broker
             .config
             .stores
             .update(record.value.user_id, store_id, |r| {
                 if r.holder == Some(me) {
-                    (r.snapshot_bytes, r.reserved_bytes) = (committed_bytes, 0);
+                    (r.snapshot_bytes, r.reserved_bytes) = before;
                 }
                 Ok::<_, StateError>(())
             })

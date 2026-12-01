@@ -571,6 +571,8 @@ pub struct StoreRecord {
     #[serde(default)]
     pub holder: Option<Holder>,
     /// The size of the newest snapshot, as the bucket (or the snapshot file) reports it.
+    /// Under a storage cap it is never below the newest committed snapshot's size, even
+    /// when an open loaded a smaller upload above it.
     #[serde(default)]
     pub snapshot_bytes: u64,
     /// Room the store's holder has reserved and not yet saved; it counts as used. Set to 0
