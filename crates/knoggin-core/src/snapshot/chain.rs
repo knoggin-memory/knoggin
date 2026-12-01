@@ -169,13 +169,15 @@ impl Store {
     /// the last saved snapshot. Called under the write lock after a good save; a failed save
     /// changes nothing, so the next one encodes a superset. A mark older than the last one
     /// cleared changes nothing, so saves cleared out of order never move the saved counters
-    /// back.
+    /// back. Marks are ordered by touch, then by counters: raising the forget counter
+    /// touches nothing, and each counter only rises.
     pub fn clear_dirty(&mut self, mark: DirtyMark) {
         fn keep_after<K: Ord>(touched: &mut BTreeMap<K, u64>, mark: u64) {
             touched.retain(|_, seq| *seq > mark);
         }
+        let counters = |c: ChangeCounters| (c.content, c.bookkeeping, c.forgets);
         let d = &mut self.dirty;
-        if mark.seq < d.cleared {
+        if (mark.seq, counters(mark.changes)) < (d.cleared, counters(d.saved)) {
             return;
         }
         d.cleared = mark.seq;

@@ -439,6 +439,25 @@ fn a_mark_older_than_the_last_cleared_one_changes_nothing() {
 }
 
 #[test]
+fn a_late_mark_of_the_same_touch_with_lower_counters_changes_nothing() {
+    let mut s = store();
+    save(&mut s, 1, "alpha");
+    let mut chain = Chain::begin(&mut s);
+    save(&mut s, 2, "beta");
+    // Raising the forget counter touches nothing: both marks carry the same touch.
+    let (_, early) = s.encode_changes(chain.tip);
+    s.raise_forgets(s.changes().forgets + 1);
+    chain.save(&mut s);
+    let after = s.dirty.saved;
+    assert_eq!(after, s.changes());
+    s.clear_dirty(early);
+    assert_eq!(s.dirty.saved, after, "saved counters never move back");
+    // Clearing the same mark again changes nothing either.
+    s.clear_dirty(s.dirty_mark());
+    assert_eq!(s.dirty.saved, after);
+}
+
+#[test]
 fn a_change_file_applies_only_in_its_place() {
     let mut s = store();
     save(&mut s, 1, "alpha");
