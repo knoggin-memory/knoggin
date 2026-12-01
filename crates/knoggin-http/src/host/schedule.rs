@@ -6,15 +6,17 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use knoggin_core::snapshot::{SnapshotName, WRITE_CONTENT_FORMAT};
+use knoggin_core::snapshot::{
+    ChainPolicy, PER_FILE_BYTES, SnapshotName, WRITE_CONTENT_FORMAT, must_rebase,
+};
 use knoggin_crypto::container::{self, Header};
 use tokio::time::Instant;
 
 use super::embedder::QueueOutcome;
 use super::live;
 use super::{
-    BackendError, OpenStore, RoomCommit, SWEEP_EVERY, SealedSnapshot, SnapshotTiming, StoreHost,
-    WriteKind, lock, now,
+    BackendError, OpenStore, RoomCommit, SWEEP_EVERY, SavedChain, SealedSnapshot, SnapshotTiming,
+    StoreHost, WriteKind, lock, now,
 };
 
 /// The longest wait between two tries of a failed snapshot.
@@ -140,7 +142,21 @@ async fn sweep(host: &StoreHost, open: &Arc<OpenStore>) {
 /// Takes one snapshot of `open` if it has unsaved changes. One runs at a time per store. A
 /// store that was dropped is never saved.
 pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<(), BackendError> {
+    save(host, open, false).await
+}
+
+/// Save the outstanding changes before attempting a full copy, if a change file fits.
+pub(super) async fn final_snapshot(
+    host: &StoreHost,
+    open: &Arc<OpenStore>,
+) -> Result<(), BackendError> {
+    save(host, open, true).await
+}
+
+async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<(), BackendError> {
     let mut state = open.save.lock().await;
+    let policy = host.backend.chain_policy();
+    let max_len = host.config.memory_budget.unwrap_or(u64::MAX);
     loop {
         if open.dropped.load(Ordering::SeqCst) {
             return Ok(());
@@ -151,20 +167,15 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
         let key = open.key.clone();
         let wrapped = open.wrapped.clone();
         let (id, saved) = (open.id, state.saved);
-        // A restore is saved even without a change, so that its commit is recorded.
-        let restoring = state.restored.is_some();
+        let force_full = state.restored.is_some() || state.rebase;
+        let chain = state.chain;
         let started = std::time::Instant::now();
         let prepared = tokio::task::spawn_blocking(move || {
             let guard = store.read().map_err(|_| ())?;
             let counters = guard.changes();
-            if counters == saved && !restoring {
+            if counters == saved && !force_full {
                 return Ok(None);
             }
-            // The one plaintext copy; the sealer owns it and wipes it after the last chunk.
-            let content = guard.encode();
-            let summary = guard.summary();
-            let estimated = guard.estimated_bytes();
-            drop(guard);
             let created_ms = u64::try_from(now().millis()).unwrap_or(0);
             let header = Header::new(
                 id,
@@ -174,6 +185,42 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
                 WRITE_CONTENT_FORMAT,
                 wrapped,
             );
+            let mut prev = None;
+            let mut rebase_after = false;
+            let mut change = None;
+            // A forget stays on a full copy so the current purge always names a
+            // self-contained point.
+            if let (Some(policy), Some(chain)) = (policy, chain)
+                && !force_full
+                && !guard.needs_base()
+                && counters.forgets == saved.forgets
+            {
+                let (content, mark) = guard.encode_changes(chain.tip);
+                let len = container::sealed_len(&header, content.len() as u64);
+                let new_generation = name.generation() != chain.tip.generation();
+                let rebase = must_rebase(&policy, &chain.stats, len, new_generation).is_some();
+                let fits = chain.bytes().saturating_add(len) <= max_len;
+                // The broker leaves headroom for a final change before a full copy.
+                // The local backend uses the same headroom without a generation cap.
+                let spare = ChainPolicy {
+                    max_generations: policy
+                        .max_generations
+                        .and(ChainPolicy::BROKER.max_generations),
+                    ..ChainPolicy::BROKER
+                };
+                let final_change = closing
+                    && chain.stats.base_bytes >= 2 * PER_FILE_BYTES
+                    && must_rebase(&spare, &chain.stats, len, new_generation).is_none();
+                if fits && (!rebase || final_change) {
+                    change = Some((content, mark));
+                    prev = Some(chain.tip);
+                    rebase_after = closing;
+                }
+            }
+            let (content, mark) = change.unwrap_or_else(|| guard.encode_full());
+            let summary = guard.summary();
+            let estimated = guard.estimated_bytes();
+            drop(guard);
             let len = container::sealed_len(&header, content.len() as u64);
             Ok(Some((
                 counters,
@@ -181,10 +228,13 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
                 estimated,
                 container::seal(header, key, content),
                 len,
+                mark,
+                prev,
+                rebase_after,
             )))
         })
         .await;
-        let (counters, summary, estimated, chunks, len) = match prepared {
+        let (counters, summary, estimated, chunks, len, mark, prev, rebase_after) = match prepared {
             Ok(Ok(Some(p))) => p,
             Ok(Ok(None)) => return Ok(()),
             // A poisoned lock or a panic: the store may be half changed. Never save it.
@@ -196,8 +246,14 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
         };
         let snap = SealedSnapshot {
             name,
+            prev,
             chunks,
             len,
+            path_bytes: if let (Some(_), Some(chain)) = (prev, chain) {
+                chain.bytes().saturating_add(len)
+            } else {
+                len
+            },
             memory_count: summary.memory_count,
             namespace_count: summary.namespace_count,
             last_write_at: summary.last_write_at,
@@ -214,10 +270,23 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
         };
         match host.backend.save(id, snap).await {
             Ok(()) => {
+                match open.store.write() {
+                    Ok(mut store) => store.clear_dirty(mark),
+                    Err(_) => {
+                        host.drop_open(open);
+                        return Ok(());
+                    }
+                }
+                if let (Some(_), Some(chain)) = (prev, &mut state.chain) {
+                    chain.append(name, len);
+                } else {
+                    state.chain = Some(SavedChain::full(name, len));
+                }
+                state.rebase = rebase_after;
                 state.saved = counters;
                 *lock(&open.saved) = counters;
                 open.snapshot_failed.store(false, Ordering::Relaxed);
-                *lock(&open.snapshot_bytes) = Some(len);
+                *lock(&open.snapshot_bytes) = state.chain.map(SavedChain::bytes);
                 state.next_sequence += 1;
                 state.restored = None;
                 open.restoring.store(false, Ordering::Relaxed);
@@ -235,10 +304,13 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
                 c.snapshot_bytes.fetch_add(len, Ordering::Relaxed);
                 metrics::histogram!("knoggin_snapshot_seconds").record(elapsed.as_secs_f64());
                 metrics::histogram!("knoggin_snapshot_bytes").record(len as f64);
-                return Ok(());
+                if !rebase_after {
+                    return Ok(());
+                }
             }
             // A name already taken: take the next sequence at once.
             Err(BackendError::NameTaken) => state.next_sequence += 1,
+            Err(BackendError::RebaseRequired) if prev.is_some() => state.rebase = true,
             Err(e) => {
                 open.snapshot_failed.store(true, Ordering::Relaxed);
                 let backoff = match open.backoff.load(Ordering::Relaxed) {

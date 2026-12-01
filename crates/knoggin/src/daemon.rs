@@ -230,7 +230,9 @@ fn state_files_exist(data: &Path) -> std::io::Result<bool> {
 }
 
 fn snapshots_exist(data: &Path) -> std::io::Result<bool> {
-    has_file(&data.join("stores"), true, &|n| n.ends_with(".kgs"))
+    has_file(&data.join("stores"), true, &|n| {
+        n.ends_with(".kgs") || n.ends_with(".kgc")
+    })
 }
 
 /// An install whose key and state file could be read.
@@ -669,9 +671,6 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
                     tracing::warn!(kind = "erase_failed", error = %e, "the erase step failed")
                 }
             }
-            // At start (the first tick is at once) and then with every erase step: purges
-            // that fell due, also while the daemon was stopped, and stores nobody opens.
-            b.thin_all(now_ms()).await;
         }
     }));
     let (b, run) = (backend.clone(), w.home.run());
@@ -682,6 +681,8 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
             if let Err(e) = b.flush_records().await {
                 tracing::warn!(kind = "flush_failed", error = %e, "the store records could not be written");
             }
+            // The first tick is at start. The minute pass also covers stores nobody opens.
+            b.thin_all(now_ms()).await;
             let r = run.clone();
             let _ = tokio::task::spawn_blocking(move || remove_old_open_files(&r)).await;
         }

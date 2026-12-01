@@ -12,7 +12,7 @@
 
 pub mod edge;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,12 +22,12 @@ use axum::body::Body;
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use knoggin_core::StoreId;
-use knoggin_core::snapshot::SnapshotName;
+use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
 use knoggin_http::RequestContext;
 use knoggin_http::error::{Code, LockReason};
 use knoggin_http::host::{
-    BackendError, EmbedWaits, HostConfig, LocalBackend, OpenedStore, Reserved, SealedSnapshot,
-    StoreBackend,
+    BackendError, EmbedWaits, HostConfig, LocalBackend, OpenedStore, Reserved, RestoreRef,
+    SealedSnapshot, StoreBackend,
 };
 use knoggin_http::store_layer;
 use knoggin_http::testing::{TestHost, fake_config};
@@ -152,15 +152,21 @@ impl Resp {
 #[derive(Debug)]
 pub struct Counting {
     pub inner: Arc<LocalBackend>,
-    pub saves: Mutex<Vec<(tokio::time::Instant, StoreId, SnapshotName)>>,
+    pub saves: Mutex<Vec<(tokio::time::Instant, StoreId, SnapshotFile)>>,
     pub fail_next: AtomicU32,
     pub fail_with: Mutex<BackendError>,
+    /// Full copies fail with `Unavailable` while set.
+    pub fail_full: AtomicBool,
     pub failures: AtomicU32,
+    /// The next successful save answers unavailable after publishing its file.
+    pub lose_save_answer: AtomicBool,
     pub opens: AtomicU32,
     /// Each open waits this long first.
     pub open_delay: Mutex<Duration>,
     /// Opens answer this lock while it is set.
     pub lock_with: Mutex<Option<LockReason>>,
+    /// The next fallback announces that it started and waits for release.
+    pub stall_fallback: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// Notified when a save starts.
     pub save_entered: Notify,
     /// The next save waits until this is sent (or dropped).
@@ -176,10 +182,13 @@ impl Counting {
             saves: Mutex::new(Vec::new()),
             fail_next: AtomicU32::new(0),
             fail_with: Mutex::new(BackendError::Unavailable),
+            fail_full: AtomicBool::new(false),
             failures: AtomicU32::new(0),
+            lose_save_answer: AtomicBool::new(false),
             opens: AtomicU32::new(0),
             open_delay: Mutex::new(Duration::ZERO),
             lock_with: Mutex::new(None),
+            stall_fallback: Mutex::new(None),
             save_entered: Notify::new(),
             stall_save: Mutex::new(None),
             reserves: Mutex::new(Vec::new()),
@@ -199,6 +208,23 @@ impl Counting {
 
 #[async_trait]
 impl StoreBackend for Counting {
+    fn chain_policy(&self) -> Option<knoggin_core::snapshot::ChainPolicy> {
+        self.inner.chain_policy()
+    }
+
+    async fn lock_open(&self, store: StoreId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.inner.lock_open(store).await
+    }
+
+    fn open_result(
+        &self,
+        store: StoreId,
+        result: Result<Option<SnapshotName>, SnapshotName>,
+        restore: Option<RestoreRef>,
+    ) {
+        self.inner.open_result(store, result, restore);
+    }
+
     async fn open(
         &self,
         store: StoreId,
@@ -211,6 +237,13 @@ impl StoreBackend for Counting {
         if let Some(reason) = locked {
             return Err(BackendError::Locked(reason));
         }
+        if after.is_some() {
+            let stall = self.stall_fallback.lock().unwrap().take();
+            if let Some((entered, resume)) = stall {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+            }
+        }
         self.inner.open(store, after).await
     }
 
@@ -220,6 +253,10 @@ impl StoreBackend for Counting {
         if let Some(stall) = stall {
             let _ = stall.await;
         }
+        if snapshot.prev.is_none() && self.fail_full.load(Ordering::SeqCst) {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            return Err(BackendError::Unavailable);
+        }
         if self
             .fail_next
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
@@ -228,12 +265,18 @@ impl StoreBackend for Counting {
             self.failures.fetch_add(1, Ordering::SeqCst);
             return Err(*self.fail_with.lock().unwrap());
         }
-        let name = snapshot.name;
+        let file = SnapshotFile {
+            name: snapshot.name,
+            prev: snapshot.prev,
+        };
         self.inner.save(store, snapshot).await?;
         self.saves
             .lock()
             .unwrap()
-            .push((tokio::time::Instant::now(), store, name));
+            .push((tokio::time::Instant::now(), store, file));
+        if self.lose_save_answer.swap(false, Ordering::SeqCst) {
+            return Err(BackendError::Unavailable);
+        }
         Ok(())
     }
 

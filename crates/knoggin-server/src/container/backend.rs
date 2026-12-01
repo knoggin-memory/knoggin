@@ -16,7 +16,7 @@ use futures_util::{Stream, StreamExt, TryStreamExt};
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
 use knoggin_core::StoreId;
-use knoggin_core::snapshot::SnapshotName;
+use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
 use knoggin_crypto::{DataKey, WrappedKey};
 use knoggin_http::error::{Code, LockReason, QUOTA};
 use knoggin_http::host::{
@@ -448,8 +448,12 @@ impl StoreBackend for RouterBackend {
             None => None,
             // No key for it: nothing to download; the host treats it as unreadable.
             Some(link) if read_key.is_none() => Some(SnapshotSource {
-                name: SnapshotName::new(link.generation, link.sequence)
-                    .map_err(|_| BackendError::Unavailable)?,
+                file: SnapshotFile {
+                    name: SnapshotName::new(link.generation, link.sequence)
+                        .map_err(|_| BackendError::Unavailable)?,
+                    prev: None,
+                },
+                read_key: None,
                 reader: Box::new(io::empty()),
             }),
             Some(link) => {
@@ -478,7 +482,8 @@ impl StoreBackend for RouterBackend {
                     tokio::runtime::Handle::current(),
                 );
                 Some(SnapshotSource {
-                    name,
+                    file: SnapshotFile { name, prev: None },
+                    read_key,
                     reader: Box::new(reader),
                 })
             }
@@ -486,7 +491,6 @@ impl StoreBackend for RouterBackend {
         Ok(OpenedStore {
             key,
             wrapped,
-            read_key,
             generation: answer.generation,
             next_sequence: answer.next_sequence,
             restore: answer
@@ -501,12 +505,16 @@ impl StoreBackend for RouterBackend {
                 .transpose()?,
             forget_epoch: answer.forget_epoch,
             quota_limit: answer.quota_limit_bytes,
-            snapshot,
+            chain: snapshot.into_iter().collect(),
+            rebase: false,
         })
     }
 
     async fn save(&self, store: StoreId, snapshot: SealedSnapshot) -> Result<(), BackendError> {
         self.may_ask(store)?;
+        if snapshot.prev.is_some() {
+            return Err(BackendError::RebaseRequired);
+        }
         let leftover = self.pending().get(&store).map(|p| (p.name, p.body.clone()));
         if let Some((pending, body)) = leftover {
             self.commit(store, pending, body).await?;
@@ -518,8 +526,10 @@ impl StoreBackend for RouterBackend {
         }
         let SealedSnapshot {
             name,
+            prev: _,
             chunks,
             len,
+            path_bytes: _,
             memory_count,
             namespace_count,
             last_write_at,
@@ -757,6 +767,8 @@ mod tests {
             },
         );
         let snapshot = SealedSnapshot {
+            prev: None,
+            path_bytes: 1,
             name,
             chunks: knoggin_crypto::container::seal(header, DataKey::from_bytes([1; 32]), vec![1]),
             len: 1,

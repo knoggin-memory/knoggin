@@ -12,7 +12,7 @@ how to use it.
 | `trace` | `MakeRequestUuidV7` (for `SetRequestIdLayer` on `Knoggin-Request-Id`), `request_id(&Request)`, `route(&Request)`, `request_span(&Request)`, `observe` (middleware: span, one log line, `knoggin_requests_total` / `knoggin_request_seconds`) |
 | `panic` | `log_location(&PanicHookInfo)` (the hook body; `main` installs it), `location_line` |
 | `settings` | `StoreLimits` (`limits.body_bytes`, `request_timeout_ms`, `store_concurrency`), `DEFAULT_BODY_BYTES`, `IMPORT_LINE_BYTES` |
-| `host` | `StoreHost`, `HostConfig`, `SnapshotTiming`, `StoreBackend` + `OpenedStore` (a new data key per open, and `read_key` from the loaded snapshot's header; `quota_limit`; `restore: Option<RestoreRef>`), `header_key`, `SnapshotSource`, `SealedSnapshot` (with `room: Option<RoomCommit>`), `BackendError` (`OverQuota`), `Reserved`, `Room`, `RoomCommit`, `RoomLock`, `ROOM_CHUNK`, `LocalBackend`, `Embedder`, `Providers`, `EmbedWaits`, `Reply<T>`, `request_hash`, `StoreStatus`/`StoreState`, `HostReport`, `HostCounters` |
+| `host` | `StoreHost`, `HostConfig`, `SnapshotTiming`, `StoreBackend` + `OpenedStore` (a new data key per open, a `chain` of `SnapshotSource` in path order with keys from their headers, `rebase`, `quota_limit`, `restore: Option<RestoreRef>`), `header_key`, `SealedSnapshot` (with `prev` and `room: Option<RoomCommit>`), `BackendError` (`OverQuota`, `RebaseRequired`), `Reserved`, `Room`, `RoomCommit`, `RoomLock`, `ROOM_CHUNK`, `LocalBackend`, `Embedder`, `Providers`, `EmbedWaits`, `Reply<T>`, `request_hash`, `StoreStatus`/`StoreState`, `HostReport`, `HostCounters` |
 | `store_api` | `store_layer(Arc<StoreHost>) -> Router`, `export_file_name(name, date)`; `store_api::ui` (the `/v1/ui/*` read models: `wire` holds the answer types, `shape` the shaping over `&Store`, `tests` the TypeScript export) |
 | `mcp` | `McpConfig` (`source_url`, in `HostConfig::mcp`). `/mcp` and `/mcp/plugin` are mounted by `store_layer` itself |
 | `testing` | `TestHost` (host over a `LocalBackend` in a folder you own, fake model, one user and personal store, `ctx`, `ctx_for`, `new_store`, `make_ready`), `fake_config`, `fake_model_state`; `testing::issuer` (the test issuer, below) |
@@ -93,19 +93,24 @@ of the request types: set them before calling (`req.id = ...`).
 ## Local install (for `local`)
 
 `LocalBackend::new(data_dir, key_provider, Stores, retention_days, clock)`. Snapshot files live
-in `<data_dir>/stores/<store id>/`. Call `flush_records()` once a minute and at shutdown: it
-writes each store's last save (newest name, counts, last write, forget counter) into its
-record; a save that holds a new forget writes it at once. Every such write (`flush_records`,
+in `<data_dir>/stores/<store id>/`. Full copies use `.kgs`. Change files use `.kgc` and include
+the previous file's name. Both kinds share the same sequence numbers. The host uses the
+backend's chain policy to choose a save. A save at close writes changes before compacting if
+the backend can accept them. A restore starts a new chain with a full copy.
+
+Call `flush_records()` once a minute and at shutdown to write each store's latest save and
+its figures. Saves that hold a new forget, start an extendable chain or replace a sibling
+after a lost reply write the record before returning. Every such write (`flush_records`,
 `flush_store(id)`, the save that writes at once) ends with `StoreRecord::drop_spent_marks`,
-as a server commit does. Call `thin_all(now_ms)` at start
-and with every erase step: it thins every store folder by its record's forget rules, so a
+as a server commit does. Call `thin_all(now_ms)` at start and every minute. It thins every
+store folder by its record's forget rules, so a
 purge that fell due while nobody opened the store still happens. `OpenedStore::forget_epoch`
 is the record's forget counter; the host raises the loaded store's counter to it at every open
 (one more on a restore).
 
 A local open applies the broker's restore rules to the record's waiting restore
 (`StoreRecord::restore_to_load`): it ends one whose day or wait is over (`expired`), one a
-later forget overtook (`forgot_meanwhile`) or whose file is gone (`snapshot_missing`), else it
+later forget overtook (`forgot_meanwhile`) or whose path is gone (`snapshot_missing`), else it
 loads the target and answers `OpenedStore::restore` (`RestoreRef { id, from }`); it never loads
 what a restore cleared without its commit wrote, and thinning keeps the target, the marks and
 those names apart as on a server. The host carries the `RestoreRef` in every save until one

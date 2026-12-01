@@ -253,6 +253,26 @@ fn snapshots_without_a_state_file_lock_as_state_missing() {
 }
 
 #[test]
+fn changes_without_a_full_copy_or_state_file_lock_as_state_missing() {
+    let home = used_home();
+    let files = snapshot_files(&home);
+    let store = files.first().unwrap().parent().unwrap().to_owned();
+    for file in files.into_iter().chain(state_files(&home)) {
+        std::fs::remove_file(file).unwrap();
+    }
+    std::fs::write(
+        store.join("0000000002-0000000001.0000000001-0000000001.kgc"),
+        b"remaining change file",
+    )
+    .unwrap();
+    let before = tree(&home.data());
+    let mut d = home.daemon();
+    assert_locked(&home, "state_missing");
+    d.stop();
+    assert_eq!(tree(&home.data()), before);
+}
+
+#[test]
 fn a_second_daemon_says_one_is_running() {
     let home = Home::new();
     let mut d = home.daemon();
