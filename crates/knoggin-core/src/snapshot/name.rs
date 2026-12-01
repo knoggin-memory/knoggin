@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Snapshot names (`<generation:010>-<sequence:010>`) and `thin`, the rule for which
-//! snapshots of a store are retained.
+//! Snapshot names (`<generation:010>-<sequence:010>`), the file names of full copies and
+//! change files, the path of a point, and `thin`, the rule for which snapshots of a store
+//! are retained.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -17,11 +18,14 @@ const DIGITS: usize = 10;
 const EXTENSION: &str = ".kgs";
 /// The extension of a snapshot file that is still being written.
 const TEMP_EXTENSION: &str = ".kgs.tmp";
+/// The extension of a change file.
+const CHANGE_EXTENSION: &str = ".kgc";
 
 /// Why a text or a number is not a snapshot name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum NameError {
-    /// Not two groups of 10 decimal digits joined by `-` (with `.kgs` for a file name).
+    /// Not two groups of 10 decimal digits joined by `-` (with `.kgs` for a file name, or
+    /// two such names joined by `.` with `.kgc`).
     #[error("not a snapshot name")]
     Malformed,
     /// A generation or a sequence of 10,000,000,000 or more.
@@ -103,6 +107,90 @@ impl FromStr for SnapshotName {
     }
 }
 
+/// A snapshot file as its name tells it: a full copy, `<name>.kgs`, or a change file built
+/// on `prev`, `<name>.<prev>.kgc`. A listing alone gives every file's place in a chain,
+/// without reading anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SnapshotFile {
+    /// Its name; unique across both kinds.
+    pub name: SnapshotName,
+    /// The file it is built on; `None` for a full copy.
+    pub prev: Option<SnapshotName>,
+}
+
+impl SnapshotFile {
+    /// The local file name, and the last part of the object key.
+    pub fn file_name(self) -> String {
+        match self.prev {
+            None => self.name.file_name(),
+            Some(prev) => format!("{}.{prev}{CHANGE_EXTENSION}", self.name),
+        }
+    }
+
+    /// Parses either shape strictly; anything else is `Malformed`. Whether `prev` lies
+    /// below the name is for [`path`] to judge.
+    pub fn from_file_name(file_name: &str) -> Result<Self, NameError> {
+        let Some(rest) = file_name.strip_suffix(CHANGE_EXTENSION) else {
+            return Ok(Self {
+                name: SnapshotName::from_file_name(file_name)?,
+                prev: None,
+            });
+        };
+        let (name, prev) = rest.split_once('.').ok_or(NameError::Malformed)?;
+        Ok(Self {
+            name: name.parse()?,
+            prev: Some(prev.parse()?),
+        })
+    }
+}
+
+/// The path of `point` in `files`, full copy first: the full copy, then each change file up
+/// to `point`, in the order they apply. `None` when a file on the way is missing or its
+/// name is listed twice, or a `prev` is not below its file's name.
+pub fn path(files: &[SnapshotFile], point: SnapshotName) -> Option<Vec<SnapshotFile>> {
+    let mut out: Vec<SnapshotFile> = path_indexes(files, &files_by_name(files), point)?
+        .into_iter()
+        .map(|i| files[i])
+        .collect();
+    out.reverse();
+    Some(out)
+}
+
+/// The indexes of a listing's files, by name.
+type FilesByName = BTreeMap<SnapshotName, Vec<usize>>;
+
+fn files_by_name(files: &[SnapshotFile]) -> FilesByName {
+    let mut by_name = FilesByName::new();
+    for (i, f) in files.iter().enumerate() {
+        by_name.entry(f.name).or_default().push(i);
+    }
+    by_name
+}
+
+/// The indexes of the path of `point`, from it down to its full copy: the file named
+/// `point`, the file it names as `prev`, and so on. `None` under the same conditions as
+/// [`path`].
+fn path_indexes(
+    files: &[SnapshotFile],
+    by_name: &FilesByName,
+    point: SnapshotName,
+) -> Option<Vec<usize>> {
+    let one = |name: SnapshotName| match by_name.get(&name).map(Vec::as_slice) {
+        Some(&[i]) => Some(i),
+        _ => None,
+    };
+    let mut at = one(point)?;
+    let mut out = vec![at];
+    while let Some(prev) = files[at].prev {
+        if prev >= files[at].name {
+            return None;
+        }
+        at = one(prev)?;
+        out.push(at);
+    }
+    Some(out)
+}
+
 /// One stored snapshot file as a listing shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotObject {
@@ -139,7 +227,7 @@ pub enum RetainedBecause {
     /// A retained snapshot is built on it.
     Chain,
     /// It cannot be placed on a path yet (a file it was built on is missing, or its name is
-    /// listed twice), and it is less than 24 hours old.
+    /// listed twice), and it is less than 24 hours old or holds a window that no point holds.
     Waiting,
     /// The highest name of a 10-minute window within the last hour.
     LastHour,
@@ -327,36 +415,31 @@ impl ThinRules<'_> {
     }
 }
 
-/// The indexes of a listing's files, by name.
-type FilesByName = BTreeMap<SnapshotName, Vec<usize>>;
-
-/// The files of a listing by name, and the path of each file that is a point: its own
-/// index, then the file it names as `prev`, and so on down to a full copy. A file is a
-/// point when every file on that path is listed exactly once and each `prev` names a lower
-/// name.
-fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
-    let mut by_name = FilesByName::new();
-    for (i, o) in objects.iter().enumerate() {
-        by_name.entry(o.name).or_default().push(i);
-    }
-    let one = |name: SnapshotName| match by_name.get(&name).map(Vec::as_slice) {
-        Some(&[i]) => Some(i),
-        _ => None,
-    };
-    let paths = objects
+/// The files of a listing by name, and the path of each file that is a point (see
+/// [`path_indexes`]). A file is a point when every file on that path is listed exactly once,
+/// each `prev` names a lower name, and the path of a file at or above `floor` stays at or
+/// above it.
+fn paths(
+    objects: &[SnapshotObject],
+    floor: Option<SnapshotName>,
+) -> (FilesByName, Vec<Option<Vec<usize>>>) {
+    let files: Vec<SnapshotFile> = objects
         .iter()
-        .map(|o| {
-            let mut path = vec![one(o.name)?];
-            let mut at = o;
-            while let Some(prev) = at.prev {
-                if prev >= at.name {
-                    return None;
-                }
-                let i = one(prev)?;
-                path.push(i);
-                at = &objects[i];
-            }
-            Some(path)
+        .map(|o| SnapshotFile {
+            name: o.name,
+            prev: o.prev,
+        })
+        .collect();
+    let by_name = files_by_name(&files);
+    let paths = files
+        .iter()
+        .map(|f| {
+            // Names fall along a path, so its last file, the full copy, is its lowest.
+            path_indexes(&files, &by_name, f.name).filter(|p| {
+                floor.is_none_or(|floor| {
+                    f.name < floor || p.last().is_some_and(|&j| files[j].name >= floor)
+                })
+            })
         })
         .collect();
     (by_name, paths)
@@ -386,15 +469,21 @@ fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
 ///    removed.
 ///
 /// A point is a file whose path (the file, the file it names as `prev`, and so on down to
-/// a full copy) is complete, with every name on it listed once.
+/// a full copy) is complete, with every name on it listed once, and, for a file at or above
+/// the floor, stays at or above the floor.
 ///
 /// Step 2. Every file on the path of a retained point that has no label gets `chain`.
 ///
-/// Step 3. Safety rules that override "removed": every listed file the recorded newest or
-/// a retained restore target is built on gets `chain`, whether or not its path is
-/// complete; a file that is not a point, and no rule removed, gets `waiting` until it is
-/// 24 hours old. The caller deletes the removed files highest name first, so a pass that
-/// stops half-way leaves no file that a remaining one is built on missing.
+/// Step 3. Safety rules that override "removed", for a file that is not a point and that no
+/// rule removed: it gets `waiting` while a window lasts that it would win as a point (it is
+/// the highest of the window's points and such files), up to `retention_days`, and otherwise
+/// until it is 24 hours old. It pushes out no point: the window's highest point keeps its
+/// label. Every listed file the recorded newest, a retained restore
+/// target or another retained file that is not a point is built on gets `chain`, whether or
+/// not its path is complete; below the floor only the recorded newest's do, so nothing else
+/// keeps a file that a forget removes. The caller deletes the removed files highest name
+/// first, so a pass that stops half-way leaves no file that a remaining one is built on
+/// missing.
 ///
 /// Windows follow the UTC clock. `last_modified` only places a file in a window; within a
 /// window the highest name wins, so a late upload never pushes out a higher name. A
@@ -404,7 +493,7 @@ pub fn thin(
     rules: &ThinRules<'_>,
     now: Timestamp,
 ) -> Vec<Option<RetainedBecause>> {
-    let (by_name, paths) = paths(objects);
+    let (by_name, paths) = paths(objects, rules.floor);
     let points: Vec<bool> = paths.iter().map(Option::is_some).collect();
     let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
     let now = now.millis();
@@ -434,18 +523,37 @@ pub fn thin(
             *top = (*top).max(o.name);
         }
     }
+    // The windows that a file no rule decided, and that is not a point, would win as one: it
+    // is the highest of the window's points and such files. It waits while the window
+    // lasts, and the window's highest point keeps its label too, so a full copy missing from
+    // one listing removes none of its chain's window points, nor the points it pushes back.
+    let mut orphans = best.clone();
+    for o in objects
+        .iter()
+        .zip(points.iter().zip(&decided))
+        .filter(|(_, (p, d))| !**p && d.is_none())
+        .map(|(o, _)| o)
+    {
+        for key in windows(o.last_modified.millis()).into_iter().flatten() {
+            let top = orphans.entry(key).or_insert(o.name);
+            *top = (*top).max(o.name);
+        }
+    }
+    let wins = |top: &BTreeMap<(RetainedBecause, i64), SnapshotName>, o: &SnapshotObject| {
+        windows(o.last_modified.millis())
+            .into_iter()
+            .flatten()
+            .find(|key| top.get(key) == Some(&o.name))
+            .map(|(why, _)| why)
+    };
     let mut labels: Vec<Option<RetainedBecause>> = objects
         .iter()
         .zip(&decided)
         .zip(&points)
         .map(|((o, decided), point)| match decided {
             Some(label) => *label,
-            None if *point => windows(o.last_modified.millis())
-                .into_iter()
-                .flatten()
-                .find(|key| best.get(key) == Some(&o.name))
-                .map(|(why, _)| why),
-            None => None,
+            None if *point => wins(&best, o),
+            None => wins(&orphans, o).map(|_| RetainedBecause::Waiting),
         })
         .collect();
     // Step 2: the paths of retained points.
@@ -457,22 +565,34 @@ pub fn thin(
             labels[j].get_or_insert(RetainedBecause::Chain);
         }
     }
-    // Step 3: what the recorded newest and a retained restore target are built on.
+    // Step 3: what the recorded newest, a retained restore target and every other retained
+    // file that is not a point (a kept or waiting one whose full copy is missing from this
+    // listing or lies below the floor) are built on. Only the recorded newest's walk passes
+    // the floor: the store opens from it.
     let restore = rules.restore.filter(|r| {
         names
             .iter()
             .zip(&labels)
             .any(|(n, l)| n == r && l.is_some())
     });
-    let mut todo: Vec<SnapshotName> = rules.newest.into_iter().chain(restore).collect();
+    let unplaced = (0..objects.len())
+        .filter(|&i| !points[i] && labels[i].is_some())
+        .map(|i| names[i]);
+    let mut todo: Vec<(SnapshotName, bool)> = rules
+        .newest
+        .map(|n| (n, true))
+        .into_iter()
+        .chain(restore.into_iter().chain(unplaced).map(|n| (n, false)))
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
-    while let Some(name) = todo.pop() {
-        if !seen.insert(name) {
+    while let Some((name, past_floor)) = todo.pop() {
+        let below_floor = rules.floor.is_some_and(|f| name < f);
+        if (below_floor && !past_floor) || !seen.insert((name, past_floor)) {
             continue;
         }
         for &i in by_name.get(&name).into_iter().flatten() {
             labels[i].get_or_insert(RetainedBecause::Chain);
-            todo.extend(objects[i].prev);
+            todo.extend(objects[i].prev.map(|p| (p, past_floor)));
         }
     }
     // Step 3: a file that is not a point waits, unless a rule removed it.

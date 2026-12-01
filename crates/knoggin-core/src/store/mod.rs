@@ -17,7 +17,7 @@ use crate::embed::ModelIdentity;
 use crate::graph::Graph;
 use crate::id::{MemoryId, NamespaceId, StoreId};
 use crate::model::limits::DEFAULT_NAMESPACE;
-use crate::model::{Memory, Namespace, NamespacePolicy, Phase};
+use crate::model::{EdgeKey, Memory, Namespace, NamespacePolicy, Phase};
 use crate::ops::{ChangeCounters, MemoryView, StoreSummary};
 use crate::search::entity::EntityIndex;
 use crate::search::fts::FtsIndex;
@@ -76,6 +76,70 @@ pub struct NamespaceCounts {
     pub text_bytes: u64,
 }
 
+/// What changed since the last saved snapshot: the key of every record a mutator touched,
+/// with the number of its last touch. Whether a touched record is now changed or removed
+/// is read from the store when the change content is encoded.
+#[derive(Debug, Default)]
+pub(crate) struct Dirty {
+    /// Counts up at every touch.
+    pub(crate) seq: u64,
+    /// The touch of the last wholesale change (a model change): the next save is a full copy.
+    pub(crate) all: Option<u64>,
+    /// The counters of the last saved snapshot: the state the next change file applies to.
+    pub(crate) saved: ChangeCounters,
+    /// The touch of the last cleared mark.
+    pub(crate) cleared: u64,
+    pub(crate) memories: BTreeMap<MemoryId, u64>,
+    pub(crate) vectors: BTreeMap<MemoryId, u64>,
+    pub(crate) edges: BTreeMap<EdgeKey, u64>,
+    pub(crate) namespaces: BTreeMap<NamespaceId, u64>,
+    pub(crate) idempotency: BTreeMap<String, u64>,
+}
+
+impl Dirty {
+    /// Nothing touched since a snapshot with these counters.
+    pub(crate) fn saved_at(saved: ChangeCounters) -> Self {
+        Self {
+            saved,
+            ..Self::default()
+        }
+    }
+
+    fn next(&mut self) -> u64 {
+        self.seq += 1;
+        self.seq
+    }
+
+    pub(crate) fn memory(&mut self, id: MemoryId) {
+        let seq = self.next();
+        self.memories.insert(id, seq);
+    }
+
+    pub(crate) fn vector(&mut self, id: MemoryId) {
+        let seq = self.next();
+        self.vectors.insert(id, seq);
+    }
+
+    pub(crate) fn edge(&mut self, key: EdgeKey) {
+        let seq = self.next();
+        self.edges.insert(key, seq);
+    }
+
+    pub(crate) fn namespace(&mut self, id: NamespaceId) {
+        let seq = self.next();
+        self.namespaces.insert(id, seq);
+    }
+
+    pub(crate) fn idempotency(&mut self, key: &str) {
+        let seq = self.next();
+        self.idempotency.insert(key.to_owned(), seq);
+    }
+
+    pub(crate) fn wholesale(&mut self) {
+        self.all = Some(self.next());
+    }
+}
+
 /// One store in memory: namespaces, memories, vectors, edges and every index.
 ///
 /// Fields are crate-visible so that each module can add its operations; changes to
@@ -108,6 +172,8 @@ pub struct Store {
     pub(crate) last_write_at: Option<Timestamp>,
     pub(crate) last_write_client: Option<String>,
     pub(crate) estimated_bytes: u64,
+    /// Filled only by the helpers in `store::index` (and the two namespace policy writes).
+    pub(crate) dirty: Dirty,
 }
 
 impl std::fmt::Debug for Store {
@@ -147,6 +213,7 @@ impl Store {
             last_write_at: None,
             last_write_client: None,
             estimated_bytes: 0,
+            dirty: Dirty::default(),
         };
         if let Some(ns_id) = store.allocate_namespace_id() {
             store.insert_namespace(Namespace {

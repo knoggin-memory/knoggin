@@ -9,7 +9,11 @@
 //! postcard; `vectors` is `u32 dimension, u32 count`, then per vector 16 ID bytes and
 //! `dimension` little-endian `f32` values. The `V1` structs below are the wire format:
 //! never change them; a change is new `V2` structs and content format 2.
+//!
+//! That layout is a full copy. A change file (see `chain`) holds what changed since the
+//! file it is built on, in the same layout with its own section IDs.
 
+mod chain;
 mod name;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,13 +33,34 @@ use crate::model::{
 };
 use crate::ops::ChangeCounters;
 use crate::search::vector::{VectorTable, is_valid_vector};
-use crate::store::{IdempotencyEntry, Store};
+use crate::store::{Dirty, IdempotencyEntry, Store};
 use crate::time::Timestamp;
 
+pub use chain::{ChainPolicy, ChainStats, DirtyMark, PER_FILE_BYTES, RebaseReason, must_rebase};
 pub use name::{
     AbandonedName, BEFORE_RESTORE_HELD, HOUR_MS, Mark, MarkKind, NameError, RetainedBecause,
-    SnapshotName, SnapshotObject, ThinRules, UNDO_WINDOW_MS, thin,
+    SnapshotFile, SnapshotName, SnapshotObject, ThinRules, UNDO_WINDOW_MS, path, thin,
 };
+
+/// Writes content of `N` sections: `write(out, i)` appends section `i`, then the table in
+/// front gets its length.
+fn write_sections<const N: usize>(
+    ids: &[u32; N],
+    mut write: impl FnMut(&mut Vec<u8>, usize),
+) -> Vec<u8> {
+    let table_len = 4 + N * 12;
+    let mut out = vec![0_u8; table_len];
+    let mut table = Vec::with_capacity(table_len);
+    table.extend_from_slice(&(N as u32).to_le_bytes());
+    for (i, id) in ids.iter().enumerate() {
+        let start = out.len();
+        write(&mut out, i);
+        table.extend_from_slice(&id.to_le_bytes());
+        table.extend_from_slice(&((out.len() - start) as u64).to_le_bytes());
+    }
+    out[..table_len].copy_from_slice(&table);
+    out
+}
 
 /// The content format this build writes.
 pub const WRITE_CONTENT_FORMAT: u32 = 1;
@@ -44,10 +69,8 @@ pub const MIN_CONTENT_FORMAT: u32 = 1;
 /// The newest content format this build reads.
 pub const MAX_CONTENT_FORMAT: u32 = 1;
 
-/// Section IDs of format 1, in the order they are written.
+/// Section IDs of a full copy in format 1, in the order they are written.
 const SECTIONS: [u32; 6] = [1, 2, 3, 4, 5, 6];
-/// `u32 section_count` plus `u32 id, u64 length` per section.
-const TABLE_LEN: usize = 4 + SECTIONS.len() * 12;
 
 /// Why snapshot content cannot be opened.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -265,17 +288,22 @@ fn require(ok: bool, what: &'static str) -> Result<(), SnapshotError> {
     }
 }
 
-/// Splits format-1 content into its six sections, checking the table.
-fn sections(content: &[u8]) -> Result<[&[u8]; 6], SnapshotError> {
+/// Splits content into the sections `ids`, checking the table: their count, their IDs in
+/// this order, and lengths that add up to the content.
+fn sections<'a, const N: usize>(
+    content: &'a [u8],
+    ids: &[u32; N],
+) -> Result<[&'a [u8]; N], SnapshotError> {
     let bad = SnapshotError::Corrupt("section table");
-    let table = content.get(..TABLE_LEN).ok_or(bad.clone())?;
+    let table_len = 4 + N * 12;
+    let table = content.get(..table_len).ok_or(bad.clone())?;
     let (count, mut entries) = table.split_at(4);
-    if count != (SECTIONS.len() as u32).to_le_bytes() {
+    if count != (N as u32).to_le_bytes() {
         return Err(bad);
     }
-    let mut out: [&[u8]; 6] = [&[]; 6];
-    let mut rest = content.get(TABLE_LEN..).ok_or(bad.clone())?;
-    for (id, slot) in SECTIONS.iter().zip(&mut out) {
+    let mut out: [&[u8]; N] = [&[]; N];
+    let mut rest = content.get(table_len..).ok_or(bad.clone())?;
+    for (id, slot) in ids.iter().zip(&mut out) {
         let (entry, tail) = entries.split_at(12);
         entries = tail;
         let (entry_id, len) = entry.split_at(4);
@@ -339,119 +367,126 @@ impl Store {
     /// older version can be compared byte for byte. Tests only.
     #[doc(hidden)]
     pub fn encode_as(&self, written_by: &str) -> Vec<u8> {
-        let mut out = vec![0_u8; TABLE_LEN];
-        let mut lens = [0_usize; 6];
-        let mut mark = out.len();
-        let mut close = |out: &Vec<u8>, i: usize| {
-            lens[i] = out.len() - mark;
-            mark = out.len();
-        };
-
-        put(
-            &mut out,
-            &MetaV1 {
-                store_id: *self.id.as_bytes(),
-                created_ms: self.created_at.millis(),
-                model_identity: self.model.id.clone(),
-                dimension: self.model.dimensions,
-                next_namespace_id: self.next_namespace_id,
-                content_changes: self.changes.content,
-                bookkeeping_changes: self.changes.bookkeeping,
-                forget_changes: self.changes.forgets,
-                written_by: written_by.to_owned(),
-            },
-        );
-        close(&out, 0);
-
-        put_seq(
-            &mut out,
-            self.namespaces.len(),
-            self.namespaces.values().map(namespace_v1),
-        );
-        close(&out, 1);
-
-        put_seq(
-            &mut out,
-            self.memories.len(),
-            self.memories.values().map(memory_v1),
-        );
-        close(&out, 2);
-
-        let mut vectors: Vec<(MemoryId, &[f32])> = self.vectors.iter().collect();
-        vectors.sort_by_key(|(id, _)| *id);
-        out.extend_from_slice(&self.model.dimensions.to_le_bytes());
-        #[expect(
-            clippy::expect_used,
-            reason = "a store that fits in memory holds far fewer than 2^32 vectors"
-        )]
-        let count = u32::try_from(vectors.len()).expect("vector count fits in u32");
-        out.extend_from_slice(&count.to_le_bytes());
-        for (id, values) in vectors {
-            out.extend_from_slice(id.as_bytes());
-            for v in values {
-                out.extend_from_slice(&v.to_le_bytes());
+        write_sections(&SECTIONS, |out, i| match i {
+            0 => put(out, &self.meta_v1(written_by)),
+            1 => put_seq(
+                out,
+                self.namespaces.len(),
+                self.namespaces.values().map(namespace_v1),
+            ),
+            2 => put_seq(
+                out,
+                self.memories.len(),
+                self.memories.values().map(memory_v1),
+            ),
+            3 => {
+                let mut vectors: Vec<(MemoryId, &[f32])> = self.vectors.iter().collect();
+                vectors.sort_by_key(|(id, _)| *id);
+                put_vectors(out, self.model.dimensions, &vectors);
             }
-        }
-        close(&out, 3);
-
-        // The graph iterates in key order, `(source, edge_type, target)`.
-        put_seq(
-            &mut out,
-            self.graph.len(),
-            self.graph.iter().map(|e| EdgeV1 {
-                source: *e.source.as_bytes(),
-                target: *e.target.as_bytes(),
-                edge_type: e.edge_type.as_u8(),
-                weight: e.weight,
-                auto_created: e.auto_created,
-                created_ms: e.created_at.millis(),
-            }),
-        );
-        close(&out, 4);
-
-        put_seq(
-            &mut out,
-            self.idempotency.len(),
-            self.idempotency.iter().map(|(key, e)| IdempotencyV1 {
-                key: key.clone(),
-                request_hash: e.request_hash,
-                response: e.response.clone(),
-                created_ms: e.created_at.millis(),
-                memory_ids: e.text_ids.iter().map(|id| *id.as_bytes()).collect(),
-            }),
-        );
-        close(&out, 5);
-
-        let mut table = Vec::with_capacity(TABLE_LEN);
-        table.extend_from_slice(&(SECTIONS.len() as u32).to_le_bytes());
-        for (id, len) in SECTIONS.iter().zip(lens) {
-            table.extend_from_slice(&id.to_le_bytes());
-            table.extend_from_slice(&(len as u64).to_le_bytes());
-        }
-        out[..TABLE_LEN].copy_from_slice(&table);
-        out
+            // The graph iterates in key order, `(source, edge_type, target)`.
+            4 => put_seq(out, self.graph.len(), self.graph.iter().map(edge_v1)),
+            _ => put_seq(
+                out,
+                self.idempotency.len(),
+                self.idempotency.iter().map(|(k, e)| idempotency_v1(k, e)),
+            ),
+        })
     }
 
-    /// Opens snapshot content of `content_format` (the container header's field). Checks
+    fn meta_v1(&self, written_by: &str) -> MetaV1 {
+        MetaV1 {
+            store_id: *self.id.as_bytes(),
+            created_ms: self.created_at.millis(),
+            model_identity: self.model.id.clone(),
+            dimension: self.model.dimensions,
+            next_namespace_id: self.next_namespace_id,
+            content_changes: self.changes.content,
+            bookkeeping_changes: self.changes.bookkeeping,
+            forget_changes: self.changes.forgets,
+            written_by: written_by.to_owned(),
+        }
+    }
+
+    /// Opens full-copy content of `content_format` (the container header's field). Checks
     /// every section, rebuilds every in-memory index, and changes nothing else, so that
     /// encoding the result gives the same bytes. The host calls [`Store::on_open`] next.
     pub fn decode(content_format: u32, content: &[u8]) -> Result<Store, SnapshotError> {
         check_content_format(content_format)?;
-        let [meta, namespaces, memories, vectors, edges, idempotency] = sections(content)?;
-        let meta: MetaV1 = take(meta, "meta section")?;
-        let namespaces: Vec<NamespaceV1> = take(namespaces, "namespaces section")?;
-        let memories: Vec<MemoryV1> = take(memories, "memories section")?;
-        let vectors = read_vectors(vectors, meta.dimension)?;
-        let edges: Vec<EdgeV1> = take(edges, "edges section")?;
-        let idempotency: Vec<IdempotencyV1> = take(idempotency, "idempotency section")?;
+        Records::full(content)?.into_store()
+    }
+}
 
-        let namespaces = decode_namespaces(namespaces, meta.next_namespace_id)?;
-        let memories = decode_memories(memories, &namespaces)?;
+/// A store's records as the snapshot files hold them, keyed: a full copy, then change files
+/// applied on it. Checked and turned into a [`Store`] once, at the end.
+struct Records {
+    meta: MetaV1,
+    namespaces: BTreeMap<u32, NamespaceV1>,
+    memories: BTreeMap<[u8; 16], MemoryV1>,
+    vectors: BTreeMap<MemoryId, Vec<f32>>,
+    edges: BTreeMap<EdgeId, EdgeV1>,
+    idempotency: BTreeMap<String, IdempotencyV1>,
+}
+
+/// `(source, edge_type, target)`: the key edges are sorted by.
+type EdgeId = ([u8; 16], u8, [u8; 16]);
+
+/// The items of a section by key; fails with `what` unless they are strictly ascending.
+fn keyed<K: Ord, T>(
+    items: Vec<T>,
+    key: impl Fn(&T) -> K,
+    what: &'static str,
+) -> Result<BTreeMap<K, T>, SnapshotError> {
+    ascending(items.iter().map(&key), what)?;
+    Ok(items.into_iter().map(|t| (key(&t), t)).collect())
+}
+
+impl Records {
+    /// The records of full-copy content.
+    fn full(content: &[u8]) -> Result<Self, SnapshotError> {
+        let [meta, namespaces, memories, vectors, edges, idempotency] =
+            sections(content, &SECTIONS)?;
+        let meta: MetaV1 = take(meta, "meta section")?;
+        let vectors = read_vectors(vectors, meta.dimension)?;
+        Ok(Self {
+            namespaces: keyed(
+                take(namespaces, "namespaces section")?,
+                |n: &NamespaceV1| n.id,
+                "namespaces not sorted by id",
+            )?,
+            memories: keyed(
+                take(memories, "memories section")?,
+                |m: &MemoryV1| m.id,
+                "memories not sorted by id",
+            )?,
+            vectors: keyed(vectors, |v| v.0, "vectors not sorted by id")?
+                .into_iter()
+                .map(|(id, (_, values))| (id, values))
+                .collect(),
+            edges: keyed(
+                take(edges, "edges section")?,
+                edge_id,
+                "edges not sorted by key",
+            )?,
+            idempotency: keyed(
+                take(idempotency, "idempotency section")?,
+                |e: &IdempotencyV1| e.key.clone(),
+                "entries not sorted by key",
+            )?,
+            meta,
+        })
+    }
+
+    /// Checks every record and builds the store with every index.
+    fn into_store(self) -> Result<Store, SnapshotError> {
+        let meta = self.meta;
+        let namespaces = decode_namespaces(self.namespaces, meta.next_namespace_id)?;
+        let memories = decode_memories(self.memories, &namespaces)?;
         let dimensions =
             usize::try_from(meta.dimension).map_err(|_| SnapshotError::Corrupt("dimension"))?;
-        let vectors = decode_vectors(vectors, &memories, dimensions)?;
-        let graph = decode_edges(edges, &memories)?;
-        let idempotency = decode_idempotency(idempotency)?;
+        let vectors = decode_vectors(self.vectors, &memories, dimensions)?;
+        let graph = decode_edges(self.edges, &memories)?;
+        let idempotency = decode_idempotency(self.idempotency)?;
 
         let model = ModelIdentity {
             id: meta.model_identity,
@@ -470,8 +505,51 @@ impl Store {
             bookkeeping: meta.bookkeeping_changes,
             forgets: meta.forget_changes,
         };
+        store.dirty = Dirty::saved_at(store.changes);
         store.rebuild_indexes();
         Ok(store)
+    }
+}
+
+fn edge_id(e: &EdgeV1) -> EdgeId {
+    (e.source, e.edge_type, e.target)
+}
+
+fn edge_v1(e: &Edge) -> EdgeV1 {
+    EdgeV1 {
+        source: *e.source.as_bytes(),
+        target: *e.target.as_bytes(),
+        edge_type: e.edge_type.as_u8(),
+        weight: e.weight,
+        auto_created: e.auto_created,
+        created_ms: e.created_at.millis(),
+    }
+}
+
+fn idempotency_v1(key: &str, e: &IdempotencyEntry) -> IdempotencyV1 {
+    IdempotencyV1 {
+        key: key.to_owned(),
+        request_hash: e.request_hash,
+        response: e.response.clone(),
+        created_ms: e.created_at.millis(),
+        memory_ids: e.text_ids.iter().map(|id| *id.as_bytes()).collect(),
+    }
+}
+
+/// The `vectors` section: `u32 dimension, u32 count`, then per vector its ID and values.
+fn put_vectors(out: &mut Vec<u8>, dimension: u32, vectors: &[(MemoryId, &[f32])]) {
+    out.extend_from_slice(&dimension.to_le_bytes());
+    #[expect(
+        clippy::expect_used,
+        reason = "a store that fits in memory holds far fewer than 2^32 vectors"
+    )]
+    let count = u32::try_from(vectors.len()).expect("vector count fits in u32");
+    out.extend_from_slice(&count.to_le_bytes());
+    for (id, values) in vectors {
+        out.extend_from_slice(id.as_bytes());
+        for v in *values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
     }
 }
 
@@ -527,13 +605,12 @@ fn memory_v1(m: &Memory) -> MemoryV1 {
 }
 
 fn decode_namespaces(
-    items: Vec<NamespaceV1>,
+    items: BTreeMap<u32, NamespaceV1>,
     next_id: u32,
 ) -> Result<BTreeMap<NamespaceId, Namespace>, SnapshotError> {
-    ascending(items.iter().map(|n| n.id), "namespaces not sorted by id")?;
     let mut names = BTreeSet::new();
     let mut out = BTreeMap::new();
-    for n in items {
+    for n in items.into_values() {
         require(n.id >= 1 && n.id < next_id, "namespace id out of range")?;
         require(
             validate_namespace_name("name", &n.name).is_ok(),
@@ -574,12 +651,11 @@ fn decode_namespaces(
 }
 
 fn decode_memories(
-    items: Vec<MemoryV1>,
+    items: BTreeMap<[u8; 16], MemoryV1>,
     namespaces: &BTreeMap<NamespaceId, Namespace>,
 ) -> Result<BTreeMap<MemoryId, Memory>, SnapshotError> {
-    ascending(items.iter().map(|m| m.id), "memories not sorted by id")?;
     let mut out = BTreeMap::new();
-    for m in items {
+    for m in items.into_values() {
         let namespace = NamespaceId::new(m.namespace);
         require(
             namespaces.contains_key(&namespace),
@@ -663,11 +739,10 @@ fn decode_memories(
 }
 
 fn decode_vectors(
-    items: Vec<(MemoryId, Vec<f32>)>,
+    items: BTreeMap<MemoryId, Vec<f32>>,
     memories: &BTreeMap<MemoryId, Memory>,
     dimensions: usize,
 ) -> Result<VectorTable, SnapshotError> {
-    ascending(items.iter().map(|(id, _)| *id), "vectors not sorted by id")?;
     let ready = memories
         .values()
         .filter(|m| m.embedding == EmbeddingState::Ready)
@@ -691,15 +766,11 @@ fn decode_vectors(
 }
 
 fn decode_edges(
-    items: Vec<EdgeV1>,
+    items: BTreeMap<EdgeId, EdgeV1>,
     memories: &BTreeMap<MemoryId, Memory>,
 ) -> Result<Graph, SnapshotError> {
-    ascending(
-        items.iter().map(|e| (e.source, e.edge_type, e.target)),
-        "edges not sorted by key",
-    )?;
     let mut graph = Graph::new();
-    for e in items {
+    for e in items.into_values() {
         let edge = Edge {
             source: MemoryId::from_bytes(e.source),
             target: MemoryId::from_bytes(e.target),
@@ -720,14 +791,10 @@ fn decode_edges(
 }
 
 fn decode_idempotency(
-    items: Vec<IdempotencyV1>,
+    items: BTreeMap<String, IdempotencyV1>,
 ) -> Result<BTreeMap<String, IdempotencyEntry>, SnapshotError> {
-    ascending(
-        items.iter().map(|e| e.key.as_str()),
-        "entries not sorted by key",
-    )?;
     let mut out = BTreeMap::new();
-    for e in items {
+    for e in items.into_values() {
         require(
             (1..=IDEMPOTENCY_KEY_MAX_BYTES).contains(&e.key.len())
                 && e.key.bytes().all(|b| (0x20..=0x7e).contains(&b)),

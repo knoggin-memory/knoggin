@@ -24,7 +24,7 @@ use crate::search::tags::TagIndex;
 use crate::search::vector::{VectorTable, is_valid_vector};
 use crate::time::Timestamp;
 
-use super::{IdempotencyEntry, NamespaceCounts, Store};
+use super::{Dirty, IdempotencyEntry, NamespaceCounts, Store};
 
 /// Fixed part of the size estimate of each memory.
 const MEMORY_OVERHEAD_BYTES: u64 = 300;
@@ -145,12 +145,14 @@ fn index_content(
 fn purge_idempotency(
     idempotency: &mut BTreeMap<String, IdempotencyEntry>,
     estimated_bytes: &mut u64,
+    dirty: &mut Dirty,
     id: MemoryId,
 ) {
-    idempotency.retain(|_, entry| {
+    idempotency.retain(|key, entry| {
         let keep = !entry.text_ids.contains(&id);
         if !keep {
             *estimated_bytes = estimated_bytes.saturating_sub(entry_bytes(entry));
+            dirty.idempotency(key);
         }
         keep
     });
@@ -177,6 +179,7 @@ impl Store {
             memory.embedding = EmbeddingState::None;
         } else if let Some(v) = vector {
             self.vectors.insert(memory.id, v);
+            self.dirty.vector(memory.id);
             memory.embedding = EmbeddingState::Ready;
         } else if memory.embedding == EmbeddingState::Ready {
             memory.embedding = EmbeddingState::Pending;
@@ -196,6 +199,7 @@ impl Store {
         self.estimated_bytes = self
             .estimated_bytes
             .saturating_add(memory_bytes(&memory, dimensions));
+        self.dirty.memory(memory.id);
         self.memories.insert(memory.id, memory);
         true
     }
@@ -223,9 +227,12 @@ impl Store {
             counts,
             estimated_bytes,
             idempotency,
+            dirty,
             ..
         } = self;
         let memory = memories.get_mut(&id)?;
+        // ponytail: no separate access-patch record; add one if measurement shows bookkeeping files dominate uploads.
+        dirty.memory(id);
         let before = memory.clone();
         let out = f(memory);
         memory.id = id;
@@ -273,11 +280,11 @@ impl Store {
         } else if moved {
             fts.set_namespace(id, after.namespace);
         }
-        if after.embedding != EmbeddingState::Ready {
-            vectors.remove(id);
+        if after.embedding != EmbeddingState::Ready && vectors.remove(id).is_some() {
+            dirty.vector(id);
         }
         if before.phase != Phase::Ghost && after.phase == Phase::Ghost {
-            purge_idempotency(idempotency, estimated_bytes, id);
+            purge_idempotency(idempotency, estimated_bytes, dirty, id);
         }
         Some(out)
     }
@@ -337,18 +344,29 @@ impl Store {
         }
         self.entities.remove(memory.namespace, id);
         self.fts.remove(id);
-        self.vectors.remove(id);
+        self.dirty.memory(id);
+        if self.vectors.remove(id).is_some() {
+            self.dirty.vector(id);
+        }
         count(
             self.counts.entry(memory.namespace).or_default(),
             &memory,
             false,
         );
         let edges = self.graph.remove_node(id);
+        for e in &edges {
+            self.dirty.edge(e.key());
+        }
         self.estimated_bytes = self
             .estimated_bytes
             .saturating_sub(memory_bytes(&memory, dimensions))
             .saturating_sub(EDGE_BYTES.saturating_mul(edges.len() as u64));
-        purge_idempotency(&mut self.idempotency, &mut self.estimated_bytes, id);
+        purge_idempotency(
+            &mut self.idempotency,
+            &mut self.estimated_bytes,
+            &mut self.dirty,
+            id,
+        );
         Some((memory, edges))
     }
 
@@ -366,6 +384,7 @@ impl Store {
             return false;
         }
         self.vectors.insert(id, vector);
+        self.dirty.vector(id);
         self.update_memory(id, |m| {
             m.embedding = EmbeddingState::Ready;
             m.embed_failures = 0;
@@ -379,6 +398,7 @@ impl Store {
         let dimensions = usize::try_from(model.dimensions).unwrap_or(0);
         self.model = model;
         self.vectors.reset(dimensions);
+        self.dirty.wholesale();
         let ids: Vec<MemoryId> = self
             .memories
             .values()
@@ -403,6 +423,7 @@ impl Store {
         let inserted = self.graph.insert(edge);
         if inserted {
             self.estimated_bytes = self.estimated_bytes.saturating_add(EDGE_BYTES);
+            self.dirty.edge(edge.key());
         }
         inserted
     }
@@ -411,6 +432,9 @@ impl Store {
     /// model change, for example).
     pub(crate) fn remove_edges_where(&mut self, drop: impl FnMut(&Edge) -> bool) -> Vec<Edge> {
         let edges = self.graph.remove_where(drop);
+        for e in &edges {
+            self.dirty.edge(e.key());
+        }
         self.estimated_bytes = self
             .estimated_bytes
             .saturating_sub(EDGE_BYTES.saturating_mul(edges.len() as u64));
@@ -436,6 +460,7 @@ impl Store {
         self.estimated_bytes = self
             .estimated_bytes
             .saturating_add(namespace_bytes(&namespace));
+        self.dirty.namespace(namespace.id);
         self.namespaces.insert(namespace.id, namespace);
         true
     }
@@ -447,6 +472,7 @@ impl Store {
         }
         self.counts.remove(&id);
         let gone = self.namespaces.remove(&id)?;
+        self.dirty.namespace(id);
         self.names.remove(&gone.name.to_ascii_lowercase());
         self.ordered.remove(&gone.name);
         self.estimated_bytes = self.estimated_bytes.saturating_sub(namespace_bytes(&gone));
@@ -456,6 +482,7 @@ impl Store {
     /// Records an idempotent answer under `key`, replacing an older one.
     pub(crate) fn insert_idempotency(&mut self, key: String, entry: IdempotencyEntry) {
         self.estimated_bytes = self.estimated_bytes.saturating_add(entry_bytes(&entry));
+        self.dirty.idempotency(&key);
         if let Some(old) = self.idempotency.insert(key, entry) {
             self.estimated_bytes = self.estimated_bytes.saturating_sub(entry_bytes(&old));
         }
@@ -464,6 +491,7 @@ impl Store {
     /// Drops the idempotent answer under `key`.
     pub(crate) fn remove_idempotency(&mut self, key: &str) -> Option<IdempotencyEntry> {
         let entry = self.idempotency.remove(key)?;
+        self.dirty.idempotency(key);
         self.estimated_bytes = self.estimated_bytes.saturating_sub(entry_bytes(&entry));
         Some(entry)
     }

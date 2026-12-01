@@ -23,7 +23,9 @@ use knoggin_core::ops::{
     AccessHit, DeleteNamespace, ForgetMemory, Idempotent, ReinforceMemory, StoreMemory,
     SupersedeMemory, UpdatePolicy, WriteContext,
 };
-use knoggin_core::snapshot::{MAX_CONTENT_FORMAT, MIN_CONTENT_FORMAT, SnapshotName};
+use knoggin_core::snapshot::{
+    MAX_CONTENT_FORMAT, MIN_CONTENT_FORMAT, SnapshotFile, SnapshotName, path,
+};
 use knoggin_core::testing::FakeProvider;
 use knoggin_core::transfer::{OnConflict, TransferRecord};
 use knoggin_core::{MemoryId, Store, StoreId, Timestamp};
@@ -465,6 +467,214 @@ fn write_v1_fixtures() {
         std::fs::create_dir_all(dir()).unwrap();
         let mut f =
             std::fs::File::create_new(dir().join(file)).expect("a fixture is never overwritten");
+        std::io::Write::write_all(&mut f, &bytes).unwrap();
+    }
+}
+
+/// The chain fixtures (`chain/`): a full copy, a change file on it, and two change files on
+/// that one: a side file written by a stale writer of generation 1, and the next open's file
+/// of generation 2. The store, and the file names.
+const CHAIN_STORE: [u8; 16] = store_bytes(4);
+const CHAIN: [&str; 4] = [
+    "0000000001-0000000001.kgs",
+    "0000000001-0000000002.0000000001-0000000001.kgc",
+    "0000000001-0000000003.0000000001-0000000002.kgc",
+    "0000000002-0000000001.0000000001-0000000002.kgc",
+];
+
+fn chain_dir() -> PathBuf {
+    dir().join("chain")
+}
+
+fn chain_file(i: usize) -> SnapshotFile {
+    SnapshotFile::from_file_name(CHAIN[i]).unwrap()
+}
+
+/// Opens the path of `point` from the folder as a host does: list, build the path, check
+/// each header against its name, decrypt, decode the chain.
+fn open_chain(point: SnapshotName) -> Store {
+    let listing: Vec<SnapshotFile> = std::fs::read_dir(chain_dir())
+        .unwrap()
+        .filter_map(|e| SnapshotFile::from_file_name(e.unwrap().file_name().to_str()?).ok())
+        .collect();
+    assert_eq!(listing.len(), CHAIN.len());
+    let store = StoreId::from_bytes(CHAIN_STORE);
+    let mut opened = path(&listing, point).unwrap().into_iter().map(|f| {
+        let bytes = std::fs::read(chain_dir().join(f.file_name())).unwrap();
+        let (header, content) = open_snapshot(&bytes).unwrap();
+        header.expect(store, f.name).unwrap();
+        header
+            .check_content_format(MIN_CONTENT_FORMAT, MAX_CONTENT_FORMAT)
+            .unwrap();
+        assert_eq!(header.created_ms, SEALED_MS);
+        (f, header.content_format, content)
+    });
+    let (first, format, base) = opened.next().unwrap();
+    let s = Store::decode_chain((first.name, format, &base), opened).unwrap();
+    assert_eq!(s.id(), store);
+    assert!(s.invariant_violations_for_test().is_empty());
+    s
+}
+
+#[test]
+fn chain_v1() {
+    let s = open_chain(chain_file(3).name);
+    assert_eq!(
+        s.memories().map(|m| m.id).collect::<Vec<_>>(),
+        [mid(1), mid(2), mid(4)],
+        "memory 3 was forgotten, the stale writer's memory 9 is not on the path"
+    );
+    assert_eq!(s.vectors().len(), 3);
+    assert_eq!(s.memory(mid(2)).unwrap().embedding, EmbeddingState::Ready);
+    assert_eq!(
+        s.memory(mid(1)).unwrap().reinforced_at,
+        Some(t(T0 + 10 * MIN))
+    );
+    assert!(
+        s.graph()
+            .iter()
+            .all(|e| e.source != mid(3) && e.target != mid(3))
+    );
+    assert!(
+        s.graph()
+            .iter()
+            .any(|e| e.edge_type == EdgeType::ParentChild)
+    );
+    let keys: Vec<&String> = s.idempotency_for_test().keys().collect();
+    assert_eq!(
+        keys,
+        ["save-4"],
+        "the entry with memory 3's text went with it"
+    );
+    let work = s.namespace_by_name("work").unwrap();
+    assert_eq!(work.policy, work_policy());
+    assert_eq!(
+        (
+            s.changes().content,
+            s.changes().bookkeeping,
+            s.changes().forgets
+        ),
+        (8, 1, 1)
+    );
+
+    // The side file is a point of its own, on the same file 2.
+    let side = open_chain(chain_file(2).name);
+    assert!(side.memory(mid(9)).is_some() && side.memory(mid(3)).is_some());
+}
+
+fn chain_store() -> Store {
+    let mut s = new_store(4);
+    let ns = serde_json::from_value(json!({ "name": "work" })).unwrap();
+    s.create_namespace(ns, &ctx(), t(T0)).unwrap();
+    save(
+        &mut s,
+        1,
+        json!({ "summary": "Maya prefers window seats" }),
+        true,
+        T0 + MIN,
+    );
+    save(
+        &mut s,
+        2,
+        json!({ "summary": "Maya books the train", "parentId": mid(1) }),
+        false,
+        T0 + 2 * MIN,
+    );
+    s.run_idempotent("save-3", [3; 32], t(T0 + 3 * MIN), |s: &mut Store| {
+        let req: StoreMemory = serde_json::from_value(
+            json!({ "summary": "Maya prefers window seats", "checkDuplicates": true }),
+        )
+        .unwrap();
+        let v = FakeProvider::new().vector(&req.summary);
+        let r = s.store_memory(req, mid(3), Some(v), &ctx(), t(T0 + 3 * MIN))?;
+        Ok((r, vec![mid(3)]))
+    })
+    .unwrap();
+    s
+}
+
+/// Writes the chain fixtures. Never run again for content format 1:
+/// `cargo nextest run -p knoggin-crypto --run-ignored only write_v1_chain_fixtures`.
+#[test]
+#[ignore = "writes the frozen fixtures; they must never be regenerated"]
+fn write_v1_chain_fixtures() {
+    let mut files: Vec<(SnapshotFile, Vec<u8>)> = Vec::new();
+    let mut s = chain_store();
+    let (_, mark) = s.encode_full();
+    files.push((chain_file(0), s.encode_as(WRITTEN_BY)));
+    s.clear_dirty(mark);
+
+    // File 2: a vector lands, a reinforcement, a new memory, a policy, an entry.
+    let model = FakeProvider::new().identity().clone();
+    let v = FakeProvider::new().vector("Maya books the train");
+    s.apply_embedding(mid(2), &model, v, t(T0 + 9 * MIN));
+    let mut r: ReinforceMemory = serde_json::from_value(json!({ "quality": 4 })).unwrap();
+    r.id = mid(1);
+    s.reinforce_memory(r, &ctx(), t(T0 + 10 * MIN)).unwrap();
+    let up = UpdatePolicy {
+        name: "work".into(),
+        policy: work_policy(),
+        dry_run: false,
+    };
+    s.update_namespace_policy(up, &ctx(), t(T0 + 11 * MIN))
+        .unwrap();
+    s.run_idempotent("save-4", [4; 32], t(T0 + 12 * MIN), |s: &mut Store| {
+        let req: StoreMemory = serde_json::from_value(
+            json!({ "summary": "Launch review on Friday", "namespace": "work" }),
+        )
+        .unwrap();
+        let v = FakeProvider::new().vector(&req.summary);
+        Ok((
+            s.store_memory(req, mid(4), Some(v), &ctx(), t(T0 + 12 * MIN))?,
+            Vec::new(),
+        ))
+    })
+    .unwrap();
+    let (content, mark) = s.encode_changes(chain_file(0).name);
+    files.push((chain_file(1), content));
+    s.clear_dirty(mark);
+
+    // Two writers build on file 2: a stale one of generation 1 saves memory 9, the next
+    // open (generation 2) forgets memory 3, which takes its edges and its entry.
+    let reopen = || {
+        Store::decode_chain(
+            (files[0].0.name, 1, &files[0].1),
+            [(files[1].0, 1, files[1].1.clone())],
+        )
+        .unwrap()
+    };
+    let mut stale = reopen();
+    save(
+        &mut stale,
+        9,
+        json!({ "summary": "A late write" }),
+        false,
+        T0 + 20 * MIN,
+    );
+    let (side, _) = stale.encode_changes(chain_file(1).name);
+    let mut next = reopen();
+    let req = ForgetMemory {
+        id: mid(3),
+        namespace: None,
+    };
+    next.forget_memory(req, &ctx(), t(T0 + 21 * MIN)).unwrap();
+    let (forget, _) = next.encode_changes(chain_file(1).name);
+    files.push((chain_file(2), side));
+    files.push((chain_file(3), forget));
+
+    std::fs::create_dir_all(chain_dir()).unwrap();
+    for (file, content) in files {
+        let name = file.name;
+        let bytes = seal_snapshot(
+            StoreId::from_bytes(CHAIN_STORE),
+            name.generation(),
+            name.sequence(),
+            SEALED_MS,
+            1,
+            content,
+        );
+        let mut f = std::fs::File::create_new(chain_dir().join(file.file_name()))
+            .expect("a fixture is never overwritten");
         std::io::Write::write_all(&mut f, &bytes).unwrap();
     }
 }

@@ -99,6 +99,7 @@ impl Store {
         // The policy feeds no index, so it is set in place.
         if let Some(namespace) = self.namespaces.get_mut(&id) {
             namespace.policy = req.policy;
+            self.dirty.namespace(id);
         }
         self.note_client_write(ctx, now);
         Ok(self.namespace_view(self.resolve_namespace(Some(&req.name))?))
