@@ -3,6 +3,7 @@
 //! role, leave or take someone out, and read the changes. Sharing needs a server with
 //! sign-in; elsewhere every route here answers `409 conflict`, reason `sharing_unavailable`.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
 
 use axum::extract::{Path, State};
@@ -21,6 +22,7 @@ use uuid::Uuid;
 use super::access::StoreRole;
 use super::check::{Caller, state_error};
 use super::control::{Answer, json, ok, path_id, store_id};
+use super::limits::rate_limited;
 use super::shapes::{AddMember, ChangeMember, ChangeView, MemberView};
 use super::{AuthMode, EdgeState, Role};
 use crate::error::{ApiError, Code};
@@ -28,8 +30,9 @@ use crate::store_api::extract::{JsonBody, QueryMap};
 
 type Edge = State<EdgeState>;
 
-/// Attempts to add someone, failed ones too, per person asking, in an hour.
-pub(super) const ADDS_PER_HOUR: f64 = 30.0;
+/// Attempts to add someone, failed ones too, per person asking, in any hour.
+const ADDS_PER_HOUR: usize = 30;
+const HOUR_MS: i64 = 3_600_000;
 /// People in one app, its owner included.
 const MAX_PEOPLE: usize = 100;
 /// Shared apps one person is in besides their own.
@@ -70,6 +73,31 @@ fn not_shared() -> ApiError {
     ApiError::new(Code::Conflict, "The owner must share this app first.").with_reason("not_shared")
 }
 
+/// The times of each person's attempts to add someone, over the last hour.
+#[derive(Debug, Default)]
+pub(crate) struct AddLog(Mutex<HashMap<UserId, VecDeque<i64>>>);
+
+impl AddLog {
+    /// Counts an attempt by `user` at `now`, or answers `rate_limited` when they made 30 in
+    /// the hour before it: at most 30 in any hour.
+    fn take(&self, user: UserId, now: i64) -> Result<(), ApiError> {
+        let mut map = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // ponytail: a sweep of every recent caller per attempt; adds are rare.
+        map.retain(|_, times| times.back().is_some_and(|t| now - t < HOUR_MS));
+        let times = map.entry(user).or_default();
+        while times.front().is_some_and(|t| now - t >= HOUR_MS) {
+            times.pop_front();
+        }
+        if let Some(first) = times.front().filter(|_| times.len() >= ADDS_PER_HOUR) {
+            let wait = (first + HOUR_MS - now + 999) / 1000;
+            metrics::counter!("knoggin_rate_limited_total", "kind" => "member_add").increment(1);
+            return Err(rate_limited(u32::try_from(wait.max(1)).unwrap_or(3600)));
+        }
+        times.push_back(now);
+        Ok(())
+    }
+}
+
 /// The answer to a refused membership write.
 fn member_error(e: StateError) -> ApiError {
     match e {
@@ -98,6 +126,13 @@ pub(crate) fn audit(store: StoreId, e: &AppEvent) {
     );
 }
 
+/// The audit lines of the entries [`EdgeState::noting_with`] kept, once their write is done.
+pub(crate) fn audit_noted(store: StoreId, noted: Mutex<Vec<AppEvent>>) {
+    for event in noted.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        audit(store, &event);
+    }
+}
+
 impl EdgeState {
     /// Sharing needs a server with sign-in: a local install and a server with sign-in off
     /// have one user.
@@ -120,10 +155,22 @@ impl EdgeState {
         subject: Option<UserId>,
         detail: Option<Value>,
     ) -> AppEvent {
+        self.event_by(Some(c), action, subject, detail)
+    }
+
+    /// An entry of `action` by the person `c`, or by the system with none (a change undone
+    /// because the request could not finish), now.
+    pub(crate) fn event_by(
+        &self,
+        c: Option<&Caller>,
+        action: AppAction,
+        subject: Option<UserId>,
+        detail: Option<Value>,
+    ) -> AppEvent {
         AppEvent {
             id: Uuid::now_v7(),
             at_ms: self.now(),
-            actor: Some(c.user.value.id),
+            actor: c.map(|c| c.user.value.id),
             actor_key: None,
             as_server_admin: false,
             action,
@@ -149,13 +196,9 @@ impl EdgeState {
             .map_err(state_error)
     }
 
-    /// The entries a change of a store record from `old` to `new` by `c` makes, for a
-    /// shared app (or one that was shared): sharing on or off, a new name, a deletion and
-    /// its undo.
+    /// The entries a change of a store record from `old` to `new` by `c` makes: sharing on
+    /// or off, a new name, a deletion and its undo.
     fn record_changes(&self, c: &Caller, old: &StoreRecord, new: &StoreRecord) -> Vec<AppEvent> {
-        if !(old.shared || new.shared) {
-            return Vec::new();
-        }
         let mut out = Vec::new();
         if old.shared != new.shared {
             let action = if new.shared {
@@ -178,20 +221,35 @@ impl EdgeState {
     }
 
     /// The `extra` of a store record update by `c`: the writes of its entries
-    /// ([`Self::record_changes`]), which it keeps in `noted` for their audit lines once
-    /// the write is done.
+    /// ([`Self::record_changes`]), as in [`Self::noting_with`].
     pub(crate) fn noting<'a>(
         &'a self,
         c: &'a Caller,
         noted: &'a Mutex<Vec<AppEvent>>,
     ) -> impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError> + 'a {
+        self.noting_with(noted, move |old, new| self.record_changes(c, old, new))
+    }
+
+    /// The `extra` of a store record update: the writes of the entries `events` finds
+    /// between the record as read and as decided, for an app that is shared or was until
+    /// this change. It keeps them in `noted`, for every store, for their audit lines once
+    /// the write is done ([`audit_noted`]).
+    pub(crate) fn noting_with<'a>(
+        &'a self,
+        noted: &'a Mutex<Vec<AppEvent>>,
+        events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent> + 'a,
+    ) -> impl Fn(&StoreRecord, &StoreRecord) -> Result<Vec<Write>, StateError> + 'a {
         move |old, new| {
-            let events = self.record_changes(c, old, new);
-            let writes = events
-                .iter()
-                .map(|e| self.inner().members.event_write(new.id, e))
-                .collect::<Result<Vec<_>, _>>()?;
-            *noted.lock().unwrap_or_else(PoisonError::into_inner) = events;
+            let found = events(old, new);
+            let writes = if old.shared || new.shared {
+                found
+                    .iter()
+                    .map(|e| self.inner().members.event_write(new.id, e))
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                Vec::new()
+            };
+            *noted.lock().unwrap_or_else(PoisonError::into_inner) = found;
             Ok(writes)
         }
     }
@@ -280,7 +338,7 @@ pub(crate) async fn add_member(
         .await?;
     // Counted before anything is looked up, so that the route cannot be used to find out
     // quickly who has an account here.
-    edge.inner().adds.take(&c.user.value.id, "member_add")?;
+    edge.inner().adds.take(c.user.value.id, edge.now())?;
     let store = store.value;
     if store.deleted_at_ms.is_some() {
         return Err(ApiError::store_deleting());

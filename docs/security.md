@@ -70,7 +70,7 @@ Without the WorkOS event sync, removing a person at the identity provider alone 
 
 ### Shared apps
 
-Everyone in a shared app can read everything in it. An app admin can add anyone who has signed in to the server, without asking them, and so learns whether an address has an account here; adds are limited to 30 an hour per person ([Apps and API keys](apps-and-keys.md#shared-apps)). Taking someone out of an app revokes the keys they made unless the app admin keeps them. Each change of people, roles and keys is recorded with the app, and logged as one line (`kind = "audit"`) with IDs only.
+Everyone in a shared app can read everything in it. An app admin can add anyone who has signed in to the server, without asking them, and so learns whether an address has an account here; adds are limited to 30 in any hour per person ([Apps and API keys](apps-and-keys.md#shared-apps)). Taking someone out of an app revokes the keys they made unless the app admin keeps them. Each change of people, roles, keys and snapshots is recorded with the app, and logged as one line (`kind = "audit"`) with IDs only; on an app that is not shared, a change of its keys, name or deletion is logged that way too.
 
 ### Namespaces
 

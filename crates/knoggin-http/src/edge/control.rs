@@ -713,7 +713,8 @@ pub(crate) async fn update_store(
 
 impl EdgeState {
     /// Whether the owner may turn sharing of `store` on or off: only for an app; on, while
-    /// they own fewer shared apps than `limits.shared_apps_per_user`; off, once nobody else
+    /// they own fewer shared apps than `limits.shared_apps_per_user` (one marked deleted is
+    /// still theirs until it is erased, and its undo needs no room); off, once nobody else
     /// is in it.
     async fn sharing_change(&self, store: &StoreRecord, shared: bool) -> Result<(), ApiError> {
         if store.kind == StoreKind::Personal {
@@ -736,7 +737,7 @@ impl EdgeState {
                 .await
                 .map_err(state_error)?
                 .iter()
-                .filter(|s| s.value.shared && s.value.deleted_at_ms.is_none())
+                .filter(|s| s.value.shared)
                 .count();
             if owned >= limit as usize {
                 return Err(ApiError::new(

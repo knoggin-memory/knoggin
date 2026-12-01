@@ -244,8 +244,8 @@ pub(crate) struct Inner {
     pub(crate) address_ceiling: Option<Buckets<IpAddr>>,
     pub(crate) per_user: Option<Buckets<UserId>>,
     pub(crate) caps: Caps,
-    /// Attempts to add someone to an app, per person asking: 30 an hour.
-    pub(crate) adds: Buckets<UserId>,
+    /// Attempts to add someone to an app, per person asking: 30 in any hour.
+    pub(crate) adds: members::AddLog,
     pub(crate) ready: AtomicBool,
     /// How a container is asked to park at once; the router sets it.
     pub(crate) ask_park: OnceLock<AskPark>,
@@ -361,10 +361,7 @@ impl EdgeState {
             }),
             per_user: config.per_user.map(Buckets::new),
             caps: Caps::default(),
-            adds: Buckets::new(Rate {
-                per_second: members::ADDS_PER_HOUR / 3600.0,
-                burst: members::ADDS_PER_HOUR,
-            }),
+            adds: members::AddLog::default(),
             ready: AtomicBool::new(true),
             ask_park: OnceLock::new(),
             snapshots: OnceLock::new(),
