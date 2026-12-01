@@ -95,7 +95,9 @@ of the request types: set them before calling (`req.id = ...`).
 `LocalBackend::new(data_dir, key_provider, Stores, retention_days, clock)`. Snapshot files live
 in `<data_dir>/stores/<store id>/`. Call `flush_records()` once a minute and at shutdown: it
 writes each store's last save (newest name, counts, last write, forget counter) into its
-record; a save that holds a new forget writes it at once. Call `thin_all(now_ms)` at start
+record; a save that holds a new forget writes it at once. Every such write (`flush_records`,
+`flush_store(id)`, the save that writes at once) ends with `StoreRecord::drop_spent_marks`,
+as a server commit does. Call `thin_all(now_ms)` at start
 and with every erase step: it thins every store folder by its record's forget rules, so a
 purge that fell due while nobody opened the store still happens. `OpenedStore::forget_epoch`
 is the record's forget counter; the host raises the loaded store's counter to it at every open
@@ -113,7 +115,39 @@ for is refused as `BackendError::Deleted`, and the host drops the store.
 
 The store call's verbs on one store: `StoreHost::save(id)` and `close(id)` (the newest
 snapshot that open committed; both wait for a load in flight first), `open(id)` (`store_locked` when it cannot be opened;
-`lock_of(id)` says why). Nothing else in the host pauses.
+`lock_of(id)` says why; `clear_lock(id)` first, for a restore). Nothing else in the host
+pauses. `StoreHost::save_error(id, error)` turns a failed `save`/`close` into the answer the
+caller gives: the storage allowance (507 `quota` with the account's figures), the upload
+budget (429 `rate_limited`), a lock or a deleted store as such, anything else `unavailable`.
+`has_unsaved(id)` says whether an open store has changes no snapshot holds.
+
+Snapshot routes (`edge::snapshots`): each process sets its `SnapshotPlace` once with
+`EdgeState::set_snapshot_place` (the daemon `local::LocalPlace`, the router
+`router::place::RouterPlace`); until then the routes answer `not_found` after the store check.
+A restore's end is counted in `knoggin_restores_total{result}` (`edge::snapshots::counted_restore`
+and `counted_drop`), by the local backend here and by the broker on a server; a cancel is
+counted by the snapshot routes, also one a failed close ends after an open began loading it.
+The store status carries `restore` always: the store's last restore, or `null`.
+After a restore's close the route opens the store in the background (`open_for_restore`): a
+failed open is tried again every 2 s while that restore still waits, and one still waiting 3
+hours after it was asked for (past a server's 2-hour park limit) is withdrawn
+(`withdraw_restore`), as a failed close's is: the last restore before it is the store's last
+restore again. So is one whose open is refused for the storage allowance or the upload budget
+(`edge::snapshots::save_refused`: the save of a close sent again after a park failed). Each
+such end counts as `failed` in `knoggin_restores_total`. It keeps no reason: `GET …/restore` then
+answers the restore before it (another `id`) or 404, so a client that watches a restore it
+started compares the `id` (`knoggin restore` does, and says the restore was dropped).
+A failed read or write of the record in that loop is tried again; the loop ends only with the
+restore's wait or with the store, and then calls `SnapshotPlace::restore_ended(store)`, as a
+cancel does after its close: on a server it takes back a park a close with no answer asked for,
+so a park that then fails leaves nothing that stops the container (a no-op by default). One task
+of a process drives a restore (`Inner::driving`). `edge::snapshots::drive_waiting_restores(edge)` drives, the same way, every
+restore still waiting `RESTORE_REDRIVE_MS` (5 minutes) after it was asked for that no task of this
+process drives (its router may have stopped), except one an operator asked for (`Actor::Operator`,
+left to the store's next open); the reconcile leader runs it every 5 minutes. It knows no restore
+before the one it drives, so it gives up only 3 hours and 5 minutes after it began driving one
+(a restore left waiting through a long outage is still opened), and 5 minutes after a refused
+save: the route's own loop, which knows the restore before, ends it first if it runs.
 
 `LocalBackend::set_quota(limit)` sets `limits.stored_bytes_per_user` (`None`, the default, is no
 cap). With a limit, `open` answers `quota_limit`, `reserve` grants up to the limit over every
@@ -181,10 +215,14 @@ the MCP client names an open store has seen (at most 32, with when), for `/v1/ui
   `RequestContext`. A route that names a store by `{id}` gets it with
   `EdgeState::store_access(caller, id, least)`, which answers the record and the caller's
   `edge::access::StoreRole`, `not_found` without one, `permission_denied` below `least`; it
-  has a row in `edge::access::ROLES` (one server admin's route, `edge::access::NO_ROW`, has
-  none). A route with no store ID acts on the store the
-  credential selects and is listed in `edge::access::SELECTED` (the router forwards exactly
-  these). Tests walk the real routes with `testing::{route_patterns, path_of,
+  has a row in `edge::access::ROLES`, whose last column lets a server admin with no role
+  (or a lower one) in the store through as an app admin on that route (the snapshot routes;
+  `Caller::server_admin_route`, set by the control check from the matched route;
+  `EdgeState::access_as` also says whether the caller has no role there: an operator). A
+  route with no store ID acts on the
+  store the credential selects and is listed in `edge::access::SELECTED` (the store layer's;
+  the router forwards exactly these) or `edge::access::SELECTED_HERE` (the edge's own snapshot
+  routes, behind the store routes' check, which also puts the `Caller` in the request). Tests walk the real routes with `testing::{route_patterns, path_of,
   allowed_methods}`. `Credential` has `Oauth` (an access token) and `Cookie` (a browser
   session from web sign-in) beside the local ones.
 - Sign-in: set `EdgeConfig::auth_mode = Oauth`, `public_url`, `test_mode` and

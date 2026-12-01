@@ -10,6 +10,6 @@ import type { StoreState } from "./StoreState";
  */
 export type StoreStatus = { state: StoreState, lockedReason: string | null, full: boolean, model: ModelState | null, embedding: EmbeddingProgress | null, 
 /**
- * The store's last restore, where this mode serves snapshots and the store has one.
+ * The store's last restore; `null` when it has none.
  */
-restore?: Restore, };
+restore: Restore | null, };

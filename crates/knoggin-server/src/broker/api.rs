@@ -23,6 +23,8 @@ pub mod paths {
     pub const COMMIT: &str = "/internal/v1/stores/{store_id}/snapshots/{sequence}/commit";
     /// `POST` [`super::RoomRequest`], answers [`super::RoomAnswer`].
     pub const ROOM: &str = "/internal/v1/stores/{store_id}/room";
+    /// `POST` [`super::RestoreFailedRequest`]: a restore's snapshot cannot be used.
+    pub const RESTORE_FAILED: &str = "/internal/v1/stores/{store_id}/restore-failed";
     /// `POST`, no body: the container has saved and leaves.
     pub const PARKED: &str = "/internal/v1/parked";
     /// `GET` and `PUT` `<prefix><object key>`, one host only.
@@ -41,6 +43,11 @@ pub mod paths {
     /// The `room` path of one store.
     pub fn room(store: StoreId) -> String {
         format!("/internal/v1/stores/{store}/room")
+    }
+
+    /// The `restore-failed` path of one store.
+    pub fn restore_failed(store: StoreId) -> String {
+        format!("/internal/v1/stores/{store}/restore-failed")
     }
 
     /// The `commit` path of one snapshot.
@@ -77,6 +84,19 @@ pub struct RestoreLink {
     pub id: Uuid,
     /// `<generation>-<sequence>` of the snapshot it loads.
     pub from: String,
+}
+
+/// The body of `restore-failed`: the restore an open handed out, and why its snapshot
+/// cannot be used (`snapshot_unreadable`, `out_of_memory`, `format_too_new`,
+/// `key_unavailable`; any other is stored as `unknown`). The restore ends as failed and
+/// the next open hands out the store's newest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreFailedRequest {
+    /// The restore's ID.
+    pub id: Uuid,
+    /// A `snake_case` reason, at most 32 characters.
+    pub reason: String,
 }
 
 /// A data key as base64url text, wiped on drop and never printed.

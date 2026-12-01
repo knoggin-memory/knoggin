@@ -242,6 +242,32 @@ async fn the_21st_manual_snapshot_is_refused() {
     let r = snapshot_now(&env, json!({})).await;
     assert_eq!(r.error(), Code::ResourceExhausted);
     assert_eq!(r.json["error"]["reason"], "snapshot_limit");
+    // All 20 are a person's: a key's is refused too, and replaces none of them.
+    let (key, _) = env
+        .key(env.personal, json!(["memory:read", "memory:write"]), 90)
+        .await;
+    let r = env
+        .bearer(
+            support::edge::fixed(),
+            &key,
+            Method::POST,
+            "/v1/snapshots",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.error(), Code::ResourceExhausted, "{}", r.json);
+    assert_eq!(r.json["error"]["reason"], "snapshot_limit");
+    let listed = list(&env).await;
+    assert_eq!(listed["limits"]["manual"], 20);
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["kind"] == "manual")
+            .all(|s| s["createdBy"]["kind"] != "key"),
+        "{listed}"
+    );
     // Kept manual snapshots do not count: keeping one makes room.
     let oldest = list(&env).await["items"]
         .as_array()
@@ -651,8 +677,9 @@ async fn a_local_restore_loads_the_snapshot_and_leaves_a_before_restore_one() {
     );
     let status = format!("/v1/stores/{}/status", env.personal);
     let r = env.local(Method::GET, &status, None).await;
-    assert!(
-        r.json.get("restore").is_none(),
+    assert_eq!(
+        r.json.get("restore"),
+        Some(&Value::Null),
         "no restore yet: {}",
         r.json
     );
@@ -729,6 +756,398 @@ async fn a_restore_refused_for_storage_can_be_asked_again_once_there_is_room() {
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
     assert_eq!(finished(&env).await["state"], "done");
     assert_eq!(summaries(&env).await, ["first"]);
+}
+
+/// A restore whose open fails while it waits is opened again until it loads; one whose
+/// store still cannot be opened three hours after it was asked for ends as one whose close
+/// failed does: it never started, and the restore before it can still be undone.
+#[tokio::test]
+async fn a_restores_open_is_tried_again_while_it_waits() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    saved(&env).await;
+    *env.place.refuse_opens.lock().unwrap() = 1;
+    let ask = json!({ "snapshot": first });
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let done = finished(&env).await;
+    assert_eq!(done["state"], "done");
+    assert_eq!(*env.place.refuse_opens.lock().unwrap(), 0);
+    assert_eq!(summaries(&env).await, ["first"]);
+
+    env.clock.advance(HOUR);
+    *env.place.refuse_opens.lock().unwrap() = u32::MAX;
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    env.clock.advance(3 * HOUR);
+    let last = finished(&env).await;
+    assert_eq!(
+        (&last["id"], &last["state"]),
+        (&done["id"], &json!("done")),
+        "{last}"
+    );
+    *env.place.refuse_opens.lock().unwrap() = 0;
+    let undo = format!("{}/undo", restore_path(&env));
+    let r = env
+        .local(Method::POST, &undo, Some(json!({ "restore": done["id"] })))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
+}
+
+/// A restore whose open is refused because the save before it was (the container's park
+/// failed, and the close ran where it serves again) ends as one whose close failed does: it
+/// never started, and the restore before it is the store's last one again and can still be
+/// undone.
+#[tokio::test]
+async fn a_restore_whose_save_is_refused_at_its_open_ends_and_keeps_the_last_restore() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    saved(&env).await;
+    let ask = json!({ "snapshot": first });
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let done = finished(&env).await;
+    assert_eq!(done["state"], "done", "{done}");
+    env.clock.advance(HOUR);
+    *env.place.refuse_open.lock().unwrap() = Some(ApiError::quota(2 << 20, 1 << 20));
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let last = finished(&env).await;
+    assert_eq!(
+        (&last["id"], &last["state"]),
+        (&done["id"], &json!("done")),
+        "{last}"
+    );
+    assert!(env.place.refuse_open.lock().unwrap().is_none());
+    let undo = format!("{}/undo", restore_path(&env));
+    let r = env
+        .local(Method::POST, &undo, Some(json!({ "restore": done["id"] })))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
+}
+
+/// A restore of `target` written and its store closed, as by a route whose router then
+/// stopped: nothing opens the store for it.
+async fn left_waiting(env: &EdgeEnv, target: SnapshotName) -> Uuid {
+    left_waiting_by(env, target, Actor::Local).await
+}
+
+/// The same, asked for by `by`.
+async fn left_waiting_by(env: &EdgeEnv, target: SnapshotName, by: Actor) -> Uuid {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    let id = Uuid::now_v7();
+    let now = env.clock.now();
+    env.stores
+        .update(env.user, env.personal, |r| {
+            let ask = RestoreAsk {
+                id,
+                target: target.into(),
+                by,
+                person: true,
+                undo_forgets: false,
+                below_floor: false,
+                undoes: None,
+                scope_restore: None,
+            };
+            r.begin_restore(&ask, now).unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    env.place
+        .call(env.personal, StoreVerb::Close)
+        .await
+        .unwrap();
+    id
+}
+
+/// A restore left waiting by a router that stopped: once it has waited a few minutes, the
+/// reconcile leader's look for restores that still wait opens its store, and it loads.
+#[tokio::test]
+async fn a_restore_left_waiting_by_a_router_that_stopped_is_opened_by_the_leader() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    let id = left_waiting(&env, first).await;
+    // Its own router may still drive it: for a few minutes it is left alone.
+    drive_waiting_restores(&env.edge).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    env.clock.advance(5 * MINUTE);
+    drive_waiting_restores(&env.edge).await;
+    let done = finished(&env).await;
+    assert_eq!(
+        (&done["id"], &done["state"]),
+        (&json!(id), &json!("done")),
+        "{done}"
+    );
+    assert_eq!(summaries(&env).await, ["first"]);
+}
+
+/// A restore left waiting by a router that stopped, whose store cannot be opened, ends 3
+/// hours and 5 minutes after the leader began driving it, after its own router's loop
+/// would have: that loop knew the restore before it, the leader's does not, so the store is
+/// left with no last restore.
+#[tokio::test]
+async fn a_restore_left_waiting_that_never_opens_ends_after_its_own_routers_loop_would_have() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    left_waiting(&env, first).await;
+    *env.place.refuse_opens.lock().unwrap() = u32::MAX;
+    env.clock.advance(5 * MINUTE);
+    drive_waiting_restores(&env.edge).await;
+    env.clock.advance(3 * HOUR);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    env.clock.advance(5 * MINUTE);
+    ended_with_no_last_restore(&env).await;
+}
+
+/// Waits until the store's waiting restore has ended and left it with no last restore.
+async fn ended_with_no_last_restore(env: &EdgeEnv) {
+    for _ in 0..3000 {
+        let r = env.local(Method::GET, &restore_path(env), None).await;
+        if r.status == StatusCode::NOT_FOUND {
+            return;
+        }
+        assert_eq!(r.json["state"], "waiting", "{}", r.json);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the restore did not end");
+}
+
+/// A restore left waiting through a router outage longer than the 3 hours a route tries to
+/// open its store: the leader still opens the store when it starts, and the restore loads.
+#[tokio::test]
+async fn a_restore_waiting_through_a_long_outage_is_loaded_not_dropped() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    let id = left_waiting(&env, first).await;
+    env.clock.advance(4 * HOUR);
+    drive_waiting_restores(&env.edge).await;
+    let done = finished(&env).await;
+    assert_eq!(
+        (&done["id"], &done["state"]),
+        (&json!(id), &json!("done")),
+        "{done}"
+    );
+    assert_eq!(summaries(&env).await, ["first"]);
+}
+
+/// A restore an operator asked for (`knoggin admin restore`) is left to the store's next
+/// open, as that command says: the leader does not drive it.
+#[tokio::test]
+async fn a_restore_an_operator_left_waiting_is_left_to_the_next_open() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    left_waiting_by(&env, first, Actor::Operator).await;
+    env.clock.advance(10 * MINUTE);
+    drive_waiting_restores(&env.edge).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    assert!(!env.host.is_open(env.personal), "nothing opened the store");
+}
+
+/// A restore left waiting by a router that stopped, whose save before the open is refused:
+/// the leader, which knows no restore before it, ends it only 5 minutes after the refusal,
+/// by when the route's own loop, had it still run, would have ended it.
+#[tokio::test]
+async fn the_leader_ends_a_restore_whose_save_is_refused_only_5_minutes_later() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    left_waiting(&env, first).await;
+    *env.place.refuse_saves.lock().unwrap() = Some(ApiError::quota(2 << 20, 1 << 20));
+    env.clock.advance(5 * MINUTE);
+    drive_waiting_restores(&env.edge).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    env.clock.advance(5 * MINUTE);
+    ended_with_no_last_restore(&env).await;
+}
+
+/// A state database whose next `gets` reads and `writes` writes fail, as an outage would.
+#[derive(Debug)]
+struct Outage {
+    inner: std::sync::Arc<dyn knoggin_state::StateDb>,
+    gets: std::sync::atomic::AtomicU32,
+    writes: std::sync::atomic::AtomicU32,
+}
+
+impl Outage {
+    fn hit(n: &std::sync::atomic::AtomicU32) -> Result<(), knoggin_state::StateError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match n.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+            Ok(_) => Err(knoggin_state::StateError::Unavailable(
+                "a test's outage".into(),
+            )),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl knoggin_state::StateDb for Outage {
+    async fn get(
+        &self,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<knoggin_state::Item>, knoggin_state::StateError> {
+        Self::hit(&self.gets)?;
+        self.inner.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        sk_prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.query(pk, sk_prefix, limit, after).await
+    }
+
+    async fn write(
+        &self,
+        writes: Vec<knoggin_state::Write>,
+    ) -> Result<(), knoggin_state::StateError> {
+        Self::hit(&self.writes)?;
+        self.inner.write(writes).await
+    }
+
+    async fn scan(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.scan(after, limit).await
+    }
+}
+
+/// A restore left waiting by a router that stopped is driven by another router, the
+/// leader. Reads and writes of the record that fail on the way are tried again, and the
+/// restore still ends when its time is up.
+#[tokio::test]
+async fn another_router_ends_a_waiting_restore_through_failed_reads_and_writes() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    use std::sync::atomic::Ordering::SeqCst;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    left_waiting(&env, first).await;
+    let db = std::sync::Arc::new(Outage {
+        inner: env.db.clone(),
+        gets: 0.into(),
+        writes: 0.into(),
+    });
+    let (leader, leaders) = env.another_edge(db.clone()).await;
+    *leaders.refuse_opens.lock().unwrap() = u32::MAX;
+    env.clock.advance(5 * MINUTE);
+    drive_waiting_restores(&leader).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    db.gets.store(2, SeqCst);
+    db.writes.store(2, SeqCst);
+    env.clock.advance(3 * HOUR + 5 * MINUTE);
+    ended_with_no_last_restore(&env).await;
+    assert_eq!(
+        (db.gets.load(SeqCst), db.writes.load(SeqCst)),
+        (0, 0),
+        "every failure was met"
+    );
+}
+
+/// Two routers drive the same restore: the one that took it, and the leader once it has
+/// waited 5 minutes. When the save before the open is refused, the route's loop ends it
+/// and the restore before it stays the store's last and can be undone; the leader's,
+/// which knows no restore before, does not end it first.
+#[tokio::test]
+async fn a_refused_restore_driven_by_two_routers_keeps_the_last_restore() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    saved(&env).await;
+    let ask = json!({ "snapshot": first });
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let done = finished(&env).await;
+    assert_eq!(done["state"], "done", "{done}");
+    env.clock.advance(HOUR);
+    *env.place.refuse_opens.lock().unwrap() = u32::MAX;
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    env.clock.advance(5 * MINUTE);
+    // The leader's loop has its save refused first.
+    let (leader, leaders) = env.another_edge(env.db.clone()).await;
+    *leaders.refuse_saves.lock().unwrap() = Some(ApiError::quota(2 << 20, 1 << 20));
+    drive_waiting_restores(&leader).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    *env.place.refuse_saves.lock().unwrap() = Some(ApiError::quota(2 << 20, 1 << 20));
+    *env.place.refuse_opens.lock().unwrap() = 0;
+    let last = finished(&env).await;
+    assert_eq!(
+        (&last["id"], &last["state"]),
+        (&done["id"], &json!("done")),
+        "{last}"
+    );
+    *env.place.refuse_saves.lock().unwrap() = None;
+    let undo = format!("{}/undo", restore_path(&env));
+    let r = env
+        .local(Method::POST, &undo, Some(json!({ "restore": done["id"] })))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
 }
 
 /// An undo whose save before the close is refused for storage leaves the restore it undoes as
@@ -885,6 +1304,9 @@ async fn a_waiting_restore_is_cancelled_and_the_store_keeps_its_state() {
     assert_eq!(r.json["state"], "waiting", "{}", r.json);
     let r = env.local(Method::DELETE, &restore_path(&env), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    // A park the closes for the restore asked for is taken back: one that fails would
+    // otherwise get the container stopped with its unsaved changes.
+    assert_eq!(env.place.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
     let r = env.local(Method::GET, &restore_path(&env), None).await;
     assert_eq!(r.json["state"], "cancelled", "{}", r.json);
     assert!(r.json["finishedAt"].is_string(), "{}", r.json);
@@ -1078,4 +1500,263 @@ async fn the_list_labels_each_point_and_refuses_a_bad_hour() {
             .unwrap(),
     );
     assert_eq!(id.generation, 1);
+}
+
+/// Snapshot now with an API key on the route with no store ID: keys and access tokens hold
+/// at most 5 of the manual snapshots, and a sixth replaces the oldest of theirs, which goes
+/// back to thinning. A person's manual snapshot is never replaced.
+#[tokio::test]
+async fn a_keys_sixth_manual_snapshot_replaces_its_oldest() {
+    use support::edge::fixed;
+    let env = env().await;
+    let (key, _) = env
+        .key(env.personal, json!(["memory:read", "memory:write"]), 90)
+        .await;
+    remember(&env, "by a person").await;
+    let person = snapshot_now(&env, json!({})).await;
+    assert_eq!(person.status, StatusCode::CREATED, "{}", person.json);
+    let person = person.json["id"].as_str().unwrap().to_owned();
+    env.clock.advance(MINUTE + 1);
+    let mut made = Vec::new();
+    for i in 0..6 {
+        remember(&env, &format!("memory {i}")).await;
+        let r = env
+            .bearer(
+                fixed(),
+                &key,
+                Method::POST,
+                "/v1/snapshots",
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{i}: {}", r.json);
+        assert_eq!(r.json["createdBy"]["kind"], "key");
+        made.push(r.json["id"].as_str().unwrap().to_owned());
+        env.clock.advance(MINUTE + 1);
+    }
+    let listed = list(&env).await;
+    let mut manual: Vec<String> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "manual")
+        .map(|s| s["id"].as_str().unwrap().to_owned())
+        .collect();
+    manual.sort();
+    let mut want: Vec<String> = made[1..].to_vec();
+    want.push(person);
+    want.sort();
+    assert_eq!(manual, want);
+    assert_eq!(listed["limits"]["manual"], 6);
+    // The replaced one is an ordinary snapshot again.
+    assert!(
+        item(&env, &made[0])
+            .await
+            .is_none_or(|s| s["kind"] == "automatic")
+    );
+}
+
+/// An app's key on every snapshot route with no store ID, walked from the real routes,
+/// naming the owner's personal store by the header or by the parameter: refused, and the
+/// personal store is not touched.
+#[tokio::test]
+async fn an_app_key_naming_another_store_is_refused_on_every_snapshot_route() {
+    use knoggin_http::edge::access::SELECTED_HERE;
+    use knoggin_http::testing::{allowed_methods, route_patterns};
+    use support::edge::fixed;
+
+    let env = env().await;
+    let app = env.app("Work").await;
+    let (key, _) = env
+        .key(
+            app,
+            json!(["memory:read", "memory:write", "snapshots:manage"]),
+            90,
+        )
+        .await;
+    remember(&env, "personal").await;
+    let newest = saved(&env).await;
+    let personal = env.personal.to_string();
+    let auth = format!("Bearer {key}");
+    let patterns = route_patterns(&env.app);
+    let mut walked = 0;
+    for pattern in SELECTED_HERE {
+        assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
+        let path = pattern.replace("{snapshotId}", &newest);
+        let r = env.bearer(fixed(), &key, Method::TRACE, &path, None).await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{pattern}");
+        for method in allowed_methods(&r.headers) {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let body = match method {
+                Method::POST if pattern.ends_with("/undo") => {
+                    Some(json!({ "restore": Uuid::now_v7() }))
+                }
+                Method::POST if *pattern == "/v1/restore" => Some(json!({ "snapshot": newest })),
+                Method::POST => Some(json!({})),
+                Method::PATCH => Some(json!({ "kept": true })),
+                _ => None,
+            };
+            let by_header = env
+                .call(
+                    fixed(),
+                    method.clone(),
+                    &path,
+                    body.clone(),
+                    &[("authorization", &auth), ("knoggin-store", &personal)],
+                )
+                .await;
+            assert_eq!(
+                by_header.error(),
+                Code::InvalidArgument,
+                "{method} {path}: {}",
+                by_header.json
+            );
+            let by_param = env
+                .call(
+                    fixed(),
+                    method.clone(),
+                    &format!("{path}?store={personal}"),
+                    body,
+                    &[("authorization", &auth)],
+                )
+                .await;
+            assert!(
+                by_param.status.is_client_error() && by_param.status != StatusCode::NOT_FOUND,
+                "{method} {path}: {}",
+                by_param.json
+            );
+            walked += 1;
+        }
+    }
+    assert_eq!(walked, 8, "every method of every route");
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert!(record.marks.is_empty(), "{:?}", record.marks);
+    assert_eq!((record.restore, record.last_restore), (None, None));
+}
+
+/// What each key permission may do on the routes with no store ID: any key lists, a key
+/// that writes takes a snapshot, and only `snapshots:manage` keeps, deletes and restores. A
+/// key never brings forgotten memories back, whatever its permissions.
+#[tokio::test]
+async fn each_key_permission_reaches_its_own_snapshot_actions() {
+    use support::edge::fixed;
+    let env = env().await;
+    let p = env.personal;
+    let (read, _) = env.key(p, json!(["memory:read"]), 90).await;
+    let (write, _) = env.key(p, json!(["memory:read", "memory:write"]), 90).await;
+    let (manage, _) = env
+        .key(
+            p,
+            json!(["snapshots:manage", "memory:write", "memory:read"]),
+            90,
+        )
+        .await;
+    // Managing snapshots needs writing.
+    let r = env
+        .local(
+            Method::POST,
+            &format!("/v1/stores/{p}/keys"),
+            Some(json!({ "name": "odd", "permissions": ["memory:read", "snapshots:manage"] })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::InvalidArgument, "{}", r.json);
+    let call = |key: &str, method: Method, path: &str, body: Option<Value>| {
+        let key = key.to_owned();
+        let path = path.to_owned();
+        let env = &env;
+        async move { env.bearer(fixed(), &key, method, &path, body).await }
+    };
+    let first = remember(&env, "first").await;
+    let before = saved(&env).await;
+    for key in [&read, &write, &manage] {
+        let r = call(key, Method::GET, "/v1/snapshots", None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    }
+    let r = call(&read, Method::POST, "/v1/snapshots", Some(json!({}))).await;
+    assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    let r = call(&write, Method::POST, "/v1/snapshots", Some(json!({}))).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    for key in [&read, &write] {
+        for (method, path, body) in [
+            (
+                Method::PATCH,
+                format!("/v1/snapshots/{before}"),
+                Some(json!({ "kept": true })),
+            ),
+            (Method::DELETE, format!("/v1/snapshots/{before}"), None),
+            (
+                Method::POST,
+                "/v1/snapshots".to_owned(),
+                Some(json!({ "keep": true })),
+            ),
+            (
+                Method::POST,
+                "/v1/restore".to_owned(),
+                Some(json!({ "snapshot": before })),
+            ),
+            (Method::DELETE, "/v1/restore".to_owned(), None),
+        ] {
+            let r = call(key, method.clone(), &path, body).await;
+            assert_eq!(r.error(), Code::PermissionDenied, "{method} {path}");
+        }
+    }
+    let r = call(
+        &manage,
+        Method::PATCH,
+        &format!("/v1/snapshots/{before}"),
+        Some(json!({ "kept": true })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["keptBy"]["kind"], "key");
+    // A forget, then a restore to before it: a person may, with the tick; a key never.
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "second").await;
+    let r = env
+        .local(Method::DELETE, &format!("/v1/memories/{first}"), None)
+        .await;
+    assert!(r.status.is_success(), "{}", r.json);
+    saved(&env).await;
+    for key in [&read, &write, &manage] {
+        for (path, body) in [
+            (
+                "/v1/restore",
+                json!({ "snapshot": before, "undoForgets": true }),
+            ),
+            (
+                "/v1/restore/undo",
+                json!({ "restore": Uuid::now_v7(), "undoForgets": true }),
+            ),
+        ] {
+            let r = call(key, Method::POST, path, Some(body)).await;
+            assert_eq!(r.error(), Code::PermissionDenied, "{path}: {}", r.json);
+        }
+    }
+    // Without the tick the manage key is refused as a person would be.
+    let r = call(
+        &manage,
+        Method::POST,
+        "/v1/restore",
+        Some(json!({ "snapshot": before })),
+    )
+    .await;
+    assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    let record = env.stores.get(p).await.unwrap().unwrap().value;
+    assert_eq!((record.restore, record.last_restore), (None, None));
+    // A restore to a snapshot after the forget is the manage key's to ask.
+    let after = point(&env).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "third").await;
+    saved(&env).await;
+    let r = call(
+        &manage,
+        Method::POST,
+        "/v1/restore",
+        Some(json!({ "snapshot": after })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["requestedBy"]["kind"], "key");
+    let r = call(&read, Method::GET, "/v1/restore", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
 }

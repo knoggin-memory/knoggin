@@ -595,6 +595,14 @@ impl Mark {
     pub fn kept_at(&self, now_ms: i64) -> bool {
         self.keepers.iter().any(|k| k.live_at(now_ms))
     }
+
+    /// Whether the snapshot counts toward its account's storage at `now_ms`: someone who is
+    /// not a server operator keeps it. An operator's keep counts against nobody.
+    pub fn counts_at(&self, now_ms: i64) -> bool {
+        self.keepers
+            .iter()
+            .any(|k| !k.operator && k.live_at(now_ms))
+    }
 }
 
 /// Someone who keeps a snapshot.
@@ -1555,7 +1563,8 @@ impl StoreRecord {
     /// A restore asked for at `now_ms`, with the checks of a restore request, in this order:
     /// the store is marked deleted; a restore is unfinished (`RestoreRefused::Waiting`); an
     /// undo that does not undo the store's last restore (`NotAnUndo`); past the rate (one in
-    /// 5 minutes, except such an undo, and 6 an hour); then the checks of `ask_restore`,
+    /// 5 minutes, except such an undo, and 6 an hour; a server operator's restore,
+    /// `Actor::Operator`, is not held to it, and still counts); then the checks of `ask_restore`,
     /// where a target that brings forgotten memories back is refused to anyone but a person
     /// (never an API key, whatever `RestoreAsk::person` says). Nothing is written when
     /// refused.
@@ -1575,12 +1584,14 @@ impl StoreRecord {
         }
         let recent = self.recent_restores(now_ms);
         let mut wait = 0;
-        if ask.undoes.is_none()
+        if ask.by != Actor::Operator
+            && ask.undoes.is_none()
             && let Some(last) = recent.iter().max()
         {
             wait = wait.max(last.saturating_add(RESTORE_GAP_MS).saturating_sub(now_ms));
         }
-        if recent.len() >= RESTORES_PER_HOUR
+        if ask.by != Actor::Operator
+            && recent.len() >= RESTORES_PER_HOUR
             && let Some(first) = recent.iter().min()
         {
             wait = wait.max(first.saturating_add(HOUR_MS).saturating_sub(now_ms));
@@ -1694,24 +1705,28 @@ impl StoreRecord {
     }
 
     /// The restore `id` ends before its store was closed for it: the save before the close
-    /// failed, or its snapshot was just removed. While no open has loaded it, it never
-    /// started and leaves no trace: `earlier`, the last restore `begin_restore` replaced,
-    /// is the store's last restore again, so the restore rate is as it was and that
-    /// restore can still be undone. One an open already loaded is cancelled
-    /// (`cancel_restore`). Another restore, or one that has ended, is left alone.
-    pub fn withdraw_restore(&mut self, id: Uuid, earlier: Option<StoreRestore>, now_ms: i64) {
-        let Some(state) = self
+    /// failed, or its snapshot was just removed. While it waits (no open has begun loading
+    /// it), it never started and leaves no trace: `earlier`, the last restore
+    /// `begin_restore` replaced, is the store's last restore again, so the restore rate is
+    /// as it was and that restore can still be undone. Returns whether it was withdrawn.
+    /// One an open already began loading (`Running`), another restore, or one that has
+    /// ended is left alone: end a running one with `cancel_restore`.
+    pub fn withdraw_restore(
+        &mut self,
+        id: Uuid,
+        earlier: Option<StoreRestore>,
+        now_ms: i64,
+    ) -> bool {
+        if !self
             .last_restore
             .as_ref()
-            .filter(|l| l.id == id && l.state.unfinished())
-            .map(|l| l.state)
-        else {
-            return;
-        };
-        self.cancel_restore(Some(now_ms));
-        if state == RestoreState::Waiting {
-            self.last_restore = earlier;
+            .is_some_and(|l| l.id == id && l.state == RestoreState::Waiting)
+        {
+            return false;
         }
+        self.cancel_restore(Some(now_ms));
+        self.last_restore = earlier;
+        true
     }
 
     fn end_restore(&mut self, state: RestoreState, reason: Option<&str>, now_ms: Option<i64>) {
@@ -1767,10 +1782,11 @@ impl StoreRecord {
     /// `keeper` keeps snapshot `name` (replacing an earlier keep by the same one); refused
     /// when the record holds `MAX_KEEPERS` other keepers, or there is no room for it. A keep
     /// until released takes back a delete marker (a delete, or a release that left nothing
-    /// holding it): a kept snapshot is never removed for one. When
-    /// nobody kept it before (keepers whose time is over are dropped first, with what they
-    /// counted), it counts `counted_bytes` (what restoring it needs that no other kept
-    /// snapshot holds already) toward `kept_bytes` from now on.
+    /// holding it): a kept snapshot is never removed for one. When it did not count before
+    /// (nobody but a server operator kept it; keepers whose time is over are dropped first,
+    /// with what they counted) and counts now (`Mark::counts_at`), it counts `counted_bytes`
+    /// (what restoring it needs that no other kept snapshot holds already) toward
+    /// `kept_bytes` from now on.
     pub fn keep(
         &mut self,
         name: Newest,
@@ -1788,14 +1804,14 @@ impl StoreRecord {
             return Err(MarksFull);
         }
         let mark = self.mark_of(name, now_ms)?;
-        let was_kept = mark.kept_at(now_ms);
+        let counted = mark.counts_at(now_ms);
         mark.keepers.retain(|k| k.by != keeper.by);
         mark.keepers.push(keeper);
         if keeper.until_ms.is_none() {
             mark.delete_due_ms = None;
             mark.released = false;
         }
-        if !was_kept && mark.kept_at(now_ms) {
+        if !counted && mark.counts_at(now_ms) {
             mark.counted_bytes = counted_bytes;
             self.kept_bytes = self.kept_bytes.saturating_add(counted_bytes);
         }
@@ -1814,8 +1830,9 @@ impl StoreRecord {
 
     /// Drops the marks that protect nothing at `now_ms`: below the floor; deleted more than
     /// an hour ago; or not deleted, kept by nobody, and past their keep-until time. Keepers
-    /// whose time is over are dropped, and a mark nobody keeps no longer counts toward
-    /// `kept_bytes`. Every writer of the record calls it.
+    /// whose time is over are dropped, and a mark that no longer counts (`Mark::counts_at`:
+    /// nobody, or only a server operator, keeps it) no longer counts toward `kept_bytes`.
+    /// Every writer of the record calls it.
     pub fn drop_spent_marks(&mut self, now_ms: i64) {
         let floor = self.floor_at(now_ms);
         let mut freed = 0u64;
@@ -1826,7 +1843,7 @@ impl StoreRecord {
                     Some(t) => now_ms <= t.saturating_add(HOUR_MS),
                     None => !m.keepers.is_empty() || m.keep_until_ms.is_some_and(|t| now_ms < t),
                 };
-            if !protects || m.keepers.is_empty() {
+            if !protects || !m.counts_at(now_ms) {
                 freed = freed.saturating_add(m.counted_bytes);
                 m.counted_bytes = 0;
             }
@@ -2054,7 +2071,7 @@ pub struct AppEvent {
     pub id: Uuid,
     /// When.
     pub at_ms: i64,
-    /// The person who did it; `None` for the system.
+    /// The person who did it; `None` for the system and for a key.
     pub actor: Option<UserId>,
     /// The key that did it.
     pub actor_key: Option<Uuid>,
@@ -2072,7 +2089,7 @@ impl Record for AppEvent {
     const SEALED: &'static [&'static str] = &["detail"];
 }
 
-/// The two permissions of an API key.
+/// The permissions of an API key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Permission {
     /// Read memories.
@@ -2081,6 +2098,20 @@ pub enum Permission {
     /// Write memories.
     #[serde(rename = "memory:write")]
     Write,
+    /// Rename, keep, delete and restore the store's snapshots. Only with `Write`.
+    #[serde(rename = "snapshots:manage")]
+    ManageSnapshots,
+}
+
+impl Permission {
+    /// As in the API: `memory:read`, `memory:write`, `snapshots:manage`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "memory:read",
+            Self::Write => "memory:write",
+            Self::ManageSnapshots => "snapshots:manage",
+        }
+    }
 }
 
 /// `key#<hash of the whole key>` / `-`.
@@ -2100,7 +2131,7 @@ pub struct ApiKey {
     pub name: Sensitive<String>,
     /// The first 8 characters of the random part.
     pub prefix: String,
-    /// `memory:read`, or both.
+    /// `memory:read`; or with `memory:write`; or both and `snapshots:manage`.
     pub permissions: Vec<Permission>,
     /// When the key was created.
     pub created_ms: i64,
@@ -2283,7 +2314,8 @@ impl Lease {
         self.generation.saturating_add(1).max(secs)
     }
 
-    /// Changes the state. Parking also clears the park request: no other write does.
+    /// Changes the state. Parking also clears the park request; besides that only
+    /// `withdraw_park` does.
     pub fn set_state(&mut self, state: LeaseState, now: i64) {
         if state == LeaseState::Parked {
             self.park_requested = None;
@@ -2301,6 +2333,17 @@ impl Lease {
         }
         self.park_requested = Some(reason);
         self.park_requested_ms = Some(now);
+        true
+    }
+
+    /// Takes back a standing park request of `reason`: what it stood for was done another
+    /// way. Returns whether one was taken back.
+    pub fn withdraw_park(&mut self, reason: ParkReason) -> bool {
+        if self.park_requested != Some(reason) {
+            return false;
+        }
+        self.park_requested = None;
+        self.park_requested_ms = None;
         true
     }
 

@@ -174,26 +174,6 @@
         }
       }
     },
-    "/v1/admin/stores/{id}/snapshots": {
-      "get": {
-        "tags": [
-          "admin"
-        ],
-        "operationId": "snapshots",
-        "responses": {
-          "404": {
-            "description": "The snapshot list exists on a server only",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/v1/context": {
       "get": {
         "tags": [
@@ -1822,6 +1802,138 @@
         }
       }
     },
+    "/v1/restore": {
+      "get": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "get_restore_selected",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restore"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "restore_selected",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A dry run: the pick",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restore"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restore"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "cancel_selected",
+        "responses": {
+          "204": {
+            "description": "Cancelled"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/restore/undo": {
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "undo_selected",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UndoRestore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restore"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/session": {
       "get": {
         "tags": [
@@ -1834,6 +1946,169 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/snapshots": {
+      "get": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "list_selected",
+        "parameters": [
+          {
+            "name": "hour",
+            "in": "query",
+            "description": "An RFC 3339 hour: list the points folded into it",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotList"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "snapshot_now_selected",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSnapshot"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Nothing changed since the newest snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/snapshots/{snapshotId}": {
+      "delete": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "delete_selected",
+        "parameters": [
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed in 24 hours unless undone"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "update_selected",
+        "parameters": [
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSnapshot"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
                 }
               }
             }
@@ -4266,7 +4541,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/UserId",
-                "description": "The person who did it; `null` for the system."
+                "description": "The person who did it; `null` for the system and for a key."
               },
               {
                 "type": "null"
@@ -4339,7 +4614,7 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/UserId",
-                      "description": "The person who did it; `null` for the system."
+                      "description": "The person who did it; `null` for the system and for a key."
                     },
                     {
                       "type": "null"
@@ -4866,7 +5141,7 @@
             "items": {
               "type": "string"
             },
-            "description": "`[\"memory:read\"]` or both (the default)."
+            "description": "`[\"memory:read\"]`, both memory permissions (the default), or both and\n`snapshots:manage` (rename, keep, delete and restore the store's snapshots)."
           }
         },
         "additionalProperties": false
@@ -9155,7 +9430,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Restore",
-                "description": "The store's last restore, where this mode serves snapshots and the store has one."
+                "description": "The store's last restore; `null` when it has none."
               },
               {
                 "type": "null"

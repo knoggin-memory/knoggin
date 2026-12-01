@@ -4,7 +4,7 @@ import { pick, pollDelay, status } from './status.svelte';
 import { ApiError } from './api/client';
 import type { StoreStatus } from './api/shapes';
 
-const ready: StoreStatus = { state: 'ready', lockedReason: null, full: false, model: { state: 'ready', identity: 'fake-64', name: 'Fake model' }, embedding: { pending: 0, total: 3 } };
+const ready: StoreStatus = { state: 'ready', lockedReason: null, full: false, model: { state: 'ready', identity: 'fake-64', name: 'Fake model' }, embedding: { pending: 0, total: 3 }, restore: null };
 const base = { notRunning: false, remote: false, locked: null, upgrading: undefined, unavailable: null, waking: false, full: false, status: ready };
 
 describe('one waiting indicator at a time, in order', () => {

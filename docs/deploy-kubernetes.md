@@ -90,6 +90,7 @@ The chart sets these for you from its values. Set one by hand in the router's co
 | `limits.stored_bytes_per_user` | 268435456 | The most one person stores, 256 MiB. `0` turns the cap off; 1 to 1,048,575 is refused. Through `router.extraEnv` as `KNOGGIN_LIMITS__STORED_BYTES_PER_USER` ([Operations](operations.md#storage-per-account)) |
 | `limits.stored_bytes_per_shared_app` | 268435456 | The same for each shared app, `KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP` |
 | `limits.shared_apps_per_user` | 5 | Shared apps one person may own. `0` turns sharing off. `KNOGGIN_LIMITS__SHARED_APPS_PER_USER` ([Apps and keys](apps-and-keys.md#shared-apps)) |
+| `limits.kept_snapshots_per_store` | 10 | Kept snapshots per store. `0` refuses new keeps; snapshots kept already stay kept. `KNOGGIN_LIMITS__KEPT_SNAPSHOTS_PER_STORE` |
 | `containers.start_seconds` | 120 | 30 to 1800. How long a container may take from launch to ready. The chart sets 300, because a new node may have to join and the image be pulled. Holds on every launcher |
 | `internal.router_url` | required | `https://<internal Service>.<namespace>.svc:8443`. How user pods reach the routers |
 

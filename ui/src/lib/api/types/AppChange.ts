@@ -8,7 +8,7 @@ import type { JsonValue } from "./serde_json/JsonValue";
  */
 export type AppChange = { id: string, at: string, 
 /**
- * The person who did it; `null` for the system.
+ * The person who did it; `null` for the system and for a key.
  */
 actor: UserId | null, 
 /**

@@ -469,8 +469,7 @@ fn no_marker_reaches_a_log_the_metrics_page_or_the_data_folder() {
         ("GET", format!("/v1/stores/{app_id}"), 200),
         ("GET", format!("/v1/stores/{app_id}/keys"), 200),
         ("GET", format!("/v1/stores/{app_id}/status"), 200),
-        // The snapshot list exists on a server only.
-        ("GET", format!("/v1/admin/stores/{app_id}/snapshots"), 404),
+        ("GET", format!("/v1/stores/{app_id}/snapshots"), 200),
         ("DELETE", format!("/v1/stores/{app_id}/keys/{new_id}"), 204),
         ("DELETE", format!("/v1/stores/{app_id}"), 200),
         ("POST", format!("/v1/stores/{app_id}/undelete"), 200),

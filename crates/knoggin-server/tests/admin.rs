@@ -1661,10 +1661,17 @@ async fn the_admin_snapshot_list_labels_every_object() {
     assert_eq!(items[0]["retainedBecause"], "newest");
     assert_eq!(items[0]["sizeBytes"], 9);
     assert_eq!(items[1]["retainedBecause"], serde_json::Value::Null);
-    for item in items {
+    for (item, seq) in items.iter().zip([2, 1]) {
         assert_eq!(item["removeAt"], serde_json::Value::Null);
         assert_eq!(item["removeBecause"], serde_json::Value::Null);
         assert_eq!(item["holdsForgotten"], false);
+        // Where it is: the object's path, a full copy built on nothing.
+        assert_eq!(
+            item["path"],
+            names::snapshot_key(a.store, SnapshotName::new(7, seq).unwrap())
+        );
+        assert_eq!(item["storage"], "full");
+        assert_eq!(item["prev"], serde_json::Value::Null);
     }
 }
 
@@ -1728,6 +1735,61 @@ async fn a_restore_parks_only_that_slot() {
         Some(ParkReason::Restore)
     );
     assert_eq!(rig.lease_of(Slot::Store(x)).await.park_requested(), None);
+}
+
+/// An operator's restore and its cancel in a shared app are in the app's changes, as a
+/// server admin's with no person and no key, in the same write as the restore.
+#[tokio::test]
+async fn an_operators_restore_and_cancel_are_in_a_shared_apps_changes() {
+    use knoggin_state::record::AppAction;
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let app = rig.app(a.user, "team").await;
+    rig.stores
+        .update(a.user, app, |r| {
+            r.shared = true;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let name = SnapshotName::new(rig.generation(), 1).unwrap();
+    rig.storage.insert(
+        &names::snapshot_key(app, name),
+        bytes::Bytes::from_static(b"s"),
+        Timestamp::from_millis(rig.clock.now()),
+    );
+    admin
+        .restore(app, name, NO_FLAGS, Duration::from_millis(10))
+        .await
+        .unwrap();
+    let restore = rig
+        .stores
+        .get_of(a.user, app)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .last_restore
+        .unwrap()
+        .id;
+    admin.cancel_restore(app).await.unwrap();
+    let events = admin.members.events(app, 10, None).await.unwrap();
+    let actions: Vec<AppAction> = events.iter().map(|e| e.action).collect();
+    assert_eq!(
+        actions,
+        [AppAction::RestoreStarted, AppAction::RestoreCancelled]
+    );
+    for e in &events {
+        assert_eq!(
+            (e.actor, e.actor_key, e.as_server_admin),
+            (None, None, true)
+        );
+    }
+    let detail: serde_json::Value =
+        serde_json::from_str(events[0].detail.as_ref().unwrap().expose()).unwrap();
+    assert_eq!(detail["snapshot"], name.to_string());
+    assert_eq!(detail["restore"], restore.to_string());
 }
 
 /// A store in the middle of a slot change: the restore parks the container that serves it
@@ -3306,4 +3368,150 @@ async fn two_overlapping_restores_keep_the_state_from_before() {
         (second.id, RestoreState::Done, Some(forget))
     );
     assert_eq!(listed(&c3, a).await, ["kept", "the marker"]);
+}
+
+/// A crash between an upload and its commit leaves the store's live state above the
+/// recorded newest: the next open loads that upload. A restore then names that upload as
+/// its undo point, not the recorded newest, so the undo brings back what the store held.
+/// The operator's undo names the restore; operators are not held to the restore rate.
+#[tokio::test]
+async fn a_restores_undo_point_is_what_the_store_held_even_uncommitted() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    saved(&c1, a, "first").await;
+    embedded(&c1, a).await;
+    parked(&mut c1, ParkReason::Drain).await;
+    let first = recorded(&rig, a).await;
+    // Every commit fails: what the next container saves is uploaded, never committed.
+    rig.fail_commits.store(1_000, Ordering::SeqCst);
+    let objects = support::snapshots(&rig, a.store).len();
+    let c2 = claimed(&rig, a).await;
+    saved(&c2, a, "second").await;
+    embedded(&c2, a).await;
+    let uploaded = || async { support::snapshots(&rig, a.store).len() > objects };
+    assert!(eventually(Duration::from_secs(15), uploaded).await);
+    let prefix = names::snapshot_prefix(a.store);
+    let upload = support::snapshots(&rig, a.store)
+        .iter()
+        .filter_map(|k| names::name_in(&prefix, k))
+        .max()
+        .unwrap();
+    assert_eq!(recorded(&rig, a).await, first, "nothing committed");
+    // The next container opens the upload, changes nothing, and is restored.
+    let (mut c3, _) = successor(&rig, a).await;
+    assert_eq!(listed(&c3, a).await, ["first", "second"]);
+    let c4 = restore_through(&rig, &admin, a, &mut c3, first, NO_FLAGS).await;
+    let mut got = listed(&c4, a).await;
+    got.retain(|s| s != "written after a restore");
+    assert_eq!(got, ["first"]);
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    let last = record.value.last_restore.clone().unwrap();
+    assert_eq!(last.by, Actor::Operator);
+    assert_eq!(last.before.and_then(|b| b.name()), Some(upload));
+    let mark = record
+        .value
+        .marks
+        .iter()
+        .find(|m| m.name.name() == Some(upload))
+        .unwrap();
+    assert_eq!(mark.kind, knoggin_core::snapshot::MarkKind::BeforeRestore);
+    // The operator's undo names the restore, and brings "second" back at once, though
+    // a person would wait out the restore rate.
+    let (back, _) = admin
+        .undo_restore(a.store, last.id, NO_FLAGS, Duration::from_millis(10))
+        .await
+        .unwrap();
+    assert_eq!(back, upload);
+    let again = admin
+        .undo_restore(a.store, last.id, NO_FLAGS, Duration::from_millis(10))
+        .await;
+    assert!(
+        matches!(again, Err(AdminError::Refused(_))),
+        "a restore already waits"
+    );
+    let mut c4 = c4;
+    parked(&mut c4, ParkReason::Restore).await;
+    let c5 = claimed(&rig, a).await;
+    let restored = || async {
+        listed(&c5, a).await.contains(&"second".to_owned())
+            && rig
+                .stores
+                .get_of(a.user, a.store)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .restore
+                .is_none()
+    };
+    assert!(eventually(Duration::from_secs(15), restored).await);
+    admin
+        .restore(
+            a.store,
+            first.name().unwrap(),
+            NO_FLAGS,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+    // `--at` picks the newest snapshot at or before a time.
+    let newest = support::snapshots(&rig, a.store)
+        .iter()
+        .filter_map(|k| names::name_in(&prefix, k))
+        .max()
+        .unwrap();
+    assert_eq!(
+        admin
+            .pick_at(a.store, Timestamp::from_millis(rig.clock.now()), 7)
+            .await
+            .unwrap(),
+        newest
+    );
+    assert!(matches!(
+        admin.pick_at(a.store, Timestamp::from_millis(0), 7).await,
+        Err(AdminError::Refused(_))
+    ));
+}
+
+/// A restore whose snapshot cannot be read fails, and the store opens from its newest at
+/// once: the container reports it on the link (`restore-failed`), and nothing is locked.
+#[tokio::test]
+async fn an_unreadable_restore_snapshot_fails_and_the_store_opens_from_its_newest() {
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let mut c1 = claimed(&rig, a).await;
+    saved(&c1, a, "kept").await;
+    embedded(&c1, a).await;
+    let broken = SnapshotName::new(1, 1).unwrap();
+    rig.storage.insert(
+        &names::snapshot_key(a.store, broken),
+        vec![7u8; 4096],
+        Timestamp::from_millis(rig.clock.now()),
+    );
+    admin
+        .restore(a.store, broken, NO_FLAGS, Duration::from_millis(10))
+        .await
+        .unwrap();
+    parked(&mut c1, ParkReason::Restore).await;
+    let c2 = claimed(&rig, a).await;
+    assert_eq!(listed(&c2, a).await, ["kept"]);
+    let record = rig.stores.get_of(a.user, a.store).await.unwrap().unwrap();
+    let last = record.value.last_restore.clone().unwrap();
+    assert_eq!(
+        (last.state, last.reason.as_deref(), record.value.restore),
+        (RestoreState::Failed, Some("snapshot_unreadable"), None)
+    );
+    let (status, _, _) = c2
+        .forward(
+            a.user,
+            a.store,
+            Method::POST,
+            "/v1/memories",
+            r#"{"summary":"still writable"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
 }

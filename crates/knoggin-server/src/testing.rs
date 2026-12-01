@@ -473,6 +473,9 @@ pub struct StubControl {
     pub parks: AtomicUsize,
     /// The start-check warnings `hello` reports.
     pub warnings: Mutex<Vec<String>>,
+    /// This container answers store calls as `Parking` does, whatever the behaviour: it
+    /// parks while the others serve.
+    pub parking: Mutex<Option<Uuid>>,
 }
 
 impl Default for StubControl {
@@ -486,6 +489,7 @@ impl Default for StubControl {
             status_sent: Arc::new(AtomicUsize::new(0)),
             parks: AtomicUsize::new(0),
             warnings: Mutex::new(Vec::new()),
+            parking: Mutex::new(None),
         }
     }
 }
@@ -785,6 +789,9 @@ async fn store_call(State(s): State<Stub>, headers: HeaderMap, body: Body) -> Re
     let Some(call) = json_body::<api::StoreCall>(body).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    if *s.control.parking.lock().unwrap() == Some(s.id) {
+        return parking();
+    }
     let behaviour = *s.control.behaviour.lock().unwrap();
     match behaviour {
         Behaviour::Echo => json(

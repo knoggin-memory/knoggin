@@ -37,6 +37,7 @@ pub mod guard;
 pub mod limits;
 pub mod listen;
 mod members;
+pub use members::audit;
 pub mod oauth;
 pub mod openapi;
 pub(crate) mod shapes;
@@ -253,6 +254,10 @@ pub(crate) struct Inner {
     pub(crate) snapshots: OnceLock<Arc<dyn snapshots::SnapshotPlace>>,
     /// When Snapshot now last had to save each store.
     pub(crate) forced: std::sync::Mutex<std::collections::HashMap<knoggin_core::StoreId, i64>>,
+    /// The state database, for the scan of restores that still wait.
+    pub(crate) db: Arc<dyn knoggin_state::StateDb>,
+    /// The restores whose open a task of this process drives.
+    pub(crate) driving: std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
 }
 
 /// Asks a slot's container to park: records the request on its lease and sends `park` at
@@ -366,6 +371,8 @@ impl EdgeState {
             ask_park: OnceLock::new(),
             snapshots: OnceLock::new(),
             forced: std::sync::Mutex::default(),
+            db: parts.db.clone(),
+            driving: std::sync::Mutex::default(),
             config,
         })))
     }
@@ -459,8 +466,18 @@ pub fn edge_layer(edge: EdgeState, store_routes: Router, mode_routes: Router) ->
         .layer(middleware::from_fn_with_state(edge.clone(), check::control))
         .layer(middleware::from_fn(crate::trace::observe));
     let store = store_routes.layer(middleware::from_fn_with_state(edge.clone(), check::store));
+    // The snapshots of the store a credential selects: the store routes' check, served here.
+    let selected = snapshots::selected_routes(edge.clone())
+        .layer(DefaultBodyLimit::max(DEFAULT_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(DEFAULT_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::GATEWAY_TIMEOUT,
+            Duration::from_millis(limits.request_timeout_ms),
+        ))
+        .layer(middleware::from_fn_with_state(edge.clone(), check::store));
     control
         .merge(store)
+        .merge(selected)
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(edge, entry))
 }

@@ -12,6 +12,8 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream;
+use knoggin_http::edge::EdgeState;
+use knoggin_http::edge::snapshots::drive_waiting_restores;
 use knoggin_state::record::{
     Container, ContainerState, Leader, Lease, LeaseState, ParkReason, Slot, StopReason,
 };
@@ -88,18 +90,25 @@ impl Drop for Reconciler {
     }
 }
 
+/// How often the leader looks for restores that still wait.
+const RESTORES_EVERY: Duration = Duration::from_secs(5 * 60);
+
 /// Runs the loop until `stop` resolves. Leadership is renewed every 10 seconds also while
 /// a pass runs; a pass ends at once when a renewal fails (another router may lead from
 /// then on) or when `stop` resolves. `events` is the identity provider's event sync, the
-/// last step of each pass.
+/// last step of each pass. With `restores`, the edge of the router, the leader drives the
+/// open of restores that still wait every 5 minutes, after the pass
+/// (`drive_waiting_restores`): their router may have stopped.
 pub async fn run(
     fleet: Arc<Fleet>,
     events: Option<Arc<ProviderEvents>>,
+    restores: Option<EdgeState>,
     stop: impl Future<Output = ()>,
 ) {
     let mut stop = std::pin::pin!(stop);
     let mut state = Reconciler::default();
     let mut last_pass: Option<Instant> = None;
+    let mut last_restores: Option<Instant> = None;
     let mut tick = tokio::time::interval(RENEW_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -118,11 +127,20 @@ pub async fn run(
         last_pass = Some(Instant::now());
         let started = std::time::Instant::now();
         let mut lost = false;
+        let restores = restores
+            .as_ref()
+            .filter(|_| last_restores.is_none_or(|t| t.elapsed() >= RESTORES_EVERY));
+        if restores.is_some() {
+            last_restores = Some(Instant::now());
+        }
         {
             let pass = async {
                 let result = fleet.pass(&mut state).await;
                 if let Some(events) = &events {
                     events.pass().await;
+                }
+                if let Some(edge) = restores {
+                    drive_waiting_restores(edge).await;
                 }
                 result
             };

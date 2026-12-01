@@ -361,18 +361,26 @@ enum AdminCommand {
         #[arg(long)]
         store: String,
     },
-    /// Restore a store from one of its snapshots, or cancel a restore.
-    #[command(group = clap::ArgGroup::new("what").required(true).args(["snapshot", "cancel"]))]
+    /// Restore a store from one of its snapshots, undo its last restore, or cancel a
+    /// restore. Not held to the store's restore rate.
+    #[command(group = clap::ArgGroup::new("what").required(true).args(["snapshot", "at", "undo", "cancel"]))]
     Restore {
         #[arg(long)]
         store: String,
         /// `<generation>-<sequence>`; shorter numbers are padded.
         #[arg(long)]
         snapshot: Option<String>,
+        /// The newest snapshot at or before this time: RFC 3339, or `YYYY-MM-DD HH:MM` in
+        /// UTC.
+        #[arg(long, value_parser = utc_at)]
+        at: Option<knoggin_core::time::Timestamp>,
+        /// Undo the store's last restore, named by its ID: restore the snapshot it left.
+        #[arg(long, value_name = "RESTORE_ID")]
+        undo: Option<uuid::Uuid>,
         #[arg(long)]
         cancel: bool,
         /// Confirm that memories forgotten after the snapshot come back.
-        #[arg(long, requires = "snapshot")]
+        #[arg(long, conflicts_with = "cancel")]
         undo_forgets: bool,
         /// Restore a snapshot older than the floor, brought back from bucket versions.
         #[arg(long, requires = "undo_forgets")]
@@ -787,26 +795,7 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(|i| {
-                        let removed = match i["removeAt"].as_str() {
-                            Some(at) => format!("  removed at {at}"),
-                            None => String::new(),
-                        };
-                        format!(
-                            "{}  {} bytes  {}  {}{removed}{}",
-                            i["name"].as_str().unwrap_or(""),
-                            i["sizeBytes"],
-                            i["lastModified"].as_str().unwrap_or(""),
-                            i["retainedBecause"]
-                                .as_str()
-                                .unwrap_or("(goes at the next lifecycle run)"),
-                            if i["holdsForgotten"] == true {
-                                "  holds forgotten memories"
-                            } else {
-                                ""
-                            }
-                        )
-                    })
+                    .map(admin_snapshot_line)
                     .collect::<Vec<_>>()
                     .join("\n")
             });
@@ -815,6 +804,8 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         AdminCommand::Restore {
             store,
             snapshot,
+            at,
+            undo,
             cancel,
             undo_forgets,
             below_floor,
@@ -827,16 +818,29 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 });
                 return Ok(0);
             }
-            let name = admin::parse_snapshot(snapshot.as_deref().unwrap_or_default())?;
             let flags = admin::RestoreFlags {
                 undo_forgets,
                 below_floor,
             };
+            let (name, outcome) = match (snapshot, at, undo) {
+                (_, _, Some(id)) => {
+                    admin
+                        .undo_restore(store, id, flags, admin::RESTORE_WAIT)
+                        .await?
+                }
+                (snapshot, at, None) => {
+                    let name = match at {
+                        Some(at) => admin.pick_at(store, at, config.retention.days).await?,
+                        None => admin::parse_snapshot(snapshot.as_deref().unwrap_or_default())?,
+                    };
+                    let outcome = admin
+                        .restore(store, name, flags, admin::RESTORE_WAIT)
+                        .await?;
+                    (name, outcome)
+                }
+            };
             let caveat = "It will not happen if a purge removes the snapshot first.";
-            match admin
-                .restore(store, name, flags, admin::RESTORE_WAIT)
-                .await?
-            {
+            match outcome {
                 RestoreOutcome::Parked => {
                     ctx.print(
                         &json!({ "snapshot": name.to_string(), "parked": true }),
@@ -1651,6 +1655,40 @@ fn local_time(api: &Value, offset: i64) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+/// One line of `admin snapshots`: the name, where it is (storage, the file it is built on,
+/// its path), its size and time, and why it stays.
+fn admin_snapshot_line(i: &Value) -> String {
+    let removed = match i["removeAt"].as_str() {
+        Some(at) => format!("  removed at {at}"),
+        None => String::new(),
+    };
+    let prev = match i["prev"].as_str() {
+        Some(p) => format!("  on {p}"),
+        None => String::new(),
+    };
+    format!(
+        "{}  {}{prev}  {}  {} bytes  {}  {}{removed}{}",
+        i["name"].as_str().unwrap_or(""),
+        i["storage"].as_str().unwrap_or(""),
+        i["path"].as_str().unwrap_or(""),
+        i["sizeBytes"],
+        i["lastModified"].as_str().unwrap_or(""),
+        i["retainedBecause"]
+            .as_str()
+            .unwrap_or("(goes at the next lifecycle run)"),
+        if i["holdsForgotten"] == true {
+            "  holds forgotten memories"
+        } else {
+            ""
+        }
+    )
+}
+
+/// `admin restore --at`: RFC 3339, or `YYYY-MM-DD HH:MM` in UTC.
+fn utc_at(text: &str) -> Result<knoggin_core::time::Timestamp, String> {
+    parse_at(text, 0).map_err(|e| e.to_string())
+}
+
 /// `--at`: RFC 3339, or `YYYY-MM-DD HH:MM` at `offset` seconds from UTC.
 fn parse_at(text: &str, offset: i64) -> anyhow::Result<knoggin_core::time::Timestamp> {
     use knoggin_core::time::Timestamp;
@@ -1876,6 +1914,18 @@ const UNDOES_FORGETS: &str = "This snapshot is from before a forget. Restoring i
                               forgotten memories back. Add --undo-forgets to go ahead.";
 
 /// The sentence for a restore that did not go through.
+/// What `knoggin restore` says of a restore dropped before it began.
+const RESTORE_DROPPED: &str = "The restore was dropped before it began: the store could not be saved or opened \
+     for it (on a server, its account may be over its storage allowance or upload budget). The store is \
+     unchanged; ask again later.";
+
+/// Whether the restore `started` (as the restore route answered it) was dropped before it
+/// began, by the store's last restore as `GET …/restore` now answers it (`status`, `now`):
+/// that leaves the last restore as it was, another one or none (404).
+fn dropped(started: &Value, status: http::StatusCode, now: &Value) -> bool {
+    status == http::StatusCode::NOT_FOUND || now["id"] != started["id"]
+}
+
 fn restore_failure(r: &Value) -> String {
     let why = match r["reason"].as_str() {
         Some("snapshot_unreadable") => "it could not be read",
@@ -2006,15 +2056,30 @@ async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
             Err(e) => return Err(e.into()),
         }
     };
-    // It waits until the restore is done.
+    // It waits until the restore is done. One dropped before it began leaves the store's
+    // last restore as it was: another one, or none.
     let deadline = std::time::Instant::now() + Duration::from_secs(180);
-    let mut last = started;
+    let mut last = started.clone();
     while matches!(last["state"].as_str(), Some("waiting" | "running")) {
         if std::time::Instant::now() > deadline {
             bail!("the restore of {label} is still running; `knoggin restore` shows it");
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-        last = client.json(Method::GET, &path, None).await?;
+        let reply = client
+            .call(Method::GET, &path, &[], None)
+            .await
+            .map_err(Failure::from)?;
+        let status = reply.status;
+        if status != http::StatusCode::NOT_FOUND {
+            last = reply.ok()?;
+        }
+        if dropped(&started, status, &last) {
+            return Err(Failure {
+                exit: 1,
+                message: RESTORE_DROPPED.into(),
+            }
+            .into());
+        }
     }
     if last["state"] != "done" {
         let text = restore_failure(&last);
@@ -2357,6 +2422,18 @@ async fn healthcheck(ctx: &Ctx<'_>, url: Option<String>) -> anyhow::Result<u8> {
 mod tests {
     use std::sync::Arc;
 
+    #[test]
+    fn a_restore_is_dropped_when_the_last_restore_is_another_or_none() {
+        use http::StatusCode;
+        use serde_json::json;
+        let started = json!({ "id": "b", "state": "waiting" });
+        let ours = json!({ "id": "b", "state": "done" });
+        let earlier = json!({ "id": "a", "state": "done" });
+        assert!(!super::dropped(&started, StatusCode::OK, &ours));
+        assert!(super::dropped(&started, StatusCode::OK, &earlier));
+        assert!(super::dropped(&started, StatusCode::NOT_FOUND, &started));
+    }
+
     use knoggin_core::{Sensitive, StoreId, UserId};
     use knoggin_state::testing::{TestClock, test_field_keys};
     use knoggin_state::{LocalFileDb, NewStore, NewUser, StateDb, Users};
@@ -2407,6 +2484,59 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn admin_restore_reads_at_in_utc_and_undo_as_a_restore_id() {
+        use clap::Parser as _;
+        use knoggin_core::Timestamp;
+
+        use super::{AdminCommand, Cli, Command};
+        let parse = |extra: &[&str]| {
+            let mut all = vec!["knoggin", "admin", "restore", "--store", "x"];
+            all.extend_from_slice(extra);
+            Cli::try_parse_from(all)
+        };
+        let asked = |cli: Cli| match cli.command {
+            Command::Admin(AdminCommand::Restore { at, undo, .. }) => (at, undo),
+            other => panic!("{other:?}"),
+        };
+        let t = Timestamp::parse_rfc3339("2026-11-27T14:05:00Z").unwrap();
+        for at in ["2026-11-27 14:05", "2026-11-27T15:05:00+01:00"] {
+            assert_eq!(
+                asked(parse(&["--at", at]).unwrap()),
+                (Some(t), None),
+                "{at}"
+            );
+        }
+        let id = uuid::Uuid::now_v7();
+        assert_eq!(
+            asked(parse(&["--undo", &id.to_string()]).unwrap()),
+            (None, Some(id))
+        );
+        for bad in [
+            ["--at", "yesterday"],
+            ["--undo", "1-1"],
+            ["--at", "2026-11-27"],
+        ] {
+            let e = parse(&bad).unwrap_err();
+            assert!(e.to_string().contains(bad[0]), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn admin_snapshots_prints_each_snapshots_storage_and_path() {
+        let line = super::admin_snapshot_line(&serde_json::json!({
+            "name": "0000000007-0000000002", "path": "stores/s/snapshots/0000000007-0000000002",
+            "storage": "changes", "prev": "0000000007-0000000001", "sizeBytes": 9,
+            "lastModified": "2026-11-27T14:05:00Z", "retainedBecause": "newest",
+            "removeAt": null, "holdsForgotten": false
+        }));
+        assert_eq!(
+            line,
+            "0000000007-0000000002  changes  on 0000000007-0000000001  \
+             stores/s/snapshots/0000000007-0000000002  9 bytes  2026-11-27T14:05:00Z  newest"
         );
     }
 

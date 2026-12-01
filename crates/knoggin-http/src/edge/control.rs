@@ -369,14 +369,7 @@ impl EdgeState {
                 let (kind, permissions, store_id) = match &caller.credential {
                     Credential::ApiKey(k, _) => (
                         "api_key",
-                        k.value
-                            .permissions
-                            .iter()
-                            .map(|p| match p {
-                                Permission::Read => "memory:read",
-                                Permission::Write => "memory:write",
-                            })
-                            .collect(),
+                        k.value.permissions.iter().map(|p| p.as_str()).collect(),
                         Some(k.value.store_id),
                     ),
                     Credential::Local => ("local", vec!["memory:read", "memory:write"], None),
@@ -1028,6 +1021,32 @@ fn key_error(e: StateError) -> ApiError {
     }
 }
 
+/// A new key's permissions: `memory:read`, with `memory:write`, or with both and
+/// `snapshots:manage`, in any order. Managing snapshots without writing is refused.
+fn key_permissions(asked: &[String]) -> Result<Vec<Permission>, ApiError> {
+    let has = |p: Permission| asked.iter().any(|a| a == p.as_str());
+    let all = [
+        Permission::Read,
+        Permission::Write,
+        Permission::ManageSnapshots,
+    ];
+    let known = asked.iter().all(|a| all.iter().any(|p| a == p.as_str()));
+    let shape: Vec<Permission> = all.into_iter().filter(|p| has(*p)).collect();
+    if !known || shape.len() != asked.len() || !has(Permission::Read) {
+        return Err(ApiError::invalid_argument(
+            "permissions",
+            "permissions must be [\"memory:read\"], [\"memory:read\", \"memory:write\"] or [\"memory:read\", \"memory:write\", \"snapshots:manage\"]",
+        ));
+    }
+    if has(Permission::ManageSnapshots) && !has(Permission::Write) {
+        return Err(ApiError::invalid_argument(
+            "permissions",
+            "snapshots:manage needs memory:write",
+        ));
+    }
+    Ok(shape)
+}
+
 #[utoipa::path(post, path = "/v1/stores/{id}/keys", tag = "keys", request_body = CreateKey,
     responses((status = 201, body = CreatedKey), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
 pub(crate) async fn create_key(
@@ -1045,19 +1064,7 @@ pub(crate) async fn create_key(
     let name = checked_name("name", &body.name)?;
     let permissions = match body.permissions.as_deref() {
         None => vec![Permission::Read, Permission::Write],
-        Some([r]) if r == "memory:read" => vec![Permission::Read],
-        Some([r, w]) if r == "memory:read" && w == "memory:write" => {
-            vec![Permission::Read, Permission::Write]
-        }
-        Some([w, r]) if r == "memory:read" && w == "memory:write" => {
-            vec![Permission::Read, Permission::Write]
-        }
-        Some(_) => {
-            return Err(ApiError::invalid_argument(
-                "permissions",
-                "permissions must be [\"memory:read\"] or [\"memory:read\", \"memory:write\"]",
-            ));
-        }
+        Some(asked) => key_permissions(asked)?,
     };
     let days = lifetime_days(
         body.expires_in_days,

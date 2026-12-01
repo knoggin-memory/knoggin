@@ -922,9 +922,14 @@ async fn a_pass_longer_than_the_leader_record_keeps_it_renewed_and_ends_on_loss_
         }
     };
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-    let task = tokio::spawn(knoggin_server::reconcile::run(a.clone(), None, async {
-        let _ = stopped.await;
-    }));
+    let task = tokio::spawn(knoggin_server::reconcile::run(
+        a.clone(),
+        None,
+        None,
+        async {
+            let _ = stopped.await;
+        },
+    ));
     // A pass of 45 seconds outlives the record's 30: it is renewed meanwhile.
     pass_time(35).await;
     assert_eq!(
@@ -2541,6 +2546,234 @@ async fn a_store_call_tells_a_parking_container_from_a_failed_save() {
         .await
         .unwrap();
     assert_eq!(answer.state, StoreCallState::Closed);
+}
+
+/// The restore's open, sent while it waits and still waiting after a while, as the
+/// container that holds the store parks.
+async fn open_waits(
+    place: &Arc<knoggin_server::router::place::RouterPlace>,
+    store: StoreId,
+) -> tokio::task::JoinHandle<Result<(), knoggin_http::ApiError>> {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    let opening = tokio::spawn({
+        let place = place.clone();
+        async move { place.call(store, StoreVerb::Open).await }
+    });
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert!(
+        !opening.is_finished(),
+        "the open waits until the container that held the store has parked"
+    );
+    opening
+}
+
+/// The restore's open, sent while it waits, and the container that holds `held`, parked.
+async fn open_after_park(
+    f: &Arc<Fleet>,
+    place: &Arc<knoggin_server::router::place::RouterPlace>,
+    store: StoreId,
+    held: Uuid,
+) {
+    let opening = open_waits(place, store).await;
+    f.finish_parked(held).await.unwrap();
+    opening.await.unwrap().unwrap();
+}
+
+/// A container that began parking on its own (its idle time was up) answers a restore's
+/// close with its park. No park is asked for on its strength, and the restore's open waits
+/// until it is done, then opens the store in the next container.
+#[tokio::test]
+async fn a_restores_open_waits_for_a_park_the_container_began_itself() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let app = w.app(u, false, false).await;
+    let held = warm(&f, u).await;
+    assert_eq!(w.lease(u).await.park_requested(), None);
+    let place = Arc::new(RouterPlace::new(f.clone()));
+    *w.control.parking.lock().unwrap() = Some(held);
+    place.call(app.id, StoreVerb::Close).await.unwrap();
+    assert_eq!(w.lease(u).await.park_requested(), None);
+    open_after_park(&f, &place, app.id, held).await;
+    let after = w.lease(u).await;
+    assert_eq!(after.state, LeaseState::Warm);
+    assert_ne!(
+        after.container_id,
+        Some(held),
+        "opened in the next container"
+    );
+}
+
+/// A restore of a store whose slot changed while its old holder still runs closes the
+/// store there too, and opens it only once that container has parked.
+#[tokio::test]
+async fn a_restore_closes_the_store_where_its_old_holder_still_runs() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    // Isolated since the owner's own container opened it.
+    let app = w.app(u, true, false).await;
+    let held = warm(&f, u).await;
+    let generation = w.lease(u).await.generation;
+    Stores::new(w.db.clone(), Arc::new(test_field_keys()))
+        .update(u, app.id, |r| {
+            r.holder = Some(knoggin_state::record::Holder {
+                slot: Slot::User(u),
+                generation,
+            });
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let place = Arc::new(RouterPlace::new(f.clone()));
+    *w.control.parking.lock().unwrap() = Some(held);
+    place.call(app.id, StoreVerb::Close).await.unwrap();
+    assert_eq!(w.lease(u).await.park_requested(), None);
+    open_after_park(&f, &place, app.id, held).await;
+    assert_eq!(
+        w.lease_of(Slot::Store(app.id)).await.state,
+        LeaseState::Warm
+    );
+    assert_eq!(w.lease(u).await.state, LeaseState::Parked);
+}
+
+/// The container with unsaved changes that refused to save them serves on, past the
+/// 2 hours a park request may stand.
+async fn still_serves(w: &World, f: &Arc<Fleet>, u: UserId, held: Uuid) {
+    let lease = w.lease(u).await;
+    assert_eq!(
+        (lease.state, lease.container_id, lease.park_requested()),
+        (LeaseState::Warm, Some(held), None)
+    );
+    w.clock.advance(2 * 3_600_000 + 1);
+    let mut r = Reconciler::default();
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut r).await.unwrap();
+    let c = w.containers().get(held).await.unwrap().unwrap().value;
+    assert_eq!((c.state, c.stop_reason()), (ContainerState::Claimed, None));
+    assert_eq!(w.lease(u).await.state, LeaseState::Warm);
+}
+
+/// A container that began parking on its own answers a restore's close with its park. The
+/// park fails on a save the storage allowance refuses, and the container serves again:
+/// the restore's open sends the close again, which runs there and says why, so the
+/// restore ends with that reason. Nothing stops the container that holds the unsaved
+/// changes.
+#[tokio::test]
+async fn a_self_park_that_fails_on_storage_ends_the_restores_open_and_stops_nothing() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let app = w.app(u, false, false).await;
+    let held = warm(&f, u).await;
+    let place = Arc::new(RouterPlace::new(f.clone()));
+    *w.control.parking.lock().unwrap() = Some(held);
+    place.call(app.id, StoreVerb::Close).await.unwrap();
+    let opening = open_waits(&place, app.id).await;
+    *w.control.behaviour.lock().unwrap() = Behaviour::StorageFull;
+    *w.control.parking.lock().unwrap() = None;
+    let e = opening.await.unwrap().unwrap_err();
+    assert_eq!((e.code, e.reason), (Code::ResourceExhausted, Some("quota")));
+    still_serves(&w, &f, u, held).await;
+}
+
+/// A close with no answer asks the container to park. Should that park fail and the
+/// container serve again, the next close runs there and takes the request back: a save it
+/// refuses ends the restore, and the request does not stop the container 2 hours later.
+#[tokio::test]
+async fn a_close_answered_after_a_failed_park_takes_the_park_request_back() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let app = w.app(u, false, false).await;
+    let held = warm(&f, u).await;
+    let place = RouterPlace::new(f.clone());
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    place.call(app.id, StoreVerb::Close).await.unwrap();
+    assert_eq!(w.lease(u).await.park_requested(), Some(ParkReason::Restore));
+    *w.control.behaviour.lock().unwrap() = Behaviour::RateLimited;
+    let e = place.call(app.id, StoreVerb::Open).await.unwrap_err();
+    assert_eq!((e.code, e.retry_after), (Code::RateLimited, Some(7)));
+    still_serves(&w, &f, u, held).await;
+}
+
+/// A close with no answer asks the container to park. Should that park fail and the
+/// container serve again, a close it refuses for any other reason (a save that failed,
+/// say) still takes the request back: the container answered, so it serves, and the request
+/// does not stop it with its unsaved changes 2 hours later.
+#[tokio::test]
+async fn a_close_refused_after_a_failed_park_takes_the_park_request_back() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let app = w.app(u, false, false).await;
+    let held = warm(&f, u).await;
+    let place = RouterPlace::new(f.clone());
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    place.call(app.id, StoreVerb::Close).await.unwrap();
+    assert_eq!(w.lease(u).await.park_requested(), Some(ParkReason::Restore));
+    *w.control.behaviour.lock().unwrap() = Behaviour::NotSaved;
+    let e = place.call(app.id, StoreVerb::Close).await.unwrap_err();
+    assert_eq!(e.code, Code::Unavailable);
+    still_serves(&w, &f, u, held).await;
+}
+
+/// A close with no answer asks the container to park. Once the restore it was for no
+/// longer waits (it was cancelled while the container parked, say), the request is taken
+/// back: should that park fail and the container serve again, nothing stops it with its
+/// unsaved changes 2 hours later.
+#[tokio::test]
+async fn a_restore_that_ends_takes_back_the_park_its_close_asked_for() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let app = w.app(u, false, false).await;
+    let held = warm(&f, u).await;
+    let place = RouterPlace::new(f.clone());
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    place.call(app.id, StoreVerb::Close).await.unwrap();
+    assert_eq!(w.lease(u).await.park_requested(), Some(ParkReason::Restore));
+    place.restore_ended(app.id).await;
+    *w.control.behaviour.lock().unwrap() = Behaviour::Echo;
+    still_serves(&w, &f, u, held).await;
+}
+
+/// A close with no answer whose park request cannot be recorded fails `unavailable`
+/// instead of waiting for a park nobody asked for: the restore's open tries again.
+#[tokio::test]
+async fn a_close_with_no_answer_and_no_recorded_park_fails() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let app = w.app(u, false, false).await;
+    warm(&f, u).await;
+    let place = RouterPlace::new(f.clone());
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    *w.flaky.fail.lock().unwrap() = Some("lease#");
+    let e = place.call(app.id, StoreVerb::Close).await.unwrap_err();
+    *w.flaky.fail.lock().unwrap() = None;
+    assert_eq!(e.code, Code::Unavailable);
+    assert_eq!(w.lease(u).await.park_requested(), None);
 }
 
 /// A save that a container refuses for the storage allowance or the upload budget reaches

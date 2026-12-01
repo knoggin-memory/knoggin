@@ -6,22 +6,25 @@
 //! they write a request that the reconcile loop carries out. The binary prints.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use knoggin_core::snapshot::RetainedBecause;
 use knoggin_core::snapshot::{SnapshotName, SnapshotObject, ThinRules, thin};
 use knoggin_core::time::MILLIS_PER_DAY;
-use knoggin_core::{StoreId, Timestamp};
+use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_state::record::{
-    ContainerState, LeaseState, Newest, ParkReason, RestoreRefused, Rollout, Slot, StoreRecord,
+    Actor, AppAction, AppEvent, BeginRefused, ContainerState, LeaseState, Newest, ParkReason,
+    RestoreAsk, RestoreRefused, RestoreState, Rollout, Slot, StoreRecord,
 };
 use knoggin_state::{
-    Clock, Containers, FieldKeys, Leases, Meta, StateDb, StateError, Stores, reseal,
+    Clock, Containers, FieldKeys, Leases, Members, Meta, StateDb, StateError, Stores, reseal,
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::launcher::{LaunchHandle, Launcher};
 use crate::storage::{ObjectStorage, SignedRequest, StorageError, names};
@@ -48,6 +51,12 @@ pub const RESTORE_UNDOES_FORGETS: &str = "This snapshot is from before a forget.
 pub const RESTORE_EVICTED: &str = "This snapshot is a copy left by a cancelled restore and is \
      being removed. It holds what the snapshot that restore named holds: restore that one \
      instead, with --undo-forgets if it is from before a forget, within a day of that forget.";
+
+/// The refusal of a restore of a store marked deleted.
+pub const RESTORE_DELETED: &str = "The store is marked deleted. Undo the deletion first.";
+/// The refusal of an undo that does not name the store's last finished restore.
+pub const RESTORE_NOT_AN_UNDO: &str =
+    "Only the store's last finished restore can be undone, by its ID.";
 
 /// What a person confirmed for a restore.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -123,6 +132,8 @@ pub struct Admin {
     pub db: Arc<dyn StateDb>,
     /// Stores, sealed with the field key.
     pub stores: Stores,
+    /// People in shared apps, and their changes.
+    pub members: Members,
     /// The bucket.
     pub storage: Arc<dyn ObjectStorage>,
     /// The time.
@@ -154,7 +165,8 @@ impl Admin {
         clock: Clock,
     ) -> Self {
         Self {
-            stores: Stores::new(db.clone(), fields),
+            stores: Stores::new(db.clone(), fields.clone()),
+            members: Members::new(db.clone(), fields),
             db,
             storage,
             clock,
@@ -163,6 +175,54 @@ impl Admin {
 
     fn now(&self) -> i64 {
         (self.clock)()
+    }
+
+    /// Writes `decide` into the record of `store`, which sits under `user`, with the entries
+    /// of "Changes to this app" that `events` finds between the record as read and as
+    /// decided: in the same write for an app that is shared or was until this change, and
+    /// as audit lines once it is done.
+    async fn update_noted<R>(
+        &self,
+        user: UserId,
+        store: StoreId,
+        decide: impl FnMut(&mut StoreRecord) -> Result<R, AdminError>,
+        events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent>,
+    ) -> Result<R, AdminError> {
+        let noted = Mutex::new(Vec::new());
+        let (done, _) = self
+            .stores
+            .update_with(user, store, decide, |old, new| {
+                let found = events(&old.value, new);
+                let writes = if old.value.shared || new.shared {
+                    found
+                        .iter()
+                        .map(|e| self.members.event_write(store, e))
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    Vec::new()
+                };
+                *noted.lock().unwrap_or_else(PoisonError::into_inner) = found;
+                Ok(writes)
+            })
+            .await?;
+        for e in noted.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            knoggin_http::edge::audit(store, &e);
+        }
+        Ok(done)
+    }
+
+    /// An entry of `action` by the server admin, now.
+    fn admin_event(&self, action: AppAction, detail: &Value) -> AppEvent {
+        AppEvent {
+            id: Uuid::now_v7(),
+            at_ms: self.now(),
+            actor: None,
+            actor_key: None,
+            as_server_admin: true,
+            action,
+            subject: None,
+            detail: Some(Sensitive::new(detail.to_string())),
+        }
     }
 
     async fn record(&self, store: StoreId) -> Result<StoreRecord, AdminError> {
@@ -185,6 +245,83 @@ impl Admin {
         flags: RestoreFlags,
         wait: Duration,
     ) -> Result<RestoreOutcome, AdminError> {
+        self.restore_as(store, snapshot, None, flags, wait).await
+    }
+
+    /// `admin restore --undo <restore id>`: a restore to the snapshot the store's last
+    /// restore left behind, named as its undo. Refused unless that restore is the store's
+    /// last, finished, and its snapshot is still there. Returns that snapshot too.
+    pub async fn undo_restore(
+        &self,
+        store: StoreId,
+        restore: Uuid,
+        flags: RestoreFlags,
+        wait: Duration,
+    ) -> Result<(SnapshotName, RestoreOutcome), AdminError> {
+        let record = self.record(store).await?;
+        let before = record
+            .last_restore
+            .as_ref()
+            .filter(|l| l.id == restore && l.state == RestoreState::Done)
+            .and_then(|l| l.before)
+            .and_then(Newest::name)
+            .ok_or_else(|| AdminError::Refused(RESTORE_NOT_AN_UNDO.to_owned()))?;
+        let outcome = self
+            .restore_as(store, before, Some(restore), flags, wait)
+            .await?;
+        Ok((before, outcome))
+    }
+
+    /// `admin restore --at <time>`: the newest snapshot at or before `at` that thinning
+    /// keeps, by the bucket's time of each.
+    pub async fn pick_at(
+        &self,
+        store: StoreId,
+        at: Timestamp,
+        retention_days: u32,
+    ) -> Result<SnapshotName, AdminError> {
+        let record = self.record(store).await?;
+        let points: Vec<SnapshotObject> = labelled(
+            &*self.storage,
+            &record,
+            retention_days,
+            Timestamp::from_millis(self.now()),
+        )
+        .await?
+        .into_iter()
+        .filter(|(_, label)| label.is_some())
+        .map(|(o, _)| o)
+        .collect();
+        if let Some(o) = points
+            .iter()
+            .filter(|o| o.last_modified <= at)
+            .max_by_key(|o| (o.last_modified, o.name))
+        {
+            return Ok(o.name);
+        }
+        Err(AdminError::Refused(
+            match points
+                .iter()
+                .map(|o| o.last_modified)
+                .min()
+                .and_then(Timestamp::to_rfc3339)
+            {
+                Some(t) => format!("the oldest snapshot of the store {store} is from {t}"),
+                None => format!("the store {store} has no snapshot yet"),
+            },
+        ))
+    }
+
+    /// A restore of `snapshot` as a server operator (`Actor::Operator`, not held to the
+    /// store's restore rate), the undo of `undoes` when set.
+    async fn restore_as(
+        &self,
+        store: StoreId,
+        snapshot: SnapshotName,
+        undoes: Option<Uuid>,
+        flags: RestoreFlags,
+        wait: Duration,
+    ) -> Result<RestoreOutcome, AdminError> {
         let key = names::snapshot_key(store, snapshot);
         let record = self.record(store).await?;
         if !self
@@ -199,11 +336,36 @@ impl Admin {
             )));
         }
         let now = self.now();
-        self.stores
-            .update(record.user_id, store, |r| {
-                restore_checks(r, Newest::from(snapshot), flags, now)
-            })
-            .await?;
+        let ask = RestoreAsk {
+            id: Uuid::now_v7(),
+            target: Newest::from(snapshot),
+            by: Actor::Operator,
+            person: true,
+            undo_forgets: flags.undo_forgets,
+            below_floor: flags.below_floor,
+            undoes,
+            scope_restore: None,
+        };
+        let detail = json!({ "restore": ask.id, "snapshot": snapshot.to_string() });
+        let started = |_: &StoreRecord, new: &StoreRecord| {
+            let action = if undoes.is_some() {
+                AppAction::RestoreUndone
+            } else {
+                AppAction::RestoreStarted
+            };
+            let mut events = vec![self.admin_event(action, &detail)];
+            if flags.undo_forgets && new.holds_forgotten(ask.target) {
+                events.push(self.admin_event(AppAction::ForgetUndone, &detail));
+            }
+            events
+        };
+        self.update_noted(
+            record.user_id,
+            store,
+            |r| restore_checks(r, &ask, now),
+            started,
+        )
+        .await?;
         let targets = self.park_for_restore(&record).await?;
         let leases = Leases::new(self.db.clone());
         let deadline = tokio::time::Instant::now() + wait;
@@ -271,12 +433,23 @@ impl Admin {
     /// pushes out gets its time from the router's next open, not from this machine's clock.
     pub async fn cancel_restore(&self, store: StoreId) -> Result<(), AdminError> {
         let record = self.record(store).await?;
-        self.stores
-            .update(record.user_id, store, |r| {
+        let cancelled = |old: &StoreRecord, _: &StoreRecord| {
+            if old.restore.is_none() {
+                return Vec::new();
+            }
+            let restore = old.last_restore.as_ref().map(|l| l.id);
+            vec![self.admin_event(AppAction::RestoreCancelled, &json!({ "restore": restore }))]
+        };
+        self.update_noted(
+            record.user_id,
+            store,
+            |r| {
                 r.cancel_restore(None);
-                Ok::<_, StateError>(())
-            })
-            .await?;
+                Ok(())
+            },
+            cancelled,
+        )
+        .await?;
         self.park_for_restore(&record).await?;
         Ok(())
     }
@@ -391,7 +564,7 @@ impl Admin {
         })
     }
 
-    /// `admin snapshots --store <id>`: the shape of `GET /v1/admin/stores/{id}/snapshots`.
+    /// `admin snapshots --store <id>`: [`snapshot_list`].
     pub async fn snapshots(
         &self,
         store: StoreId,
@@ -499,64 +672,61 @@ async fn set_rollout(meta: &Meta, change: impl Fn(&mut Rollout)) -> Result<bool,
 }
 
 /// The checks of an operator's restore, run inside the record update that writes it
-/// (`StoreRecord::ask_restore`): a restore already waits, the target is a copy a ninth
-/// cancelled restore pushed out, the target is below the floor (except with `below_floor`
-/// and `undo_forgets` together, which lower the floor to it), or it brings forgotten
-/// memories back without `undo_forgets`: refused. Else the restore is written.
+/// (`StoreRecord::begin_restore`, by `Actor::Operator`, which the store's restore rate does
+/// not hold back): the store is marked deleted, a restore already waits, an undo that is not
+/// the undo of the store's last restore, the target is a copy a ninth cancelled restore
+/// pushed out, the target is below the floor (except with `below_floor` and `undo_forgets`
+/// together, which lower the floor to it), or it brings forgotten memories back without
+/// `undo_forgets`: refused. Else the restore is written.
 pub fn restore_checks(
     r: &mut StoreRecord,
-    target: Newest,
-    flags: RestoreFlags,
+    ask: &RestoreAsk,
     now_ms: i64,
 ) -> Result<(), AdminError> {
-    r.ask_restore(target, flags.undo_forgets, flags.below_floor, now_ms)
-        .map_err(|why| {
-            AdminError::Refused(
-                match why {
-                    RestoreRefused::Waiting => RESTORE_WAITING,
-                    RestoreRefused::BelowFloor => RESTORE_BELOW_FLOOR,
-                    RestoreRefused::Evicted => RESTORE_EVICTED,
-                    RestoreRefused::UndoesForgets => RESTORE_UNDOES_FORGETS,
-                }
-                .to_owned(),
-            )
-        })
+    r.begin_restore(ask, now_ms).map_err(|why| {
+        AdminError::Refused(
+            match why {
+                BeginRefused::Deleted => RESTORE_DELETED,
+                BeginRefused::NotAnUndo => RESTORE_NOT_AN_UNDO,
+                // An operator is a person, and not held to the rate: neither happens.
+                BeginRefused::PersonNeeded => RESTORE_UNDOES_FORGETS,
+                BeginRefused::RateLimited { .. } => "The store was restored too often just now.",
+                BeginRefused::Refused(RestoreRefused::Waiting) => RESTORE_WAITING,
+                BeginRefused::Refused(RestoreRefused::BelowFloor) => RESTORE_BELOW_FLOOR,
+                BeginRefused::Refused(RestoreRefused::Evicted) => RESTORE_EVICTED,
+                BeginRefused::Refused(RestoreRefused::UndoesForgets) => RESTORE_UNDOES_FORGETS,
+            }
+            .to_owned(),
+        )
+    })
 }
 
-/// A store's snapshots, newest first, each with the label `thin` gives it
-/// (`retainedBecause`), when it will be removed and why (`removeAt`, `removeBecause`), and
-/// whether it is from before the newest forget (`holdsForgotten`): the body of
-/// `GET /v1/admin/stores/{id}/snapshots` and of `knoggin admin snapshots`. Worked out from
-/// the record and one listing.
-pub async fn snapshot_list(
+/// A store's snapshot files as the bucket lists them, newest first, each with the label
+/// `thin` gives it under the record at `now`.
+async fn labelled(
     storage: &dyn ObjectStorage,
     record: &StoreRecord,
     retention_days: u32,
     now: Timestamp,
-) -> Result<Value, StorageError> {
+) -> Result<Vec<(SnapshotObject, Option<RetainedBecause>)>, StorageError> {
     let prefix = names::snapshot_prefix(record.id);
-    let mut objects: Vec<(SnapshotObject, u64)> = storage
+    let mut objects: Vec<SnapshotObject> = storage
         .list(&prefix)
         .await?
         .iter()
         .filter_map(|o| {
-            let name = names::name_in(&prefix, &o.key)?;
-            Some((
-                SnapshotObject {
-                    name,
-                    prev: None,
-                    last_modified: o.last_modified,
-                    size_bytes: o.size,
-                },
-                o.size,
-            ))
+            Some(SnapshotObject {
+                name: names::name_in(&prefix, &o.key)?,
+                prev: None,
+                last_modified: o.last_modified,
+                size_bytes: o.size,
+            })
         })
         .collect();
-    objects.sort_by_key(|o| std::cmp::Reverse(o.0.name));
+    objects.sort_by_key(|o| std::cmp::Reverse(o.name));
     let now_ms = now.millis();
     let pending = record.not_due_firsts(now_ms);
-    let plain: Vec<SnapshotObject> = objects.iter().map(|(o, _)| *o).collect();
-    let names: Vec<SnapshotName> = plain.iter().map(|o| o.name).collect();
+    let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
     let abandoned = record.abandoned_names(&names, now_ms);
     let marks = record.thin_marks(now_ms);
     let rules = ThinRules {
@@ -568,16 +738,31 @@ pub async fn snapshot_list(
         abandoned: &abandoned,
         retention_days,
     };
-    let labels = thin(&plain, &rules, now);
-    let items: Vec<Value> = objects
-        .iter()
-        .zip(labels)
-        .map(|((o, size), retained)| {
+    let labels = thin(&objects, &rules, now);
+    Ok(objects.into_iter().zip(labels).collect())
+}
+
+/// A store's snapshots, newest first, each with its object key (`path`), how it is stored
+/// (`storage`, and `prev`, the file it is built on), the label `thin` gives it
+/// (`retainedBecause`), when it will be removed and why (`removeAt`, `removeBecause`), and
+/// whether it is from before the newest forget (`holdsForgotten`): the body of
+/// `knoggin admin snapshots`. Worked out from the record and one listing.
+pub async fn snapshot_list(
+    storage: &dyn ObjectStorage,
+    record: &StoreRecord,
+    retention_days: u32,
+    now: Timestamp,
+) -> Result<Value, StorageError> {
+    let now_ms = now.millis();
+    let items: Vec<Value> = labelled(storage, record, retention_days, now)
+        .await?
+        .into_iter()
+        .map(|(o, retained)| {
             let name = Newest::from(o.name);
             // Below a due floor it goes at the next lifecycle pass; below a forget that is
             // not due, when that purge falls due. The highest name never goes. An upload of
             // an abandoned restore counts as that restore's target.
-            let remove_at = if retained == Some(knoggin_core::snapshot::RetainedBecause::Newest) {
+            let remove_at = if retained == Some(RetainedBecause::Newest) {
                 None
             } else {
                 record.remove_at(name, now_ms)
@@ -586,7 +771,10 @@ pub async fn snapshot_list(
                 "name": o.name.to_string(),
                 "generation": o.name.generation(),
                 "sequence": o.name.sequence(),
-                "sizeBytes": size,
+                "path": names::snapshot_key(record.id, o.name),
+                "storage": if o.prev.is_some() { "changes" } else { "full" },
+                "prev": o.prev.map(|p| p.to_string()),
+                "sizeBytes": o.size_bytes,
                 "lastModified": o.last_modified.to_rfc3339(),
                 "retainedBecause": retained,
                 "removeAt": remove_at.and_then(|t| Timestamp::from_millis(t).to_rfc3339()),

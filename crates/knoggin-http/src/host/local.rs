@@ -253,8 +253,9 @@ impl LocalBackend {
             })
             .await;
         match written {
-            Ok((Ok(()), _)) => {}
+            Ok((Ok(()), _)) => crate::edge::snapshots::counted_restore("done"),
             Ok((Err(LocalCommit::Dropped(why)), _)) => {
+                crate::edge::snapshots::counted_drop(why);
                 tracing::warn!(
                     store_id = %store,
                     kind = "restore_dropped",
@@ -471,6 +472,7 @@ impl super::backend::StoreBackend for LocalBackend {
                     reason = why.as_str(),
                     "a waiting restore was dropped; the store opens from its newest"
                 );
+                crate::edge::snapshots::counted_drop(why);
                 next.drop_restore(why, Some(now));
                 None
             }
@@ -648,6 +650,7 @@ impl super::backend::StoreBackend for LocalBackend {
             })
             .await
             .map_err(|e| state_error(&e))?;
+        crate::edge::snapshots::counted_restore("failed");
         tracing::warn!(
             store_id = %store,
             kind = "restore_failed",

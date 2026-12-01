@@ -123,7 +123,7 @@ fn member_error(e: StateError) -> ApiError {
 }
 
 /// The audit log line of a change: the action and IDs, never a name or an address.
-pub(crate) fn audit(store: StoreId, e: &AppEvent) {
+pub fn audit(store: StoreId, e: &AppEvent) {
     let id = |u: Option<UserId>| u.map_or_else(String::new, |u| u.to_string());
     tracing::info!(
         kind = "audit",

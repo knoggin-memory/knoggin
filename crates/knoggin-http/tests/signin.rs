@@ -401,7 +401,8 @@ fn other_control_routes(s: &S) -> Vec<(Method, String)> {
         (Method::DELETE, format!("/v1/users/{id}")),
         (Method::POST, format!("/v1/users/{id}/undelete")),
         (Method::GET, "/v1/admin/status".into()),
-        (Method::GET, format!("/v1/admin/stores/{p}/snapshots")),
+        (Method::GET, format!("/v1/stores/{p}/snapshots")),
+        (Method::POST, format!("/v1/stores/{p}/restore")),
     ]
 }
 
@@ -2152,7 +2153,7 @@ fn role_routes(store: &str) -> Vec<(Method, String, Option<Value>)> {
 
     ROLES
         .iter()
-        .map(|(method, pattern, _)| {
+        .map(|(method, pattern, _, _)| {
             let path = pattern
                 .replace("{id}", store)
                 .replace("{keyId}", &uuid::Uuid::now_v7().to_string())
@@ -2213,7 +2214,7 @@ async fn a_local_cookie_session_and_the_owner_against_the_role_table() {
         "POST /v1/stores/{id}/restore/undo",
     ];
     let routes = role_routes(&app);
-    for ((method, path, body), (_, pattern, _)) in
+    for ((method, path, body), (_, pattern, _, _)) in
         routes.iter().zip(knoggin_http::edge::access::ROLES)
     {
         let r = s.cookie(&alice, method.clone(), path, body.clone()).await;
@@ -2290,9 +2291,10 @@ async fn the_email_index_fills_in_at_the_next_sign_in() {
 }
 
 /// The role table, walked with every kind of caller: the owner's session gets through the
-/// store check on every route; another person's session, and a server admin's who does not
-/// own the store, get `not_found`, as for a store that does not exist; the owner's API keys
-/// of each permission and access token are refused.
+/// store check on every route; another person's session gets `not_found`, as for a store
+/// that does not exist, and so does a server admin's who does not own the store, except on
+/// the routes whose row lets server admins through, where it passes the check; the owner's
+/// API keys of each permission and access token are refused.
 #[tokio::test]
 async fn only_the_owner_reaches_a_store_by_its_id() {
     let (s, root, bob, _, _) = with_bob().await;
@@ -2311,10 +2313,28 @@ async fn only_the_owner_reaches_a_store_by_its_id() {
     let read_key = r.json["secret"].as_str().unwrap().to_owned();
     let token = s.access("bob");
     let routes = role_routes(&app);
-    for (method, path, body) in &routes {
-        for (who, cookie) in [("another person", &alice), ("a server admin", &root)] {
-            let r = s.cookie(cookie, method.clone(), path, body.clone()).await;
-            assert!(no_such_store(&r), "{who}: {method} {path}: {}", r.json);
+    for ((method, path, body), (_, _, _, admin)) in
+        routes.iter().zip(knoggin_http::edge::access::ROLES)
+    {
+        let r = s.cookie(&alice, method.clone(), path, body.clone()).await;
+        assert!(
+            no_such_store(&r),
+            "another person: {method} {path}: {}",
+            r.json
+        );
+        let r = s.cookie(&root, method.clone(), path, body.clone()).await;
+        if *admin {
+            assert!(
+                !no_such_store(&r) && r.status != StatusCode::FORBIDDEN,
+                "a server admin: {method} {path}: {}",
+                r.json
+            );
+        } else {
+            assert!(
+                no_such_store(&r),
+                "a server admin: {method} {path}: {}",
+                r.json
+            );
         }
         for credential in [&read_key, &write_key, &token] {
             let r = s
@@ -2335,11 +2355,12 @@ async fn only_the_owner_reaches_a_store_by_its_id() {
 }
 
 /// API keys of each permission and an access token, against every route the server
-/// serves, sent as `TRACE` so that no handler runs: the routes with no store ID pass the
-/// check (the method router then answers), every other route refuses them.
+/// serves, sent as `TRACE` so that no handler runs: the routes with no store ID (the store
+/// layer's and the edge's own) pass the check (the method router then answers), every
+/// other route refuses them.
 #[tokio::test]
 async fn keys_and_tokens_reach_only_the_routes_with_no_store_id() {
-    use knoggin_http::edge::access::SELECTED;
+    use knoggin_http::edge::access::{SELECTED, SELECTED_HERE};
     use knoggin_http::testing::{path_of, route_patterns};
 
     // Wide enough for a request per route and credential.
@@ -2375,16 +2396,179 @@ async fn keys_and_tokens_reach_only_the_routes_with_no_store_id() {
         let path = path_of(pattern);
         for credential in [&read_key, &write_key, &token] {
             let r = s.token(credential, Method::TRACE, &path, None).await;
-            if SELECTED.contains(&pattern.as_str()) {
+            if SELECTED.contains(&pattern.as_str()) || SELECTED_HERE.contains(&pattern.as_str()) {
                 assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{pattern}");
             } else {
                 assert_eq!(r.error(), Code::PermissionDenied, "{pattern}: {}", r.json);
             }
         }
     }
-    for pattern in SELECTED {
+    for pattern in SELECTED.iter().chain(SELECTED_HERE) {
         assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
     }
+}
+
+/// A server admin with no role in someone's store reaches its snapshot routes, and no
+/// other route of it: they see default names and no notes, cannot set either, and keep a
+/// snapshot as the server admin, which uses none of the store's kept places. The owner
+/// sees the names and the admin's keep. Someone who is not an admin reaches nothing.
+#[tokio::test]
+async fn a_server_admin_outside_an_app_sees_default_names_and_no_notes() {
+    let (s, root, bob, _, personal) = with_bob().await;
+    let r = s
+        .cookie(
+            &bob,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "bob's" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let snaps = format!("/v1/stores/{personal}/snapshots");
+    let r = s
+        .cookie(
+            &bob,
+            Method::POST,
+            &snaps,
+            Some(json!({ "name": "Before the cleanup", "note": "private" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let id = r.json["id"].as_str().unwrap().to_owned();
+    let one = format!("{snaps}/{id}");
+    let seen = s.cookie(&root, Method::GET, &snaps, None).await;
+    assert_eq!(seen.status, StatusCode::OK, "{}", seen.json);
+    let item = &seen.json["items"][0];
+    assert_eq!(item["id"], id.as_str());
+    assert_eq!(item["nameIsDefault"], true);
+    assert!(item["name"].as_str().unwrap().starts_with("Manual, "));
+    assert_eq!(item["note"], Value::Null);
+    for body in [json!({ "name": "mine" }), json!({ "note": "mine" })] {
+        let r = s.cookie(&root, Method::PATCH, &one, Some(body)).await;
+        assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    }
+    let r = s
+        .cookie(&root, Method::PATCH, &one, Some(json!({ "kept": true })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["keptBy"]["kind"], "server_admin");
+    assert_eq!(r.json["nameIsDefault"], true);
+    let own = s.cookie(&bob, Method::GET, &snaps, None).await;
+    assert_eq!(own.json["items"][0]["name"], "Before the cleanup");
+    assert_eq!(own.json["items"][0]["note"], "private");
+    assert_eq!(own.json["items"][0]["keptBy"]["kind"], "server_admin");
+    assert_eq!(
+        own.json["limits"]["kept"], 0,
+        "an operator keep counts against nobody"
+    );
+    assert_eq!(
+        s.cookie(
+            &root,
+            Method::GET,
+            &format!("/v1/stores/{personal}/restore"),
+            None
+        )
+        .await
+        .error(),
+        Code::NotFound,
+        "no restore yet"
+    );
+    // The store's other routes stay closed to the admin.
+    for path in [
+        format!("/v1/stores/{personal}"),
+        format!("/v1/stores/{personal}/keys"),
+        format!("/v1/stores/{personal}/status"),
+    ] {
+        let r = s.cookie(&root, Method::GET, &path, None).await;
+        assert_eq!(r.error(), Code::NotFound, "{path}");
+    }
+    // Bob, no admin, reaches nothing of root's.
+    let root_store =
+        s.cookie(&root, Method::GET, "/v1/session", None).await.json["personalStoreId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    let r = s
+        .cookie(
+            &bob,
+            Method::GET,
+            &format!("/v1/stores/{root_store}/snapshots"),
+            None,
+        )
+        .await;
+    assert_eq!(r.error(), Code::NotFound);
+}
+
+/// An access token on the snapshot routes with no store ID: it lists and takes snapshots
+/// of the personal store, and does nothing else; it never brings forgotten memories back.
+#[tokio::test]
+async fn an_access_token_lists_and_takes_snapshots_only() {
+    let (s, _, bob, _, _) = with_bob().await;
+    let token = s.access("bob");
+    let r = s
+        .token(
+            &token,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "hi" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let r = s
+        .token(&token, Method::POST, "/v1/snapshots", Some(json!({})))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["createdBy"]["kind"], "key");
+    let id = r.json["id"].as_str().unwrap().to_owned();
+    let r = s.token(&token, Method::GET, "/v1/snapshots", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    for (method, path, body) in [
+        (
+            Method::PATCH,
+            format!("/v1/snapshots/{id}"),
+            Some(json!({ "kept": true })),
+        ),
+        (Method::DELETE, format!("/v1/snapshots/{id}"), None),
+        (
+            Method::POST,
+            "/v1/snapshots".to_owned(),
+            Some(json!({ "keep": true })),
+        ),
+        (
+            Method::POST,
+            "/v1/restore".to_owned(),
+            Some(json!({ "snapshot": id })),
+        ),
+        (
+            Method::POST,
+            "/v1/restore".to_owned(),
+            Some(json!({ "snapshot": id, "undoForgets": true })),
+        ),
+        (
+            Method::POST,
+            "/v1/restore/undo".to_owned(),
+            Some(json!({ "restore": uuid::Uuid::now_v7(), "undoForgets": true })),
+        ),
+        (Method::DELETE, "/v1/restore".to_owned(), None),
+    ] {
+        let r = s.token(&token, method.clone(), &path, body).await;
+        assert_eq!(
+            r.error(),
+            Code::PermissionDenied,
+            "{method} {path}: {}",
+            r.json
+        );
+    }
+    // The person may do it on the same store.
+    let r = s
+        .cookie(
+            &bob,
+            Method::PATCH,
+            &format!("/v1/snapshots/{id}"),
+            Some(json!({ "kept": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
 }
 
 // ---- shared apps ----
@@ -2517,8 +2701,9 @@ async fn team_on(s: S) -> Team {
 }
 
 /// The role table, walked by every role in a shared app: each gets through the store check
-/// where its role is high enough and is refused below it; someone who is not in the app,
-/// a server admin too, gets `not_found` everywhere.
+/// where its role is high enough and is refused below it; someone who is not in the app
+/// gets `not_found` everywhere, and so does a server admin, except on the routes whose row
+/// lets server admins through, where it passes the check.
 #[tokio::test]
 async fn every_role_against_the_role_table() {
     use knoggin_http::edge::access::{ROLES, StoreRole, role_of};
@@ -2526,11 +2711,16 @@ async fn every_role_against_the_role_table() {
     let t = team().await;
     let s = &t.s;
     let routes = role_routes(&t.app);
-    for (method, path, body) in &routes {
-        for (who, cookie) in [("eve", &t.eve), ("a server admin", &t.root)] {
-            let r = s.cookie(cookie, method.clone(), path, body.clone()).await;
-            assert!(no_such_store(&r), "{who}: {method} {path}: {}", r.json);
-        }
+    for ((method, path, body), (_, _, _, admin)) in routes.iter().zip(ROLES) {
+        let r = s.cookie(&t.eve, method.clone(), path, body.clone()).await;
+        assert!(no_such_store(&r), "eve: {method} {path}: {}", r.json);
+        let r = s.cookie(&t.root, method.clone(), path, body.clone()).await;
+        assert_eq!(
+            !no_such_store(&r) && r.status != StatusCode::FORBIDDEN,
+            *admin,
+            "a server admin: {method} {path}: {}",
+            r.json
+        );
     }
     // Lowest first; the owner last, as some of these change the app.
     for (role, cookie) in [
@@ -2539,7 +2729,7 @@ async fn every_role_against_the_role_table() {
         (StoreRole::Admin, &t.alice),
         (StoreRole::Owner, &t.bob),
     ] {
-        for ((method, path, body), (m, pattern, _)) in routes.iter().zip(ROLES) {
+        for ((method, path, body), (m, pattern, _, _)) in routes.iter().zip(ROLES) {
             // Taking someone else out needs an app admin; leaving needs any role.
             let least = if *m == "DELETE" && pattern.ends_with("/members/{userId}") {
                 StoreRole::Admin
@@ -3675,4 +3865,87 @@ async fn snapshot_and_restore_actions_write_their_records() {
     assert_eq!(kept["actor"], t.alice_id.as_str(), "{kept}");
     assert_eq!(kept["detail"]["snapshot"], first.as_str(), "{kept}");
     assert_eq!(r.json["items"][10]["actor"], t.bob_id.as_str());
+}
+
+/// A key's snapshot actions in a shared app are in its changes as the key's, with no
+/// person; a server admin who is not in the app is in them as a server admin.
+#[tokio::test]
+async fn a_keys_and_a_server_admins_snapshot_actions_say_who_did_them() {
+    let t = team_on(S::clocked().await).await;
+    let s = &t.s;
+    let id = store_id(&t.app);
+    let r = s
+        .in_store(
+            &t.carol,
+            &t.app,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "the marker" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    s.e.host.save(id).await.unwrap();
+    s.e.backend.flush_store(id).await.unwrap();
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::POST,
+            &format!("/v1/stores/{}/keys", t.app),
+            Some(json!({
+                "name": "manager",
+                "permissions": ["memory:read", "memory:write", "snapshots:manage"],
+            })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let (key, key_id) = (
+        r.json["secret"].as_str().unwrap().to_owned(),
+        r.json["key"]["id"].as_str().unwrap().to_owned(),
+    );
+    let r = s.token(&key, Method::GET, "/v1/snapshots", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let first = r.json["items"][0]["id"].as_str().unwrap().to_owned();
+    let r = s
+        .token(
+            &key,
+            Method::PATCH,
+            &format!("/v1/snapshots/{first}"),
+            Some(json!({ "kept": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s
+        .cookie(
+            &t.root,
+            Method::PATCH,
+            &format!("/v1/stores/{}/snapshots/{first}", t.app),
+            Some(json!({ "kept": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::GET,
+            &format!("/v1/stores/{}/changes", t.app),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let kept: Vec<&Value> = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["action"] == "snapshot_kept")
+        .collect();
+    assert_eq!(kept.len(), 2, "{}", r.json);
+    let (by_key, by_admin) = (kept[0], kept[1]);
+    assert_eq!(by_key["actor"], Value::Null, "{by_key}");
+    assert_eq!(by_key["actorKey"], key_id.as_str(), "{by_key}");
+    assert_eq!(by_key["asServerAdmin"], false, "{by_key}");
+    assert_eq!(by_key["detail"]["snapshot"], first.as_str(), "{by_key}");
+    let root_id = id_of(s, &t.root).await;
+    assert_eq!(by_admin["actor"], root_id.as_str(), "{by_admin}");
+    assert_eq!(by_admin["actorKey"], Value::Null, "{by_admin}");
+    assert_eq!(by_admin["asServerAdmin"], true, "{by_admin}");
 }

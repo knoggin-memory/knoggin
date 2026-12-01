@@ -12,6 +12,7 @@
 //! steps that build its pieces and calls these in that order.
 
 pub mod forward;
+pub mod place;
 pub mod status;
 
 use std::collections::BTreeSet;
@@ -38,7 +39,7 @@ use futures_util::future::BoxFuture;
 use knoggin_crypto::KeyProvider;
 use knoggin_http::edge::{AuthMode, DiscoveryError, EdgeParts};
 use knoggin_state::record::BuildSpec;
-use knoggin_state::{Clock, Meta, StateDb, Stores, Users};
+use knoggin_state::{Clock, Meta, StateDb, Users};
 
 use crate::broker::{BrokerConfig, BrokerError, OnParked, PeerGuard, PeerLimits, broker_router};
 use crate::launcher::{BuildInfo, Launcher};
@@ -214,7 +215,9 @@ pub fn broker(
             let fleet = fleet.clone();
             Arc::new(move |slot, reason| {
                 let fleet = fleet.clone();
-                Box::pin(async move { fleet.ask_park(slot, reason).await })
+                Box::pin(async move {
+                    fleet.ask_park(slot, reason).await;
+                })
             })
         },
     })
@@ -308,6 +311,8 @@ pub struct RouterRole {
     pub shutdown_wait: Duration,
     /// The identity provider's event sync, with a WorkOS API key.
     pub events: Option<Arc<ProviderEvents>>,
+    /// The edge, whose restores that still wait the reconcile leader drives.
+    pub edge: EdgeState,
 }
 
 /// The listeners' sockets, bound by the caller but not listening: nothing can connect
@@ -567,7 +572,9 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         let fleet = fleet.clone();
         Arc::new(move |slot, reason| {
             let fleet = fleet.clone();
-            Box::pin(async move { fleet.ask_park(slot, reason).await })
+            Box::pin(async move {
+                fleet.ask_park(slot, reason).await;
+            })
         })
     });
     let events = match (&settings.provider_events, &edge.oauth) {
@@ -588,10 +595,10 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
     };
     let broker =
         broker(&fleet, keys, &settings, relay.is_some()).map_err(|e| format!("the broker: {e}"))?;
+    state.set_snapshot_place(Arc::new(place::RouterPlace::new(fleet.clone())));
     let modes = status::mode_routes(
         state.clone(),
         fleet.clone(),
-        Stores::new(db.clone(), fields),
         users,
         status::StatusInfo {
             image_digest: settings.image_digest.clone(),
@@ -600,11 +607,10 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             launcher: backends.launcher,
             bucket: settings.storage.bucket.clone(),
             region: settings.storage.region.clone(),
-            retention_days: settings.retention.days,
         },
     );
     let public = public_router(
-        state,
+        state.clone(),
         fleet.clone(),
         modes,
         Duration::from_millis(edge.limits.request_timeout_ms),
@@ -621,6 +627,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             one_host,
             shutdown_wait: timing.shutdown_wait,
             events,
+            edge: state,
         },
         listeners,
     ))
@@ -647,6 +654,7 @@ pub async fn run(
         one_host,
         shutdown_wait,
         events,
+        edge,
     } = role;
     let identity = match ServerIdentity::from_pem(
         &settings.internal.cert,
@@ -713,6 +721,7 @@ pub async fn run(
     let reconcile = tokio::spawn(crate::reconcile::run(
         fleet.clone(),
         events,
+        Some(edge),
         std::future::pending::<()>(),
     ));
     stop.await;
