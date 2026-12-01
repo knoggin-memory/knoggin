@@ -1,6 +1,6 @@
 # Local install
 
-A local install is one program, the daemon, on your own machine, for you alone. Everything it keeps is encrypted on disk. This guide covers its files, the master key and its backup, what the encryption protects, export and import, and what to do when Knoggin says your data is locked.
+A local install is one program, the daemon, on your own machine, for you alone. Everything it keeps is encrypted on disk. This guide covers its files, the master key and its backup, what the encryption protects, export and import, snapshots and restore, and what to do when Knoggin says your data is locked.
 
 ## The files
 
@@ -31,7 +31,8 @@ The daemon refuses to start if another account can write to the home folder, the
 | `server.key_socket` | not set: off | The absolute path of the key-only socket (below) |
 | `local.master_key` | `auto` | `auto`, `keychain` or `key_file`. Read on the first run only |
 | `local.master_key_file` | `~/.config/knoggin/master.key` (with `KNOGGIN_HOME`: `<home>/master.key`) | The key file, when that source is used |
-| `retention.days` | 7 | Days of daily snapshots kept. Snapshot files from before a forget go about a day after it, whatever this says |
+| `retention.days` | 7 | Days of daily snapshots kept, and how long a manual snapshot stays. Snapshot files from before a forget go about a day after it, whatever this says |
+| `limits.kept_snapshots_per_store` | 10 | Kept snapshots per store. `0` refuses new keeps; snapshots kept already stay kept |
 | `retention.soft_delete_days` | 7 | Days in which a deleted app or account can be undone |
 | `log.level` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
 
@@ -107,6 +108,38 @@ The export file is created with mode 0600, and `export` refuses a path that alre
 
 The web UI's Settings page downloads the same export.
 
+## Snapshots and restore
+
+Knoggin saves a snapshot of a store a few seconds after every change. As they age they thin out: one per 10 minutes for the last hour, one per hour for a day, and one per day for `retention.days`. The newest always stays.
+
+```sh
+knoggin snapshots list                       # newest first; --app <name> for an app
+knoggin snapshots now --name "Before the cleanup" --note "why" [--keep]
+knoggin snapshots keep <id>                  # until you release it
+knoggin snapshots release <id>
+knoggin snapshots rename <id> --name <text> --note <text>   # an empty name is the default again
+knoggin snapshots delete <id>                # removed in 24 hours
+knoggin snapshots undelete <id>
+```
+
+`snapshots now` saves the store at once if it changed and marks its newest snapshot **manual**. Nothing changed: no new snapshot is made, and it says so. A manual snapshot stays for `retention.days`. A store holds at most 20 manual snapshots that nobody keeps, and forces a save at most once a minute.
+
+**Keep** holds a snapshot until you release it. Kept snapshots count toward `limits.stored_bytes_per_user` when that cap is set. Keeping does not stop a forget: a day after a forget, every older snapshot goes, kept ones included. Released, a snapshot that nothing else holds is removed 24 hours later, and can be kept again until then. **Delete** removes a snapshot 24 hours later; `undelete` takes that back. The newest snapshot, the one a restore is loading, and a kept one cannot be deleted. Deleting removes a restore point; it does not remove a memory. To remove a memory, forget it.
+
+```sh
+knoggin restore <id>                 # the snapshot with that ID
+knoggin restore --at "2026-11-26 09:12"   # the newest at or before then; RFC 3339 works too
+knoggin restore --ago 2h             # m, h or d
+knoggin restore --undo               # undo the last restore
+knoggin restore --cancel             # a restore that is not finished
+```
+
+`restore` shows the snapshot it goes back to and asks first; `--yes` does not ask, `--dry-run` only shows, and `--json` needs `--yes`. It waits until the store is restored, then says how to undo it. Each takes `--app <name>`. The store closes, loads the snapshot and saves it as its newest: changes made after that point leave the live store. They stay in a **before restore** snapshot for `retention.days` (the 3 newest are held), and `knoggin restore --undo` brings them back. Agents using the store wait a few seconds meanwhile. Keys, apps and their names do not change. A store is restored at most once in 5 minutes and 6 times an hour; an undo does not wait the 5 minutes.
+
+**Forgets.** For a day after a forget, a snapshot from before it still holds the forgotten memory. Restoring one is refused unless you add `--undo-forgets`: then the forgotten memories come back. An API key can never do that. A restore is not a forget: a memory that newer snapshots hold and the restore dropped thins out with them on the normal schedule.
+
+**When a restore does not go through**, the store opens from its newest snapshot, unchanged, and `restore` says why: the snapshot could not be read, no longer exists, is too large for this machine, was made by a newer version, or its key could not be opened; a memory was forgotten after you asked, and restoring would bring it back; or, for any other cause, it could not be used. A restore whose snapshot was removed first is dropped.
+
 ## When your data is locked
 
 The daemon never starts empty beside data it cannot read. Instead it starts **locked**: `knoggin status` exits with code 4, `knoggin open` prints why, and every agent's call answers `store_locked` with a reason. Nothing is written while locked. When you unlock the keychain or put a file back, the daemon notices within a minute; no restart is needed.
@@ -117,9 +150,9 @@ The daemon never starts empty beside data it cannot read. Instead it starts **lo
 | `state_unreadable` | The newest state file is damaged | Run `knoggin stop`, then `knoggin state use-previous`. It shows what the previous file holds and asks first. Keys revoked and apps made after that file may be undone |
 | `state_missing` | Snapshots exist but no state file | Recover each store from its snapshots (below) into a fresh install |
 | `state_rolled_back` | The state file is older than the newest one this machine has seen: an older copy of the data folder was put back, its newest state file was deleted, or its state and store folders were deleted so that a new, empty state file was made. Or the record of the newest is missing | If you restored a backup or started afresh on purpose, run `knoggin stop`, then `knoggin state accept-restore`. It shows when the state file was written and asks first. API keys revoked, apps deleted and sessions ended after that time come back. If you did not, put the newest data folder back |
-| `snapshot_unreadable` (one store only) | A store's newest snapshot is missing or damaged | Recover that store from an older snapshot (below) |
+| `snapshot_unreadable` (one store only) | A store's newest snapshot is missing or damaged | `knoggin snapshots list` (with `--app <name>` for an app), then `knoggin restore <id>` with an older one |
 
-**Recovering a store from its snapshots.** Each folder under `data/stores/` holds that store's snapshots, the newest with the highest name. You need only the master key:
+**Recovering a store from its snapshots without the daemon.** Each folder under `data/stores/` holds that store's snapshots, the newest with the highest name. You need only the master key:
 
 ```sh
 knoggin admin snapshot inspect ~/.knoggin/data/stores/<store id>/<name>.kgs

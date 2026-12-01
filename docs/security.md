@@ -54,6 +54,12 @@ The day to undo a forget does not hold against someone who has taken over the ro
 
 The day is measured by the routers' clocks and carried out by the lifecycle task's. Keep them in sync ([Operations](operations.md#forgets)).
 
+A restore is not a forget. If a restore drops a memory that newer snapshots hold, those snapshots thin out on the normal schedule. To be sure a memory is gone, forget it.
+
+### Kept snapshots
+
+Keeping a snapshot holds it against thinning, nothing more. It does not stop a forget: when the forget's day is over, every older snapshot goes, kept ones included. It does not stop deleting the app or the account. It is not a legal hold: someone who has taken over the router can still have it removed.
+
 ### Deleted accounts and apps
 
 A deleted account or app can be brought back for `retention.soft_delete_days` (7 days by default), then it is erased. On AWS a deleted snapshot stays for `undelete_days` more as an old version in the bucket, so the bound is `soft_delete_days` plus `undelete_days`. A bucket's own backups keep objects for as long as they last.
