@@ -857,7 +857,8 @@ pub struct StoreRecord {
     /// The sizes of the store's kept snapshots; they count as used.
     #[serde(default)]
     pub kept_bytes: u64,
-    /// Marks on snapshots that thinning respects. At most `MAX_MARKS`.
+    /// Marks on snapshots that thinning respects. At most `MAX_MARKS`, and one more while a
+    /// restore's undo point holds a place over (`StoreRecord::mark_before_restore`).
     #[serde(default)]
     pub marks: Vec<Mark>,
     /// The store's last restore, finished or not. Unfinished exactly while `restore` is
@@ -1590,21 +1591,20 @@ impl StoreRecord {
 
     /// The mark on `name`, made (`Auto`, marked at `now_ms`) when there is none, after the
     /// marks that protect nothing are dropped (`drop_spent_marks`). Refused when the record
-    /// holds `MAX_MARKS` marks still, and for every mark while it holds more (a restore's
-    /// undo point took one place over, see `mark_before_restore`). Change keepers only
-    /// through `keep` and `release`, which count `kept_bytes`.
+    /// holds `MAX_MARKS` marks or more. While it holds more (a restore's undo point took one
+    /// place over, see `mark_before_restore`), a mark that could make room again (`makes_room`)
+    /// is refused too, so that it stays able to; a kept or deleted mark still changes (Undo
+    /// delete, a second keeper). Change keepers only through `keep` and `release`, which
+    /// count `kept_bytes`.
     pub fn mark_of(&mut self, name: Newest, now_ms: i64) -> Result<&mut Mark, MarksFull> {
         self.drop_spent_marks(now_ms);
-        if self.marks.len() > MAX_MARKS {
-            return Err(MarksFull);
+        let over = self.marks.len() > MAX_MARKS;
+        match self.marks.iter().position(|m| m.name == name) {
+            Some(i) if over && makes_room(&self.marks[i], now_ms) => Err(MarksFull),
+            Some(i) => Ok(&mut self.marks[i]),
+            None if self.marks.len() >= MAX_MARKS => Err(MarksFull),
+            None => Ok(self.push_mark(name, now_ms)),
         }
-        if let Some(i) = self.marks.iter().position(|m| m.name == name) {
-            return Ok(&mut self.marks[i]);
-        }
-        if self.marks.len() >= MAX_MARKS {
-            return Err(MarksFull);
-        }
-        Ok(self.push_mark(name, now_ms))
     }
 
     fn push_mark(&mut self, name: Newest, now_ms: i64) -> &mut Mark {
@@ -1693,12 +1693,14 @@ impl StoreRecord {
     ///
     /// The commit never loses its undo point. Marks that protect nothing are dropped first.
     /// A new mark on a list still full takes the place of the oldest mark that is neither
-    /// kept, nor due for delete, nor before-restore (a
-    /// manual one goes back to thinning like an automatic one). When there is none, it
-    /// takes one place over `MAX_MARKS`; `mark_of` then refuses every change of a mark, so
-    /// that mark stays unprotected, and the next commit on the list takes its place (any
-    /// before-restore mark nobody keeps or deletes, oldest first). So the list holds at
-    /// most `MAX_MARKS + 1` marks.
+    /// kept, nor due for delete, nor before-restore (a manual one goes back to thinning like
+    /// an automatic one). When there is none, it takes one place over `MAX_MARKS`. While
+    /// the list is over, `mark_of` refuses new marks and every change of a mark that could
+    /// make room, so the new undo point stays one. The list is back at its limit when a
+    /// mark stops protecting anything (any writer drops it), or at the next restore commit,
+    /// which takes the place of a mark that could make room (any before-restore mark nobody
+    /// keeps or deletes, oldest first, after every other). An ordinary commit does not. So
+    /// the list holds at most `MAX_MARKS + 1` marks.
     fn mark_before_restore(&mut self, name: Newest, until_ms: i64, now_ms: i64) {
         // A mark that protects nothing goes first, so it makes room before a live one does.
         self.drop_spent_marks(now_ms);
@@ -1741,7 +1743,7 @@ impl StoreRecord {
             .marks
             .iter()
             .enumerate()
-            .filter(|(_, m)| !m.kept_at(now_ms) && m.delete_due_ms.is_none())
+            .filter(|(_, m)| makes_room(m, now_ms))
             .filter(|(_, m)| over || m.kind != MarkKind::BeforeRestore)
             .min_by_key(|(_, m)| (m.kind == MarkKind::BeforeRestore, m.name))
             .map(|(i, _)| i);
@@ -1750,6 +1752,12 @@ impl StoreRecord {
             self.kept_bytes = self.kept_bytes.saturating_sub(gone.counted_bytes);
         }
     }
+}
+
+/// Whether a restore commit may take the place of `m` on a full list (`make_room`): nobody
+/// keeps it and it is not due for delete.
+fn makes_room(m: &Mark, now_ms: i64) -> bool {
+    !m.kept_at(now_ms) && m.delete_due_ms.is_none()
 }
 
 /// `snapshots#<store id>` / `<snapshot name>`: a snapshot's own name and note. The item

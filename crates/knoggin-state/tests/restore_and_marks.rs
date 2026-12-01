@@ -662,7 +662,8 @@ fn a_restore_on_a_list_of_kept_marks_takes_one_place_more_and_no_further() {
     let kept_bytes = r.kept_bytes;
     restore_once(&mut r, 6, T0 + MIN);
     assert_eq!(r.marks.len(), MAX_MARKS + 1);
-    // While the list is over, no mark changes: a keep or a delete would pin the extra one.
+    // While the list is over, the extra undo point takes no keep or delete: either would
+    // pin it, and no later restore commit could take its place.
     assert_eq!(r.mark_of(n(5, 1), T0 + 2 * MIN).err(), Some(MarksFull));
     assert_eq!(
         r.keep(n(5, 1), keeper(KeeperId::Local), 1, T0 + 2 * MIN),
@@ -695,7 +696,10 @@ fn a_spent_mark_makes_room_before_a_live_manual_one_goes() {
     let kept_bytes = r.kept_bytes;
     restore_once(&mut r, 6, T0 + MIN);
     assert_eq!(r.marks.len(), MAX_MARKS);
-    assert!(r.marks.iter().all(|m| m.name != n(1, 50)), "the spent mark went");
+    assert!(
+        r.marks.iter().all(|m| m.name != n(1, 50)),
+        "the spent mark went"
+    );
     assert!(
         r.marks.iter().any(|m| m.name == n(1, 7)),
         "the manual mark within its week stays"
@@ -718,4 +722,22 @@ fn one_snapshot_in_every_set_of_a_user_and_the_server_takes_all_their_keepers() 
     r.keep(n(1, 9), keeper(user), 10, T0).unwrap();
     r.keep(n(1, 9), keeper(KeeperId::Local), 10, T0).unwrap();
     assert_eq!((r.marks[0].keepers.len(), r.kept_bytes), (32, 10));
+}
+
+#[test]
+fn undo_delete_works_while_a_restore_holds_a_place_over_the_limit() {
+    let mut r = full_record(&[20]);
+    r.mark_of(n(1, 20), T0).unwrap().delete_due_ms = Some(T0 + 2 * HOUR);
+    restore_once(&mut r, 6, T0 + MIN);
+    assert_eq!(r.marks.len(), MAX_MARKS + 1);
+    // Undo delete only takes protection away, so it never pins the extra place.
+    r.mark_of(n(1, 20), T0 + 2 * MIN).unwrap().delete_due_ms = None;
+    // A kept mark may still change; the unprotected undo point may not.
+    assert!(r.mark_of(n(1, 1), T0 + 2 * MIN).is_ok());
+    assert_eq!(r.mark_of(n(5, 1), T0 + 2 * MIN).err(), Some(MarksFull));
+    // The next restore commit takes the place of the undeleted manual mark.
+    restore_once(&mut r, 7, T0 + 11 * MIN);
+    assert_eq!(r.marks.len(), MAX_MARKS + 1);
+    assert!(r.marks.iter().all(|m| m.name != n(1, 20)));
+    assert!(r.marks.iter().any(|m| m.name == n(5, 1)));
 }
