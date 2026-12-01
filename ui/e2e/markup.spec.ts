@@ -24,7 +24,7 @@ test('markup in a memory, an app name and a client name is shown as text', async
   await noScriptRan(page);
 });
 
-test('markup in the answers of Users and Server status is shown as text', async ({ page }) => {
+test('markup in the answers of Users is shown as text, and Server status links to Snapshots', async ({ page }) => {
   const evil = '<img src=x onerror="window.__xss=1">';
   const now = new Date().toISOString();
   await page.route('**/v1/session', async (r) => {
@@ -44,16 +44,13 @@ test('markup in the answers of Users and Server status is shown as text', async 
     }),
   );
   const store = { id: '0193a204-1d6b-7e42-a8c1-5f90b2e47a3c', kind: 'app', name: `Bot ${evil}`, createdAt: now, memoryCount: 3, lastWriteAt: now, lastWriteClient: `agent ${evil}`, namespaceCount: 1, status: 'active', deletedAt: null, deleteAfter: null };
-  await page.route(`**/v1/users/${other.id}/stores`, (r) => r.fulfill({ json: { items: [store] } }));
-  await page.route(`**/v1/admin/stores/${store.id}/snapshots`, (r) => r.fulfill({ json: { items: [] } }));
 
   await open(page, '/users');
   await expect(page.getByText(`Eve ${evil}`)).toBeVisible();
   await expect(page.getByText(`eve${evil}@example.com`)).toBeVisible();
   await page.goto(page.url().replace('/users', '/status'));
-  await expect(page.getByRole('combobox', { name: 'User', exact: true })).toContainText(`Eve ${evil}`);
-  await expect(page.getByRole('combobox', { name: 'Store of this user' })).toContainText(`Bot ${evil}`);
-  await expect(page.getByText('No snapshots yet.')).toBeVisible();
+  // Snapshots have a screen of their own; Server status only links to it.
+  await expect(page.getByRole('link', { name: 'Snapshots have their own screen' })).toHaveAttribute('href', '/snapshots');
 
   // The last agent: neither Users nor Server status draws one (neither has such a column), so the
   // store's lastWriteClient is checked where it is drawn, the Last write tile of App overview.

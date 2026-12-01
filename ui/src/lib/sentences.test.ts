@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { containersPerUser, forgetEffect, lockSentence, modelCause, NOT_SAVED, restoreFailed, signInError, snapshotRefusal, usedOf } from './sentences';
+import { cleanupDelayed, containersPerUser, forgetEffect, lockSentence, modelCause, NOT_SAVED, restoreFailed, signInError, snapshotRefusal, SNAPSHOTS, usedOf } from './sentences';
 import { appConnect, setupSteps, TABS, type Tab } from './setup';
 import { dayLabel, safeReturnTo, who } from './session.svelte';
 import { resolveTheme } from './prefs.svelte';
@@ -21,11 +21,55 @@ describe('fixed sentences', () => {
     expect(lockSentence('snapshot_unreadable', true).guide).toBe(false);
   });
   it('every restore failure reason has a sentence, and any other reads as unknown', () => {
-    for (const reason of ['snapshot_unreadable', 'snapshot_missing', 'out_of_memory', 'format_too_new', 'key_unavailable', 'forgot_meanwhile']) {
-      expect(restoreFailed(reason)).not.toBe(restoreFailed('unknown'));
-    }
-    expect(restoreFailed('unknown')).toBe('The snapshot could not be used. The store is unchanged.');
+    const banner = (why: string) => `That snapshot could not be used (${why}). The store is unchanged.`;
+    expect(restoreFailed('snapshot_unreadable')).toBe(banner('it could not be read'));
+    expect(restoreFailed('snapshot_missing')).toBe(banner('it no longer exists'));
+    expect(restoreFailed('out_of_memory')).toBe(banner('it is too large for this server'));
+    expect(restoreFailed('format_too_new')).toBe(banner('it was made by a newer version'));
+    expect(restoreFailed('key_unavailable')).toBe(banner('its key could not be opened'));
+    expect(restoreFailed('forgot_meanwhile')).toBe(banner('a memory was forgotten after you asked, and restoring would bring it back'));
+    expect(restoreFailed('unknown')).toBe(banner('the cause is not known'));
+    expect(restoreFailed('something_new')).toBe(restoreFailed('unknown'));
     expect(restoreFailed(null)).toBe(restoreFailed('unknown'));
+  });
+  it('why the clean-up after a forget is delayed', () => {
+    const banner = (why: string) => `Clean-up after a forget is delayed. ${why} Older snapshots still hold the forgotten memory until it finishes.`;
+    expect(cleanupDelayed('upload_budget')).toBe(banner('This server has used its upload allowance for this hour.'));
+    expect(cleanupDelayed('storage_unavailable')).toBe(banner('Snapshot storage cannot be reached.'));
+    expect(cleanupDelayed('store_locked')).toBe(banner('This store cannot be opened.'));
+    expect(cleanupDelayed('waiting_for_store')).toBe(banner('The store is closed. Knoggin opens it within the hour to finish.'));
+    expect(cleanupDelayed(null)).toBe(banner('Knoggin keeps trying.'));
+    expect(cleanupDelayed('anything_else')).toBe(banner('Knoggin keeps trying.'));
+  });
+  it('the Snapshots screen, its banners and its dialogs', () => {
+    const text = (parts: string[]) => parts.join('');
+    expect(SNAPSHOTS.intro('7 days')).toBe('Knoggin saves a snapshot of this store a few seconds after every change. Snapshots stay for 7 days and thin out as they age. Keep one to hold on to it.');
+    expect(SNAPSHOTS.empty).toBe('No snapshots yet.');
+    expect(SNAPSHOTS.lookOnly).toBe('Only the owner or an app admin can keep or restore snapshots.');
+    expect(SNAPSHOTS.restoring('Before the cleanup', '26 Nov 09:12')).toEqual(['Restoring to ', 'Before the cleanup', ' (26 Nov 09:12)… Writes wait until it is done.']);
+    expect(text(SNAPSHOTS.restored('Before the cleanup', '26 Nov 09:12', 'you', { name: 'Before restore, 27 Nov 14:05', until: '4 Dec' }))).toBe(
+      'Restored to Before the cleanup (26 Nov 09:12) by you. What was saved after that point is in the snapshot Before restore, 27 Nov 14:05 until 4 Dec.',
+    );
+    expect(SNAPSHOTS.restored('Before the cleanup', '26 Nov 09:12', 'you', { name: 'Before restore, 27 Nov 14:05', until: '4 Dec' })[3]).toBe('Before restore, 27 Nov 14:05');
+    expect(text(SNAPSHOTS.restored('Before the cleanup', '26 Nov 09:12', 'the server admin'))).toBe('Restored to Before the cleanup (26 Nov 09:12) by the server admin.');
+    expect(text(SNAPSHOTS.expired('Before the cleanup'))).toBe('The restore to Before the cleanup was dropped because that snapshot was removed first. The store is unchanged.');
+    expect(SNAPSHOTS.forgetWaiting('27 Nov 14:05', '28 Nov 15:00')).toBe(
+      'A memory was forgotten on 27 Nov 14:05. Snapshots from before then are removed on 28 Nov 15:00, kept ones too. Restoring one before then brings the forgotten memory back.',
+    );
+    expect(SNAPSHOTS.forgetWaiting(null, '28 Nov 15:00')).toMatch(/^A memory was forgotten recently\. /);
+    expect(SNAPSHOTS.manualLimit(20, '4 Dec')).toBe('This store already has 20 manual snapshots. Delete one, or wait until 4 Dec when the oldest expires.');
+    expect(text(SNAPSHOTS.unchanged('Manual, 27 Nov 14:05'))).toBe('Nothing has changed since Manual, 27 Nov 14:05. No new snapshot was made.');
+    expect(SNAPSHOTS.stopKeeping('28 Nov 14:05')).toBe('Nothing else holds this snapshot. It will be removed on 28 Nov 14:05. You can keep it again until then.');
+    expect(SNAPSHOTS.deleteTitle('Before the cleanup')).toBe('Delete Before the cleanup?');
+    expect(SNAPSHOTS.deleteBody('28 Nov 14:05')).toBe('It is removed on 28 Nov 14:05. You can undo this until then. Later snapshots that build on it keep working.');
+    expect(SNAPSHOTS.restoreTitle('work-agent', 'Before the cleanup', '26 Nov 09:12')).toBe('Restore work-agent to Before the cleanup (26 Nov 09:12)?');
+    expect(SNAPSHOTS.restorePoints('4 Dec')).toEqual([
+      'The store goes back to how it was then. Changes made after that point are undone.',
+      'Knoggin first saves the store as it is now and holds that snapshot until 4 Dec. Undo restore brings it back.',
+      'Agents using this store wait a few seconds while it restores.',
+      'Keys, people and the app’s name do not change.',
+    ]);
+    expect(SNAPSHOTS.bringsBack('27 Nov 14:05')).toBe('This brings back memories that were forgotten on 27 Nov 14:05.');
   });
   it('refused snapshot actions', () => {
     expect(snapshotRefusal('would_undo_forget')).toBe('This snapshot is from before a forget. Restoring it brings the forgotten memories back.');

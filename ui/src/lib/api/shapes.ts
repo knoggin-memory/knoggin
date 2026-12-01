@@ -4,6 +4,7 @@
 // the few fields the generated files leave loose narrowed here.
 import type { AdminStatus as GeneratedAdminStatus } from './types/AdminStatus';
 import type { ErrorBody } from './types/ErrorBody';
+import type { SnapshotList as GeneratedSnapshotList } from './types/SnapshotList';
 import type { UiEvent } from './types/UiEvent';
 
 export type { Phase } from './types/Phase';
@@ -18,9 +19,9 @@ export type { PhaseThresholds } from './types/PhaseThresholds';
 export type { Namespace } from './types/Namespace';
 export type { Memory } from './types/Memory';
 export type { User } from './types/User';
-export type { AdminSnapshot } from './types/AdminSnapshot';
 export type { Snapshot } from './types/Snapshot';
-export type { SnapshotList } from './types/SnapshotList';
+export type { FoldedHour } from './types/FoldedHour';
+export type { WhoView } from './types/WhoView';
 export type { Restore } from './types/Restore';
 export type { Items } from './types/Items';
 export type { Page } from './types/Page';
@@ -54,4 +55,10 @@ export type WireEvent = UiEvent;
 export type AdminStatus = Omit<GeneratedAdminStatus, 'storage' | 'containers'> & {
   storage: { bucket: string; region: string } | null;
   containers: { claimed: number; ready: number; starting: number } | null;
+};
+
+/** A snapshot list. `forgetCleanup` comes with the clean-up after a forget; until a server sends
+ *  it, the list has none and its banner does not show. */
+export type SnapshotList = GeneratedSnapshotList & {
+  forgetCleanup?: { pending: boolean; removesOlderAt: string; overdue: boolean; reason: string | null } | null;
 };

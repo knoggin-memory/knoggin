@@ -73,6 +73,13 @@ export function longDate(t: string | number | null): string {
   return new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
 }
 
+/** "4 Dec", in the browser's time zone unless `timeZone` is given. */
+export const dayMonth = (t: string | number, timeZone?: string) => new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone });
+
+/** "26 Nov 09:12", in the browser's time zone unless `timeZone` is given. */
+export const dayMonthTime = (t: string | number, timeZone?: string) =>
+  `${dayMonth(t, timeZone)} ${new Date(t).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone })}`;
+
 /** Whole days from now until `t` (at least 0), for "in 6 d" and "Deletes in 6 days". */
 export function daysUntil(t: string | null, now = Date.now()): number {
   return t ? Math.max(0, Math.ceil((Date.parse(t) - now) / DAY)) : 0;
