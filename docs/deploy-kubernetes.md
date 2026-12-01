@@ -62,7 +62,7 @@ Knoggin keeps running. The warnings refuse nothing and do not stop a launch. `he
 ## Who can read what
 
 - **`get secrets` or `pods/exec` in the users namespace** exposes the launch secrets of the pods there, so a person with either can act as a running user container.
-- **The same rights in the release namespace** expose every key: the master key, the state key and the internal certificate.
+- **The same rights in the release namespace** expose the state key, the internal certificate and, with `keys.provider = "key_file"`, the master key. With `keys.provider = "kms"` the master key stays in KMS, but whoever can run code as the router can have KMS unwrap any store's key.
 - In a one-namespace install the two namespaces are the same one.
 
 Give these rights to the operators who may read every memory, and to nobody else. [Security](security.md) says who is trusted.
@@ -87,6 +87,8 @@ The chart sets these for you from its values. Set one by hand in the router's co
 | `launcher.kubernetes.host_users` | `true` | `false` runs pods in user namespaces. Needs Kubernetes 1.33 and a runtime that supports them |
 | `launcher.kubernetes.read_nodes` | `false` | Lets the router read nodes. Needs a cluster-wide right |
 | `containers.runtime` | empty | A RuntimeClass name (a DNS label). Empty means the cluster's default runtime |
+| `limits.stored_bytes_per_user` | 268435456 | The most one person stores, 256 MiB. `0` turns the cap off; 1 to 1,048,575 is refused. Through `router.extraEnv` as `KNOGGIN_LIMITS__STORED_BYTES_PER_USER` ([Operations](operations.md#storage-per-account)) |
+| `limits.stored_bytes_per_shared_app` | 268435456 | The same for each shared app, `KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP` |
 | `containers.start_seconds` | 120 | 30 to 1800. How long a container may take from launch to ready. The chart sets 300, because a new node may have to join and the image be pulled. Holds on every launcher |
 | `internal.router_url` | required | `https://<internal Service>.<namespace>.svc:8443`. How user pods reach the routers |
 
