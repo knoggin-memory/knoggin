@@ -250,6 +250,11 @@ async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<
             prev,
             chunks,
             len,
+            path_bytes: if let (Some(_), Some(chain)) = (prev, chain) {
+                chain.bytes().saturating_add(len)
+            } else {
+                len
+            },
             memory_count: summary.memory_count,
             namespace_count: summary.namespace_count,
             last_write_at: summary.last_write_at,

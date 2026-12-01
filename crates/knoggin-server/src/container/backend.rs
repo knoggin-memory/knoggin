@@ -529,6 +529,7 @@ impl StoreBackend for RouterBackend {
             prev: _,
             chunks,
             len,
+            path_bytes: _,
             memory_count,
             namespace_count,
             last_write_at,
@@ -767,6 +768,7 @@ mod tests {
         );
         let snapshot = SealedSnapshot {
             prev: None,
+            path_bytes: 1,
             name,
             chunks: knoggin_crypto::container::seal(header, DataKey::from_bytes([1; 32]), vec![1]),
             len: 1,

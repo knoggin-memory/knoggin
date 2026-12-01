@@ -1570,6 +1570,40 @@ async fn a_full_copy_and_changes_reopen_equal_after_a_crash_before_record_flush(
     assert_eq!(exported_records(&reopened, &ctx).await, before);
 }
 
+#[tokio::test]
+async fn a_retried_change_replaces_a_sibling_with_the_bytes_of_its_own_path() {
+    use knoggin_http::host::BackendError;
+
+    let (env, base) = chain_env(10).await;
+    let store = env.t.store;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "in the first upload").await;
+    env.counting.lose_save_answer.store(true, Ordering::SeqCst);
+    assert_eq!(env.t.host.save(store).await, Err(BackendError::Unavailable));
+    let sibling = env.counting.saves.lock().unwrap().last().unwrap().2;
+    assert_eq!(sibling.prev, Some(base));
+    env.t.backend.flush_store(store).await.unwrap();
+    let record = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(record.newest, Some(sibling.name.into()));
+
+    let retry = append_change(&env, base, "with the retry").await;
+    assert_eq!(retry.name.sequence(), sibling.name.sequence() + 1);
+    let files = env.t.backend.files(store).await.unwrap();
+    let bytes: u64 = files
+        .iter()
+        .filter(|f| f.name == base || f.name == retry.name)
+        .map(|f| f.size_bytes)
+        .sum();
+    let record = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(
+        (record.newest, record.snapshot_bytes),
+        (Some(retry.name.into()), bytes)
+    );
+    let before = exported_records(&env.t.host, &ctx).await;
+    env.t.host.shutdown();
+    assert_eq!(exported_records(&restarted_host(&env), &ctx).await, before);
+}
+
 fn damage_body(env: &Env, file: SnapshotFile) {
     let path = env.t.backend.store_dir(env.t.store).join(file.file_name());
     let mut bytes = std::fs::read(&path).unwrap();

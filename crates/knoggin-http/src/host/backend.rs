@@ -253,6 +253,8 @@ pub struct SealedSnapshot {
     pub chunks: Sealer,
     /// The whole file's length (`container::sealed_len`).
     pub len: u64,
+    /// The sealed bytes needed to load this point, including its ancestors.
+    pub path_bytes: u64,
     /// Memories in every phase.
     pub memory_count: u64,
     /// Namespaces.

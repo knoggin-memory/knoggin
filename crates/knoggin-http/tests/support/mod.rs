@@ -12,7 +12,7 @@
 
 pub mod edge;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,6 +156,8 @@ pub struct Counting {
     pub fail_next: AtomicU32,
     pub fail_with: Mutex<BackendError>,
     pub failures: AtomicU32,
+    /// The next successful save answers unavailable after publishing its file.
+    pub lose_save_answer: AtomicBool,
     pub opens: AtomicU32,
     /// Each open waits this long first.
     pub open_delay: Mutex<Duration>,
@@ -177,6 +179,7 @@ impl Counting {
             fail_next: AtomicU32::new(0),
             fail_with: Mutex::new(BackendError::Unavailable),
             failures: AtomicU32::new(0),
+            lose_save_answer: AtomicBool::new(false),
             opens: AtomicU32::new(0),
             open_delay: Mutex::new(Duration::ZERO),
             lock_with: Mutex::new(None),
@@ -241,6 +244,9 @@ impl StoreBackend for Counting {
             .lock()
             .unwrap()
             .push((tokio::time::Instant::now(), store, file));
+        if self.lose_save_answer.swap(false, Ordering::SeqCst) {
+            return Err(BackendError::Unavailable);
+        }
         Ok(())
     }
 

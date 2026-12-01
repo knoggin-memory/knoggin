@@ -614,7 +614,8 @@ impl super::backend::StoreBackend for LocalBackend {
             name,
             prev,
             chunks,
-            len,
+            len: _,
+            path_bytes: len,
             memory_count,
             namespace_count,
             last_write_at,
@@ -627,15 +628,6 @@ impl super::backend::StoreBackend for LocalBackend {
         tokio::task::spawn_blocking(move || write_file(&dir, file, chunks))
             .await
             .map_err(|e| joined(&e))??;
-        let len = if prev.is_some() {
-            self.saves()
-                .get(&store)
-                .ok_or(BackendError::Unavailable)?
-                .snapshot_bytes
-                .saturating_add(len)
-        } else {
-            len
-        };
         let save = LastSave {
             name,
             memory_count,
@@ -656,20 +648,25 @@ impl super::backend::StoreBackend for LocalBackend {
         if let Some(restored) = restored {
             self.commit_restore(store, &save, restored).await?;
         }
-        let holds_forget = self.saves().get_mut(&store).map(|t| {
+        let record_write = self.saves().get_mut(&store).map(|t| {
+            // A save whose reply was lost may already be in the record. The retry's
+            // change is its sibling, so record the retry before acknowledging it.
+            let replaces = prev.is_some_and(|p| {
+                t.recorded.is_some_and(|r| r > p) || t.last.as_ref().is_some_and(|l| l.name > p)
+            });
             t.last = Some(save.clone());
             let counted = t.snapshot_bytes.saturating_add(t.reserved);
             (t.snapshot_bytes, t.reserved) = (len, keep.min(counted.saturating_sub(len)));
-            (t.user, forget_epoch > t.forget_epoch)
+            (t.user, replaces || forget_epoch > t.forget_epoch)
         });
         if let Some(lock) = lock {
             lock.committed();
         }
-        // Both a forget and an extendable full copy reach the record before we return.
-        // This makes them the lower bound for later recovery.
-        if let Some((user, forget)) = holds_forget {
+        // The record must name a forget, a new chain's base or a retried change that
+        // replaced a sibling before the host can recover any later changes.
+        if let Some((user, write_now)) = record_write {
             let anchor = restored.is_none() && prev.is_none() && can_anchor(len);
-            if (forget || anchor)
+            if (write_now || anchor)
                 && let Err(e) = self.write_record(store, user, &save).await
             {
                 return Err(state_error(&e));

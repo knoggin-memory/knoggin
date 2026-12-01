@@ -99,8 +99,8 @@ backend's chain policy to choose a save. A save at close writes changes before c
 the backend can accept them. A restore starts a new chain with a full copy.
 
 Call `flush_records()` once a minute and at shutdown to write each store's latest save and
-its figures. Saves that hold a new forget or start an extendable chain write the record
-before returning. Every such write (`flush_records`,
+its figures. Saves that hold a new forget, start an extendable chain or replace a sibling
+after a lost reply write the record before returning. Every such write (`flush_records`,
 `flush_store(id)`, the save that writes at once) ends with `StoreRecord::drop_spent_marks`,
 as a server commit does. Call `thin_all(now_ms)` at start and every minute. It thins every
 store folder by its record's forget rules, so a
