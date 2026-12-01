@@ -676,8 +676,9 @@ async fn a_restore_refused_for_storage_can_be_asked_again_once_there_is_room() {
         .await;
     assert_eq!(r.error(), Code::ResourceExhausted, "{}", r.json);
     assert_eq!(r.json["error"]["reason"], "quota");
+    // It never started: the store has no restore to show.
     let last = env.local(Method::GET, &restore_path(&env), None).await;
-    assert_eq!(last.json["state"], "cancelled", "{}", last.json);
+    assert_eq!(last.error(), Code::NotFound, "{}", last.json);
     assert_eq!(summaries(&env).await, ["first", "second"]);
     // Room is freed: the next save is not refused.
     let r = env
@@ -686,6 +687,41 @@ async fn a_restore_refused_for_storage_can_be_asked_again_once_there_is_room() {
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
     assert_eq!(finished(&env).await["state"], "done");
     assert_eq!(summaries(&env).await, ["first"]);
+}
+
+/// An undo whose save before the close is refused for storage leaves the restore it undoes as
+/// the store's last finished one, so the same undo is asked again.
+#[tokio::test]
+async fn an_undo_refused_for_storage_can_be_asked_again() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    saved(&env).await;
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let done = finished(&env).await;
+    let undo = format!("{}/undo", restore_path(&env));
+    let ask = json!({ "restore": done["id"] });
+    *env.place.refuse_close.lock().unwrap() = Some(ApiError::quota(2 << 20, 1 << 20));
+    let r = env.local(Method::POST, &undo, Some(ask.clone())).await;
+    assert_eq!(r.json["error"]["reason"], "quota", "{}", r.json);
+    let last = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(
+        last.json, done,
+        "the restore it undoes is the last one again"
+    );
+    let r = env.local(Method::POST, &undo, Some(ask)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["undoes"], done["id"]);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
 }
 
 /// A restore whose snapshot was removed just after the request does not hold back the next

@@ -1549,18 +1549,20 @@ async fn begin(
         undoes,
         scope_restore: None,
     };
+    let mut earlier = None;
     let (_, after) = edge
         .change(record, |r| {
+            earlier.clone_from(&r.last_restore);
             r.begin_restore(&ask, now)
                 .map_err(|why| Refused(begin_refused(why)))
         })
         .await?;
-    // Ended before the store was closed for it: it never started, and a retry is not held
-    // back by it.
+    // Ended before the store was closed for it: it never started, and leaves the store's
+    // last restore and the restore rate as they were.
     let end = |reason: ApiError| async move {
         let now = edge.now();
         edge.change(record, |r| {
-            r.withdraw_restore(ask.id, now);
+            r.withdraw_restore(ask.id, earlier.clone(), now);
             Ok(())
         })
         .await?;

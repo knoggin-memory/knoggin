@@ -1693,22 +1693,25 @@ impl StoreRecord {
         self.end_restore(RestoreState::Cancelled, None, now_ms);
     }
 
-    /// The unfinished restore `id` is cancelled before its store was closed for it: the
-    /// save before the close failed, or its snapshot was just removed. It never started, so
-    /// it no longer counts toward the store's rate of restores.
-    pub fn withdraw_restore(&mut self, id: Uuid, now_ms: i64) {
-        let Some(last) = self
+    /// The restore `id` ends before its store was closed for it: the save before the close
+    /// failed, or its snapshot was just removed. While no open has loaded it, it never
+    /// started and leaves no trace: `earlier`, the last restore `begin_restore` replaced,
+    /// is the store's last restore again, so the restore rate is as it was and that
+    /// restore can still be undone. One an open already loaded is cancelled
+    /// (`cancel_restore`). Another restore, or one that has ended, is left alone.
+    pub fn withdraw_restore(&mut self, id: Uuid, earlier: Option<StoreRestore>, now_ms: i64) {
+        let Some(state) = self
             .last_restore
-            .as_mut()
+            .as_ref()
             .filter(|l| l.id == id && l.state.unfinished())
+            .map(|l| l.state)
         else {
             return;
         };
-        let at = last.at_ms;
-        if let Some(i) = last.recent_ms.iter().rposition(|&t| t == at) {
-            last.recent_ms.remove(i);
-        }
         self.cancel_restore(Some(now_ms));
+        if state == RestoreState::Waiting {
+            self.last_restore = earlier;
+        }
     }
 
     fn end_restore(&mut self, state: RestoreState, reason: Option<&str>, now_ms: Option<i64>) {

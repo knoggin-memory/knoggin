@@ -125,31 +125,57 @@ fn one_restore_in_five_minutes_and_six_an_hour() {
     assert_eq!(r.last_restore.unwrap().recent_ms.len(), 6);
 }
 
-/// A restore withdrawn before its store was closed never started: it ends cancelled, and a
-/// retry right away is not held back by it. One that started still counts.
+/// A restore withdrawn before its store was closed never started: the restore it replaced
+/// is the store's last again, so a retry right away is not held back and an undo can be
+/// asked again. One an open already loaded is cancelled and still counts.
 #[test]
-fn a_withdrawn_restore_leaves_the_rate_as_it_was() {
+fn a_withdrawn_restore_leaves_no_trace() {
     let mut r = record();
     let first = ask(n(1, 3));
     r.begin_restore(&first, T0).unwrap();
-    r.withdraw_restore(first.id, T0 + MIN);
+    r.withdraw_restore(first.id, None, T0 + MIN);
+    assert_eq!((&r.last_restore, r.restore), (&None, None));
+    r.begin_restore(&first, T0 + MIN).unwrap();
+    r.note_open(n(2, 1), true);
+    r.finish_restore(first.id, n(2, 1), Some(n(1, 9)), 0, T0 + MIN, 7)
+        .unwrap();
+    let done = r.last_restore.clone();
+    let undo = RestoreAsk {
+        undoes: Some(first.id),
+        ..ask(n(1, 9))
+    };
+    r.begin_restore(&undo, T0 + 2 * MIN).unwrap();
+    // Another restore's ID is left alone.
+    r.withdraw_restore(first.id, done.clone(), T0 + 2 * MIN);
+    assert_eq!(r.last_restore.as_ref().unwrap().id, undo.id);
+    r.withdraw_restore(undo.id, done.clone(), T0 + 2 * MIN);
+    assert_eq!((&r.last_restore, r.restore), (&done, None));
+    assert_eq!(r.last_restore.as_ref().unwrap().recent_ms, vec![T0 + MIN]);
+    // The undo is asked again, opened, and then withdrawn: it started, so it ends
+    // cancelled and counts.
+    r.begin_restore(&undo, T0 + 3 * MIN).unwrap();
+    r.note_open(n(3, 1), true);
+    r.withdraw_restore(undo.id, done.clone(), T0 + 3 * MIN);
     let last = r.last_restore.clone().unwrap();
     assert_eq!(
-        (last.state, last.finished_ms, r.restore),
-        (RestoreState::Cancelled, Some(T0 + MIN), None)
+        (
+            last.id,
+            last.state,
+            last.finished_ms,
+            last.recent_ms,
+            r.restore.is_some()
+        ),
+        (
+            undo.id,
+            RestoreState::Cancelled,
+            Some(T0 + 3 * MIN),
+            vec![T0 + MIN, T0 + 3 * MIN],
+            false
+        )
     );
-    assert!(last.recent_ms.is_empty(), "{:?}", last.recent_ms);
-    let again = ask(n(1, 3));
-    r.begin_restore(&again, T0 + MIN).unwrap();
-    // Another restore's ID, or one that has ended, is left alone.
-    r.withdraw_restore(first.id, T0 + MIN);
-    assert_eq!(
-        r.last_restore.as_ref().unwrap().state,
-        RestoreState::Waiting
-    );
-    r.cancel_restore(Some(T0 + 2 * MIN));
-    r.withdraw_restore(again.id, T0 + 2 * MIN);
-    assert_eq!(r.last_restore.unwrap().recent_ms, vec![T0 + MIN]);
+    // One that has ended is left alone.
+    r.withdraw_restore(undo.id, done, T0 + 4 * MIN);
+    assert_eq!(r.last_restore.unwrap().id, undo.id);
 }
 
 #[test]
