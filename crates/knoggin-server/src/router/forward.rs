@@ -8,11 +8,14 @@
 //! container's `status`; a dead container is marked gone and the request sent once more
 //! where that is safe.
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, HttpBody};
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -20,13 +23,14 @@ use bytes::Bytes;
 use futures_util::stream;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming, SizeHint};
 use knoggin_core::UserId;
 use knoggin_http::ctx::Serving;
 use knoggin_http::ctx::headers;
 use knoggin_http::error::{Code, Relayed};
 use knoggin_http::{ApiError, RequestContext};
 use knoggin_state::record::{LeaseState, StopReason};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -193,16 +197,10 @@ impl Forwarder {
             .map_or_else(|| path.clone(), |p| p.as_str().to_owned());
         let (parts, body) = request.into_parts();
         let outgoing = outgoing_headers(&parts.headers, &ctx)?;
-        let mut payload = Payload::read(&self.fleet, user, body).await?;
+        let payload = Payload::read(&self.fleet, user, body).await?;
         let resendable = resendable && payload.buffered();
         self.run(
-            serving,
-            method,
-            &target,
-            outgoing,
-            &mut payload,
-            kind,
-            resendable,
+            serving, method, &target, outgoing, &payload, kind, resendable,
         )
         .await
     }
@@ -214,7 +212,7 @@ impl Forwarder {
         method: Method,
         target: &str,
         outgoing: HeaderMap,
-        payload: &mut Payload,
+        payload: &Payload,
         kind: Kind,
         resendable: bool,
     ) -> Result<Response, ApiError> {
@@ -229,6 +227,8 @@ impl Forwarder {
         let mut resent = false;
         // A write sent once more may have been applied the first time; a read changes nothing.
         let write = method != Method::GET && method != Method::HEAD;
+        let defer =
+            matches!(serving.slot, knoggin_state::record::Slot::Store(_)) && !payload.buffered();
         loop {
             let lease = if kind == Kind::Events {
                 match self
@@ -238,16 +238,21 @@ impl Forwarder {
                     .await
                     .map_err(db_error)?
                 {
-                    Some(l) if l.value.state == LeaseState::Warm => l,
+                    Some(l) if l.value.state == LeaseState::Warm => {
+                        if !self
+                            .fleet
+                            .can_serve_warm(serving.slot, &l.value, None)
+                            .await?
+                        {
+                            return Err(ApiError::unavailable(2));
+                        }
+                        l
+                    }
                     _ => return Ok(StatusCode::NO_CONTENT.into_response()),
                 }
             } else {
                 self.fleet
-                    .acquire(
-                        serving.slot,
-                        serving.owner,
-                        deadline.saturating_duration_since(Instant::now()),
-                    )
+                    .acquire_until(serving.slot, serving.owner, deadline)
                     .await
                     .map_err(|e| {
                         if resent && write {
@@ -278,10 +283,22 @@ impl Forwarder {
             if let Some(h) = builder.headers_mut() {
                 *h = headers;
             }
-            let request = builder
-                .body(payload.take())
-                .map_err(|_| ApiError::internal())?;
-            match self.send(id, peer, request, silence, timeout).await {
+            let (request, admission) = payload.request(builder, defer.then_some(deadline))?;
+            let client = if defer {
+                &self.fleet.continue_client
+            } else {
+                &self.fleet.client
+            };
+            let admission = admission_expired(admission, deadline);
+            tokio::pin!(admission);
+            let sent = tokio::select! {
+                biased;
+                () = &mut admission => {
+                    return Err(ApiError::unavailable(2));
+                }
+                sent = self.send(client, id, peer, request, silence, timeout) => sent,
+            };
+            match sent {
                 Sent::Answer(response) if resent && write && !known_after_resend(&response) => {
                     let after = response
                         .headers()
@@ -298,8 +315,9 @@ impl Forwarder {
                     if !parking {
                         return Ok(self.relay(id, peer, response, silence));
                     }
-                    // A parking container: wait and loop, while the body can be sent again.
-                    if !payload.buffered() || Instant::now() + POLL >= deadline {
+                    // The container refused admission. A deferred body can still be sent
+                    // if the container never asked for it.
+                    if !payload.can_retry_parking() || Instant::now() + POLL >= deadline {
                         return Err(ApiError::unavailable(2));
                     }
                     tokio::time::sleep(POLL).await;
@@ -307,7 +325,12 @@ impl Forwarder {
                 }
                 Sent::Timeout => return Err(ApiError::timeout()),
                 Sent::LinkFailed => {
-                    if self.alive(id, peer).await {
+                    let alive = tokio::select! {
+                        biased;
+                        () = &mut admission => return Err(ApiError::unavailable(2)),
+                        alive = self.alive(id, peer) => alive,
+                    };
+                    if alive {
                         // Alive: nothing left to wait on; send once more on a new
                         // connection where that is safe.
                         if resendable && !resent {
@@ -319,54 +342,61 @@ impl Forwarder {
                 }
                 Sent::Dead => {}
             }
-            // `status` did not answer twice: "Mark gone", then once more where safe.
-            match self
-                .fleet
-                .mark_gone(id, Some(StopReason::Unresponsive), Caller::Request)
-                .await
-            {
-                Ok(Marked::Gone) if resendable && !resent => resent = true,
-                Ok(_) => return Err(ApiError::unavailable(2)),
-                Err(e) => {
+            // Keep "Mark gone" running if an unadmitted request reaches its deadline.
+            let fleet = self.fleet.clone();
+            let (finished, cleanup) = oneshot::channel();
+            self.fleet.spawn(async move {
+                let marked = fleet
+                    .mark_gone(id, Some(StopReason::Unresponsive), Caller::Request)
+                    .await;
+                if let Err(e) = &marked {
                     tracing::warn!(kind = "mark_gone", error = %e, "a dead container could not be marked gone");
-                    return Err(ApiError::unavailable(2));
                 }
+                let _ = finished.send(marked);
+            });
+            let marked = tokio::select! {
+                biased;
+                () = &mut admission => return Err(ApiError::unavailable(2)),
+                marked = cleanup => marked,
+            };
+            if !matches!(marked, Ok(Ok(Marked::Gone))) || !resendable || resent {
+                return Err(ApiError::unavailable(2));
             }
+            resent = true;
         }
     }
 
     /// Sends and waits for the response headers, asking `status` after each `silence`.
     async fn send(
         &self,
+        client: &crate::link::ForwardClient<Body>,
         id: Uuid,
         peer: Peer,
         request: http::Request<Body>,
         silence: Duration,
         timeout: Option<Instant>,
     ) -> Sent {
-        let call = self.fleet.client.request(request);
-        tokio::pin!(call);
-        loop {
-            let ends = async {
-                match timeout {
-                    Some(t) => tokio::time::sleep_until(t).await,
-                    None => std::future::pending().await,
-                }
-            };
-            tokio::select! {
-                answered = &mut call => {
-                    return match answered {
-                        Ok(r) => Sent::Answer(r),
-                        Err(_) => Sent::LinkFailed,
-                    };
-                }
-                () = tokio::time::sleep(silence) => {
-                    if !self.alive(id, peer).await {
-                        return Sent::Dead;
-                    }
-                }
-                () = ends => return Sent::Timeout,
+        let ends = async {
+            match timeout {
+                Some(t) => tokio::time::sleep_until(t).await,
+                None => std::future::pending().await,
             }
+        };
+        let stops_answering = async {
+            loop {
+                tokio::time::sleep(silence).await;
+                if !self.alive(id, peer).await {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            answered = client.request(request) => match answered {
+                Ok(r) => Sent::Answer(r),
+                Err(_) => Sent::LinkFailed,
+            },
+            () = stops_answering => Sent::Dead,
+            () = ends => Sent::Timeout,
         }
     }
 
@@ -483,6 +513,7 @@ fn outgoing_headers(client: &HeaderMap, ctx: &RequestContext) -> Result<HeaderMa
             || name == header::AUTHORIZATION
             || name == header::COOKIE
             || name == header::HOST
+            || name == header::EXPECT
             || n.starts_with("knoggin-")
         {
             continue;
@@ -501,7 +532,7 @@ enum Payload {
         bytes: Bytes,
         _held: BufferGuard,
     },
-    Streamed(Option<Body>),
+    Streamed(Arc<Mutex<Option<Body>>>),
 }
 
 impl Payload {
@@ -513,10 +544,10 @@ impl Payload {
         let hint = axum::body::HttpBody::size_hint(&body);
         let len = match hint.exact() {
             Some(n) if n <= BUFFER_ONE => n,
-            _ => return Ok(Self::Streamed(Some(body))),
+            _ => return Ok(Self::streamed(body)),
         };
         let Some(guard) = BufferGuard::take(fleet, user, len) else {
-            return Ok(Self::Streamed(Some(body)));
+            return Ok(Self::streamed(body));
         };
         let limit = usize::try_from(len).unwrap_or(usize::MAX);
         let bytes = Limited::new(body, limit)
@@ -534,12 +565,113 @@ impl Payload {
         matches!(self, Self::Buffered { .. })
     }
 
-    /// The body for one send; a streamed body only once.
-    fn take(&mut self) -> Body {
+    fn streamed(body: Body) -> Self {
+        Self::Streamed(Arc::new(Mutex::new(Some(body))))
+    }
+
+    fn can_retry_parking(&self) -> bool {
         match self {
-            Self::Buffered { bytes, .. } => Body::from(bytes.clone()),
-            Self::Streamed(body) => body.take().unwrap_or_else(Body::empty),
+            Self::Buffered { .. } => true,
+            Self::Streamed(body) => crate::lock(body).is_some(),
         }
+    }
+
+    fn request(
+        &self,
+        builder: http::request::Builder,
+        deadline: Option<Instant>,
+    ) -> Result<(Request, Option<oneshot::Receiver<()>>), ApiError> {
+        let mut admission = None;
+        let body = match self {
+            Self::Buffered { bytes, .. } => Body::from(bytes.clone()),
+            Self::Streamed(body) if deadline.is_some() => {
+                let size = crate::lock(body)
+                    .as_ref()
+                    .ok_or_else(ApiError::internal)?
+                    .size_hint();
+                let (admit, gate) = oneshot::channel();
+                admission = Some((admit, body.clone()));
+                Body::new(DeferredBody {
+                    gate,
+                    body: None,
+                    size,
+                })
+            }
+            Self::Streamed(body) => crate::lock(body).take().ok_or_else(ApiError::internal)?,
+        };
+        let mut request = builder.body(body).map_err(|_| ApiError::internal())?;
+        let admitted = if let (Some(deadline), Some((admit, body))) = (deadline, admission) {
+            let (accepted, admitted) = oneshot::channel();
+            request
+                .headers_mut()
+                .insert(header::EXPECT, HeaderValue::from_static("100-continue"));
+            // The HTTP/1 listener sends 100 when the handler first polls the body, after
+            // its parking and authorization checks. From then on the body has one home.
+            let admit = Mutex::new(Some((admit, accepted)));
+            hyper::ext::on_informational(&mut request, move |answer| {
+                if answer.status() == StatusCode::CONTINUE
+                    && let Some((admit, accepted)) = crate::lock(&admit).take()
+                    && Instant::now() < deadline
+                    && accepted.send(()).is_ok()
+                    && let Some(body) = crate::lock(&body).take()
+                {
+                    let _ = admit.send(body);
+                }
+            });
+            Some(admitted)
+        } else {
+            None
+        };
+        Ok((request, admitted))
+    }
+}
+
+/// The claim deadline applies until the peer asks for the deferred body.
+async fn admission_expired(admission: Option<oneshot::Receiver<()>>, deadline: Instant) {
+    if let Some(mut admitted) = admission {
+        tokio::select! {
+            biased;
+            Ok(()) = &mut admitted => {}
+            () = tokio::time::sleep_until(deadline) => return,
+        }
+    }
+    std::future::pending().await
+}
+
+/// Sends no client bytes until the container has admitted this attempt.
+struct DeferredBody {
+    gate: oneshot::Receiver<Body>,
+    body: Option<Body>,
+    size: SizeHint,
+}
+
+impl HttpBody for DeferredBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.body.is_none() {
+            let Ok(body) = ready!(Pin::new(&mut this.gate).poll(cx)) else {
+                return Poll::Ready(None);
+            };
+            this.body = Some(body);
+        }
+        match &mut this.body {
+            Some(body) => Pin::new(body).poll_frame(cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.body.as_ref().map_or(self.size, HttpBody::size_hint)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_some_and(HttpBody::is_end_stream)
     }
 }
 

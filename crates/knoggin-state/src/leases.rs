@@ -50,7 +50,19 @@ impl Leases {
 
     /// Stores `lease` alone under `cond`.
     pub async fn put(&self, slot: Slot, lease: &Lease, cond: Cond) -> Result<(), StateError> {
-        self.db.write(Self::writes(slot, lease, cond)?).await
+        self.put_with(slot, lease, cond, Vec::new()).await
+    }
+
+    pub(crate) async fn put_with(
+        &self,
+        slot: Slot,
+        lease: &Lease,
+        cond: Cond,
+        mut extra: Vec<Write>,
+    ) -> Result<(), StateError> {
+        let mut writes = Self::writes(slot, lease, cond)?;
+        writes.append(&mut extra);
+        self.db.write(writes).await
     }
 
     /// Up to `limit` slots whose lease is not parked, after `after`, in the order of

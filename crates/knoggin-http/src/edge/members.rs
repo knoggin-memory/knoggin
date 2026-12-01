@@ -8,16 +8,16 @@ use std::sync::{Mutex, PoisonError};
 
 use axum::extract::{Path, State};
 use axum::response::IntoResponse;
-use axum::routing::{get, patch};
+use axum::routing::{delete, get, patch, post};
 use axum::{Extension, Router};
 use http::StatusCode;
 use knoggin_core::ops::{Items, Page};
 use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_state::record::{
-    AppAction, AppEvent, Member, MemberRole, StoreKind, StoreRecord, User,
+    AppAction, AppEvent, Member, MemberRole, ParkReason, Slot, StoreKind, StoreRecord, User,
 };
-use knoggin_state::{StateError, Versioned, Write};
+use knoggin_state::{StateError, Versioned, Write, removal};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ use super::access::StoreRole;
 use super::check::{Caller, state_error};
 use super::control::{Answer, json, ok, path_id, store_id};
 use super::limits::rate_limited;
-use super::shapes::{AddMember, ChangeMember, ChangeView, MemberView};
+use super::shapes::{AddMember, ChangeMember, ChangeView, HandOver, MemberView};
 use super::{AuthMode, EdgeState, Role};
 use crate::error::{ApiError, Code};
 use crate::store_api::extract::{JsonBody, QueryMap};
@@ -39,6 +39,9 @@ const HOUR_MS: i64 = 3_600_000;
 const MAX_PEOPLE: usize = 100;
 /// Shared apps one person is in besides their own.
 const MAX_MEMBERSHIPS: usize = 100;
+/// A hand-over that lost a race to another change decides again this often, then answers
+/// `unavailable`.
+const HAND_OVER_TRIES: usize = 5;
 
 /// The routes, over `edge`.
 pub(crate) fn routes(edge: EdgeState) -> Router {
@@ -52,6 +55,16 @@ pub(crate) fn routes(edge: EdgeState) -> Router {
             patch(change_member).delete(remove_member),
         )
         .route("/v1/stores/{id}/changes", get(list_changes))
+        .route("/v1/stores/{id}/owner", post(hand_over))
+        // A server admin's way in when a team is stuck: the same handlers, which tell the
+        // two apart by `Caller::server_admin_route`.
+        .route("/v1/admin/stores/{id}/members", get(admin_list_members))
+        .route(
+            "/v1/admin/stores/{id}/members/{userId}",
+            delete(admin_remove_member),
+        )
+        .route("/v1/admin/stores/{id}/owner", post(admin_hand_over))
+        .route("/v1/admin/stores/{id}/changes", get(admin_list_changes))
         .with_state(edge)
 }
 
@@ -122,20 +135,7 @@ fn member_error(e: StateError) -> ApiError {
     }
 }
 
-/// The audit log line of a change: the action and IDs, never a name or an address.
-pub fn audit(store: StoreId, e: &AppEvent) {
-    let id = |u: Option<UserId>| u.map_or_else(String::new, |u| u.to_string());
-    tracing::info!(
-        kind = "audit",
-        action = e.action.as_str(),
-        store_id = %store,
-        actor = %id(e.actor),
-        actor_key = %e.actor_key.map_or_else(String::new, |k| k.to_string()),
-        subject = %id(e.subject),
-        as_server_admin = e.as_server_admin,
-        "app changed"
-    );
-}
+pub use knoggin_state::members::audit;
 
 /// The audit lines of the entries [`EdgeState::noting_with`] kept, once their write is done.
 pub(crate) fn audit_noted(store: StoreId, noted: Mutex<Vec<AppEvent>>) {
@@ -183,7 +183,7 @@ impl EdgeState {
             at_ms: self.now(),
             actor: c.map(|c| c.user.value.id),
             actor_key: None,
-            as_server_admin: false,
+            as_server_admin: c.is_some_and(|c| c.server_admin_route),
             action,
             subject,
             detail: detail.map(|d| Sensitive::new(d.to_string())),
@@ -383,7 +383,7 @@ pub(crate) async fn add_member(
             )
             .with_reason("no_such_user"));
         }
-        [one] => one.value.clone(),
+        [one] => one,
         _ => {
             return Err(ApiError::new(
                 Code::Conflict,
@@ -393,8 +393,12 @@ pub(crate) async fn add_member(
         }
     };
     let members = &inner.members;
+    // ponytail: both bounds are counted before the write, and the add limit is kept per
+    // router, so adds racing on several routers can pass a bound by a few; a counter item
+    // written with the membership if an exact bound is ever needed.
     let people = members.list(store.id).await.map_err(state_error)?;
-    if person.id == store.user_id || people.iter().any(|m| m.value.user_id == person.id) {
+    if person.value.id == store.user_id || people.iter().any(|m| m.value.user_id == person.value.id)
+    {
         return Err(member_error(StateError::AlreadyExists));
     }
     if people.len() + 1 >= MAX_PEOPLE {
@@ -403,7 +407,13 @@ pub(crate) async fn add_member(
                 .with_reason("member_limit"),
         );
     }
-    if members.apps_of(person.id).await.map_err(state_error)?.len() >= MAX_MEMBERSHIPS {
+    if members
+        .apps_of(person.value.id)
+        .await
+        .map_err(state_error)?
+        .len()
+        >= MAX_MEMBERSHIPS
+    {
         return Err(ApiError::new(
             Code::ResourceExhausted,
             "This person is in 100 shared apps already.",
@@ -413,7 +423,7 @@ pub(crate) async fn add_member(
     let now = edge.now();
     let member = Member {
         store_id: store.id,
-        user_id: person.id,
+        user_id: person.value.id,
         role,
         joined_ms: now,
         role_since_ms: now,
@@ -422,14 +432,17 @@ pub(crate) async fn add_member(
     let event = edge.app_event(
         &c,
         AppAction::MemberAdded,
-        Some(person.id),
+        Some(person.value.id),
         Some(json!({ "role": role.as_str() })),
     );
-    members.add(&member, &event).await.map_err(member_error)?;
+    members
+        .add_for(&member, person, &event)
+        .await
+        .map_err(member_error)?;
     audit(store.id, &event);
     json(
         StatusCode::CREATED,
-        &edge.member_view(&person, role.into(), Some(&member), &store),
+        &edge.member_view(&person.value, role.into(), Some(&member), &store),
     )
 }
 
@@ -452,9 +465,11 @@ pub(crate) async fn change_member(
     let target = UserId::from_uuid(path_id(&user)?);
     let role = member_role(&body.role)?;
     if target == store.user_id {
-        return Err(ApiError::permission_denied(
-            "The owner's role cannot change. The owner can hand the app over.",
-        ));
+        return Err(ApiError::permission_denied(format!(
+            "The owner's role cannot change. The owner can hand the app over with POST \
+                 /v1/stores/{}/owner.",
+            store.id
+        )));
     }
     let members = &edge.inner().members;
     let current = members
@@ -503,7 +518,13 @@ pub(crate) async fn remove_member(
     app_only(&store)?;
     if target == store.user_id {
         return Err(if leaving {
-            ApiError::new(Code::Conflict, "Hand the app to someone else first.")
+            ApiError::new(
+                Code::Conflict,
+                format!(
+                    "Hand the app to someone else first: POST /v1/stores/{}/owner.",
+                    store.id
+                ),
+            )
         } else {
             ApiError::permission_denied("An app admin cannot remove the owner.")
         });
@@ -606,4 +627,214 @@ pub(crate) async fn list_changes(
         })
         .collect();
     ok(&Page { items, next_cursor })
+}
+
+#[utoipa::path(post, path = "/v1/stores/{id}/owner", tag = "members", request_body = HandOver,
+    responses((status = 204, description = "The person owns the app now"), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn hand_over(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<HandOver>,
+) -> Answer {
+    q.finish()?;
+    edge.may_share()?;
+    // The owner hands their app over; a server admin names an owner on their own route.
+    let by_admin = c.server_admin_route;
+    let least = if by_admin {
+        StoreRole::Admin
+    } else {
+        StoreRole::Owner
+    };
+    let id = store_id(&id)?;
+    let target = body.user_id;
+    let inner = edge.inner();
+    for _ in 0..HAND_OVER_TRIES {
+        let (store, _) = edge.store_access(&c, id, least).await?;
+        let r = &store.value;
+        if !r.shared || r.kind != StoreKind::App {
+            return Err(not_shared());
+        }
+        if target == r.user_id {
+            return Err(ApiError::invalid_argument(
+                "userId",
+                "This person owns the app already",
+            ));
+        }
+        let member = inner
+            .members
+            .get(r.id, target)
+            .await
+            .map_err(state_error)?
+            .ok_or_else(no_member)?;
+        if !by_admin && member.value.role != MemberRole::Admin {
+            return Err(ApiError::new(
+                Code::Conflict,
+                "Only an app admin can become the owner. Make them an app admin first.",
+            ));
+        }
+        let person = edge
+            .user(target)
+            .await?
+            .filter(|u| u.value.deleted_at_ms.is_none())
+            .ok_or_else(no_member)?;
+        let owner = edge
+            .user(r.user_id)
+            .await?
+            .ok_or_else(|| ApiError::unavailable(2))?;
+        let owner_mark = owner.value.deleted_at_ms;
+        let owner_removed = owner_mark.is_some();
+        if owner_removed && !by_admin {
+            return Err(ApiError::permission_denied("This needs the owner"));
+        }
+        // A server admin's new owner brings back an app deleted with its owner, during
+        // its undo period; an app its owner deleted stays deleted, as only they undo it.
+        let undelete = r.deleted_at_ms.is_some();
+        if undelete {
+            let with_owner = owner_mark == r.deleted_at_ms;
+            if !(by_admin && with_owner) {
+                return Err(ApiError::store_deleting());
+            }
+            if r.deleted_at_ms
+                .is_some_and(|at| edge.undo_window_passed(at))
+            {
+                return Err(ApiError::new(Code::Conflict, "The undo period has passed"));
+            }
+        }
+        let limit = inner.config.shared_apps_per_user;
+        // The owner is asked to rename on a clash; a server admin cannot rename someone
+        // else's app, so the app gets a free name as in a takeover.
+        let name = if by_admin {
+            let theirs = inner.stores.list(target).await.map_err(state_error)?;
+            removal::free_name(&theirs, r.name.expose())
+        } else {
+            r.name.expose().clone()
+        };
+        let now = edge.now();
+        // The old owner stays as an app admin, unless they are being removed.
+        // ponytail: like a direct add, this can take their membership count over its bound.
+        let stays = (!owner_removed).then_some(Member {
+            store_id: r.id,
+            user_id: r.user_id,
+            role: MemberRole::Admin,
+            joined_ms: r.created_ms,
+            role_since_ms: now,
+            added_by: None,
+        });
+        let event = edge.app_event(
+            &c,
+            AppAction::OwnerChanged,
+            Some(target),
+            Some(json!({ "from": r.user_id, "to": target })),
+        );
+        match inner
+            .stores
+            .transfer(
+                &store,
+                &owner,
+                &member,
+                &person,
+                u64::from(limit),
+                Sensitive::new(name),
+                stays.as_ref(),
+                undelete,
+                &event,
+            )
+            .await
+        {
+            Ok(_) => {
+                audit(r.id, &event);
+                edge.park_moved(r.id).await;
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            Err(StateError::AlreadyExists) if !by_admin => {
+                return Err(ApiError::new(
+                    Code::AlreadyExists,
+                    "The new owner has an app of this name already. Rename the app first.",
+                ));
+            }
+            Err(StateError::Conflict | StateError::AlreadyExists) => {}
+            Err(StateError::LimitReached) => {
+                let name = person
+                    .value
+                    .name
+                    .as_ref()
+                    .map_or("This person", |n| n.expose());
+                return Err(ApiError::new(
+                    Code::ResourceExhausted,
+                    format!(
+                        "{name} already owns {limit} shared {}.",
+                        if limit == 1 { "app" } else { "apps" }
+                    ),
+                )
+                .with_reason("shared_app_limit"));
+            }
+            Err(e) => return Err(state_error(e)),
+        }
+    }
+    Err(ApiError::unavailable(2))
+}
+
+impl EdgeState {
+    /// After a hand-over: the app's container is asked to park once, so that it is
+    /// charged to the new owner from its next claim. Requests meanwhile wait for the next
+    /// container.
+    async fn park_moved(&self, store: StoreId) {
+        let inner = self.inner();
+        let slot = Slot::Store(store);
+        if let Some(ask) = inner.ask_park.get() {
+            ask(slot, ParkReason::Moved, true).await;
+        }
+    }
+}
+
+// A server admin's routes run the handlers above; these give them their own place in the
+// API document.
+
+#[utoipa::path(get, path = "/v1/admin/stores/{id}/members", tag = "admin",
+    responses((status = 200, body = Items<MemberView>), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn admin_list_members(
+    edge: Edge,
+    c: Extension<Caller>,
+    id: Path<String>,
+    q: QueryMap,
+) -> Answer {
+    list_members(edge, c, id, q).await
+}
+
+#[utoipa::path(delete, path = "/v1/admin/stores/{id}/members/{userId}", tag = "admin",
+    params(("revokeKeys" = Option<bool>, Query, description = "Revoke the live keys the person made; default true")),
+    responses((status = 204, description = "Out of the app"), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn admin_remove_member(
+    edge: Edge,
+    c: Extension<Caller>,
+    ids: Path<(String, String)>,
+    q: QueryMap,
+) -> Answer {
+    remove_member(edge, c, ids, q).await
+}
+
+#[utoipa::path(post, path = "/v1/admin/stores/{id}/owner", tag = "admin", request_body = HandOver,
+    responses((status = 204, description = "The person owns the app now; an app deleted with its owner is back"), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn admin_hand_over(
+    edge: Edge,
+    c: Extension<Caller>,
+    id: Path<String>,
+    q: QueryMap,
+    body: JsonBody<HandOver>,
+) -> Answer {
+    hand_over(edge, c, id, q, body).await
+}
+
+#[utoipa::path(get, path = "/v1/admin/stores/{id}/changes", tag = "admin",
+    params(("limit" = Option<u32>, Query), ("cursor" = Option<String>, Query)),
+    responses((status = 200, body = Page<ChangeView>), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn admin_list_changes(
+    edge: Edge,
+    c: Extension<Caller>,
+    id: Path<String>,
+    q: QueryMap,
+) -> Answer {
+    list_changes(edge, c, id, q).await
 }

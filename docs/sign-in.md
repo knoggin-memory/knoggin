@@ -59,9 +59,9 @@ Removing a person in Knoggin ends their browser sessions at once and stops the A
 
 - **With AuthKit and the event sync on**, delete the person in WorkOS. Knoggin removes them within about a minute: set `auth.workos_api_key_file` to a file that holds a WorkOS API key, and the router reads WorkOS's `user.deleted` events every 30 seconds.
 - **Otherwise**, also remove them in Knoggin, on the Users page or with `knoggin admin users remove --subject <subject>` (or `--email <address>`, for every account whose verified email that is). Until you do, their API keys keep working until each key's own expiry.
-- **Either way**, apps they share with others keep working for everyone else.
+- **Either way**, each shared app they own passes to an eligible app admin or editor. If nobody can take over, the app is scheduled for deletion. A server admin can name an existing member as owner during the undo period ([Apps and API keys](apps-and-keys.md#shared-apps)).
 
-An access token the provider already issued works until it expires, so give access tokens a lifetime of 5 to 10 minutes at the provider. Removal is not a ban: a person who is still at the provider and on the allow-list can sign in again after the data is erased, and gets a new, empty account. To keep someone out, take them off the allow-list or remove them at the provider. Taking someone off the allow-list refuses all their requests, keys included, but is not a removal: nothing is erased.
+An access token the provider already issued works until it expires, so give access tokens a lifetime of 5 to 10 minutes at the provider. Removal is not a ban: a person who is still at the provider and on the allow-list can sign in again after the data is erased, and gets a new, empty account. To keep someone out, take them off the allow-list or remove them at the provider. Taking someone off the allow-list refuses all their requests, keys included, but is not a removal: nothing is erased, and a shared app they own is not handed on, so its keys are refused for everyone until you remove the person in Knoggin.
 
 ## Setting up AuthKit
 

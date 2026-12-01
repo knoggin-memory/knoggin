@@ -34,7 +34,7 @@ use knoggin_state::record::{
     Slot, StopReason, cond_of,
 };
 use knoggin_state::{
-    Clock, Containers, FieldKeys, Leases, Meta, StateDb, StateError, Stores, Versioned,
+    Clock, Containers, FieldKeys, Leases, Meta, Removal, StateDb, StateError, Stores, Versioned,
 };
 use serde::Serialize;
 use tokio::task::JoinSet;
@@ -48,8 +48,8 @@ use crate::link::api::{
     StoreCallState, StoreVerb,
 };
 use crate::link::{
-    CertPin, ForwardClient, InternalSecret, MAX_ANSWER_BYTES, Peer, Peers, forwarding_client,
-    fresh_client, write_router_call,
+    CertPin, ForwardClient, InternalSecret, MAX_ANSWER_BYTES, Peer, Peers, continue_client,
+    forwarding_client, fresh_client, write_router_call,
 };
 use crate::pool::LaunchGate;
 use crate::settings::ContainerSettings;
@@ -97,6 +97,8 @@ pub struct FleetConfig {
     /// `launcher.kubernetes.namespace`, where user pods run; `None` off Kubernetes. When
     /// set, the start-check warnings of a container's `hello` are counted and logged.
     pub namespace: Option<String>,
+    /// `limits.shared_apps_per_user`, for handing a removed owner's shared apps on.
+    pub shared_apps_per_user: u32,
 }
 
 /// One read of every container record, shared.
@@ -111,10 +113,13 @@ pub struct Fleet {
     pub(crate) containers: Containers,
     pub(crate) meta: Meta,
     pub(crate) stores: Stores,
+    /// Finishes the hand-overs that removals left undone (the reconcile loop).
+    pub(crate) removal: Removal,
     pub(crate) launcher: Arc<dyn Launcher>,
     pub(crate) storage: Arc<dyn ObjectStorage>,
     pub(crate) peers: Arc<Peers>,
     pub(crate) client: ForwardClient<Body>,
+    pub(crate) continue_client: ForwardClient<Body>,
     fresh: ForwardClient<Body>,
     pub(crate) clock: Clock,
     tasks: Mutex<JoinSet<()>>,
@@ -124,6 +129,8 @@ pub struct Fleet {
     pub(crate) buffered: Mutex<(u64, HashMap<UserId, u64>)>,
     /// The last read of the container records for claims, and when it was made.
     claim_records: Mutex<Option<(Instant, Records)>>,
+    /// Recently delivered move requests; reconciler retries a delivery that did not park.
+    delivered_moves: Mutex<HashMap<Uuid, Instant>>,
     /// The totals each claimed container last reported (the reconcile loop's counters).
     pub(crate) reported: Mutex<crate::reconcile::Reported>,
     /// Set once the router's shutdown has begun: from then on nothing is claimed.
@@ -310,12 +317,14 @@ impl Fleet {
         let limits = PeerLimits::new(clock.clone());
         Ok(Arc::new(Self {
             client: forwarding_client(peers.clone())?,
+            continue_client: continue_client(peers.clone())?,
             fresh: fresh_client(peers.clone())?,
             peers,
             leases: Leases::new(db.clone()),
             containers: Containers::new(db.clone()),
             meta: Meta::new(db.clone()),
-            stores: Stores::new(db.clone(), field_keys),
+            stores: Stores::new(db.clone(), field_keys.clone()),
+            removal: Removal::new(db.clone(), field_keys, config.shared_apps_per_user),
             db,
             launcher,
             storage,
@@ -325,6 +334,7 @@ impl Fleet {
             limits,
             buffered: Mutex::new((0, HashMap::new())),
             claim_records: Mutex::new(None),
+            delivered_moves: Mutex::default(),
             reported: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
             system_jobs: tokio::sync::Semaphore::new(SYSTEM_JOBS),
@@ -394,8 +404,8 @@ impl Fleet {
     }
 
     /// Waits until the slot's lease is `warm`, claiming a container if it is parked, for
-    /// at most `wait`. `owner` is the user the container is charged to: the owner of the
-    /// store the request is for. The answer when time runs out is `upgrading` while the
+    /// at most `wait`. A store slot charges its current owner, even if the request read
+    /// an earlier owner. The answer when time runs out is `upgrading` while the
     /// lease asks for an upgrade, else `unavailable`, both with `Retry-After: 2`.
     pub async fn acquire(
         self: &Arc<Self>,
@@ -403,7 +413,16 @@ impl Fleet {
         owner: UserId,
         wait: Duration,
     ) -> Result<Versioned<Lease>, ApiError> {
-        self.acquire_as(slot, owner, wait, false).await
+        self.acquire_until(slot, owner, Instant::now() + wait).await
+    }
+
+    pub(crate) async fn acquire_until(
+        self: &Arc<Self>,
+        slot: Slot,
+        owner: UserId,
+        deadline: Instant,
+    ) -> Result<Versioned<Lease>, ApiError> {
+        self.acquire_as(slot, owner, deadline, false).await
     }
 
     /// `acquire`; a `system` job's claim (the store call's `open` and `compact`) is not
@@ -413,10 +432,9 @@ impl Fleet {
         self: &Arc<Self>,
         slot: Slot,
         owner: UserId,
-        wait: Duration,
+        deadline: Instant,
         system: bool,
     ) -> Result<Versioned<Lease>, ApiError> {
-        let deadline = Instant::now() + wait;
         let mut upgrading;
         loop {
             let read = self.leases.get(slot).await.map_err(db_error)?;
@@ -427,7 +445,15 @@ impl Fleet {
             }
             upgrading = lease.park_requested() == Some(ParkReason::Upgrade);
             let step = match (lease.state, read) {
-                (LeaseState::Warm, Some(read)) => return Ok(read),
+                (LeaseState::Warm, Some(read)) => {
+                    if self.can_serve_warm(slot, &lease, Some(deadline)).await? {
+                        return Ok(read);
+                    }
+                    if lease.park_requested() == Some(ParkReason::Moved) {
+                        self.deliver_move(&lease);
+                    }
+                    Step::Wait
+                }
                 (LeaseState::Parked, read) => {
                     self.try_claim(slot, owner, read.as_ref(), system).await?
                 }
@@ -454,6 +480,58 @@ impl Fleet {
         })
     }
 
+    /// An app lease can still carry an earlier park reason after a hand-over. Check
+    /// the current owner against the container's charge before admitting new work.
+    pub(crate) async fn can_serve_warm(
+        &self,
+        slot: Slot,
+        lease: &Lease,
+        deadline: Option<Instant>,
+    ) -> Result<bool, ApiError> {
+        let (Slot::Store(store), Some(reason)) = (slot, lease.park_requested()) else {
+            return Ok(true);
+        };
+        if reason == ParkReason::Moved {
+            return Ok(false);
+        }
+        let Some(id) = lease.container_id else {
+            // The caller handles a malformed lease without a container ID.
+            return Ok(true);
+        };
+        let owner_matches = async {
+            let Some(charged_to) = self
+                .containers
+                .get(id)
+                .await
+                .map_err(db_error)?
+                .and_then(|c| c.value.charged_to)
+            else {
+                return Ok(false);
+            };
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Ok(false);
+            }
+            Ok(self
+                .stores
+                .claim_owner(store)
+                .await
+                .map_err(db_error)?
+                .is_some_and(|(owner, _)| owner == charged_to))
+        };
+        let Some(deadline) = deadline else {
+            return owner_matches.await;
+        };
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        // The two reads share the claim deadline. A read that is ready when polled
+        // after the deadline still cannot admit the request.
+        match tokio::time::timeout_at(deadline, owner_matches).await {
+            Ok(result) if Instant::now() < deadline => result,
+            _ => Ok(false),
+        }
+    }
+
     /// Claim steps 1 and 2: picks a ready container of the claim build and launch spec and
     /// writes the lease `claiming` and the container `claimed` in one write; steps 3 and 4
     /// run as a task of the router's own.
@@ -476,6 +554,18 @@ impl Fleet {
         }
         let (build, retire_before, launches_stopped) =
             self.claim_build().await.map_err(db_error)?;
+        let (owner, ownership) = match slot {
+            Slot::Store(id) => {
+                let (current, check) = self
+                    .stores
+                    .claim_owner(id)
+                    .await
+                    .map_err(db_error)?
+                    .ok_or_else(|| ApiError::not_found("No such store"))?;
+                (current, Some(check))
+            }
+            Slot::User(_) => (owner, None),
+        };
         let records = self.claim_records().await.map_err(db_error)?;
         if let Slot::Store(_) = slot
             && !system
@@ -534,6 +624,7 @@ impl Fleet {
         container.claimed_ms = Some(now);
         let mut writes = Leases::writes(slot, &next, cond_of(read)).map_err(db_error)?;
         writes.push(Containers::write(&container, found.cond()).map_err(db_error)?);
+        writes.extend(ownership);
         let started = Instant::now();
         let written = self.db.write(writes).await;
         self.forget_records();
@@ -576,20 +667,15 @@ impl Fleet {
                 matches!(c.value.slot, Some(Slot::Store(_))) && c.value.charged_to == Some(owner)
             })
         };
-        let refused = |retry_after: u32| {
-            ApiError::new(
-                Code::RateLimited,
-                "Too many of this owner's isolated and shared apps are open at once; try again in a few minutes",
-            )
-            .with_reason(CONTAINERS_PER_USER)
-            .with_retry_after(retry_after)
-        };
         let open = charged()
             .filter(|c| c.value.state == ContainerState::Claimed)
             .count() as u64;
         if open >= apps {
             metrics::counter!("knoggin_claims_total", "outcome" => "user_cap").increment(1);
-            return Err(refused(30));
+            return Err(ApiError::new(
+                Code::RateLimited,
+                "This app cannot start right now because its owner has too many apps running. Try again in a few minutes.",
+            ).with_reason(CONTAINERS_PER_USER).with_retry_after(30));
         }
         let recent = charged()
             .filter(|c| {
@@ -600,7 +686,10 @@ impl Fleet {
             .count() as u64;
         if recent >= apps.saturating_mul(3).max(6) {
             metrics::counter!("knoggin_claims_total", "outcome" => "user_churn").increment(1);
-            return Err(refused(60));
+            return Err(ApiError::new(
+                Code::RateLimited,
+                "This app cannot start right now because its owner has reached the limit for recent app starts. Try again in a few minutes.",
+            ).with_reason(CONTAINERS_PER_USER).with_retry_after(60));
         }
         Ok(())
     }
@@ -787,9 +876,39 @@ impl Fleet {
         let Ok(Some(lease)) = self.leases.get(slot).await else {
             return true;
         };
-        let l = &lease.value;
+        self.send_park(&lease.value, reason);
+        true
+    }
+
+    /// Delivers a move already recorded by a hand-over.
+    pub(crate) async fn deliver_recorded_move(self: &Arc<Self>, slot: Slot) {
+        if let Ok(Some(lease)) = self.leases.get(slot).await
+            && lease.value.park_requested() == Some(ParkReason::Moved)
+        {
+            self.deliver_move(&lease.value);
+        }
+    }
+
+    fn deliver_move(self: &Arc<Self>, lease: &Lease) {
+        // A claiming container cannot act on a park yet. The first warm read can deliver it.
+        if lease.state != LeaseState::Warm {
+            return;
+        }
+        let Some(id) = lease.container_id else { return };
+        let now = Instant::now();
+        let mut delivered = crate::lock(&self.delivered_moves);
+        delivered.retain(|_, at| now.duration_since(*at) < Duration::from_secs(30));
+        if delivered.contains_key(&id) {
+            return;
+        }
+        delivered.insert(id, now);
+        drop(delivered);
+        self.send_park(lease, ParkReason::Moved);
+    }
+
+    fn send_park(self: &Arc<Self>, l: &Lease, reason: ParkReason) {
         if l.state == LeaseState::Parked {
-            return true;
+            return;
         }
         if let (Some(id), Some(peer)) = (
             l.container_id,
@@ -802,7 +921,6 @@ impl Fleet {
                 }
             });
         }
-        true
     }
 
     /// "Mark gone" for a container. `reason` is written and the container stopped if it
@@ -1114,7 +1232,7 @@ impl Fleet {
                     .acquire()
                     .await
                     .map_err(|_| ApiError::unavailable(2))?;
-                self.acquire_as(slot, owner, verb.limit(), true)
+                self.acquire_as(slot, owner, Instant::now() + verb.limit(), true)
                     .await?
                     .value
             }

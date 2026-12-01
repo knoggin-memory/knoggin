@@ -8,6 +8,7 @@
 use knoggin_core::StoreId;
 use knoggin_state::Versioned;
 use knoggin_state::record::{MemberRole, StoreRecord};
+use knoggin_state::removal;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -42,8 +43,9 @@ impl From<MemberRole> for StoreRole {
 
 /// The role table: every route that names a store by `{id}`, by method and path pattern,
 /// with the least role it needs there, and whether a server admin who has no role in the
-/// store gets through as well (as an operator: they see default names and no notes). API
-/// keys and access tokens reach none of them.
+/// store or has a lower role may act as an app admin. Without a role the server admin
+/// acts as an operator, with default snapshot names and no notes. API keys and access
+/// tokens reach none of these routes.
 pub const ROLES: &[(&str, &str, StoreRole, bool)] = &[
     ("GET", "/v1/stores/{id}", StoreRole::Viewer, false),
     ("PATCH", "/v1/stores/{id}", StoreRole::Admin, false),
@@ -103,6 +105,33 @@ pub const ROLES: &[(&str, &str, StoreRole, bool)] = &[
         false,
     ),
     ("GET", "/v1/stores/{id}/changes", StoreRole::Admin, false),
+    ("POST", "/v1/stores/{id}/owner", StoreRole::Owner, false),
+    // A server admin's repair actions: the people, taking someone out, naming an owner,
+    // and the changes. Only server admins reach `/v1/admin/`.
+    (
+        "GET",
+        "/v1/admin/stores/{id}/members",
+        StoreRole::Admin,
+        true,
+    ),
+    (
+        "DELETE",
+        "/v1/admin/stores/{id}/members/{userId}",
+        StoreRole::Admin,
+        true,
+    ),
+    (
+        "POST",
+        "/v1/admin/stores/{id}/owner",
+        StoreRole::Admin,
+        true,
+    ),
+    (
+        "GET",
+        "/v1/admin/stores/{id}/changes",
+        StoreRole::Admin,
+        true,
+    ),
 ];
 
 /// The routes with no store ID that the edge serves itself rather than the store layer:
@@ -182,12 +211,14 @@ fn row(
 impl EdgeState {
     /// The store `id` and what `caller` is in it, at least `least`. The user a store sits
     /// under is its owner (one read); anyone else has the role of their member record, which
-    /// counts only while the store is shared. Someone with no role in the store gets
-    /// `not_found`, the answer for a store that does not exist; a role below `least` is
-    /// `permission_denied`. On a route whose row lets server admins through
-    /// (`Caller::server_admin_route`), a server admin acts as an app admin there, and with
-    /// no role in the store as an operator. Read on every request, with no cache.
+    /// counts only while the store is shared. On a route whose row lets server admins act
+    /// (`Caller::server_admin_route`), a server admin below `least` acts as an app admin,
+    /// and one with no role acts as an operator. Otherwise, no role returns `not_found`
+    /// and a role below `least` returns `permission_denied`. Read on every request.
     /// A store marked deleted is returned too: the route decides what that means.
+    ///
+    /// A shared app with no deletion mark whose owner is marked deleted was not handed on
+    /// by the removal: a member's request tries the repair first (`removal::repair`).
     pub async fn store_access(
         &self,
         caller: &Caller,
@@ -209,21 +240,14 @@ impl EdgeState {
         least: StoreRole,
     ) -> Result<(Versioned<StoreRecord>, StoreRole, bool), ApiError> {
         let inner = self.inner();
-        let user = caller.user.value.id;
-        let no_store = || ApiError::not_found("No such store");
-        let found = match inner.stores.get_of(user, id).await.map_err(state_error)? {
-            Some(store) => Some((store, StoreRole::Owner)),
-            None => match inner.members.get(id, user).await.map_err(state_error)? {
-                Some(member) => inner
-                    .stores
-                    .get(id)
-                    .await
-                    .map_err(state_error)?
-                    .filter(|s| s.value.shared)
-                    .map(|store| (store, member.value.role.into())),
-                None => None,
-            },
-        };
+        let mut found = self.role_in(caller, id).await?;
+        if let Some((store, role)) = &found
+            && *role != StoreRole::Owner
+            && repair_attempted(self, &store.value).await
+        {
+            // A partial repair may have changed the owner, role or deletion mark.
+            found = self.role_in(caller, id).await?;
+        }
         let admin = caller.server_admin_route;
         let (store, role, operator) = match found {
             // A server admin in the store with a lower role acts as an app admin here.
@@ -249,6 +273,50 @@ impl EdgeState {
             }));
         }
         Ok((store, role, operator))
+    }
+
+    /// The store `id` and the caller's own role in it: owner, or their member record's
+    /// while the store is shared. `None` without either.
+    async fn role_in(
+        &self,
+        caller: &Caller,
+        id: StoreId,
+    ) -> Result<Option<(Versioned<StoreRecord>, StoreRole)>, ApiError> {
+        let inner = self.inner();
+        let user = caller.user.value.id;
+        if let Some(store) = inner.stores.get_of(user, id).await.map_err(state_error)? {
+            return Ok(Some((store, StoreRole::Owner)));
+        }
+        let Some(member) = inner.members.get(id, user).await.map_err(state_error)? else {
+            return Ok(None);
+        };
+        Ok(inner
+            .stores
+            .get(id)
+            .await
+            .map_err(state_error)?
+            .filter(|s| s.value.shared)
+            .map(|s| (s, member.value.role.into())))
+    }
+}
+
+fn no_store() -> ApiError {
+    ApiError::not_found("No such store")
+}
+
+/// Runs the hand-over repair for a shared app reached by someone other than its owner (one
+/// read of the owner's record); whether the caller needs to check access again.
+async fn repair_attempted(edge: &EdgeState, store: &StoreRecord) -> bool {
+    if !store.shared || store.deleted_at_ms.is_some() {
+        return false;
+    }
+    match removal::repair(&edge.inner().removal, store, edge.now()).await {
+        Ok(changed) => changed,
+        Err(_) => {
+            tracing::warn!(kind = "hand_over_failed", store_id = %store.id,
+                "an app's ownership repair did not finish");
+            true
+        }
     }
 }
 
@@ -283,6 +351,8 @@ mod tests {
         }
         assert!(server_admin_may("HEAD", "/v1/stores/{id}/snapshots"));
         assert!(!server_admin_may("GET", "/v1/stores/{id}"));
+        assert!(server_admin_may("HEAD", "/v1/admin/stores/{id}/members"));
+        assert!(!server_admin_may("GET", "/v1/stores/{id}/members"));
         assert_eq!(
             role_of("HEAD", "/v1/stores/{id}"),
             role_of("GET", "/v1/stores/{id}")

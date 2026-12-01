@@ -424,6 +424,7 @@ impl Deployment {
             log_level: knoggin_server::launcher::LogLevel::Info,
             allow_downgrade: false,
             namespace: None,
+            shared_apps_per_user: 5,
         };
         tweak(&mut config);
         Fleet::new(

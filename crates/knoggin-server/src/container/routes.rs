@@ -221,7 +221,10 @@ async fn park(State(s): S, body: Body) -> Response {
         Err(e) => return e.into_response(),
     };
     tracing::info!(container_id = %s.env.container_id, reason = ?request.reason, "park requested");
-    s.park_stands.store(true, Ordering::SeqCst);
+    let mut reason = crate::lock(&s.park_reason);
+    if reason.is_none() || *reason == Some(knoggin_state::record::ParkReason::Moved) {
+        *reason = Some(request.reason);
+    }
     s.wake.notify_one();
     StatusCode::ACCEPTED.into_response()
 }

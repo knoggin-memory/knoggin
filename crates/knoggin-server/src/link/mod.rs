@@ -17,6 +17,7 @@ pub use calls::{
     write_router_call,
 };
 pub use cert::{INTERNAL_CERT_NAME, ServerIdentity, new_internal_cert};
+pub(crate) use client::continue_client;
 pub use client::{
     CONNECT_TIMEOUT, ForwardClient, MAX_ANSWER_BYTES, Peer, PeerResolver, Peers, RouterClient,
     UnpinnedReply, fetch_unpinned, forwarding_client, fresh_client, router_client,

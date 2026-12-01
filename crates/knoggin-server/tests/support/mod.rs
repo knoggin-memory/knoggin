@@ -20,6 +20,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::middleware::Next;
 use bytes::Bytes;
+use futures_util::future::BoxFuture;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use knoggin_core::{Sensitive, StoreId, UserId};
@@ -39,9 +40,12 @@ use knoggin_server::link::{
     server_config, write_container_call, write_router_call,
 };
 use knoggin_server::storage::MemoryStorage;
-use knoggin_state::record::{Holder, Lease, LeaseState, ParkReason, Slot};
+use knoggin_state::record::{ContainerState, Holder, Lease, LeaseState, ParkReason, Slot};
 use knoggin_state::testing::TestClock;
-use knoggin_state::{Cond, Leases, LocalFileDb, NewStore, NewUser, StateDb, Stores, Users};
+use knoggin_state::{
+    Cond, Containers, Item, Leases, LocalFileDb, NewStore, NewUser, StateDb, StateError, Stores,
+    Users, Write,
+};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -70,6 +74,55 @@ impl Default for Options {
             stored_bytes_per_user: None,
             stored_bytes_per_shared_app: None,
         }
+    }
+}
+
+type IndexReadHook = Arc<Mutex<Option<(StoreId, BoxFuture<'static, ()>)>>>;
+
+struct WithIndexHook {
+    db: LocalFileDb,
+    after_read: IndexReadHook,
+}
+
+impl std::fmt::Debug for WithIndexHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WithIndexHook").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl StateDb for WithIndexHook {
+    async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
+        let found = self.db.get(pk, sk).await?;
+        let action = {
+            let mut hook = self.after_read.lock().unwrap();
+            if hook
+                .as_ref()
+                .is_some_and(|(id, _)| pk == format!("store#{id}") && sk == "-")
+            {
+                hook.take()
+            } else {
+                None
+            }
+        };
+        if let Some((_, action)) = action {
+            action.await;
+        }
+        Ok(found)
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<Item>, StateError> {
+        self.db.query(pk, prefix, limit, after).await
+    }
+
+    async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
+        self.db.write(writes).await
     }
 }
 
@@ -152,8 +205,15 @@ impl Account {
 
 impl Rig {
     pub async fn start(options: Options) -> Self {
+        Self::start_with_index_hook(options, Arc::default()).await
+    }
+
+    pub async fn start_with_index_hook(options: Options, after_read: IndexReadHook) -> Self {
         let clock = TestClock::new();
-        let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+        let db: Arc<dyn StateDb> = Arc::new(WithIndexHook {
+            db: LocalFileDb::in_memory(clock.clock()),
+            after_read,
+        });
         let fields = Arc::new(knoggin_state::testing::test_field_keys());
         let users = Users::new(db.clone(), fields.clone());
         let stores = Stores::new(db.clone(), fields);
@@ -371,7 +431,7 @@ impl Rig {
         u64::try_from(self.clock.now() / 1000).unwrap()
     }
 
-    /// Writes a warm lease of `slot` naming `c`, as a claim would.
+    /// Writes a warm lease of `slot` naming `c`, including the charge for an app slot.
     pub async fn lease(&self, slot: Slot, c: &Container, generation: u64) {
         let old = self.leases.get(slot).await.unwrap();
         let mut lease = old.as_ref().map(|l| l.value.clone()).unwrap_or_default();
@@ -381,7 +441,28 @@ impl Rig {
         lease.cert_sha256 = c.pin.map(|p| p.to_hex());
         lease.set_state(LeaseState::Warm, self.clock.now());
         let cond = old.map_or(Cond::Absent, |l| l.cond());
-        self.leases.put(slot, &lease, cond).await.unwrap();
+        if let Slot::Store(store) = slot {
+            let now = self.clock.now();
+            let owner = self.stores.get(store).await.unwrap().unwrap().value.user_id;
+            let mut record = knoggin_state::record::Container::starting(
+                c.id,
+                "0.1.0".into(),
+                String::new(),
+                now,
+                i64::MAX,
+            );
+            record.state = ContainerState::Claimed;
+            record.slot = Some(slot);
+            record.charged_to = Some(owner);
+            record.claimed_ms = Some(now);
+            record.address.clone_from(&lease.address);
+            record.cert_sha256.clone_from(&lease.cert_sha256);
+            let mut writes = Leases::writes(slot, &lease, cond).unwrap();
+            writes.push(Containers::write(&record, Cond::Any).unwrap());
+            self.db.write(writes).await.unwrap();
+        } else {
+            self.leases.put(slot, &lease, cond).await.unwrap();
+        }
     }
 
     /// The lease of `slot`.

@@ -86,7 +86,8 @@ enum Fetch {
 }
 
 impl ProviderEvents {
-    /// The sync for the users of `issuer` (`auth.issuer`). `auth.workos_api_url` may differ
+    /// The sync for the users of `issuer` (`auth.issuer`), handing a removed person's shared
+    /// apps on under `limits.shared_apps_per_user`. `auth.workos_api_url` may differ
     /// from WorkOS's own address, and be plain `http`, only in test mode.
     pub fn new(
         settings: &ProviderEventsSettings,
@@ -94,6 +95,7 @@ impl ProviderEvents {
         test_mode: bool,
         db: Arc<dyn StateDb>,
         fields: Arc<FieldKeys>,
+        shared_apps_per_user: u32,
         clock: Clock,
     ) -> Result<Self, String> {
         let base = settings.api_url.trim_end_matches('/');
@@ -120,7 +122,7 @@ impl ProviderEvents {
             http,
             users: Users::new(db.clone(), fields.clone()),
             meta: Meta::new(db.clone()),
-            removal: Removal::new(db, fields),
+            removal: Removal::new(db, fields, shared_apps_per_user),
             clock,
             last_event_ms: Mutex::new(None),
         })

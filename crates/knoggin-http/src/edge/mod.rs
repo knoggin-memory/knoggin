@@ -56,6 +56,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::UserId;
+use knoggin_state::record::Account;
 use knoggin_state::{
     ApiKeys, Clock, FieldKeys, Leases, Members, Removal, Sessions, StateDb, StateError, Stores,
     Users,
@@ -243,7 +244,7 @@ pub(crate) struct Inner {
     pub(crate) unauthenticated: Buckets<()>,
     pub(crate) per_address: Option<Buckets<IpAddr>>,
     pub(crate) address_ceiling: Option<Buckets<IpAddr>>,
-    pub(crate) per_user: Option<Buckets<UserId>>,
+    pub(crate) per_user: Option<Buckets<Account>>,
     pub(crate) caps: Caps,
     /// Attempts to add someone to an app, per person asking: 30 in any hour.
     pub(crate) adds: members::AddLog,
@@ -260,13 +261,13 @@ pub(crate) struct Inner {
     pub(crate) driving: std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
 }
 
-/// Asks a slot's container to park: records the request on its lease and sends `park` at
-/// once (the router's fleet). A request only recorded reaches the container at the
-/// reconcile loop's next pass.
+/// Asks a slot's container to park. The last argument is true if the request was already
+/// recorded in state and only needs delivery.
 pub type AskPark = Arc<
     dyn Fn(
             knoggin_state::record::Slot,
             knoggin_state::record::ParkReason,
+            bool,
         ) -> futures_util::future::BoxFuture<'static, ()>
         + Send
         + Sync,
@@ -348,7 +349,11 @@ impl EdgeState {
             api_keys: ApiKeys::new(parts.db.clone(), parts.field_keys.clone()),
             sessions: Sessions::new(parts.db.clone(), parts.field_keys.clone()),
             leases: Leases::new(parts.db.clone()),
-            removal: Removal::new(parts.db.clone(), parts.field_keys.clone()),
+            removal: Removal::new(
+                parts.db.clone(),
+                parts.field_keys.clone(),
+                config.shared_apps_per_user,
+            ),
             members: Members::new(parts.db.clone(), parts.field_keys.clone()),
             users,
             clock: parts.clock,

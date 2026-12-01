@@ -13,19 +13,30 @@
 
 mod support;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
+use axum::Router;
 use axum::body::Body;
+use axum::response::Response;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use knoggin_core::snapshot::SnapshotName;
+use knoggin_http::RequestContext;
+use knoggin_http::ctx::{CredentialKind, CredentialRef, Permissions, Serving};
 use knoggin_server::container::{EndReason, ServeTimings, StartChecks};
+use knoggin_server::launcher::{BuildInfo, LogLevel};
+use knoggin_server::lease::{Fleet, FleetConfig};
 use knoggin_server::link::api::{ContainerPhase, paths};
 use knoggin_server::link::{CertPin, Nonce, Peer, ServerIdentity};
+use knoggin_server::router::forward::{Timing, forwarder};
+use knoggin_server::settings::ContainerSettings;
 use knoggin_server::storage::{Fault, names};
-use knoggin_state::record::ParkReason;
-use support::{Options, Rig, eventually, quick, settings, snapshots};
+use knoggin_server::testing::{FakeLauncher, stub_runner};
+use knoggin_state::record::{ParkReason, Slot};
+use knoggin_state::testing::test_field_keys;
+use support::{Account, Options, Rig, eventually, quick, settings, snapshots};
+use tower::ServiceExt;
 
 const GIB: u64 = 1 << 30;
 const SECONDS: Duration = Duration::from_secs(10);
@@ -45,6 +56,74 @@ fn ndjson(req: &mut http::Request<Body>) {
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/x-ndjson"),
     );
+}
+
+fn gateway(rig: &Rig) -> Router {
+    let launcher = FakeLauncher::new(
+        stub_runner("0.1.0", true, Arc::default()),
+        rig.clock.clock(),
+    );
+    let fleet = Fleet::new(
+        FleetConfig {
+            router_id: uuid::Uuid::now_v7(),
+            build: BuildInfo::new("0.1.0"),
+            spec: String::new(),
+            one_host: true,
+            test_mode: true,
+            containers: ContainerSettings {
+                claim_wait_ms: 1_000,
+                ..ContainerSettings::default()
+            },
+            claim: settings(600, GIB),
+            secret: (*rig.secret).clone(),
+            router_url: rig.router_url.clone(),
+            router_pin: rig.router_pin,
+            log_level: LogLevel::Info,
+            allow_downgrade: false,
+            namespace: None,
+            shared_apps_per_user: 5,
+        },
+        rig.db.clone(),
+        Arc::new(test_field_keys()),
+        launcher,
+        Arc::new(rig.storage.without_delete()),
+        rig.clock.clock(),
+    )
+    .unwrap();
+    forwarder(fleet, Duration::from_secs(30), Timing::default())
+}
+
+async fn through_gateway(
+    gateway: Router,
+    account: Account,
+    slot: Slot,
+    method: Method,
+    body: Body,
+) -> Response {
+    let mut req = http::Request::builder()
+        .method(method)
+        .uri("/v1/memories")
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .unwrap();
+    req.extensions_mut().insert(RequestContext {
+        request_id: uuid::Uuid::now_v7(),
+        user_id: account.user,
+        store_id: account.store,
+        permissions: Permissions::READ_WRITE,
+        credential: CredentialRef {
+            kind: CredentialKind::None,
+            id: None,
+        },
+        default_namespace: None,
+        client: None,
+        create_namespace: false,
+    });
+    req.extensions_mut().insert(Serving {
+        slot,
+        owner: account.user,
+    });
+    gateway.oneshot(req).await.unwrap()
 }
 
 #[tokio::test]
@@ -475,29 +554,55 @@ async fn a_taken_name_moves_to_the_next_sequence() {
 
 #[tokio::test]
 async fn over_the_upload_budget_writes_wait_and_upload_again_later() {
+    reads_during_a_failed_upgrade_park(false).await;
+}
+
+#[tokio::test]
+async fn a_failed_upgrade_park_leaves_warm_app_reads_available_through_the_gateway() {
+    reads_during_a_failed_upgrade_park(true).await;
+}
+
+async fn reads_during_a_failed_upgrade_park(shared: bool) {
     let rig = Rig::start(Options {
         upload_bytes_per_hour: 1 << 20,
         ..Options::default()
     })
     .await;
-    let a = rig.account().await;
+    let mut a = rig.account().await;
+    let slot = if shared {
+        a.store = rig.app(a.user, "Team at its upload budget").await;
+        rig.set_slot_flags(a.store, false, true).await;
+        Slot::Store(a.store)
+    } else {
+        a.slot()
+    };
     let mut c = rig.container(quick()).await;
     let g = rig.generation();
-    rig.lease(a.slot(), &c, g).await;
-    c.claim(a.slot(), g, settings(600, GIB)).await;
+    rig.lease(slot, &c, g).await;
+    c.claim(slot, g, settings(600, GIB)).await;
     assert_eq!(c.save(a, "before").await, StatusCode::CREATED);
     // The user's containers used the hour's budget.
     let body = serde_json::json!({"sequence": 99, "sizeBytes": 1 << 20}).to_string();
     let (status, _, _) = rig
         .broker_call(
             c.id,
-            a.slot(),
+            slot,
             Method::POST,
             &knoggin_server::broker::api::paths::snapshots(a.store),
             body,
         )
         .await;
     assert_eq!(status, StatusCode::OK);
+    if shared {
+        knoggin_state::removal::request_park(
+            &rig.leases,
+            slot,
+            ParkReason::Upgrade,
+            rig.clock.now(),
+        )
+        .await
+        .unwrap();
+    }
     assert_eq!(c.park(ParkReason::Upgrade).await, StatusCode::ACCEPTED);
     // The park fails: the container serves again, takes no writes, and reads go on.
     let refused = eventually(SECONDS, || async {
@@ -521,6 +626,17 @@ async fn over_the_upload_budget_writes_wait_and_upload_again_later() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(memories_of(&body), ["before"]);
     assert!(!c.ended());
+    if shared {
+        assert_eq!(c.status().await.state, ContainerPhase::Claimed);
+        assert_eq!(
+            rig.lease_of(slot).await.park_requested(),
+            Some(ParkReason::Upgrade)
+        );
+        let r = through_gateway(gateway(&rig), a, slot, Method::GET, Body::empty()).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = r.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(memories_of(&body), ["before"]);
+    }
     // An hour later the standing park request goes through.
     rig.clock.advance(3_600_000);
     let end = c.end(SECONDS).await;
@@ -777,6 +893,212 @@ async fn a_park_refuses_new_requests_ends_streams_and_cuts_what_outlives_the_wai
     let end = c.end(SECONDS).await;
     assert_eq!(end.reason, EndReason::Parked);
     assert_eq!(*rig.parked.lock().unwrap(), [c.id]);
+}
+
+#[tokio::test]
+async fn an_admitted_import_can_finish_while_its_app_parks_for_a_move() {
+    use futures_util::StreamExt;
+    use knoggin_state::record::Slot;
+
+    let rig = Rig::start(Options::default()).await;
+    let owner = rig.account().await;
+    let app = rig.app(owner.user, "Importing team").await;
+    rig.set_slot_flags(app, false, true).await;
+    let slot = Slot::Store(app);
+    let generation = rig.generation();
+    let mut c = rig.container(quick()).await;
+    rig.lease(slot, &c, generation).await;
+    assert_eq!(
+        c.claim(slot, generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+
+    let (send_last, last) = tokio::sync::oneshot::channel::<Bytes>();
+    let first =
+        Bytes::from_static(b"{\"type\":\"header\",\"format\":\"knoggin-export\",\"version\":1}\n");
+    let body = futures_util::stream::iter([Ok::<_, std::io::Error>(first)]).chain(
+        futures_util::stream::once(async { Ok(last.await.unwrap()) }),
+    );
+    let mut req = c.request(
+        owner.user,
+        app,
+        Method::POST,
+        "/v1/import",
+        Body::from_stream(body),
+    );
+    ndjson(&mut req);
+    let client = c.client.clone();
+    let importing = tokio::spawn(async move { client.request(req).await.unwrap() });
+    // Opening this store proves the import reached the handler; its last frame is withheld.
+    tokio::time::timeout(SECONDS, async {
+        while c.status().await.stores.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(c.park(ParkReason::Moved).await, StatusCode::ACCEPTED);
+    tokio::time::timeout(SECONDS, async {
+        while c.status().await.state != ContainerPhase::Parking {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(quick().drain * 2).await;
+    tokio::task::yield_now().await;
+    assert!(!importing.is_finished());
+    tokio::time::resume();
+    let memory = serde_json::json!({"type":"memory", "id":uuid::Uuid::now_v7(),
+        "namespace":"default", "createdAt":"2025-01-01T00:00:00Z", "phase":"full",
+        "summary":"arrived during hand-over"});
+    send_last.send(Bytes::from(format!("{memory}\n"))).unwrap();
+    let r = importing.await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(answer["imported"], 1, "{answer}");
+    assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
+    let record = rig.stores.get(app).await.unwrap().unwrap().value;
+    assert_eq!(record.memory_count, 1);
+    assert!(record.newest.is_some());
+}
+
+#[tokio::test]
+async fn an_admitted_buffered_mutation_outlasts_the_park_drain_and_survives_the_move() {
+    use knoggin_state::Members;
+    use knoggin_state::record::{AppAction, AppEvent, Member, MemberRole};
+    use knoggin_state::removal::{self, Removal};
+
+    let after_index = Arc::default();
+    let rig = Rig::start_with_index_hook(Options::default(), Arc::clone(&after_index)).await;
+    let (from, to) = (rig.account().await, rig.account().await);
+    let app = rig.app(from.user, "Team with a request in flight").await;
+    rig.set_slot_flags(app, false, true).await;
+    let slot = Slot::Store(app);
+    let mut old = rig.container(quick()).await;
+    let generation = rig.generation();
+    rig.lease(slot, &old, generation).await;
+    assert_eq!(
+        old.claim(slot, generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let now = rig.clock.now();
+    let members = Members::new(rig.db.clone(), Arc::new(test_field_keys()));
+    members
+        .add(
+            &Member {
+                store_id: app,
+                user_id: to.user,
+                role: MemberRole::Admin,
+                joined_ms: now,
+                role_since_ms: now,
+                added_by: Some(from.user),
+            },
+            &AppEvent {
+                id: uuid::Uuid::now_v7(),
+                at_ms: now,
+                actor: Some(from.user),
+                actor_key: None,
+                as_server_admin: false,
+                action: AppAction::MemberAdded,
+                subject: Some(to.user),
+                detail: None,
+            },
+        )
+        .await
+        .unwrap();
+    let owner = rig.users.get(from.user).await.unwrap().unwrap();
+    let (opening, opened) = tokio::sync::oneshot::channel();
+    let (release, hold) = tokio::sync::oneshot::channel();
+    *after_index.lock().unwrap() = Some((
+        app,
+        Box::pin(async move {
+            opening.send(()).unwrap();
+            hold.await.unwrap();
+        }),
+    ));
+    let gateway = gateway(&rig);
+    let saving = tokio::spawn(through_gateway(
+        gateway.clone(),
+        Account {
+            user: from.user,
+            store: app,
+        },
+        slot,
+        Method::POST,
+        Body::from(r#"{"summary":"one admitted mutation"}"#),
+    ));
+    // The broker's open is reached only after the container has parsed the ordinary JSON body.
+    tokio::time::timeout(SECONDS, opened)
+        .await
+        .unwrap()
+        .unwrap();
+    let state = Removal::new(rig.db.clone(), Arc::new(test_field_keys()), 5);
+    removal::leave_shared_apps(&state, &owner, knoggin_state::record::DeletedBy::Admin, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.stores.get(app).await.unwrap().unwrap().value.user_id,
+        to.user
+    );
+    assert_eq!(
+        rig.lease_of(slot).await.park_requested(),
+        Some(ParkReason::Moved)
+    );
+    assert_eq!(old.park(ParkReason::Moved).await, StatusCode::ACCEPTED);
+    assert!(
+        eventually(SECONDS, || async {
+            old.status().await.state == ContainerPhase::Parking
+        })
+        .await
+    );
+
+    let next_owner = Account {
+        user: to.user,
+        store: app,
+    };
+    let waiting = through_gateway(
+        gateway.clone(),
+        next_owner,
+        slot,
+        Method::GET,
+        Body::empty(),
+    );
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(1_100)).await;
+    tokio::time::resume();
+    let r = tokio::time::timeout(SECONDS, waiting).await.unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()[http::header::RETRY_AFTER], "2");
+    assert_eq!(old.status().await.state, ContainerPhase::Parking);
+    assert!(!saving.is_finished());
+
+    release.send(()).unwrap();
+    let saved = tokio::time::timeout(SECONDS, saving)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.status(), StatusCode::CREATED);
+    saved.into_body().collect().await.unwrap();
+    assert_eq!(old.end(SECONDS).await.reason, EndReason::Parked);
+    let record = rig.stores.get(app).await.unwrap().unwrap().value;
+    assert_eq!(record.memory_count, 1);
+    assert!(record.newest.is_some());
+
+    let new = rig.container(quick()).await;
+    rig.lease(slot, &new, generation + 1).await;
+    assert_eq!(
+        new.claim(slot, generation + 1, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let r = through_gateway(gateway, next_owner, slot, Method::GET, Body::empty()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = r.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(memories_of(&body), ["one admitted mutation"]);
 }
 
 /// Writes that race a park: every write the container acknowledged is in the snapshot the
@@ -1241,6 +1563,143 @@ async fn a_failed_commit_is_tried_again_without_a_new_upload() {
         record.newest.map(|n| (n.generation, n.sequence)),
         Some((g, 2))
     );
+}
+
+#[tokio::test]
+async fn a_pending_snapshot_survives_the_owner_changing_during_its_commit() {
+    use knoggin_server::link::api::StoreVerb;
+    use knoggin_state::record::{AppAction, AppEvent, Member, MemberRole, Slot};
+    use knoggin_state::{Members, testing::test_field_keys};
+    use std::sync::{Arc, atomic::Ordering};
+
+    let after_index = Arc::default();
+    let rig = Rig::start_with_index_hook(Options::default(), Arc::clone(&after_index)).await;
+    let (from, to) = (rig.account().await, rig.account().await);
+    let app = rig.app(from.user, "Shared with a save waiting").await;
+    rig.set_slot_flags(app, false, true).await;
+    let slot = Slot::Store(app);
+    let mut old = rig.container(quick()).await;
+    let generation = rig.generation();
+    rig.lease(slot, &old, generation).await;
+    assert_eq!(
+        old.claim(slot, generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let add = |summary: &str| {
+        old.forward(
+            from.user,
+            app,
+            Method::POST,
+            "/v1/memories",
+            serde_json::json!({"summary":summary}).to_string(),
+        )
+    };
+    assert_eq!(add("committed").await.0, StatusCode::CREATED);
+    assert_eq!(
+        store_call(&old, app, StoreVerb::Save).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(add("pending").await.0, StatusCode::CREATED);
+    rig.fail_commits.store(1, Ordering::SeqCst);
+    assert_eq!(
+        store_call(&old, app, StoreVerb::Save).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let committed = rig.stores.get(app).await.unwrap().unwrap();
+    assert_eq!(committed.value.memory_count, 1);
+
+    let now = rig.clock.now();
+    let members = Members::new(rig.db.clone(), Arc::new(test_field_keys()));
+    let added = Member {
+        store_id: app,
+        user_id: to.user,
+        role: MemberRole::Admin,
+        joined_ms: now,
+        role_since_ms: now,
+        added_by: Some(from.user),
+    };
+    let event = AppEvent {
+        id: uuid::Uuid::now_v7(),
+        at_ms: now,
+        actor: Some(from.user),
+        actor_key: None,
+        as_server_admin: false,
+        action: AppAction::MemberAdded,
+        subject: Some(to.user),
+        detail: None,
+    };
+    members.add(&added, &event).await.unwrap();
+    let store = rig.stores.get(app).await.unwrap().unwrap();
+    let owner = rig.users.get(from.user).await.unwrap().unwrap();
+    let successor = rig.users.get(to.user).await.unwrap().unwrap();
+    let member = members.get(app, to.user).await.unwrap().unwrap();
+    let stores = rig.stores.clone();
+    *after_index.lock().unwrap() = Some((
+        app,
+        Box::pin(async move {
+            let moved = AppEvent {
+                id: uuid::Uuid::now_v7(),
+                action: AppAction::OwnerChanged,
+                ..event
+            };
+            stores
+                .transfer(
+                    &store,
+                    &owner,
+                    &member,
+                    &successor,
+                    5,
+                    store.value.name.clone(),
+                    None,
+                    false,
+                    &moved,
+                )
+                .await
+                .unwrap();
+        }),
+    ));
+    rig.clock.advance(1_000);
+    assert_eq!(
+        store_call(&old, app, StoreVerb::Save).await.0,
+        StatusCode::OK
+    );
+    assert!(after_index.lock().unwrap().is_none());
+    let record = rig.stores.get(app).await.unwrap().unwrap().value;
+    assert_eq!((record.user_id, record.memory_count), (to.user, 2));
+    assert_eq!(record.newest.unwrap().sequence, 3);
+    let pending = names::snapshot_key(app, SnapshotName::new(generation, 2).unwrap());
+    let seen = rig.storage.seen();
+    assert_eq!(
+        seen.iter()
+            .filter(|call| call.method == "PUT" && call.key == pending)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rig.broker_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| path.ends_with("/2/commit"))
+            .count(),
+        2
+    );
+    assert_eq!(old.park(ParkReason::Moved).await, StatusCode::ACCEPTED);
+    assert_eq!(old.end(SECONDS).await.reason, EndReason::Parked);
+
+    let new = rig.container(quick()).await;
+    rig.lease(slot, &new, generation + 1).await;
+    assert_eq!(
+        new.claim(slot, generation + 1, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let (status, _, body) = new
+        .forward(to.user, app, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut seen = memories_of(&body);
+    seen.sort();
+    assert_eq!(seen, ["committed", "pending"]);
 }
 
 /// A forget answers once its snapshot is committed, and each commit carries the store's

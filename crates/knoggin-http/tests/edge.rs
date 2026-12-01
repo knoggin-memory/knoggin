@@ -161,7 +161,7 @@ async fn api_key_lifecycle() {
     assert_eq!(random.len(), 43);
     assert_eq!(key["prefix"], &random[..8]);
     assert_eq!(key["lastUsedOn"], Value::Null);
-    assert_eq!(key["createdBy"], env.user.to_string());
+    assert_eq!(key["createdBy"]["id"], env.user.to_string());
     let id = uuid(&key["id"]);
     // Listed without its secret.
     let list = env
@@ -237,7 +237,7 @@ async fn api_key_lifecycle() {
     assert_eq!(rotated.status, StatusCode::CREATED, "{}", rotated.json);
     let new_secret = rotated.json["secret"].as_str().unwrap().to_owned();
     assert_eq!(rotated.json["key"]["name"], "laptop");
-    assert_eq!(rotated.json["key"]["createdBy"], env.user.to_string());
+    assert_eq!(rotated.json["key"]["createdBy"]["id"], env.user.to_string());
     let created =
         knoggin_core::Timestamp::parse_rfc3339(rotated.json["key"]["createdAt"].as_str().unwrap())
             .unwrap();
@@ -2715,10 +2715,11 @@ type Asked = Arc<
 fn record_asks(env: &EdgeEnv) -> Asked {
     let asked: Asked = Arc::default();
     let seen = asked.clone();
-    env.edge.set_ask_park(Arc::new(move |slot, reason| {
-        seen.lock().unwrap().push((slot, reason));
-        Box::pin(async {})
-    }));
+    env.edge
+        .set_ask_park(Arc::new(move |slot, reason, _recorded| {
+            seen.lock().unwrap().push((slot, reason));
+            Box::pin(async {})
+        }));
     asked
 }
 
@@ -2815,6 +2816,18 @@ async fn every_store_route_states_a_role() {
             "{method} {pattern} has no row in the role table"
         );
     }
+    assert!(
+        served
+            .iter()
+            .any(|(m, p)| m == "GET" && p == "/v1/stores/{id}/snapshots"),
+        "the store snapshot list is served"
+    );
+    assert!(
+        !served
+            .iter()
+            .any(|(m, p)| m == "GET" && p == "/v1/admin/stores/{id}/snapshots"),
+        "the old admin-only snapshot list was replaced"
+    );
     for (method, pattern, _, _) in ROLES {
         assert!(
             served.iter().any(|(m, p)| m == method && p == pattern),

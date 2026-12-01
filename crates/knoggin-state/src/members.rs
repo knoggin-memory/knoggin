@@ -13,15 +13,32 @@ use crate::api_keys::ApiKeys;
 use crate::db::{Cond, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::record::{
-    APP_EVENT_TTL_MS, AppEvent, Member, MemberRole, StoreKind, StoreRecord, UserRef, Versioned,
-    decode, decode_plain,
+    APP_EVENT_TTL_MS, AppEvent, Member, MemberRole, StoreKind, User, Versioned, decode,
+    decode_plain,
 };
 use crate::seal::FieldKeys;
+use crate::stores::Stores;
 use crate::typed::{RETRIES, put, read, read_all};
+use crate::users::Users;
 
 /// At most this many keys are revoked in the same write as a removal; more go in writes of
 /// their own right after it.
 const REVOKED_IN_ONE_WRITE: usize = 8;
+
+/// The audit log line of a change: the action and IDs, never a name or an address.
+pub fn audit(store: StoreId, e: &AppEvent) {
+    let id = |u: Option<UserId>| u.map_or_else(String::new, |u| u.to_string());
+    tracing::info!(
+        kind = "audit",
+        action = e.action.as_str(),
+        store_id = %store,
+        actor = %id(e.actor),
+        actor_key = %e.actor_key.map_or_else(String::new, |k| k.to_string()),
+        subject = %id(e.subject),
+        as_server_admin = e.as_server_admin,
+        "app changed"
+    );
+}
 
 /// Typed access to the people of shared apps and their changes.
 #[derive(Debug, Clone)]
@@ -103,9 +120,30 @@ impl Members {
     /// already, are `AlreadyExists`. The store record is written again as read in the same
     /// write, so that sharing turned off meanwhile makes the write fail and be decided again.
     pub async fn add(&self, member: &Member, event: &AppEvent) -> Result<(), StateError> {
+        let person = Users::new(self.db.clone(), self.keys.clone())
+            .get(member.user_id)
+            .await?
+            .ok_or(StateError::NotFound)?;
+        self.add_for(member, &person, event).await
+    }
+
+    /// Adds a member only while their account matches the version used to select them.
+    pub async fn add_for(
+        &self,
+        member: &Member,
+        person: &Versioned<User>,
+        event: &AppEvent,
+    ) -> Result<(), StateError> {
         let (store, user) = (member.store_id, member.user_id);
+        if person.value.id != user || person.value.deleted_at_ms.is_some() {
+            return Err(StateError::NotFound);
+        }
+        let stores = Stores::new(self.db.clone(), self.keys.clone());
         for _ in 0..RETRIES {
-            let record = self.store(store).await?;
+            let (record, index) = stores
+                .get_with_index(store)
+                .await?
+                .ok_or(StateError::NotFound)?;
             let r = &record.value;
             if r.deleted_at_ms.is_some() {
                 return Err(StateError::StoreDeleted);
@@ -129,6 +167,8 @@ impl Members {
                 self.copy(member, Cond::Absent, true)?,
                 self.copy(member, Cond::Absent, false)?,
                 self.event_write(store, event)?,
+                Write::check(keys::store(store), ONE, index.cond()),
+                Write::check(keys::user(user), ONE, person.cond()),
             ];
             match self.db.write(writes).await {
                 Ok(()) => return Ok(()),
@@ -182,6 +222,33 @@ impl Members {
         revoke: &[Uuid],
         now: i64,
     ) -> Result<Member, StateError> {
+        self.remove_with(store, user, event, revoke, now, None)
+            .await
+    }
+
+    /// Drops membership during an account removal, conditional on the user as read.
+    pub(crate) async fn remove_for(
+        &self,
+        store: StoreId,
+        person: &Versioned<User>,
+        event: &AppEvent,
+        now: i64,
+    ) -> Result<Member, StateError> {
+        let user = person.value.id;
+        let check = Write::check(keys::user(user), ONE, person.cond());
+        self.remove_with(store, user, event, &[], now, Some(check))
+            .await
+    }
+
+    async fn remove_with(
+        &self,
+        store: StoreId,
+        user: UserId,
+        event: &AppEvent,
+        revoke: &[Uuid],
+        now: i64,
+        check: Option<Write>,
+    ) -> Result<Member, StateError> {
         let api_keys = ApiKeys::new(self.db.clone(), self.keys.clone());
         let together = revoke.len() <= REVOKED_IN_ONE_WRITE;
         if !together {
@@ -200,6 +267,7 @@ impl Members {
                 Write::delete(keys::user_apps(user), store.to_string(), Cond::Any),
                 self.event_write(store, event)?,
             ];
+            writes.extend(check.clone());
             if together {
                 for key in revoke {
                     writes.extend(api_keys.revoke_writes(store, *key, now).await?);
@@ -212,21 +280,6 @@ impl Members {
             }
         }
         Err(StateError::Unavailable("the member kept changing".into()))
-    }
-
-    /// A store by ID alone, through its ID index.
-    async fn store(&self, id: StoreId) -> Result<Versioned<StoreRecord>, StateError> {
-        let index = read::<UserRef>(&*self.db, None, &keys::store(id), ONE)
-            .await?
-            .ok_or(StateError::NotFound)?;
-        read(
-            &*self.db,
-            Some(&self.keys),
-            &keys::user_stores(index.value.user_id),
-            &id.to_string(),
-        )
-        .await?
-        .ok_or(StateError::NotFound)
     }
 
     /// The put of one copy of `member`: the app's (`store-members`) or the person's

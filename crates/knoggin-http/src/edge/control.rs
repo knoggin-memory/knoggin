@@ -17,11 +17,12 @@ use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::new_api_key;
 use knoggin_state::record::{
-    Account, ApiKey, AppAction, DeletedBy, LeaseState, Member, ParkReason, Permission, Slot,
-    StoreKind, StoreRecord, User,
+    Account, ApiKey, AppAction, DeletedBy, LeaseState, Member, MemberRole, ParkReason, Permission,
+    Slot, StoreKind, StoreRecord, User,
 };
-use knoggin_state::removal::{self, request_deleted_park, serving_slots};
-use knoggin_state::users::LOCAL_IDENTITY;
+use knoggin_state::removal::{self, request_park, serving_slots};
+use knoggin_state::stores::MAX_APP_NAME_CHARS;
+use knoggin_state::users::{LOCAL_IDENTITY, Users};
 use knoggin_state::{NewApiKey, NewStore, StateError, Versioned};
 use serde::Serialize;
 use uuid::Uuid;
@@ -40,6 +41,10 @@ use crate::store_api::extract::{JsonBody, QueryMap};
 
 pub(super) type Answer = Result<Response, ApiError>;
 type Edge = State<EdgeState>;
+
+/// What the session object says of an API key's app: the app (`Some(None)` for a
+/// personal store, `None` for any other credential), and whether the key's maker left it.
+pub(crate) type KeyApp = (Option<Option<SessionApp>>, bool);
 
 /// The routes, over `edge`.
 pub(crate) fn routes(edge: EdgeState) -> Router {
@@ -89,10 +94,10 @@ const ALREADY_EXISTS: &str = "An app with this name already exists.";
 fn checked_name(field: &str, name: &str) -> Result<String, ApiError> {
     let name = name.trim();
     let count = name.chars().count();
-    if count == 0 || count > 64 {
+    if count == 0 || count > MAX_APP_NAME_CHARS {
         return Err(ApiError::invalid_argument(
             field,
-            format!("{field} must be 1 to 64 characters"),
+            format!("{field} must be 1 to {MAX_APP_NAME_CHARS} characters"),
         ));
     }
     if name.chars().any(char::is_control) {
@@ -204,7 +209,7 @@ impl EdgeState {
         }
     }
 
-    fn undo_window_passed(&self, at_ms: i64) -> bool {
+    pub(crate) fn undo_window_passed(&self, at_ms: i64) -> bool {
         delete_after(at_ms, self.inner().config.soft_delete_days).millis() <= self.now()
     }
 
@@ -238,16 +243,23 @@ impl EdgeState {
         if self.undo_window_passed(at) {
             return Err(ApiError::new(Code::Conflict, "The undo period has passed"));
         }
+        let now = self.now();
+        let by = user.value.deleted_by.unwrap_or(DeletedBy::Admin);
+        removal::drop_memberships(&inner.removal, user, by, now)
+            .await
+            .map_err(state_error)?;
         // Before the mark is cleared. A removal by an admin or the provider ends the person's
-        // keys for good: undo brings the data back, never the keys.
+        // personal keys for good. Shared app keys belong to the app during repair and undo.
         if user.value.deleted_by == Some(DeletedBy::Admin) {
-            let now = self.now();
             for store in inner
                 .stores
                 .list(user.value.id)
                 .await
                 .map_err(state_error)?
             {
+                if store.value.shared {
+                    continue;
+                }
                 inner
                     .api_keys
                     .revoke_all(store.value.id, now)
@@ -258,23 +270,12 @@ impl EdgeState {
         // Only the mark decided on above is cleared. A removal that landed since `user` was
         // read (an admin's, the command's or the provider's) may need the keys revoked, so
         // this undo writes nothing; asked again, it decides from a fresh read.
-        let (_, after) = inner
-            .users
-            .update(user.value.id, |u: &mut User| {
-                if (u.deleted_at_ms, u.deleted_by)
-                    != (user.value.deleted_at_ms, user.value.deleted_by)
-                {
-                    return Err(Refused(ApiError::new(
-                        Code::Conflict,
-                        "The account changed meanwhile; try again",
-                    )));
-                }
-                u.deleted_at_ms = None;
-                u.deleted_by = None;
-                Ok(())
-            })
-            .await
-            .map_err(|r| r.0)?;
+        let after = inner.users.clear_removal(user).await.map_err(|e| match e {
+            StateError::Conflict => {
+                ApiError::new(Code::Conflict, "The account changed meanwhile; try again")
+            }
+            e => state_error(e),
+        })?;
         for store in inner
             .stores
             .list(user.value.id)
@@ -298,30 +299,71 @@ impl EdgeState {
     }
 
     /// The app of an API key's store, for the session object: `Some(None)` for a personal
-    /// store, `None` for any other credential.
-    pub(crate) async fn key_app(
-        &self,
-        seen: &SessionSeen,
-    ) -> Result<Option<Option<SessionApp>>, ApiError> {
+    /// store, `None` for any other credential; with whether the key's maker left the app
+    /// ([`Self::maker_left`]).
+    pub(crate) async fn key_app(&self, seen: &SessionSeen) -> Result<KeyApp, ApiError> {
         let SessionSeen::Caller(caller) = seen else {
-            return Ok(None);
+            return Ok((None, false));
         };
         let Credential::ApiKey(k, _) = &caller.credential else {
-            return Ok(None);
+            return Ok((None, false));
         };
-        let store = self
+        let Some(store) = self
             .inner()
             .stores
             .get_of(caller.user.value.id, k.value.store_id)
             .await
-            .map_err(state_error)?;
-        Ok(Some(store.and_then(|s| match s.value.kind {
+            .map_err(state_error)?
+        else {
+            return Ok((Some(None), false));
+        };
+        let left = self.maker_left(&store.value).await?(k.value.created_by);
+        let app = match store.value.kind {
             StoreKind::App => Some(SessionApp {
-                name: s.value.name.expose().clone(),
-                shared: s.value.shared,
+                name: store.value.name.expose().clone(),
+                shared: store.value.shared,
             }),
             StoreKind::Personal => None,
-        })))
+        };
+        Ok((Some(app), left))
+    }
+
+    /// Whether the maker of a key of `store` can no longer manage its keys: the app is
+    /// shared, and they are neither its owner nor an app admin (removed, taken out of the
+    /// app, or moved to editor or viewer). Worked out from the people now; nothing is
+    /// stored.
+    pub(crate) async fn maker_left(
+        &self,
+        store: &StoreRecord,
+    ) -> Result<impl Fn(UserId) -> bool + use<>, ApiError> {
+        let managers = if store.shared {
+            let inner = self.inner();
+            let mut admins = Vec::new();
+            for admin in inner
+                .members
+                .list(store.id)
+                .await
+                .map_err(state_error)?
+                .into_iter()
+                .filter(|m| m.value.role == MemberRole::Admin)
+                .map(|m| m.value.user_id)
+                .chain(std::iter::once(store.user_id))
+            {
+                if inner
+                    .users
+                    .get(admin)
+                    .await
+                    .map_err(state_error)?
+                    .is_some_and(|u| u.value.deleted_at_ms.is_none())
+                {
+                    admins.push(admin);
+                }
+            }
+            Some(admins)
+        } else {
+            None
+        };
+        Ok(move |maker: UserId| managers.as_ref().is_some_and(|m| !m.contains(&maker)))
     }
 
     /// The session object for what the credential check saw. `app` comes from
@@ -330,7 +372,7 @@ impl EdgeState {
         &self,
         seen: &SessionSeen,
         web_sign_in: bool,
-        app: Option<Option<SessionApp>>,
+        (app, left): KeyApp,
     ) -> SessionView {
         let c = &self.inner().config;
         let public = c.public_url.clone().or_else(|| c.own_url.clone());
@@ -385,7 +427,7 @@ impl EdgeState {
                     }
                     _ => None,
                 };
-                let maker_left = expires_at.map(|_| false);
+                let maker_left = expires_at.map(|_| left);
                 view.credential = Some(SessionCredential {
                     kind,
                     permissions,
@@ -678,22 +720,44 @@ pub(crate) async fn update_store(
     };
     let noted = Mutex::new(Vec::new());
     let (user, stores) = (store.value.user_id, &edge.inner().stores);
-    // Sharing turns off only while nobody else is in the app. An add writes the store
-    // record too, so the write is made over the version the people were looked up after,
-    // and over a newer one (someone added meanwhile) they are looked up again.
+    // Sharing checks depend on the store and its owner. An add changes the store version,
+    // and a competing ownership change bumps the owner's version. After a conflict, check
+    // sharing again before attempting another write.
     let mut checked = store;
     for _ in 0..5 {
+        let owner_write = if body
+            .shared
+            .is_some_and(|shared| shared != checked.value.shared)
+        {
+            let owner = edge
+                .inner()
+                .users
+                .get(user)
+                .await
+                .map_err(state_error)?
+                .ok_or_else(not_found_store)?;
+            Some(Users::shared_apps_changed(&owner).map_err(state_error)?)
+        } else {
+            None
+        };
         if let Some(shared) = body.shared {
             edge.sharing_change(&checked.value, shared).await?;
         }
-        let changed = AtomicBool::new(false);
+        let attempted = AtomicBool::new(false);
+        let recheck = AtomicBool::new(false);
         let noting = edge.noting(&c, &noted);
         let extra = |old: &Versioned<StoreRecord>, new: &StoreRecord| {
-            if body.shared == Some(false) && old.version != checked.version {
-                changed.store(true, Ordering::Relaxed);
+            // The state helper calls `extra` again after a write conflict. Return to
+            // the outer loop so the next attempt reads the owner before recounting.
+            if body.shared.is_some()
+                && (old.version != checked.version || attempted.swap(true, Ordering::Relaxed))
+            {
+                recheck.store(true, Ordering::Relaxed);
                 return Err(StateError::Conflict);
             }
-            noting(old, new)
+            let mut writes = noting(old, new)?;
+            writes.extend(owner_write.clone());
+            Ok(writes)
         };
         let id = checked.value.id;
         let done = match name.clone() {
@@ -712,7 +776,7 @@ pub(crate) async fn update_store(
                 .await
                 .map_err(|r| r.0),
         };
-        if !changed.load(Ordering::Relaxed) {
+        if !recheck.load(Ordering::Relaxed) {
             let (moved, after) = done?;
             for event in std::mem::take(&mut *noted.lock().unwrap_or_else(PoisonError::into_inner))
             {
@@ -750,8 +814,6 @@ impl EdgeState {
         let inner = self.inner();
         if shared {
             let limit = inner.config.shared_apps_per_user;
-            // ponytail: two apps shared at the same moment can both pass the count and end
-            // one over the limit; the limit is about fairness, so that is accepted.
             let owned = inner
                 .stores
                 .list(store.user_id)
@@ -842,7 +904,7 @@ impl EdgeState {
             && lease.value.generation == holder.generation
             && let Some(ask) = inner.ask_park.get()
         {
-            ask(holder.slot, ParkReason::Moved).await;
+            ask(holder.slot, ParkReason::Moved, false).await;
         }
     }
 }
@@ -889,7 +951,7 @@ pub(crate) async fn delete_store(
         .await
         .map_err(state_error)?
     {
-        request_deleted_park(&inner.leases, slot, now)
+        request_park(&inner.leases, slot, ParkReason::Deleted, now)
             .await
             .map_err(state_error)?;
     }
@@ -970,9 +1032,31 @@ pub(crate) async fn list_keys(
         .map(|k| k.value.key)
         .collect();
     keys.sort_by_key(|k| std::cmp::Reverse((k.created_ms, k.id)));
+    let left = edge.maker_left(&store.value).await?;
+    // One read per maker: someone no longer in the app is named too.
+    let mut names = HashMap::new();
+    for k in &keys {
+        if let std::collections::hash_map::Entry::Vacant(e) = names.entry(k.created_by) {
+            let user = edge
+                .inner()
+                .users
+                .get(k.created_by)
+                .await
+                .map_err(state_error)?;
+            e.insert(user.and_then(|u| name_of(&u.value)));
+        }
+    }
     ok(&Items {
-        items: keys.iter().map(KeyView::new).collect(),
+        items: keys
+            .iter()
+            .map(|k| KeyView::new(k, names[&k.created_by].clone(), left(k.created_by)))
+            .collect(),
     })
+}
+
+/// A person's name as shown, if they gave one.
+fn name_of(u: &User) -> Option<String> {
+    u.name.as_ref().map(|n| n.expose().clone())
 }
 
 /// A new key's lifetime when its maker names none.
@@ -1101,7 +1185,7 @@ pub(crate) async fn create_key(
     json(
         StatusCode::CREATED,
         &CreatedKey {
-            key: KeyView::new(&key),
+            key: KeyView::new(&key, name_of(&c.user.value), false),
             secret,
         },
     )
@@ -1179,7 +1263,7 @@ pub(crate) async fn rotate_key(
     json(
         StatusCode::CREATED,
         &CreatedKey {
-            key: KeyView::new(&key),
+            key: KeyView::new(&key, name_of(&c.user.value), false),
             secret,
         },
     )
