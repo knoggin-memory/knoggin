@@ -203,11 +203,11 @@ async fn pool_pod(r: &Release) {
         .kind
         .get(&["secret", "-n", &r.users, &name])
         .expect("the pod's launch Secret");
-    assert_eq!(secret["immutable"], true, "{secret}");
+    assert_eq!(secret["immutable"], true, "{}", secret["metadata"]);
     let keys: Vec<&String> = secret["data"].as_object().unwrap().keys().collect();
     assert_eq!(keys, ["launch_secret"]);
     let owners = secret["metadata"]["ownerReferences"].as_array().unwrap();
-    assert_eq!(owners.len(), 1, "{secret}");
+    assert_eq!(owners.len(), 1, "{}", secret["metadata"]);
     assert_eq!(owners[0]["kind"], "Pod");
     assert_eq!(owners[0]["name"], name.as_str());
     assert_eq!(owners[0]["uid"], pod["metadata"]["uid"]);
@@ -1487,7 +1487,11 @@ async fn uninstall_and_reinstall(r: &Release, ana: &User, first: &str) {
     let left = r.user_pods();
     assert!(left.is_empty(), "user pods left: {left:?}");
     let secrets = r.kind.items(&["secrets", "-n", &r.users, "-l", USERS]);
-    assert!(secrets.is_empty(), "launch Secrets left: {secrets:?}");
+    let names: Vec<_> = secrets
+        .iter()
+        .map(|s| s["metadata"]["name"].clone())
+        .collect();
+    assert!(names.is_empty(), "launch Secrets left: {names:?}");
 
     // The state database outlives the release, and so does the stop the uninstall hook
     // left there: routers that start over it launch nothing.
