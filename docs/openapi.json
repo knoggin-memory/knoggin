@@ -9430,7 +9430,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Restore",
-                "description": "The store's last restore, where this mode serves snapshots and the store has one."
+                "description": "The store's last restore; `null` when it has none."
               },
               {
                 "type": "null"
