@@ -689,6 +689,19 @@ fn snapshots_and_restore_from_the_command_line() {
         "{}",
         o.stdout
     );
+    // It asks first; anything but yes restores nothing.
+    let o = home.run(&["restore", &first]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("Restore? Type yes:"), "{}", o.stdout);
+    assert!(o.stdout.contains("Nothing was restored."), "{}", o.stdout);
+    // Nothing to cancel.
+    let o = home.run(&["restore", "--cancel"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stderr.contains("No restore of this store"),
+        "{}",
+        o.stderr
+    );
 
     // A forget: restoring the snapshot from before it needs the flag.
     let r = home.sock("DELETE", &format!("/v1/memories/{first_memory}"), &[], None);
@@ -696,9 +709,11 @@ fn snapshots_and_restore_from_the_command_line() {
     let o = home.run(&["restore", &first, "--json"]);
     assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
     assert!(o.stderr.contains("--yes"), "{}", o.stderr);
+    // Refused before the question: the plan shows it would bring them back.
     let o = home.run(&["restore", &first]);
     assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
-    assert!(o.stdout.contains("Nothing was restored."), "{}", o.stdout);
+    assert!(o.stderr.contains("Add --undo-forgets"), "{}", o.stderr);
+    assert!(!o.stdout.contains("Restore? Type yes:"), "{}", o.stdout);
     let o = home.run(&["restore", &first, "--yes"]);
     assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
     assert!(o.stderr.contains("Add --undo-forgets"), "{}", o.stderr);

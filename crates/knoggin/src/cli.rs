@@ -1682,9 +1682,41 @@ fn parse_ago(text: &str, now_ms: i64) -> anyhow::Result<knoggin_core::time::Time
     ))
 }
 
+/// An API time drawn in this machine's time zone as `26 Nov 09:12`.
+fn local_day_minute(api: &Value, offset: i64) -> String {
+    api.as_str()
+        .and_then(|t| knoggin_core::time::Timestamp::parse_rfc3339(t).ok())
+        .and_then(|t| {
+            knoggin_core::time::Timestamp::from_millis(t.millis() + offset * 1000).utc_day_minute()
+        })
+        .unwrap_or_else(|| "?".into())
+}
+
 /// The store's name for people: `the personal store` or the app's name.
 fn store_label(app: Option<&str>) -> String {
     app.map_or_else(|| "the personal store".into(), str::to_owned)
+}
+
+/// The store ID for snapshots and restore. In locked mode the daemon cannot reach the
+/// stores, so the message says so and how to get out of it.
+async fn snapshot_store(client: &Client, app: Option<&str>) -> anyhow::Result<String> {
+    match store_id(client, app).await {
+        Err(e) => match e.downcast::<Failure>() {
+            Ok(f) if f.exit == EXIT_LOCKED => Err(Failure {
+                exit: EXIT_LOCKED,
+                message: format!(
+                    "Knoggin is running, but its data is locked: {}. Snapshots and restore need \
+                     it. `knoggin status` says what to do; when Knoggin's own records cannot \
+                     be read, run `knoggin stop`, then `knoggin state use-previous`.",
+                    f.message
+                ),
+            }
+            .into()),
+            Ok(f) => Err(f.into()),
+            Err(e) => Err(e),
+        },
+        ok => ok,
+    }
 }
 
 /// One snapshot of `knoggin snapshots list`.
@@ -1747,7 +1779,7 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
     };
     let base = format!(
         "/v1/stores/{}/snapshots",
-        store_id(&client, app.as_deref()).await?
+        snapshot_store(&client, app.as_deref()).await?
     );
     let one = |id: &str| format!("{base}/{id}");
     let (v, text) = match c {
@@ -1836,6 +1868,10 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
     Ok(0)
 }
 
+/// The refusal of a restore that would bring forgotten memories back.
+const UNDOES_FORGETS: &str = "This snapshot is from before a forget. Restoring it brings the \
+                              forgotten memories back. Add --undo-forgets to go ahead.";
+
 /// The sentence for a restore that did not go through.
 fn restore_failure(r: &Value) -> String {
     let why = match r["reason"].as_str() {
@@ -1864,7 +1900,7 @@ async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
     let offset = local_offset();
     let path = format!(
         "/v1/stores/{}/restore",
-        store_id(&client, a.app.as_deref()).await?
+        snapshot_store(&client, a.app.as_deref()).await?
     );
     let label = store_label(a.app.as_deref());
     let undo_hint = match &a.app {
@@ -1926,6 +1962,13 @@ async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
             ctx.print(&plan, || plan_text);
             return Ok(0);
         }
+        if plan["bringsBackForgotten"] == true && !a.undo_forgets {
+            return Err(Failure {
+                exit: 1,
+                message: UNDOES_FORGETS.into(),
+            }
+            .into());
+        }
         if !a.yes {
             if ctx.json {
                 // The question cannot be part of JSON output.
@@ -1945,15 +1988,15 @@ async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
                 return Ok(1);
             }
         }
-        body["dryRun"] = json!(false);
+        // The snapshot the plan showed, not the time again: if it went meanwhile, the
+        // restore is refused instead of going to another one.
+        let body = json!({ "snapshot": pick["id"], "undoForgets": a.undo_forgets });
         match client.json(Method::POST, &path, Some(&body)).await {
             Ok(v) => v,
             Err(e) if e.to_string().contains("would_undo_forget") => {
                 return Err(Failure {
                     exit: 1,
-                    message: "This snapshot is from before a forget. Restoring it brings the \
-                              forgotten memories back. Add --undo-forgets to go ahead."
-                        .into(),
+                    message: UNDOES_FORGETS.into(),
                 }
                 .into());
             }
@@ -1985,7 +2028,7 @@ async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
     ctx.print(&last, || {
         format!(
             "Restored {label} to {}. To undo: {undo_hint}",
-            local_time(&to["takenAt"], offset)
+            local_day_minute(&to["takenAt"], offset)
         )
     });
     Ok(0)
