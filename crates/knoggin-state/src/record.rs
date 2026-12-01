@@ -1683,14 +1683,17 @@ impl StoreRecord {
     /// the lowest names go back to `Auto`. A manual snapshot stays manual, with its own
     /// count and retention (held at least until `until_ms`): it never goes back to `Auto`.
     ///
-    /// The commit never loses its undo point. A new mark on a full list takes the place of
-    /// the oldest mark that is neither kept, nor due for delete, nor before-restore (a
+    /// The commit never loses its undo point. Marks that protect nothing are dropped first.
+    /// A new mark on a list still full takes the place of the oldest mark that is neither
+    /// kept, nor due for delete, nor before-restore (a
     /// manual one goes back to thinning like an automatic one). When there is none, it
     /// takes one place over `MAX_MARKS`; `mark_of` then refuses every change of a mark, so
     /// that mark stays unprotected, and the next commit on the list takes its place (any
     /// before-restore mark nobody keeps or deletes, oldest first). So the list holds at
     /// most `MAX_MARKS + 1` marks.
     fn mark_before_restore(&mut self, name: Newest, until_ms: i64, now_ms: i64) {
+        // A mark that protects nothing goes first, so it makes room before a live one does.
+        self.drop_spent_marks(now_ms);
         let mark = match self.marks.iter().position(|m| m.name == name) {
             Some(i) => &mut self.marks[i],
             None => {

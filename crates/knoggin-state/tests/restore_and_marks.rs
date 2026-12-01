@@ -683,3 +683,20 @@ fn a_restore_on_a_list_of_kept_marks_takes_one_place_more_and_no_further() {
         "an existing mark is found again"
     );
 }
+
+#[test]
+fn a_spent_mark_makes_room_before_a_live_manual_one_goes() {
+    let mut r = full_record(&[7]);
+    // A set that is not kept held 1-50 until 30 seconds in: from then on it protects nothing.
+    let spent = r.marks.iter_mut().find(|m| m.name == n(1, 50)).unwrap();
+    spent.keepers[0].until_ms = Some(T0 + 30_000);
+    let kept_bytes = r.kept_bytes;
+    restore_once(&mut r, 6, T0 + MIN);
+    assert_eq!(r.marks.len(), MAX_MARKS);
+    assert!(r.marks.iter().all(|m| m.name != n(1, 50)), "the spent mark went");
+    assert!(
+        r.marks.iter().any(|m| m.name == n(1, 7)),
+        "the manual mark within its week stays"
+    );
+    assert_eq!(r.kept_bytes, kept_bytes - 1);
+}
