@@ -1962,6 +1962,14 @@ async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
             ctx.print(&plan, || plan_text);
             return Ok(0);
         }
+        if !a.yes && ctx.json {
+            // The question cannot be part of JSON output.
+            return Err(Failure {
+                exit: 2,
+                message: "`restore --json` needs `--yes`".into(),
+            }
+            .into());
+        }
         if plan["bringsBackForgotten"] == true && !a.undo_forgets {
             return Err(Failure {
                 exit: 1,
@@ -1970,14 +1978,6 @@ async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
             .into());
         }
         if !a.yes {
-            if ctx.json {
-                // The question cannot be part of JSON output.
-                return Err(Failure {
-                    exit: 2,
-                    message: "`restore --json` needs `--yes`".into(),
-                }
-                .into());
-            }
             println!("{plan_text}");
             print!("Restore? Type yes: ");
             let _ = std::io::stdout().flush();
