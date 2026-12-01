@@ -128,7 +128,8 @@ impl Fleet {
             return Ok(RolloutView::default());
         };
         let desired = BuildInfo::new(record.value.desired.build.clone());
-        let leads_rollout = own.compare(&desired).is_some_and(|o| o != Ordering::Less);
+        let order = own.compare(&desired);
+        let leads_rollout = order.is_some_and(|o| o != Ordering::Less);
         if !leads_rollout || record.value.claim == record.value.desired {
             metrics::gauge!("knoggin_rollout_stalled").set(0.0);
             return Ok(RolloutView {
@@ -168,7 +169,14 @@ impl Fleet {
                 && c.value.cert_sha256.is_none()
         });
         metrics::gauge!("knoggin_rollout_stalled").set(f64::from(u8::from(stalled)));
-        if launcher_up && !of(&record.value.desired, ContainerState::Starting) {
+        // During a same-build Kubernetes update, the old leader can be stopped while its
+        // candidate's launch task is still running. Let a leader with the desired settings
+        // start the candidate so that the readiness handshake can finish after the update.
+        let old_pod_settings = self.config.namespace.is_some()
+            && order == Some(Ordering::Equal)
+            && self.config.spec != record.value.desired.spec;
+        if launcher_up && !old_pod_settings && !of(&record.value.desired, ContainerState::Starting)
+        {
             self.launch_slowly(record.value.desired.clone()).await?;
         }
         Ok(RolloutView {

@@ -638,6 +638,90 @@ async fn rollout_between_two_builds_side_by_side() {
 }
 
 #[tokio::test]
+async fn kubernetes_rollout_starts_the_candidate_with_the_new_router() {
+    let d = Deployment::new(false).await;
+    let meta = Meta::new(d.db.clone());
+    let shape = |spec: &str| BuildSpec {
+        build: "0.1.0".into(),
+        spec: spec.into(),
+    };
+    let old_shape = shape("old-image");
+    let new_shape = shape("new-image");
+    let fleet = |spec: String| {
+        d.fleet_with("0.1.0", false, "https://127.0.0.1:1", move |c| {
+            c.spec = spec;
+            c.namespace = Some("users".into());
+            c.containers.pool_target = 1;
+        })
+    };
+    knoggin_server::rollout::at_start(&meta, &old_shape, false)
+        .await
+        .unwrap();
+    let old = fleet(old_shape.spec.clone()).await;
+    d.lead(&old).await;
+    let mut passes = Reconciler::default();
+    old.pass(&mut passes).await.unwrap();
+    assert!(
+        eventually(LIMIT, || async {
+            d.count(ContainerState::Ready).await == 1
+        })
+        .await
+    );
+    let old_id = d.records().await[0].id;
+
+    // The old leader runs a pass after the new router starts, just before it shuts down.
+    knoggin_server::rollout::at_start(&meta, &new_shape, false)
+        .await
+        .unwrap();
+    let new = fleet(new_shape.spec.clone()).await;
+    assert!(!new.take_leadership().await.unwrap());
+    old.pass(&mut passes).await.unwrap();
+    old.begin_shutdown();
+    old.shutdown().await;
+    let candidates: Vec<_> = d
+        .records()
+        .await
+        .into_iter()
+        .filter(|c| c.spec == new_shape.spec)
+        .map(|c| c.state)
+        .collect();
+    assert!(
+        candidates.is_empty(),
+        "the departing router left a rollout candidate behind: {candidates:?}"
+    );
+
+    // The new leader can start the candidate immediately, without waiting out a start.
+    d.lead(&new).await;
+    let mut passes = Reconciler::default();
+    new.pass(&mut passes).await.unwrap();
+    assert!(
+        eventually(LIMIT, || async {
+            d.records()
+                .await
+                .iter()
+                .any(|c| c.spec == new_shape.spec && c.state == ContainerState::Ready)
+        })
+        .await
+    );
+    new.pass(&mut passes).await.unwrap();
+    assert_eq!(
+        meta.rollout().await.unwrap().unwrap().value.claim,
+        new_shape
+    );
+    assert_eq!(
+        d.containers()
+            .get(old_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .state,
+        ContainerState::Gone
+    );
+    new.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_router_stopping_on_one_host_parks_its_containers_through_its_own_broker() {
     let d = Deployment::new(false).await;
     let mut r = d.router("0.1.0").await;
