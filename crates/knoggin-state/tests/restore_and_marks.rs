@@ -602,3 +602,84 @@ fn a_store_record_at_every_limit_stays_well_under_one_item() {
     // DynamoDB takes items of up to 400 KB; the whole record stays under half of that.
     assert!(bytes < 200 * 1024, "{bytes} bytes");
 }
+
+/// A store whose newest snapshot is 5-1, with a mark on each of 1-1 to 1-96, kept by an
+/// operator but for those in `unkept`, which are manual for a week.
+fn full_record(unkept: &[u64]) -> StoreRecord {
+    let mut r = record();
+    r.newest = Some(n(5, 1));
+    for s in 1..=MAX_MARKS as u64 {
+        if unkept.contains(&s) {
+            let m = r.mark_of(n(1, s), T0).unwrap();
+            m.kind = MarkKind::Manual;
+            m.keep_until_ms = Some(T0 + 7 * DAY);
+        } else {
+            let k = Keeper {
+                operator: true,
+                ..keeper(KeeperId::User(UserId::from_uuid(Uuid::now_v7())))
+            };
+            r.keep(n(1, s), k, 1, T0).unwrap();
+        }
+    }
+    assert_eq!(r.marks.len(), MAX_MARKS);
+    r
+}
+
+/// Restores 1-3 at `now` and commits it as `g`-1; the newest until then is marked
+/// before-restore.
+fn restore_once(r: &mut StoreRecord, g: u64, now: i64) {
+    let a = ask(n(1, 3));
+    r.begin_restore(&a, now).unwrap();
+    let before = r.newest.unwrap();
+    r.finish_restore(a.id, n(g, 1), Some(before), 0, now, 7)
+        .unwrap();
+    r.newest = Some(n(g, 1));
+    let mark = r.marks.iter().find(|m| m.name == before).unwrap();
+    assert_eq!(mark.kind, MarkKind::BeforeRestore, "the undo point is kept");
+}
+
+#[test]
+fn a_restore_on_a_full_list_makes_room_with_the_oldest_unkept_mark() {
+    let mut r = full_record(&[7, 40]);
+    let kept_bytes = r.kept_bytes;
+    restore_once(&mut r, 6, T0 + MIN);
+    assert_eq!(r.marks.len(), MAX_MARKS);
+    assert!(r.marks.iter().all(|m| m.name != n(1, 7)), "the oldest went");
+    assert!(r.marks.iter().any(|m| m.name == n(1, 40)));
+    assert_eq!(r.kept_bytes, kept_bytes, "kept marks stay");
+    // The next one takes the other manual mark, and never an earlier undo point.
+    restore_once(&mut r, 7, T0 + 11 * MIN);
+    assert_eq!(r.marks.len(), MAX_MARKS);
+    assert!(r.marks.iter().all(|m| m.name != n(1, 40)));
+    assert!(r.marks.iter().any(|m| m.name == n(5, 1)));
+}
+
+#[test]
+fn a_restore_on_a_list_of_kept_marks_takes_one_place_more_and_no_further() {
+    let mut r = full_record(&[]);
+    let kept_bytes = r.kept_bytes;
+    restore_once(&mut r, 6, T0 + MIN);
+    assert_eq!(r.marks.len(), MAX_MARKS + 1);
+    // While the list is over, no mark changes: a keep or a delete would pin the extra one.
+    assert_eq!(r.mark_of(n(5, 1), T0 + 2 * MIN).err(), Some(MarksFull));
+    assert_eq!(
+        r.keep(n(5, 1), keeper(KeeperId::Local), 1, T0 + 2 * MIN),
+        Err(MarksFull)
+    );
+    let mut now = T0 + 11 * MIN;
+    for g in 7..=10 {
+        restore_once(&mut r, g, now);
+        assert_eq!(r.marks.len(), MAX_MARKS + 1);
+        now += 11 * MIN;
+    }
+    assert_eq!(r.kept_bytes, kept_bytes, "kept marks stay");
+    // Once a kept mark is released, the list is back at its limit.
+    let first = n(1, 1);
+    let by = r.marks.iter().find(|m| m.name == first).unwrap().keepers[0].by;
+    r.release(first, by, now);
+    assert_eq!(r.marks.len(), MAX_MARKS);
+    assert!(
+        r.mark_of(n(9, 1), now).is_ok(),
+        "an existing mark is found again"
+    );
+}

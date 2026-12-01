@@ -1588,10 +1588,14 @@ impl StoreRecord {
 
     /// The mark on `name`, made (`Auto`, marked at `now_ms`) when there is none, after the
     /// marks that protect nothing are dropped (`drop_spent_marks`). Refused when the record
-    /// holds `MAX_MARKS` marks still. Change keepers only through `keep` and `release`,
-    /// which count `kept_bytes`.
+    /// holds `MAX_MARKS` marks still, and for every mark while it holds more (a restore's
+    /// undo point took one place over, see `mark_before_restore`). Change keepers only
+    /// through `keep` and `release`, which count `kept_bytes`.
     pub fn mark_of(&mut self, name: Newest, now_ms: i64) -> Result<&mut Mark, MarksFull> {
         self.drop_spent_marks(now_ms);
+        if self.marks.len() > MAX_MARKS {
+            return Err(MarksFull);
+        }
         if let Some(i) = self.marks.iter().position(|m| m.name == name) {
             return Ok(&mut self.marks[i]);
         }
@@ -1678,10 +1682,21 @@ impl StoreRecord {
     /// Marks `name` before-restore until `until_ms`; past `BEFORE_RESTORE_HELD` such marks
     /// the lowest names go back to `Auto`. A manual snapshot stays manual, with its own
     /// count and retention (held at least until `until_ms`): it never goes back to `Auto`.
+    ///
+    /// The commit never loses its undo point. A new mark on a full list takes the place of
+    /// the oldest mark that is neither kept, nor due for delete, nor before-restore (a
+    /// manual one goes back to thinning like an automatic one). When there is none, it
+    /// takes one place over `MAX_MARKS`; `mark_of` then refuses every change of a mark, so
+    /// that mark stays unprotected, and the next commit on the list takes its place (any
+    /// before-restore mark nobody keeps or deletes, oldest first). So the list holds at
+    /// most `MAX_MARKS + 1` marks.
     fn mark_before_restore(&mut self, name: Newest, until_ms: i64, now_ms: i64) {
         let mark = match self.marks.iter().position(|m| m.name == name) {
             Some(i) => &mut self.marks[i],
-            None => self.push_mark(name, now_ms),
+            None => {
+                self.make_room(now_ms);
+                self.push_mark(name, now_ms)
+            }
         };
         if mark.kind != MarkKind::Manual {
             mark.kind = MarkKind::BeforeRestore;
@@ -1700,6 +1715,28 @@ impl StoreRecord {
                 m.kind = MarkKind::Auto;
                 m.keep_until_ms = None;
             }
+        }
+    }
+
+    /// For `mark_before_restore`: on a full list, drops the oldest mark that nobody keeps,
+    /// that is not due for delete and that is not before-restore; over the list's limit,
+    /// before-restore marks may go too, after every other.
+    fn make_room(&mut self, now_ms: i64) {
+        if self.marks.len() < MAX_MARKS {
+            return;
+        }
+        let over = self.marks.len() > MAX_MARKS;
+        let oldest = self
+            .marks
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.kept_at(now_ms) && m.delete_due_ms.is_none())
+            .filter(|(_, m)| over || m.kind != MarkKind::BeforeRestore)
+            .min_by_key(|(_, m)| (m.kind == MarkKind::BeforeRestore, m.name))
+            .map(|(i, _)| i);
+        if let Some(i) = oldest {
+            let gone = self.marks.remove(i);
+            self.kept_bytes = self.kept_bytes.saturating_sub(gone.counted_bytes);
         }
     }
 }
