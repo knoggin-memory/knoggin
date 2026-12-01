@@ -121,6 +121,7 @@ fn waiting(r: &mut StoreRecord, restore: Restore) {
         undoes: None,
         scope_restore: None,
         recent_ms: Vec::new(),
+        finished_ms: None,
     });
 }
 

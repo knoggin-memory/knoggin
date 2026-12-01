@@ -76,6 +76,11 @@ enum Command {
     /// Manage a store's API keys.
     #[command(subcommand)]
     Keys(KeysCommand),
+    /// A store's snapshots: list them, take one now, keep, rename or delete one.
+    #[command(subcommand)]
+    Snapshots(SnapshotsCommand),
+    /// Restore a store to one of its snapshots, or undo or cancel its restore.
+    Restore(RestoreArgs),
     /// Write a store as an export file.
     Export {
         #[arg(long)]
@@ -178,6 +183,90 @@ enum KeysCommand {
         #[arg(long)]
         app: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SnapshotsCommand {
+    List {
+        #[arg(long)]
+        app: Option<String>,
+    },
+    /// Save the store now if it changed, and mark its newest snapshot manual.
+    Now {
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        /// Also keep it until you release it.
+        #[arg(long)]
+        keep: bool,
+    },
+    /// Keep a snapshot until you release it.
+    Keep {
+        id: String,
+        #[arg(long)]
+        app: Option<String>,
+    },
+    /// Stop keeping a snapshot.
+    Release {
+        id: String,
+        #[arg(long)]
+        app: Option<String>,
+    },
+    /// Set a snapshot's name or note; an empty name goes back to the default.
+    Rename {
+        id: String,
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Delete a snapshot in 24 hours; `undelete` takes it back until then.
+    Delete {
+        id: String,
+        #[arg(long)]
+        app: Option<String>,
+    },
+    Undelete {
+        id: String,
+        #[arg(long)]
+        app: Option<String>,
+    },
+}
+
+#[derive(Debug, Args)]
+struct RestoreArgs {
+    /// The snapshot to go back to (`knoggin snapshots list` shows them).
+    #[arg(conflicts_with_all = ["at", "ago", "undo", "cancel"])]
+    id: Option<String>,
+    /// The newest snapshot at or before this time: RFC 3339, or `YYYY-MM-DD HH:MM` in this
+    /// machine's time zone.
+    #[arg(long, conflicts_with_all = ["ago", "undo", "cancel"])]
+    at: Option<String>,
+    /// The newest snapshot at least this long ago: a whole number and m, h or d.
+    #[arg(long, conflicts_with_all = ["undo", "cancel"])]
+    ago: Option<String>,
+    /// Undo the store's last restore.
+    #[arg(long, conflicts_with = "cancel")]
+    undo: bool,
+    /// Cancel a restore that is not finished.
+    #[arg(long)]
+    cancel: bool,
+    #[arg(long)]
+    app: Option<String>,
+    /// Show what would be restored, and restore nothing.
+    #[arg(long, conflicts_with_all = ["undo", "cancel"])]
+    dry_run: bool,
+    /// Do not ask.
+    #[arg(long)]
+    yes: bool,
+    /// Go ahead when the snapshot is from before a forget: the forgotten memories come back.
+    #[arg(long)]
+    undo_forgets: bool,
 }
 
 #[derive(Debug, Args)]
@@ -494,6 +583,8 @@ async fn dispatch(cli: Cli, env: &Env, warnings: Vec<&'static str>) -> anyhow::R
         } => mcp(&ctx, tool_set, url, socket).await,
         Command::Apps(c) => apps(&ctx, c).await,
         Command::Keys(c) => api_keys(&ctx, c).await,
+        Command::Snapshots(c) => snapshots(&ctx, c).await,
+        Command::Restore(args) => restore(&ctx, args).await,
         Command::Export { app, out } => {
             let client = ctx.client();
             let store = store_of(&client, app.as_deref()).await?;
@@ -1521,6 +1612,425 @@ async fn api_keys(ctx: &Ctx<'_>, c: KeysCommand) -> anyhow::Result<u8> {
             });
         }
     }
+    Ok(0)
+}
+
+/// The machine's offset from UTC now, in seconds, as `date +%z` gives it; 0 when that
+/// fails.
+// ponytail: one offset for every time shown and read, so a time on the other side of a
+// daylight saving change is an hour off; read the zone database if that matters
+fn local_offset() -> i64 {
+    let text = std::process::Command::new("date")
+        .arg("+%z")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .unwrap_or_default();
+    let text = text.trim();
+    let (sign, digits) = match text.split_at_checked(1) {
+        Some(("+", d)) => (1, d),
+        Some(("-", d)) => (-1, d),
+        _ => return 0,
+    };
+    match (
+        digits.get(..2).map(str::parse::<i64>),
+        digits.get(2..4).map(str::parse::<i64>),
+    ) {
+        (Some(Ok(h)), Some(Ok(m))) => sign * (h * 3600 + m * 60),
+        _ => 0,
+    }
+}
+
+/// An API time drawn in this machine's time zone, to the minute.
+fn local_time(api: &Value, offset: i64) -> String {
+    api.as_str()
+        .and_then(|t| knoggin_core::time::Timestamp::parse_rfc3339(t).ok())
+        .and_then(|t| {
+            knoggin_core::time::Timestamp::from_millis(t.millis() + offset * 1000).utc_minute()
+        })
+        .unwrap_or_else(|| "?".into())
+}
+
+/// `--at`: RFC 3339, or `YYYY-MM-DD HH:MM` at `offset` seconds from UTC.
+fn parse_at(text: &str, offset: i64) -> anyhow::Result<knoggin_core::time::Timestamp> {
+    use knoggin_core::time::Timestamp;
+    if let Ok(t) = Timestamp::parse_rfc3339(text) {
+        return Ok(t);
+    }
+    let utc = text
+        .split_once(' ')
+        .and_then(|(day, minute)| Timestamp::parse_rfc3339(&format!("{day}T{minute}:00Z")).ok())
+        .ok_or_else(|| anyhow!("--at takes RFC 3339 or YYYY-MM-DD HH:MM, not {text:?}"))?;
+    Ok(Timestamp::from_millis(utc.millis() - offset * 1000))
+}
+
+/// `--ago`: `<N>m`, `<N>h` or `<N>d` before `now_ms`.
+fn parse_ago(text: &str, now_ms: i64) -> anyhow::Result<knoggin_core::time::Timestamp> {
+    let wrong = || anyhow!("--ago takes a whole number and m, h or d, not {text:?}");
+    let (n, unit) = text
+        .split_at_checked(text.len().saturating_sub(1))
+        .ok_or_else(wrong)?;
+    let n: i64 = n.parse().map_err(|_| wrong())?;
+    let ms = match unit {
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return Err(wrong()),
+    };
+    Ok(knoggin_core::time::Timestamp::from_millis(
+        now_ms - n.saturating_mul(ms),
+    ))
+}
+
+/// An API time drawn in this machine's time zone as `26 Nov 09:12`.
+fn local_day_minute(api: &Value, offset: i64) -> String {
+    api.as_str()
+        .and_then(|t| knoggin_core::time::Timestamp::parse_rfc3339(t).ok())
+        .and_then(|t| {
+            knoggin_core::time::Timestamp::from_millis(t.millis() + offset * 1000).utc_day_minute()
+        })
+        .unwrap_or_else(|| "?".into())
+}
+
+/// The store's name for people: `the personal store` or the app's name.
+fn store_label(app: Option<&str>) -> String {
+    app.map_or_else(|| "the personal store".into(), str::to_owned)
+}
+
+/// The store ID for snapshots and restore. In locked mode the daemon cannot reach the
+/// stores, so the message says so and how to get out of it.
+async fn snapshot_store(client: &Client, app: Option<&str>) -> anyhow::Result<String> {
+    match store_id(client, app).await {
+        Err(e) => match e.downcast::<Failure>() {
+            Ok(f) if f.exit == EXIT_LOCKED => Err(Failure {
+                exit: EXIT_LOCKED,
+                message: format!(
+                    "Knoggin is running, but its data is locked: {}. Snapshots and restore need \
+                     it. `knoggin status` says what to do; when Knoggin's own records cannot \
+                     be read, run `knoggin stop`, then `knoggin state use-previous`.",
+                    f.message
+                ),
+            }
+            .into()),
+            Ok(f) => Err(f.into()),
+            Err(e) => Err(e),
+        },
+        ok => ok,
+    }
+}
+
+/// One snapshot of `knoggin snapshots list`.
+fn snapshot_line(s: &Value, offset: i64) -> String {
+    let stays = match s["stays"].as_str().unwrap_or("") {
+        "latest" => "latest".to_owned(),
+        "kept" => "kept".to_owned(),
+        "until" => format!("until {}", local_time(&s["staysUntil"], offset)),
+        "removing" => format!("removed {}", local_time(&s["staysUntil"], offset)),
+        _ => format!(
+            "may thin out before {}",
+            local_time(&s["staysUntil"], offset)
+        ),
+    };
+    let name = if s["nameIsDefault"] == true {
+        // The default name holds the time in UTC; it is drawn in local time here.
+        let kind = s["name"]
+            .as_str()
+            .unwrap_or("")
+            .split(',')
+            .next()
+            .unwrap_or("");
+        let at = if s["kind"] == "automatic" {
+            &s["takenAt"]
+        } else {
+            &s["markedAt"]
+        };
+        format!("{kind}, {}", local_time(at, offset))
+    } else {
+        s["name"].as_str().unwrap_or("").to_owned()
+    };
+    let note = s["note"]
+        .as_str()
+        .map(|n| format!("\n    {n}"))
+        .unwrap_or_default();
+    format!(
+        "{}  {name}  taken {}  {} bytes  {stays}{}{note}",
+        s["id"].as_str().unwrap_or(""),
+        local_time(&s["takenAt"], offset),
+        s["restoreBytes"],
+        if s["holdsForgotten"] == true {
+            "  (from before a forget)"
+        } else {
+            ""
+        }
+    )
+}
+
+async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
+    let client = ctx.client();
+    let offset = local_offset();
+    let app = match &c {
+        SnapshotsCommand::List { app }
+        | SnapshotsCommand::Now { app, .. }
+        | SnapshotsCommand::Keep { app, .. }
+        | SnapshotsCommand::Release { app, .. }
+        | SnapshotsCommand::Rename { app, .. }
+        | SnapshotsCommand::Delete { app, .. }
+        | SnapshotsCommand::Undelete { app, .. } => app.clone(),
+    };
+    let base = format!(
+        "/v1/stores/{}/snapshots",
+        snapshot_store(&client, app.as_deref()).await?
+    );
+    let one = |id: &str| format!("{base}/{id}");
+    let (v, text) = match c {
+        SnapshotsCommand::List { .. } => {
+            let v = client.json(Method::GET, &base, None).await?;
+            let lines: Vec<String> = v["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| snapshot_line(s, offset))
+                .collect();
+            let text = if lines.is_empty() {
+                "No snapshots yet.".to_owned()
+            } else {
+                lines.join("\n")
+            };
+            (v, text)
+        }
+        SnapshotsCommand::Now {
+            name, note, keep, ..
+        } => {
+            let body = json!({ "name": name, "note": note, "keep": keep });
+            let v = client.json(Method::POST, &base, Some(&body)).await?;
+            let text = if v["created"] == false {
+                format!(
+                    "Nothing has changed since {}. No new snapshot was made.",
+                    v["id"].as_str().unwrap_or("")
+                )
+            } else {
+                format!("Took the snapshot {}.", v["id"].as_str().unwrap_or(""))
+            };
+            (v, text)
+        }
+        SnapshotsCommand::Keep { id, .. } => {
+            let body = json!({ "kept": true });
+            let v = client.json(Method::PATCH, &one(&id), Some(&body)).await?;
+            (v, format!("Kept {id} until you release it."))
+        }
+        SnapshotsCommand::Release { id, .. } => {
+            let body = json!({ "kept": false });
+            let v = client.json(Method::PATCH, &one(&id), Some(&body)).await?;
+            let text = if v["stays"] == "removing" {
+                format!(
+                    "Nothing else holds {id}. It will be removed on {}; you can keep it again until then.",
+                    local_time(&v["staysUntil"], offset)
+                )
+            } else {
+                format!("Stopped keeping {id}.")
+            };
+            (v, text)
+        }
+        SnapshotsCommand::Rename { id, name, note, .. } => {
+            let mut body = json!({});
+            if let Some(n) = name {
+                body["name"] = if n.trim().is_empty() {
+                    Value::Null
+                } else {
+                    json!(n)
+                };
+            }
+            if let Some(n) = note {
+                body["note"] = if n.trim().is_empty() {
+                    Value::Null
+                } else {
+                    json!(n)
+                };
+            }
+            let v = client.json(Method::PATCH, &one(&id), Some(&body)).await?;
+            (v, format!("Changed {id}."))
+        }
+        SnapshotsCommand::Delete { id, .. } => {
+            client.json(Method::DELETE, &one(&id), None).await?;
+            let v = json!({ "deleted": id });
+            (
+                v,
+                format!("{id} is removed in 24 hours. Until then: knoggin snapshots undelete {id}"),
+            )
+        }
+        SnapshotsCommand::Undelete { id, .. } => {
+            let body = json!({ "deleted": false });
+            let v = client.json(Method::PATCH, &one(&id), Some(&body)).await?;
+            (v, format!("{id} is no longer deleted."))
+        }
+    };
+    ctx.print(&v, || text);
+    Ok(0)
+}
+
+/// The refusal of a restore that would bring forgotten memories back.
+const UNDOES_FORGETS: &str = "This snapshot is from before a forget. Restoring it brings the \
+                              forgotten memories back. Add --undo-forgets to go ahead.";
+
+/// The sentence for a restore that did not go through.
+fn restore_failure(r: &Value) -> String {
+    let why = match r["reason"].as_str() {
+        Some("snapshot_unreadable") => "it could not be read",
+        Some("snapshot_missing") => "it no longer exists",
+        Some("out_of_memory") => "it is too large for this machine",
+        Some("format_too_new") => "it was made by a newer version",
+        Some("key_unavailable") => "its key could not be opened",
+        Some("forgot_meanwhile") => {
+            "a memory was forgotten after you asked, and restoring would bring it back"
+        }
+        _ => "it could not be used",
+    };
+    match r["state"].as_str() {
+        Some("expired") => {
+            "The restore was dropped because that snapshot was removed first. The store is unchanged."
+                .to_owned()
+        }
+        Some("cancelled") => "The restore was cancelled. The store is unchanged.".to_owned(),
+        _ => format!("That snapshot could not be used ({why}). The store is unchanged."),
+    }
+}
+
+async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
+    let client = ctx.client();
+    let offset = local_offset();
+    let path = format!(
+        "/v1/stores/{}/restore",
+        snapshot_store(&client, a.app.as_deref()).await?
+    );
+    let label = store_label(a.app.as_deref());
+    let undo_hint = match &a.app {
+        Some(app) => format!("knoggin restore --undo --app {app}"),
+        None => "knoggin restore --undo".to_owned(),
+    };
+    if a.cancel {
+        client.json(Method::DELETE, &path, None).await?;
+        ctx.print(&json!({ "cancelled": true }), || {
+            format!("Cancelled the restore of {label}. The store is unchanged.")
+        });
+        return Ok(0);
+    }
+    let started = if a.undo {
+        let last = client.json(Method::GET, &path, None).await?;
+        let body = json!({ "restore": last["id"], "undoForgets": a.undo_forgets });
+        client
+            .json(Method::POST, &format!("{path}/undo"), Some(&body))
+            .await?
+    } else {
+        let mut body = if let Some(id) = &a.id {
+            json!({ "snapshot": id })
+        } else if let Some(at) = &a.at {
+            json!({ "at": parse_at(at, offset)? })
+        } else if let Some(ago) = &a.ago {
+            json!({ "at": parse_ago(ago, daemon::now_ms())? })
+        } else {
+            let base = path.replace("/restore", "/snapshots");
+            let v = client.json(Method::GET, &base, None).await?;
+            ctx.print(&v, || {
+                let mut lines: Vec<String> = v["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|s| snapshot_line(s, offset))
+                    .collect();
+                lines.push(
+                    "Pick one: knoggin restore <id>, --at <time> or --ago <N>(m|h|d).".into(),
+                );
+                lines.join("\n")
+            });
+            return Ok(0);
+        };
+        body["undoForgets"] = json!(a.undo_forgets);
+        body["dryRun"] = json!(true);
+        let plan = client.json(Method::POST, &path, Some(&body)).await?;
+        let pick = &plan["stores"][0]["snapshot"];
+        let plan_text = format!(
+            "Restore {label} to {} ({}).{}",
+            pick["id"].as_str().unwrap_or(""),
+            local_time(&pick["takenAt"], offset),
+            if plan["bringsBackForgotten"] == true {
+                " This brings back memories that were forgotten since."
+            } else {
+                ""
+            }
+        );
+        if a.dry_run {
+            ctx.print(&plan, || plan_text);
+            return Ok(0);
+        }
+        if !a.yes && ctx.json {
+            // The question cannot be part of JSON output.
+            return Err(Failure {
+                exit: 2,
+                message: "`restore --json` needs `--yes`".into(),
+            }
+            .into());
+        }
+        if plan["bringsBackForgotten"] == true && !a.undo_forgets {
+            return Err(Failure {
+                exit: 1,
+                message: UNDOES_FORGETS.into(),
+            }
+            .into());
+        }
+        if !a.yes {
+            println!("{plan_text}");
+            print!("Restore? Type yes: ");
+            let _ = std::io::stdout().flush();
+            let mut answer = String::new();
+            std::io::stdin().lock().read_line(&mut answer)?;
+            if answer.trim() != "yes" {
+                println!("Nothing was restored.");
+                return Ok(1);
+            }
+        }
+        // The snapshot the plan showed, not the time again: if it went meanwhile, the
+        // restore is refused instead of going to another one.
+        let body = json!({ "snapshot": pick["id"], "undoForgets": a.undo_forgets });
+        match client.json(Method::POST, &path, Some(&body)).await {
+            Ok(v) => v,
+            Err(e) if e.to_string().contains("would_undo_forget") => {
+                return Err(Failure {
+                    exit: 1,
+                    message: UNDOES_FORGETS.into(),
+                }
+                .into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    // It waits until the restore is done.
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    let mut last = started;
+    while matches!(last["state"].as_str(), Some("waiting" | "running")) {
+        if std::time::Instant::now() > deadline {
+            bail!("the restore of {label} is still running; `knoggin restore` shows it");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        last = client.json(Method::GET, &path, None).await?;
+    }
+    if last["state"] != "done" {
+        let text = restore_failure(&last);
+        if ctx.json {
+            println!("{last}");
+        }
+        return Err(Failure {
+            exit: 1,
+            message: text,
+        }
+        .into());
+    }
+    let to = &last["stores"][0]["snapshot"];
+    ctx.print(&last, || {
+        format!(
+            "Restored {label} to {}. To undo: {undo_hint}",
+            local_day_minute(&to["takenAt"], offset)
+        )
+    });
     Ok(0)
 }
 

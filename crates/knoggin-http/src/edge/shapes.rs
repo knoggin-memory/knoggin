@@ -381,6 +381,10 @@ pub(crate) struct StoreStatusView {
     pub(crate) full: bool,
     pub(crate) model: Option<ModelState>,
     pub(crate) embedding: Option<EmbeddingProgress>,
+    /// The store's last restore, where this mode serves snapshots and the store has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) restore: Option<super::snapshots::RestoreView>,
 }
 
 impl StoreStatusView {
@@ -397,6 +401,7 @@ impl StoreStatusView {
             full: status.full,
             model,
             embedding: status.embedding,
+            restore: None,
         }
     }
 }
@@ -434,7 +439,7 @@ pub(crate) struct UserView {
 /// shape is here for the web UI's types.
 #[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(rename = "Snapshot")]
+#[ts(rename = "AdminSnapshot")]
 #[allow(dead_code, reason = "only the web UI's type export uses it")]
 pub(crate) struct SnapshotView {
     /// `<generation>-<sequence>`, what `knoggin admin restore` takes.

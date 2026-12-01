@@ -214,6 +214,14 @@ fn an_unreadable_state_file_locks_without_falling_back_until_use_previous() {
     let before = tree(&home.data());
     let mut d = home.daemon();
     assert_locked(&home, "state_unreadable");
+    // A restore says why it cannot run, and how to get out of it.
+    let o = home.run(&["restore", "--ago", "1h", "--yes"]);
+    assert_eq!(o.code, 4, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stderr.contains("knoggin state use-previous"),
+        "{}",
+        o.stderr
+    );
     // `use-previous` refuses while the daemon runs.
     assert_ne!(home.run(&["state", "use-previous", "--yes"]).code, 0);
     assert_eq!(d.stop(), 0);

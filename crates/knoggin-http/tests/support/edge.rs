@@ -2,20 +2,23 @@
 //! The edge layer over a real store layer, a local state database on a clock the test
 //! moves, the fake model, and requests tagged with the listener they arrive on.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Body;
 use http::{Method, Request, StatusCode};
 use knoggin_core::embed::EmbeddingProvider;
 use knoggin_core::ops::ModelStatus;
+use knoggin_core::snapshot::SnapshotObject;
 use knoggin_core::testing::FakeProvider;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, WrappedKey};
+use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
 use knoggin_http::edge::{Arrival, EdgeConfig, EdgeParts, EdgeState, Rate, edge_layer};
+use knoggin_http::error::ApiError;
 use knoggin_http::host::{Embedder, HostConfig, LocalBackend, Providers, StoreHost};
-use knoggin_http::local::{LocalSessions, LocalState, ensure_local_user, mode_routes};
+use knoggin_http::local::{LocalPlace, LocalSessions, LocalState, ensure_local_user, mode_routes};
 use knoggin_http::store_layer;
 use knoggin_http::testing::fake_model_state;
 use knoggin_state::testing::{TestClock, test_field_keys};
@@ -50,6 +53,8 @@ pub fn web() -> Arrival {
 pub struct CountingKeys {
     inner: knoggin_crypto::LocalKeyProvider,
     pub calls: AtomicUsize,
+    /// The master key of this generation's data keys is gone: they do not unwrap.
+    pub gone: Mutex<Option<u64>>,
 }
 
 #[async_trait::async_trait]
@@ -61,7 +66,39 @@ impl KeyProvider for CountingKeys {
 
     async fn unwrap(&self, scope: KeyScope, wrapped: &WrappedKey) -> Result<DataKey, KeyError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if *self.gone.lock().unwrap() == Some(scope.generation) {
+            return Err(KeyError::UnknownMasterKey {
+                kek_id: wrapped.kek_id.clone(),
+            });
+        }
         self.inner.unwrap(scope, wrapped).await
+    }
+}
+
+/// The daemon's snapshot place, with a step a test runs once, right after the next listing
+/// (as thinning would between a route's listing and its record write).
+pub struct HookedPlace {
+    inner: LocalPlace,
+    pub after_files: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+#[async_trait::async_trait]
+impl SnapshotPlace for HookedPlace {
+    async fn files(&self, store: StoreId) -> Result<Vec<SnapshotObject>, ApiError> {
+        let files = self.inner.files(store).await;
+        let hook = self.after_files.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        files
+    }
+
+    async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError> {
+        self.inner.unsaved(store).await
+    }
+
+    async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
+        self.inner.call(store, verb).await
     }
 }
 
@@ -76,6 +113,7 @@ pub struct EdgeEnv {
     pub stores: Stores,
     pub host: Arc<StoreHost>,
     pub backend: Arc<LocalBackend>,
+    pub place: Arc<HookedPlace>,
     pub local: Arc<LocalSessions>,
     pub edge: EdgeState,
     pub app: Router,
@@ -93,11 +131,22 @@ impl EdgeEnv {
 
     /// With the settings changed by `f`.
     pub async fn with(f: impl FnOnce(&mut EdgeConfig)) -> Self {
+        Self::build(f, false).await
+    }
+
+    /// The daemon's defaults, with the store backend on the test's clock too, so that
+    /// moving it moves the snapshot rules.
+    pub async fn clocked(f: impl FnOnce(&mut EdgeConfig)) -> Self {
+        Self::build(f, true).await
+    }
+
+    async fn build(f: impl FnOnce(&mut EdgeConfig), backend_on_clock: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let clock = TestClock::new();
         let keys = Arc::new(CountingKeys {
             inner: knoggin_crypto::testing::test_provider(),
             calls: AtomicUsize::new(0),
+            gone: Mutex::new(None),
         });
         let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
         let fields = Arc::new(test_field_keys());
@@ -116,7 +165,11 @@ impl EdgeEnv {
             keys.clone(),
             stores.clone(),
             7,
-            knoggin_state::system_clock(),
+            if backend_on_clock {
+                clock.clock()
+            } else {
+                knoggin_state::system_clock()
+            },
         ));
         let (model, rx) = watch::channel(fake_model_state(ModelStatus::Ready));
         let providers = Arc::new(OnceCell::new());
@@ -138,6 +191,14 @@ impl EdgeEnv {
             local: Some(local.clone()),
         };
         let edge = EdgeState::new(config, parts).await.unwrap();
+        let place = Arc::new(HookedPlace {
+            inner: LocalPlace {
+                host: host.clone(),
+                backend: backend.clone(),
+            },
+            after_files: Mutex::new(None),
+        });
+        edge.set_snapshot_place(place.clone());
         let modes = mode_routes(LocalState {
             edge: edge.clone(),
             host: host.clone(),
@@ -157,6 +218,7 @@ impl EdgeEnv {
             stores,
             host,
             backend,
+            place,
             local,
             edge,
             app,

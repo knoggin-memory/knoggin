@@ -14,8 +14,9 @@ field?: string,
  * A fixed word, where the code has one: the lock reason on `store_locked`;
  * `account_removed` or `not_allowed` on `permission_denied`; `wrong_address` on
  * `unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`
- * on `unavailable`; `quota` on `resource_exhausted`; `containers_per_user` on
- * `rate_limited`.
+ * on `unavailable`; `quota` or `snapshot_limit` on `resource_exhausted`;
+ * `containers_per_user` on `rate_limited`; `restore_in_progress`, `below_floor`,
+ * `would_undo_forget` or `snapshot_gone` on `conflict`.
  */
 reason?: string, 
 /**

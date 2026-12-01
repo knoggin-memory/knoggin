@@ -577,3 +577,221 @@ fn the_test_issuer_refuses_to_start_outside_test_mode() {
     assert_eq!(o.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&o.stderr).contains("test mode only"));
 }
+
+/// The IDs of the personal store's memories, by summary.
+fn memories(home: &Home, store: Option<&str>) -> Vec<String> {
+    let headers: Vec<(&str, &str)> = store.map(|s| ("Knoggin-Store", s)).into_iter().collect();
+    let r = home.sock("GET", "/v1/memories?limit=100", &headers, None);
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut out: Vec<String> = r.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["summary"].as_str().unwrap().to_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Waits until the timers saved a snapshot other than `than`; returns its ID.
+fn newer_snapshot(home: &Home, app: &[&str], than: &str) -> String {
+    for _ in 0..200 {
+        let mut args = vec!["snapshots", "list"];
+        args.extend_from_slice(app);
+        let list = home.json(&args);
+        let top = list["items"][0]["id"].as_str().unwrap_or("").to_owned();
+        if top != than {
+            return top;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("no newer snapshot was saved");
+}
+
+#[test]
+fn snapshots_and_restore_from_the_command_line() {
+    let home = Home::new();
+    let _d = home.daemon();
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({ "summary": "first" })),
+    );
+    assert_eq!(r.status, 201);
+    let first_memory = r.json()["id"].as_str().unwrap().to_owned();
+    let now = home.json(&[
+        "snapshots",
+        "now",
+        "--name",
+        "Before the cleanup",
+        "--note",
+        "why",
+    ]);
+    assert_eq!(
+        (&now["created"], &now["kind"]),
+        (&json!(true), &json!("manual"))
+    );
+    let first = now["id"].as_str().unwrap().to_owned();
+    let o = home.run(&["snapshots", "list"]);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout
+            .contains(&format!("{first}  Before the cleanup  taken ")),
+        "{}",
+        o.stdout
+    );
+    assert!(o.stdout.contains("\n    why"), "{}", o.stdout);
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({ "summary": "second" })),
+    );
+    assert_eq!(r.status, 201);
+    newer_snapshot(&home, &[], &first);
+
+    let kept = home.json(&["snapshots", "keep", &first]);
+    assert_eq!(kept["kept"], true);
+    let released = home.json(&["snapshots", "release", &first]);
+    assert_eq!(
+        (&released["kept"], &released["stays"]),
+        (&json!(false), &json!("until"))
+    );
+    let renamed = home.json(&["snapshots", "rename", &first, "--name", "Renamed"]);
+    assert_eq!(renamed["name"], "Renamed");
+    let renamed = home.json(&["snapshots", "rename", &first, "--name", ""]);
+    assert_eq!(renamed["nameIsDefault"], true);
+    assert_eq!(
+        home.json(&["snapshots", "delete", &first])["deleted"],
+        first
+    );
+    let o = home.run(&["snapshots", "list"]);
+    assert!(o.stdout.contains("removed "), "{}", o.stdout);
+    let undeleted = home.json(&["snapshots", "undelete", &first]);
+    assert_ne!(undeleted["stays"], "removing");
+
+    // Nothing is an hour old yet.
+    let o = home.run(&["restore", "--ago", "1h", "--dry-run"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stderr.contains("The oldest snapshot is from"),
+        "{}",
+        o.stderr
+    );
+    let plan = home.json(&["restore", &first, "--dry-run"]);
+    assert_eq!(plan["dryRun"], true);
+    assert_eq!(plan["target"]["snapshot"], first);
+    // `knoggin restore` alone lists what to pick from.
+    let o = home.run(&["restore"]);
+    assert!(
+        o.stdout.contains("Pick one: knoggin restore <id>"),
+        "{}",
+        o.stdout
+    );
+    // It asks first; anything but yes restores nothing.
+    let o = home.run(&["restore", &first]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stdout.contains("Restore? Type yes:"), "{}", o.stdout);
+    assert!(o.stdout.contains("Nothing was restored."), "{}", o.stdout);
+    // Nothing to cancel.
+    let o = home.run(&["restore", "--cancel"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stderr.contains("No restore of this store"),
+        "{}",
+        o.stderr
+    );
+
+    // A forget: restoring the snapshot from before it needs the flag.
+    let r = home.sock("DELETE", &format!("/v1/memories/{first_memory}"), &[], None);
+    assert!(r.status < 300, "{}", r.text());
+    let o = home.run(&["restore", &first, "--json"]);
+    assert_eq!(o.code, 2, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("--yes"), "{}", o.stderr);
+    // Refused before the question: the plan shows it would bring them back.
+    let o = home.run(&["restore", &first]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("Add --undo-forgets"), "{}", o.stderr);
+    assert!(!o.stdout.contains("Restore? Type yes:"), "{}", o.stdout);
+    let o = home.run(&["restore", &first, "--yes"]);
+    assert_eq!(o.code, 1, "{}{}", o.stdout, o.stderr);
+    assert!(o.stderr.contains("Add --undo-forgets"), "{}", o.stderr);
+    assert_eq!(memories(&home, None), ["second"]);
+    let o = home.run(&["restore", &first, "--yes", "--undo-forgets"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stdout.starts_with("Restored the personal store to "),
+        "{}",
+        o.stdout
+    );
+    assert!(
+        o.stdout.contains("To undo: knoggin restore --undo"),
+        "{}",
+        o.stdout
+    );
+    assert_eq!(memories(&home, None), ["first"]);
+    let undone = home.json(&["restore", "--undo"]);
+    assert_eq!(
+        (&undone["state"], &undone["dryRun"]),
+        (&json!("done"), &json!(false))
+    );
+    assert_eq!(memories(&home, None), ["second"]);
+}
+
+#[test]
+fn restore_brings_back_a_store_whose_newest_snapshot_cannot_be_read() {
+    let home = Home::new();
+    let mut d = home.daemon();
+    let app = home.json(&["apps", "create", "notes"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let store = [("Knoggin-Store", app.as_str())];
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &store,
+        Some(&json!({ "summary": "first" })),
+    );
+    assert_eq!(r.status, 201);
+    let first = home.json(&["snapshots", "now", "--app", "notes"])["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &store,
+        Some(&json!({ "summary": "second" })),
+    );
+    assert_eq!(r.status, 201);
+    newer_snapshot(&home, &["--app", "notes"], &first);
+    d.stop();
+    // The newest file, which the stop may have written.
+    let dir = home.data().join(format!("stores/{app}"));
+    let newest = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.ends_with(".kgs"))
+        .max()
+        .unwrap();
+    assert_ne!(newest, format!("{first}.kgs"));
+    std::fs::write(dir.join(newest), b"not a snapshot").unwrap();
+    let _d = home.daemon();
+    let r = home.sock("GET", "/v1/memories", &store, None);
+    assert_eq!(
+        r.json()["error"]["reason"],
+        "snapshot_unreadable",
+        "{}",
+        r.text()
+    );
+    let o = home.run(&["restore", &first, "--app", "notes", "--yes"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert!(
+        o.stdout.contains("knoggin restore --undo --app notes"),
+        "{}",
+        o.stdout
+    );
+    assert_eq!(memories(&home, Some(&app)), ["first"]);
+}

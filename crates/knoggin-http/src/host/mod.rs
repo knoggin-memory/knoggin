@@ -765,6 +765,20 @@ impl StoreHost {
             })
             .await
             .map_err(|e| OpenFailure::Other(ApiError::from_join(&e)))?;
+            // A restore's snapshot that cannot be used ends the restore as failed, and the
+            // store opens from its newest: it is never left locked by a restore.
+            let unusable = match &loaded {
+                Err(LoadError::Corrupt) => Some("snapshot_unreadable"),
+                Err(LoadError::FormatTooNew) => Some("format_too_new"),
+                Err(LoadError::TooLarge) => Some("out_of_memory"),
+                _ => None,
+            };
+            if let (Some(r), Some(reason)) = (restore, unusable)
+                && self.backend.restore_failed(id, r, reason).await.is_ok()
+            {
+                after = None;
+                continue;
+            }
             match loaded {
                 Ok(decoded) => {
                     let open = self.install(
@@ -1262,6 +1276,18 @@ impl StoreHost {
     /// Why a store cannot be opened, while that holds.
     pub fn lock_of(&self, id: StoreId) -> Option<LockReason> {
         self.cached_lock(id)
+    }
+
+    /// Whether a store is open with changes no snapshot holds yet.
+    pub fn has_unsaved(&self, id: StoreId) -> bool {
+        let open = lock(&self.entries).get(&id).and_then(|e| e.open());
+        open.is_some_and(|o| o.unsaved())
+    }
+
+    /// Forgets why a store could not be opened, so that the next open tries at once: a
+    /// restore asked for since may load another snapshot.
+    pub fn clear_lock(&self, id: StoreId) {
+        lock(&self.locks).remove(&id);
     }
 
     async fn close_open(&self, open: &Arc<OpenStore>) -> Result<(), BackendError> {

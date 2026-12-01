@@ -12,7 +12,7 @@
   import { session, who } from '$lib/session.svelte';
   import { NOT_FOR_YOU } from '$lib/sentences';
   import { get } from '$lib/api/client';
-  import type { AdminStatus, Items, Page, Snapshot, Store, User } from '$lib/api/shapes';
+  import type { AdminSnapshot, AdminStatus, Items, Page, Store, User } from '$lib/api/shapes';
   import { ago, bytes, count, days, ms } from '$lib/format';
 
   const denied = $derived(session.local ? NOT_FOR_YOU.statusLocal : !session.isAdmin ? NOT_FOR_YOU.member : null);
@@ -43,7 +43,7 @@
   const chosenStore = $derived(stores.data?.find((s) => s.id === storeId)?.id ?? stores.data?.[0]?.id ?? null);
   const snaps = createQuery(() => ({
     queryKey: ['snapshots', chosenStore],
-    queryFn: () => get<Items<Snapshot>>(`/v1/admin/stores/${chosenStore}/snapshots`).then((r) => r.items),
+    queryFn: () => get<Items<AdminSnapshot>>(`/v1/admin/stores/${chosenStore}/snapshots`).then((r) => r.items),
     enabled: !!chosenStore,
   }));
 

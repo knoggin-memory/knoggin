@@ -578,6 +578,10 @@ pub struct Mark {
     pub keep_until_ms: Option<i64>,
     /// Set by a delete: the snapshot goes from then on.
     pub delete_due_ms: Option<i64>,
+    /// `delete_due_ms` was written by a release that left nothing holding the snapshot,
+    /// not by a delete.
+    #[serde(default)]
+    pub released: bool,
     /// Who keeps it. It is kept while any of them is live.
     pub keepers: Vec<Keeper>,
     /// What this mark adds to the record's `kept_bytes` while it is kept.
@@ -696,6 +700,9 @@ pub struct StoreRestore {
     /// When the last restores of the store (this one included) were asked for, at most 6,
     /// for the rate limit.
     pub recent_ms: Vec<i64>,
+    /// When it was committed or ended, where the clock was known.
+    #[serde(default)]
+    pub finished_ms: Option<i64>,
 }
 
 /// A restore as asked for, for `StoreRecord::begin_restore`.
@@ -1405,6 +1412,7 @@ impl StoreRecord {
         self.restore = None;
         if let Some(last) = self.last_restore.as_mut().filter(|l| l.state.unfinished()) {
             last.state = RestoreState::Done;
+            last.finished_ms = Some(now_ms);
         }
         // Ranges whose forgets this undid may no longer matter.
         self.fold_due(now_ms);
@@ -1624,6 +1632,7 @@ impl StoreRecord {
             undoes: ask.undoes,
             scope_restore: ask.scope_restore,
             recent_ms: recent,
+            finished_ms: None,
         });
     }
 
@@ -1689,6 +1698,7 @@ impl StoreRecord {
         if let Some(last) = self.last_restore.as_mut().filter(|l| l.state.unfinished()) {
             last.state = state;
             last.reason = reason.map(str::to_owned);
+            last.finished_ms = now_ms;
         }
     }
 
@@ -1725,6 +1735,7 @@ impl StoreRecord {
             marked_ms: now_ms,
             keep_until_ms: None,
             delete_due_ms: None,
+            released: false,
             keepers: Vec::new(),
             counted_bytes: 0,
             by_key: false,
@@ -1733,7 +1744,9 @@ impl StoreRecord {
     }
 
     /// `keeper` keeps snapshot `name` (replacing an earlier keep by the same one); refused
-    /// when the record holds `MAX_KEEPERS` other keepers, or there is no room for it. When
+    /// when the record holds `MAX_KEEPERS` other keepers, or there is no room for it. A keep
+    /// until released takes back a delete marker (a delete, or a release that left nothing
+    /// holding it): a kept snapshot is never removed for one. When
     /// nobody kept it before (keepers whose time is over are dropped first, with what they
     /// counted), it counts `counted_bytes` (what restoring it needs that no other kept
     /// snapshot holds already) toward `kept_bytes` from now on.
@@ -1757,6 +1770,10 @@ impl StoreRecord {
         let was_kept = mark.kept_at(now_ms);
         mark.keepers.retain(|k| k.by != keeper.by);
         mark.keepers.push(keeper);
+        if keeper.until_ms.is_none() {
+            mark.delete_due_ms = None;
+            mark.released = false;
+        }
         if !was_kept && mark.kept_at(now_ms) {
             mark.counted_bytes = counted_bytes;
             self.kept_bytes = self.kept_bytes.saturating_add(counted_bytes);

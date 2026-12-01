@@ -324,6 +324,8 @@ pub(crate) struct Limits {
     pub(crate) stored_bytes_per_user: Option<u64>,
     /// The most one shared app may store; 0 is no cap. Unset: 256 MiB.
     pub(crate) stored_bytes_per_shared_app: Option<u64>,
+    /// Kept snapshots per store; 0 refuses new keeps.
+    pub(crate) kept_snapshots_per_store: u32,
 }
 
 /// The default storage allowance of a user and of a shared app on a server: 256 MiB.
@@ -345,6 +347,7 @@ impl Default for Limits {
             key_max_days: 365,
             stored_bytes_per_user: None,
             stored_bytes_per_shared_app: None,
+            kept_snapshots_per_store: 10,
         }
     }
 }
@@ -720,6 +723,7 @@ const KEYS: &[(&str, Kind)] = {
         ("limits.key_max_days", Int),
         ("limits.stored_bytes_per_user", Int),
         ("limits.stored_bytes_per_shared_app", Int),
+        ("limits.kept_snapshots_per_store", Int),
         ("model.dir", Str),
         ("model.download", Bool),
         ("local.data_dir", Str),

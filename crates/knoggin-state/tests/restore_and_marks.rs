@@ -290,6 +290,40 @@ fn a_keep_counts_its_bytes_once_and_a_release_gives_them_back() {
 }
 
 #[test]
+fn a_keep_takes_back_a_delete_marker_and_a_timed_keep_does_not() {
+    let mut r = record();
+    // Released with nothing else holding it, then kept again.
+    let released = r.mark_of(n(1, 2), T0).unwrap();
+    released.delete_due_ms = Some(T0 + DAY);
+    released.released = true;
+    r.keep(n(1, 2), keeper(KeeperId::Local), 10, T0).unwrap();
+    let m = r.marks.iter().find(|m| m.name == n(1, 2)).unwrap();
+    assert_eq!((m.delete_due_ms, m.released), (None, false));
+    // Deleted, then kept: the keep wins.
+    r.mark_of(n(1, 3), T0).unwrap().delete_due_ms = Some(T0 + DAY);
+    r.keep(n(1, 3), keeper(KeeperId::Local), 10, T0).unwrap();
+    let m = r.marks.iter().find(|m| m.name == n(1, 3)).unwrap();
+    assert_eq!(m.delete_due_ms, None);
+    // A set that holds it for a while leaves the delete in place.
+    r.mark_of(n(1, 4), T0).unwrap().delete_due_ms = Some(T0 + DAY);
+    let timed = Keeper {
+        until_ms: Some(T0 + HOUR),
+        ..keeper(KeeperId::Set(Uuid::now_v7()))
+    };
+    r.keep(n(1, 4), timed, 10, T0).unwrap();
+    let m = r.marks.iter().find(|m| m.name == n(1, 4)).unwrap();
+    assert_eq!(m.delete_due_ms, Some(T0 + DAY));
+}
+
+#[test]
+fn a_restore_notes_when_it_finished() {
+    let mut r = record();
+    r.begin_restore(&ask(n(1, 3)), T0).unwrap();
+    r.cancel_restore(Some(T0 + MIN));
+    assert_eq!(r.last_restore.unwrap().finished_ms, Some(T0 + MIN));
+}
+
+#[test]
 fn marks_that_protect_nothing_are_dropped() {
     let mut r = record();
     let user = KeeperId::User(UserId::from_uuid(Uuid::now_v7()));
@@ -563,6 +597,7 @@ fn a_store_record_at_every_limit_stays_well_under_one_item() {
             marked_ms: LATEST,
             keep_until_ms: Some(LATEST),
             delete_due_ms: Some(LATEST),
+            released: true,
             keepers: (0..if i == 0 { MAX_KEEPERS } else { 0 })
                 .map(|_| Keeper {
                     by: KeeperId::User(UserId::from_uuid(Uuid::now_v7())),

@@ -42,6 +42,22 @@ pub const ROLES: &[(&str, &str, StoreRole)] = &[
         StoreRole::Admin,
     ),
     ("DELETE", "/v1/stores/{id}/keys/{keyId}", StoreRole::Admin),
+    ("GET", "/v1/stores/{id}/snapshots", StoreRole::Viewer),
+    ("POST", "/v1/stores/{id}/snapshots", StoreRole::Admin),
+    (
+        "PATCH",
+        "/v1/stores/{id}/snapshots/{snapshotId}",
+        StoreRole::Admin,
+    ),
+    (
+        "DELETE",
+        "/v1/stores/{id}/snapshots/{snapshotId}",
+        StoreRole::Admin,
+    ),
+    ("GET", "/v1/stores/{id}/restore", StoreRole::Viewer),
+    ("POST", "/v1/stores/{id}/restore", StoreRole::Admin),
+    ("DELETE", "/v1/stores/{id}/restore", StoreRole::Admin),
+    ("POST", "/v1/stores/{id}/restore/undo", StoreRole::Admin),
 ];
 
 /// The one route that names a store and has no row in [`ROLES`]: a server admin reads any

@@ -1969,6 +1969,7 @@ async fn marks_restores_and_chain_figures_round_trip(
             now,
         )
         .unwrap();
+    expected.last_restore.as_mut().unwrap().finished_ms = Some(now);
     let keeper = Keeper {
         by: KeeperId::User(user.id),
         operator: true,
@@ -1980,6 +1981,7 @@ async fn marks_restores_and_chain_figures_round_trip(
     manual.kind = MarkKind::Manual;
     manual.keep_until_ms = Some(now + MILLIS_PER_DAY);
     manual.delete_due_ms = Some(now + 2 * MILLIS_PER_DAY);
+    manual.released = true;
     manual.by_key = true;
     expected.left_behind.push(NameRange {
         from: at(1),

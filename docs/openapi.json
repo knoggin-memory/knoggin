@@ -2231,6 +2231,375 @@
         }
       }
     },
+    "/v1/stores/{id}/restore": {
+      "get": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "get_restore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restore"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "restore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "A dry run: the pick",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restore"
+                }
+              }
+            }
+          },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restore"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "cancel_restore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Cancelled"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/stores/{id}/restore/undo": {
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "undo_restore",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UndoRestore"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Restore"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/stores/{id}/snapshots": {
+      "get": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "list_snapshots",
+        "parameters": [
+          {
+            "name": "hour",
+            "in": "query",
+            "description": "An RFC 3339 hour: list the points folded into it",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SnapshotList"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "snapshot_now",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSnapshot"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Nothing changed since the newest snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
+                }
+              }
+            }
+          },
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/stores/{id}/snapshots/{snapshotId}": {
+      "delete": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "delete_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed in 24 hours unless undone"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "update_snapshot",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSnapshot"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Snapshot"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/stores/{id}/status": {
       "get": {
         "tags": [
@@ -4105,6 +4474,32 @@
         },
         "additionalProperties": false
       },
+      "CreateSnapshot": {
+        "type": "object",
+        "description": "The body of Snapshot now.",
+        "properties": {
+          "keep": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Also keep it."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "CreateStore": {
         "type": "object",
         "description": "The body of `POST /v1/stores`.",
@@ -4344,7 +4739,7 @@
               "string",
               "null"
             ],
-            "description": "A fixed word, where the code has one: the lock reason on `store_locked`;\n`account_removed` or `not_allowed` on `permission_denied`; `wrong_address` on\n`unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`\non `unavailable`; `quota` on `resource_exhausted`; `containers_per_user` on\n`rate_limited`."
+            "description": "A fixed word, where the code has one: the lock reason on `store_locked`;\n`account_removed` or `not_allowed` on `permission_denied`; `wrong_address` on\n`unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`\non `unavailable`; `quota` or `snapshot_limit` on `resource_exhausted`;\n`containers_per_user` on `rate_limited`; `restore_in_progress`, `below_floor`,\n`would_undo_forget` or `snapshot_gone` on `conflict`."
           },
           "requestId": {
             "type": "string",
@@ -4514,6 +4909,24 @@
           }
         },
         "additionalProperties": false
+      },
+      "FoldedHour": {
+        "type": "object",
+        "description": "A count of folded points.",
+        "required": [
+          "hour",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "hour": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
       },
       "ForgetEvent": {
         "type": "object",
@@ -6075,6 +6488,35 @@
           }
         }
       },
+      "PendingForget": {
+        "type": "object",
+        "description": "A forget whose older snapshots are not removed yet.",
+        "required": [
+          "removesOlderAt",
+          "estimated"
+        ],
+        "properties": {
+          "at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp",
+                "description": "When the forget's snapshot was written."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "estimated": {
+            "type": "boolean",
+            "description": "`removesOlderAt` is an estimate."
+          },
+          "removesOlderAt": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the snapshots from before it are removed, kept ones too."
+          }
+        }
+      },
       "Phase": {
         "type": "string",
         "description": "How much content a memory has left. It only moves down: Full, Summary, Ghost.",
@@ -6562,6 +7004,239 @@
           }
         }
       },
+      "Restore": {
+        "type": "object",
+        "description": "A restore.",
+        "required": [
+          "scope",
+          "target",
+          "dryRun",
+          "state",
+          "requestedBy",
+          "requestedAt",
+          "bringsBackForgotten",
+          "totals",
+          "stores"
+        ],
+        "properties": {
+          "before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The snapshot that undoes it, once done."
+          },
+          "bringsBackForgotten": {
+            "type": "boolean"
+          },
+          "dryRun": {
+            "type": "boolean"
+          },
+          "finishedAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "`null` for a dry run."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `failed`: `snapshot_unreadable`, `snapshot_missing`, `out_of_memory`,\n`format_too_new`, `key_unavailable`, `forgot_meanwhile` or `unknown`."
+          },
+          "requestedAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "requestedBy": {
+            "$ref": "#/components/schemas/WhoView"
+          },
+          "scope": {
+            "$ref": "#/components/schemas/ScopeView"
+          },
+          "state": {
+            "type": "string",
+            "description": "`waiting`, `running`, `done`, `failed`, `cancelled`, `expired` or `undone`."
+          },
+          "stores": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RestoreStore"
+            }
+          },
+          "target": {
+            "$ref": "#/components/schemas/RestoreTarget"
+          },
+          "totals": {
+            "$ref": "#/components/schemas/RestoreTotals"
+          },
+          "undoes": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The restore it undoes."
+          }
+        }
+      },
+      "RestorePick": {
+        "type": "object",
+        "description": "The snapshot one store goes back to.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "takenAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "RestoreRequest": {
+        "type": "object",
+        "description": "The body of `POST /v1/stores/{id}/restore`: a snapshot, or the newest one at or before\na time.",
+        "properties": {
+          "at": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dryRun": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Answer the pick without restoring."
+          },
+          "snapshot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "undoForgets": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "A person confirms that memories forgotten since come back."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RestoreStore": {
+        "type": "object",
+        "description": "One store of a restore.",
+        "required": [
+          "storeId",
+          "name",
+          "snapshot",
+          "state"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/RestorePick"
+          },
+          "state": {
+            "type": "string"
+          },
+          "storeId": {
+            "$ref": "#/components/schemas/StoreId"
+          }
+        }
+      },
+      "RestoreTarget": {
+        "type": "object",
+        "description": "What a restore goes back to.",
+        "required": [
+          "snapshot"
+        ],
+        "properties": {
+          "snapshot": {
+            "type": "string"
+          }
+        }
+      },
+      "RestoreTotals": {
+        "type": "object",
+        "description": "The counts of a restore.",
+        "required": [
+          "stores",
+          "restored",
+          "waiting",
+          "unchanged",
+          "skipped",
+          "failed"
+        ],
+        "properties": {
+          "failed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "restored": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "skipped": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "stores": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "unchanged": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "RotateApiKey": {
         "type": "object",
         "description": "The optional body of a rotation.",
@@ -6577,6 +7252,23 @@
           }
         },
         "additionalProperties": false
+      },
+      "ScopeView": {
+        "type": "object",
+        "description": "What a restore covers.",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/StoreId"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`store`."
+          }
+        }
       },
       "Seed": {
         "type": "object",
@@ -6910,6 +7602,156 @@
           }
         }
       },
+      "Snapshot": {
+        "type": "object",
+        "description": "One snapshot of a store.",
+        "required": [
+          "id",
+          "storeId",
+          "name",
+          "nameIsDefault",
+          "kind",
+          "takenAt",
+          "restoreBytes",
+          "kept",
+          "setIds",
+          "stays",
+          "holdsForgotten",
+          "retainedBecause",
+          "storage"
+        ],
+        "properties": {
+          "created": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Only in the answer to Snapshot now: false when nothing had changed since it."
+          },
+          "createdBy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WhoView",
+                "description": "Who made a manual snapshot."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "holdsForgotten": {
+            "type": "boolean",
+            "description": "It is from before a forget, so it holds forgotten memories."
+          },
+          "id": {
+            "type": "string",
+            "description": "`<generation>-<sequence>`."
+          },
+          "kept": {
+            "type": "boolean",
+            "description": "Someone keeps it until they stop."
+          },
+          "keptAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "keptBy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WhoView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "kind": {
+            "type": "string",
+            "description": "`automatic`, `manual` or `before_restore`."
+          },
+          "markedAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "Its own name, or the default, `<Kind>, YYYY-MM-DD HH:MM UTC`."
+          },
+          "nameIsDefault": {
+            "type": "boolean"
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "removeBecause": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "For `removing`: `forget`, `deleted`, or `released` (nothing held it once it was\nreleased)."
+          },
+          "restoreBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The bytes needed to restore it.",
+            "minimum": 0
+          },
+          "retainedBecause": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why thinning retains it: `newest`, `restore`, `pinned`, `deleted`, `undo`, `manual`,\n`before_restore`, `last_hour`, `hourly`, `daily`, `chain`, `waiting`."
+          },
+          "setIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The snapshot sets it is part of."
+          },
+          "stays": {
+            "type": "string",
+            "description": "`latest`, `kept`, `until`, `thinning` or `removing`."
+          },
+          "staysUntil": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp",
+                "description": "For `until`, `thinning` (the latest it stays) and `removing`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "storage": {
+            "$ref": "#/components/schemas/StorageView"
+          },
+          "storeId": {
+            "$ref": "#/components/schemas/StoreId"
+          },
+          "takenAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
       "SnapshotEdges": {
         "type": "object",
         "description": "The edge columns of one page.",
@@ -6931,6 +7773,88 @@
           },
           "weight": {
             "type": "string"
+          }
+        }
+      },
+      "SnapshotLimits": {
+        "type": "object",
+        "description": "How many manual and kept snapshots the store holds, and may.",
+        "required": [
+          "manual",
+          "manualMax",
+          "kept",
+          "keptMax"
+        ],
+        "properties": {
+          "kept": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "keptMax": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "manual": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "manualMax": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SnapshotList": {
+        "type": "object",
+        "description": "`GET /v1/stores/{id}/snapshots`.",
+        "required": [
+          "items",
+          "folded",
+          "limits"
+        ],
+        "properties": {
+          "folded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FoldedHour"
+            },
+            "description": "Per hour, the points retained only because a later point is built on them; `?hour=`\nlists them."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Snapshot"
+            },
+            "description": "Newest first: every restore point retained for a reason of its own."
+          },
+          "limits": {
+            "$ref": "#/components/schemas/SnapshotLimits"
+          },
+          "pendingForget": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PendingForget",
+                "description": "The forget whose clean-up comes first, while one waits."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restore": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Restore",
+                "description": "The store's last restore."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -7046,6 +7970,32 @@
             "minimum": 0
           },
           "vectorBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "StorageView": {
+        "type": "object",
+        "description": "How a point is stored.",
+        "required": [
+          "kind",
+          "sizeBytes"
+        ],
+        "properties": {
+          "basedOn": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The file it is built on."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`full` or `changes`."
+          },
+          "sizeBytes": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -7530,6 +8480,17 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ModelState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restore": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Restore",
+                "description": "The store's last restore, where this mode serves snapshots and the store has one."
               },
               {
                 "type": "null"
@@ -8246,6 +9207,61 @@
           }
         }
       },
+      "UndoRestore": {
+        "type": "object",
+        "description": "The body of `POST /v1/stores/{id}/restore/undo`.",
+        "required": [
+          "restore"
+        ],
+        "properties": {
+          "restore": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The restore to undo: the store's last one, done."
+          },
+          "undoForgets": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateSnapshot": {
+        "type": "object",
+        "description": "The body of `PATCH /v1/stores/{id}/snapshots/{snapshotId}`.",
+        "properties": {
+          "deleted": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`false` undoes a delete."
+          },
+          "kept": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` goes back to the default name."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` removes the note."
+          }
+        },
+        "additionalProperties": false
+      },
       "UpdateStore": {
         "type": "object",
         "description": "The body of `PATCH /v1/stores/{id}`: what to change.",
@@ -8458,6 +9474,25 @@
               "null"
             ],
             "description": "Opaque cursor of the next page."
+          }
+        }
+      },
+      "WhoView": {
+        "type": "object",
+        "description": "Someone who made, kept or asked for something.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`user`, `server_admin`, `key`, `local`, `removed_user` or `set`."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

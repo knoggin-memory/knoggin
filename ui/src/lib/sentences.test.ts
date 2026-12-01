@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { containersPerUser, forgetEffect, lockSentence, modelCause, NOT_SAVED, signInError, usedOf } from './sentences';
+import { containersPerUser, forgetEffect, lockSentence, modelCause, NOT_SAVED, restoreFailed, signInError, snapshotRefusal, usedOf } from './sentences';
 import { appConnect, setupSteps, TABS, type Tab } from './setup';
 import { dayLabel, safeReturnTo, who } from './session.svelte';
 import { resolveTheme } from './prefs.svelte';
@@ -19,6 +19,21 @@ describe('fixed sentences', () => {
     expect(lockSentence('state_missing', false)).toEqual({ text: 'Knoggin’s own records are missing, but your stores are still here. See the ', guide: true });
     expect(lockSentence('snapshot_unreadable', false).guide).toBe(true);
     expect(lockSentence('snapshot_unreadable', true).guide).toBe(false);
+  });
+  it('every restore failure reason has a sentence, and any other reads as unknown', () => {
+    for (const reason of ['snapshot_unreadable', 'snapshot_missing', 'out_of_memory', 'format_too_new', 'key_unavailable', 'forgot_meanwhile']) {
+      expect(restoreFailed(reason)).not.toBe(restoreFailed('unknown'));
+    }
+    expect(restoreFailed('unknown')).toBe('The snapshot could not be used. The store is unchanged.');
+    expect(restoreFailed(null)).toBe(restoreFailed('unknown'));
+  });
+  it('refused snapshot actions', () => {
+    expect(snapshotRefusal('would_undo_forget')).toBe('This snapshot is from before a forget. Restoring it brings the forgotten memories back.');
+    expect(snapshotRefusal('snapshot_gone')).toBe('That snapshot was just removed.');
+    for (const reason of ['restore_in_progress', 'below_floor', 'snapshot_limit']) {
+      expect(snapshotRefusal(reason)).not.toBeNull();
+    }
+    expect(snapshotRefusal('quota')).toBeNull();
   });
   it('sign-in failures say install on a local install', () => {
     expect(signInError('not_allowed', true)).toBe('This account is not allowed to use this Knoggin server. Ask whoever runs it.');

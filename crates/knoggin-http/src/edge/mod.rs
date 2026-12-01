@@ -40,6 +40,7 @@ pub mod oauth;
 pub mod openapi;
 pub(crate) mod shapes;
 mod signin;
+pub mod snapshots;
 pub(crate) mod ui;
 
 use std::net::IpAddr;
@@ -174,6 +175,8 @@ pub struct EdgeConfig {
     pub stored_bytes_per_user: Option<u64>,
     /// `limits.stored_bytes_per_shared_app`; `None` is no cap.
     pub stored_bytes_per_shared_app: Option<u64>,
+    /// `limits.kept_snapshots_per_store`: 0 refuses new keeps.
+    pub kept_snapshots_per_store: u32,
 }
 
 impl EdgeConfig {
@@ -205,6 +208,7 @@ impl EdgeConfig {
             oauth: None,
             stored_bytes_per_user: None,
             stored_bytes_per_shared_app: None,
+            kept_snapshots_per_store: 10,
         }
     }
 }
@@ -237,6 +241,10 @@ pub(crate) struct Inner {
     pub(crate) ready: AtomicBool,
     /// How a container is asked to park at once; the router sets it.
     pub(crate) ask_park: OnceLock<AskPark>,
+    /// Where this process keeps snapshots (`set_snapshot_place`).
+    pub(crate) snapshots: OnceLock<Arc<dyn snapshots::SnapshotPlace>>,
+    /// When Snapshot now last had to save each store.
+    pub(crate) forced: std::sync::Mutex<std::collections::HashMap<knoggin_core::StoreId, i64>>,
 }
 
 /// Asks a slot's container to park: records the request on its lease and sends `park` at
@@ -346,6 +354,8 @@ impl EdgeState {
             caps: Caps::default(),
             ready: AtomicBool::new(true),
             ask_park: OnceLock::new(),
+            snapshots: OnceLock::new(),
+            forced: std::sync::Mutex::default(),
             config,
         })))
     }
@@ -427,6 +437,7 @@ pub fn edge_layer(edge: EdgeState, store_routes: Router, mode_routes: Router) ->
     let limits = edge.0.config.limits.clone();
     let control = control::routes(edge.clone())
         .merge(signin::routes(edge.clone()))
+        .merge(snapshots::routes(edge.clone()))
         .merge(mode_routes)
         .layer(DefaultBodyLimit::max(DEFAULT_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(DEFAULT_BODY_BYTES))

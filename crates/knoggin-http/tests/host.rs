@@ -245,24 +245,14 @@ async fn the_budget_refuses_writes_and_reports_full_until_a_forget() {
 async fn an_unreadable_newest_snapshot_falls_back_and_three_lock_the_store() {
     let env = Env::new(false).await;
     let ctx = env.t.ctx(Permissions::READ_WRITE);
-    for summary in ["one", "two", "three", "four"] {
-        save(&env, &ctx, summary).await;
-        env.t.host.close(env.t.store).await.unwrap();
-    }
-    let dir = env.t.backend.store_dir(env.t.store);
-    let mut files: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    files.sort();
-    assert_eq!(files.len(), 3, "retention keeps the 3 newest of today");
+    let files = one_file_per_open(&env, &["one", "two", "three", "four"]).await;
     let flip = |path: &std::path::Path| {
         let mut bytes = std::fs::read(path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 1;
         std::fs::write(path, bytes).unwrap();
     };
-    flip(&files[2]);
+    flip(&files[3]);
     let all = |env: &Env| {
         let ctx = ctx.clone();
         let host = env.t.host.clone();
@@ -278,8 +268,8 @@ async fn an_unreadable_newest_snapshot_falls_back_and_three_lock_the_store() {
         "the snapshot before the damaged one"
     );
     env.t.host.drop_store(env.t.store);
+    flip(&files[2]);
     flip(&files[1]);
-    flip(&files[0]);
     let e = all(&env).await.unwrap_err();
     assert_eq!(
         (e.code, e.reason),
@@ -291,13 +281,14 @@ async fn an_unreadable_newest_snapshot_falls_back_and_three_lock_the_store() {
     );
 }
 
-/// Saves `summaries` one per open (each close writes a file), and returns the store's
-/// snapshot files, oldest first.
+/// Saves `summaries` one per open (each close writes a file, marked manual so that
+/// thinning keeps it), and returns the store's snapshot files, oldest first.
 async fn one_file_per_open(env: &Env, summaries: &[&str]) -> Vec<std::path::PathBuf> {
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     for summary in summaries {
         save(env, &ctx, summary).await;
-        env.t.host.close(env.t.store).await.unwrap();
+        let name = env.t.host.close(env.t.store).await.unwrap().unwrap();
+        hold(env, name).await;
     }
     let mut files: Vec<_> = std::fs::read_dir(env.t.backend.store_dir(env.t.store))
         .unwrap()
@@ -666,6 +657,7 @@ async fn a_snapshot_of_a_newer_format_locks_the_store_and_changes_nothing() {
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     save(&env, &ctx, "one").await;
     env.t.host.close(env.t.store).await.unwrap();
+    env.t.backend.flush_records().await.unwrap();
     // A newer snapshot, sealed under a key of its own, in a format this build lacks.
     let (key, wrapped) = env
         .t
@@ -1145,8 +1137,8 @@ fn file_holds(env: &Env, name: knoggin_core::snapshot::SnapshotName, summary: &s
 
 /// A store with an older file, then a marked memory saved in a file of its own, then
 /// forgotten (the forget's own snapshot), then `saves_after` more saves. Returns the file
-/// before the forget, the undo point. With 3 saves after, the 3-newest rule alone no longer
-/// keeps it; with none, that rule would keep it for ever.
+/// before the forget, the undo point. With saves after it in the same ten minutes, the
+/// windows alone no longer keep it.
 async fn forgotten_marker(
     env: &Env,
     ctx: &RequestContext,
@@ -1176,9 +1168,11 @@ async fn a_forget_keeps_older_snapshot_files_for_a_day() {
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     let undo = forgotten_marker(&env, &ctx, 3).await;
     let files = snapshot_files(&env);
-    // The file from before the forget is the undo point; the file older than it goes now.
+    // The file from before the forget is the undo point; the file older than it goes now,
+    // and so do the later saves the windows do not keep: the forget's own snapshot stays
+    // as the recorded newest, and the highest.
     assert_eq!(files[0], undo, "{files:?}");
-    assert!(files.len() >= 4, "past the 3 newest: {files:?}");
+    assert_eq!(files.len(), 3, "{files:?}");
     let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
     assert_eq!(record.pending_purges.len(), 1);
     // Almost a day later, at the next pass, it is still there.
@@ -1345,6 +1339,22 @@ async fn a_forget_sent_again_after_its_record_write_was_lost_schedules_its_purge
     assert_eq!(record.pending_purges.len(), 1, "{record:?}");
 }
 
+/// Marks snapshot `name` manual, as Snapshot now does, so that thinning keeps it while
+/// later saves land in the same ten minutes.
+async fn hold(env: &Env, name: knoggin_core::snapshot::SnapshotName) {
+    let now = env.t.clock.now();
+    env.t
+        .stores
+        .update(env.t.user, env.t.store, |r| {
+            let mark = r.mark_of(name.into(), now).unwrap();
+            mark.kind = knoggin_state::record::MarkKind::Manual;
+            mark.keep_until_ms = Some(now + 7 * 24 * HOUR_MS);
+            Ok::<(), knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+}
+
 /// A restore of `name` asked for at the backend's clock, as the restore route writes it.
 async fn ask_restore(env: &Env, name: knoggin_core::snapshot::SnapshotName) {
     let now = env.t.clock.now();
@@ -1367,6 +1377,7 @@ async fn a_local_restore_then_a_write_then_a_kill_keeps_the_write() {
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     save(&env, &ctx, "first").await;
     let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    hold(&env, first).await;
     save(&env, &ctx, "second").await;
     let second = env.t.host.close(env.t.store).await.unwrap().unwrap();
     env.t.backend.flush_records().await.unwrap();
@@ -1399,6 +1410,7 @@ async fn a_local_restore_whose_snapshot_is_gone_fails_and_the_store_opens() {
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     save(&env, &ctx, "first").await;
     let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    hold(&env, first).await;
     save(&env, &ctx, "second").await;
     env.t.host.close(env.t.store).await.unwrap();
     env.t.backend.flush_records().await.unwrap();
@@ -1453,6 +1465,7 @@ async fn a_local_restore_keeps_an_unflushed_last_save_as_the_one_from_before() {
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     save(&env, &ctx, "first").await;
     let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    hold(&env, first).await;
     env.t.backend.flush_records().await.unwrap();
     save(&env, &ctx, "second").await;
     let second = env.t.host.close(env.t.store).await.unwrap().unwrap();
@@ -1471,4 +1484,159 @@ async fn a_local_restore_keeps_an_unflushed_last_save_as_the_one_from_before() {
         )
     );
     assert!(record.newest > Some(second.into()));
+}
+
+/// A restore of `name` as a person asks for it at the backend's clock.
+async fn begin_restore(env: &Env, name: knoggin_core::snapshot::SnapshotName) -> uuid::Uuid {
+    let now = env.t.clock.now();
+    let id = uuid::Uuid::now_v7();
+    let ask = knoggin_state::record::RestoreAsk {
+        id,
+        target: name.into(),
+        by: knoggin_state::record::Actor::Local,
+        person: true,
+        undo_forgets: false,
+        below_floor: false,
+        undoes: None,
+        scope_restore: None,
+    };
+    env.t
+        .stores
+        .update(env.t.user, env.t.store, |r| {
+            r.begin_restore(&ask, now).unwrap();
+            Ok::<(), knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    id
+}
+
+/// A restore asked for while the store is closed, with the daemon gone before the store
+/// opened again: the next daemon's first open loads it and commits it.
+#[tokio::test]
+async fn a_restore_survives_a_crash_before_reopen() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "first").await;
+    let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    hold(&env, first).await;
+    save(&env, &ctx, "second").await;
+    env.t.host.close(env.t.store).await.unwrap();
+    env.t.backend.flush_records().await.unwrap();
+    let second = env.t.backend.files(env.t.store).await.unwrap()[0].name;
+    let id = begin_restore(&env, first).await;
+    env.t.host.shutdown();
+    let (host, _) = second_host(&env, fake_config());
+    let page = host
+        .list_memories(&ctx, serde_json::from_value(json!({})).unwrap())
+        .await
+        .unwrap();
+    let got: Vec<String> = page.items.into_iter().filter_map(|m| m.summary).collect();
+    assert_eq!(got, ["first"]);
+    host.save(env.t.store).await.unwrap();
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    let last = record.last_restore.unwrap();
+    assert_eq!(
+        (last.id, last.state, last.before),
+        (
+            id,
+            knoggin_state::record::RestoreState::Done,
+            Some(second.into())
+        )
+    );
+}
+
+/// A restore whose snapshot cannot be read ends as failed with the reason, and the store
+/// opens from its newest instead of staying locked.
+#[tokio::test]
+async fn an_unusable_restore_snapshot_fails_and_the_store_still_opens() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "first").await;
+    let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    hold(&env, first).await;
+    save(&env, &ctx, "second").await;
+    env.t.host.close(env.t.store).await.unwrap();
+    env.t.backend.flush_records().await.unwrap();
+    begin_restore(&env, first).await;
+    let path = env.t.backend.store_dir(env.t.store).join(first.file_name());
+    std::fs::write(path, b"not a snapshot").unwrap();
+    assert_eq!(listed(&env, &ctx).await, 2, "the newest is loaded");
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(record.restore, None);
+    let last = record.last_restore.unwrap();
+    assert_eq!(
+        (last.state, last.reason.as_deref()),
+        (
+            knoggin_state::record::RestoreState::Failed,
+            Some("snapshot_unreadable")
+        )
+    );
+}
+
+/// A forget after a restore's commit still schedules its purge: the restored store's
+/// counter is above the record's, so the forget is new.
+#[tokio::test]
+async fn a_forget_after_a_restore_still_raises_the_floor() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "first").await;
+    let gone = save(&env, &ctx, "to forget").await;
+    let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    hold(&env, first).await;
+    save(&env, &ctx, "second").await;
+    env.t.host.close(env.t.store).await.unwrap();
+    env.t.backend.flush_records().await.unwrap();
+    begin_restore(&env, first).await;
+    assert_eq!(listed(&env, &ctx).await, 2, "the restore is loaded");
+    env.t.host.save(env.t.store).await.unwrap();
+    let before = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(
+        before.last_restore.as_ref().map(|l| l.state),
+        Some(knoggin_state::record::RestoreState::Done)
+    );
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap();
+    let after = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert!(after.forget_epoch > before.forget_epoch, "{after:?}");
+    assert_eq!(after.pending_purges.len(), 1, "{after:?}");
+}
+
+/// A forget committed between a restore's request and its open fails the restore as
+/// `forgot_meanwhile`: nobody agreed to bring that memory back.
+#[tokio::test]
+async fn a_forget_during_a_restore_request_fails_the_restore() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "first").await;
+    let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    hold(&env, first).await;
+    let gone = save(&env, &ctx, "to forget").await;
+    env.t.host.save(env.t.store).await.unwrap();
+    env.t.backend.flush_records().await.unwrap();
+    begin_restore(&env, first).await;
+    // The store is still open: the forget lands before the restore's close.
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(gone), None)
+        .await
+        .unwrap();
+    env.t.host.close(env.t.store).await.unwrap();
+    assert_eq!(
+        listed(&env, &ctx).await,
+        1,
+        "the newest, without the forgotten one"
+    );
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    let last = record.last_restore.unwrap();
+    assert_eq!(
+        (last.state, last.reason.as_deref()),
+        (
+            knoggin_state::record::RestoreState::Failed,
+            Some("forgot_meanwhile")
+        )
+    );
 }

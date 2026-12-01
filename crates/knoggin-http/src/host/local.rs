@@ -5,8 +5,8 @@
 //!
 //! A save that holds a new forget writes the store record at once (`note_forget` and
 //! `newest` in one update); other saves reach the record within a minute. Thinning runs
-//! after every save, at open and from `thin_all`: the record's forget rules first, so
-//! older files go 24 to 25 hours after a forget, then the 3 newest files and one per day.
+//! after every save, at open and from `thin_all`, with the server's rules (`thin`): marks,
+//! the forget rules, so older files go 24 to 25 hours after a forget, and the windows.
 //!
 //! With a storage limit (`set_quota`), the store sizes and reservations live in memory
 //! under one mutex: usage is every store of the user, the open ones by their figures here,
@@ -23,8 +23,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use knoggin_core::snapshot::{SnapshotName, ThinRules};
-use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
+use knoggin_core::snapshot::{self, SnapshotName, SnapshotObject, ThinRules};
+use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::container::{self, ContainerError, Header};
 use knoggin_crypto::{KeyError, KeyProvider, KeyScope};
@@ -36,8 +36,6 @@ use super::backend::{
 };
 use crate::error::LockReason;
 
-/// How many of a store's newest files are always kept.
-const KEEP_NEWEST: usize = 3;
 /// A temporary file nothing has written to for this long belongs to no save in progress:
 /// a save writes its own from start to end.
 const STRAY_TEMP_AGE: Duration = Duration::from_secs(10 * 60);
@@ -142,6 +140,28 @@ impl LocalBackend {
             self.write_record(id, user, &save).await?;
         }
         Ok(())
+    }
+
+    /// `flush_records` for one store: its last save reaches its record now, so the record
+    /// names the store's newest snapshot.
+    pub async fn flush_store(&self, store: StoreId) -> Result<(), StateError> {
+        let dirty = self.saves().get(&store).and_then(|t| {
+            let last = t.last.clone()?;
+            (t.recorded != Some(last.name) || last.forget_epoch > t.forget_epoch)
+                .then_some((t.user, last))
+        });
+        match dirty {
+            Some((user, save)) => self.write_record(store, user, &save).await,
+            None => Ok(()),
+        }
+    }
+
+    /// One store's snapshot files, highest name first.
+    pub async fn files(&self, store: StoreId) -> io::Result<Vec<SnapshotObject>> {
+        let dir = self.store_dir(store);
+        tokio::task::spawn_blocking(move || list(&dir))
+            .await
+            .map_err(io::Error::other)?
     }
 
     /// One save into the record: `note_forget` and `newest` in one update. `newest` only
@@ -305,7 +325,7 @@ impl LocalBackend {
         })
         .await;
         match thinned {
-            Ok(Ok(())) => {}
+            Ok(Ok(_)) => {}
             Ok(Err(e)) => tracing::warn!(kind = ?e.kind(), "removing old snapshot files failed"),
             Err(e) => {
                 joined(&e);
@@ -500,9 +520,17 @@ impl super::backend::StoreBackend for LocalBackend {
         // The key that reads the snapshot comes from its own header.
         let read_key = match (snapshot.as_ref().map(|s| s.name), header) {
             (Some(name), Some(header)) => {
-                let key = header_key(&*self.keys, store, name, &header)
-                    .await
-                    .map_err(key_failed)?;
+                let key = header_key(&*self.keys, store, name, &header).await;
+                // A restore's snapshot whose master key is gone ends the restore, and the
+                // store opens from its newest: it is never left locked by a restore.
+                if let (Err(KeyError::UnknownMasterKey { .. }), Some((id, from))) = (&key, restore)
+                {
+                    let restore = RestoreRef { id, from };
+                    self.restore_failed(store, restore, "key_unavailable")
+                        .await?;
+                    return self.open(store, None).await;
+                }
+                let key = key.map_err(key_failed)?;
                 if key.is_none() {
                     // The host counts the failed snapshot when it falls back.
                     tracing::warn!(
@@ -590,6 +618,41 @@ impl super::backend::StoreBackend for LocalBackend {
         if let Ok(Some(record)) = self.records.get(store).await {
             self.thin_store(&record.value, (self.clock)()).await;
         }
+        Ok(())
+    }
+
+    async fn restore_failed(
+        &self,
+        store: StoreId,
+        restore: RestoreRef,
+        reason: &'static str,
+    ) -> Result<(), BackendError> {
+        let record = self
+            .records
+            .get(store)
+            .await
+            .map_err(|e| state_error(&e))?
+            .ok_or(BackendError::Deleted)?
+            .value;
+        let now = (self.clock)();
+        self.records
+            .update(record.user_id, store, |r| {
+                if r.last_restore
+                    .as_ref()
+                    .is_some_and(|l| l.id == restore.id && l.state.unfinished())
+                {
+                    r.fail_restore(reason, Some(now));
+                }
+                Ok::<_, StateError>(())
+            })
+            .await
+            .map_err(|e| state_error(&e))?;
+        tracing::warn!(
+            store_id = %store,
+            kind = "restore_failed",
+            reason,
+            "a restore's snapshot could not be used; the store opens from its newest"
+        );
         Ok(())
     }
 
@@ -793,49 +856,54 @@ fn write_file(
     File::open(dir).and_then(|d| d.sync_all()).map_err(failed)
 }
 
-/// Local retention: rules 1 to 8 of the server's `thin` (the highest and the recorded
-/// newest stay, nothing below the floor stays, the undo point of a forget that is not due
-/// stays), then the 3 newest files and the newest file of each of the last
-/// `retention_days` UTC days by modification time. Files go highest name first; a file
-/// another pass removed first is skipped.
-fn thin(dir: &Path, rules: &ThinRules<'_>, now_ms: i64) -> io::Result<()> {
-    let all = names(dir)?;
-    let decided = rules.decide(&all, Timestamp::from_millis(now_ms));
-    let today = now_ms.div_euclid(MILLIS_PER_DAY);
-    let mut kept_days = Vec::new();
-    for (index, (name, decided)) in all.iter().zip(decided).enumerate() {
-        let path = dir.join(name.file_name());
-        let modified = match fs::metadata(&path).and_then(|m| m.modified()) {
-            Ok(t) => t,
+/// The store's snapshot files, highest name first, as `thin` reads them: each a full copy
+/// dated by its modification time. Stray `.tmp` files are removed first; a file another
+/// pass removed meanwhile is left out.
+pub(crate) fn list(dir: &Path) -> io::Result<Vec<SnapshotObject>> {
+    let mut out = Vec::new();
+    for name in names(dir)? {
+        let meta = match fs::metadata(dir.join(name.file_name())) {
+            Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        let day = modified
+        let modified = meta
+            .modified()?
             .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-            .div_euclid(MILLIS_PER_DAY);
-        // `all` is highest first, so the first file seen of a day is its newest.
-        let daily = today - day < i64::from(rules.retention_days) && !kept_days.contains(&day);
-        if daily {
-            kept_days.push(day);
-        }
-        let keep = match decided {
-            Some(label) => label.is_some(),
-            None => index < KEEP_NEWEST || daily,
-        };
-        if keep {
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+        out.push(SnapshotObject {
+            name,
+            prev: None,
+            last_modified: Timestamp::from_millis(modified),
+            size_bytes: meta.len(),
+        });
+    }
+    Ok(out)
+}
+
+/// Local retention: the server's `thin`, over the store's files. Removed files go highest
+/// name first; a file another pass removed first is skipped. Returns what was removed, in
+/// that order.
+fn thin(dir: &Path, rules: &ThinRules<'_>, now_ms: i64) -> io::Result<Vec<SnapshotName>> {
+    let all = list(dir)?;
+    let labels = snapshot::thin(&all, rules, Timestamp::from_millis(now_ms));
+    let mut removed = Vec::new();
+    for (o, label) in all.iter().zip(labels) {
+        if label.is_some() {
             continue;
         }
-        match fs::remove_file(path) {
+        match fs::remove_file(dir.join(o.name.file_name())) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
+            _ => removed.push(o.name),
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 #[cfg(test)]
 mod tests {
+    use knoggin_core::time::MILLIS_PER_DAY;
+
     use super::*;
     use crate::host::backend::StoreBackend;
     use crate::testing::{TestHost, fake_config};
@@ -1081,36 +1149,91 @@ mod tests {
         assert!(dir.join(older.file_name()).exists());
     }
 
+    /// A file of `dir` named `g`-`s`, last written `age_ms` before `now_ms`.
+    fn aged(dir: &Path, g: u64, s: u64, now_ms: i64, age_ms: i64) -> SnapshotName {
+        let name = touch(dir, g, s);
+        let at = UNIX_EPOCH + Duration::from_millis(u64::try_from(now_ms - age_ms).unwrap());
+        File::options()
+            .write(true)
+            .open(dir.join(name.file_name()))
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        name
+    }
+
     #[test]
-    fn thinning_keeps_three_newest_one_per_day_and_the_recorded() {
+    fn local_retention_equals_the_servers_windows() {
+        const MIN: i64 = 60_000;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let names: Vec<_> = (1..=6).map(|s| touch(dir, 1, s)).collect();
-        // All are from today: the 3 newest stay, today's newest is among them, and the
-        // recorded one stays.
-        let now = crate::host::now().millis();
+        // 2026-11-20 12:00 UTC: the windows below do not depend on the hour of the run.
+        let now = 1_795_176_000_000;
+        // Six in the last ten minutes, two in an hour 3 hours ago, two days back, and one
+        // past the 7 days.
+        let mut all = Vec::new();
+        for (s, age) in [
+            (1, 40 * 24 * 60),
+            (2, 2 * 24 * 60 + 5),
+            (3, 2 * 24 * 60),
+            (4, 3 * 60 + 20),
+            (5, 3 * 60 + 10),
+        ] {
+            all.push(aged(dir, 1, s, now, age * MIN));
+        }
+        for s in 6..=11 {
+            all.push(aged(dir, 1, s, now, (12 - i64::try_from(s).unwrap()) * MIN));
+        }
         let rules = ThinRules {
-            newest: Some(names[0]),
+            newest: Some(all[10]),
             retention_days: 7,
             ..ThinRules::default()
         };
+        let labels = snapshot::thin(&list(dir).unwrap(), &rules, Timestamp::from_millis(now));
+        let mut expected: Vec<SnapshotName> = list(dir)
+            .unwrap()
+            .iter()
+            .zip(&labels)
+            .filter(|(_, l)| l.is_some())
+            .map(|(o, _)| o.name)
+            .collect();
+        expected.sort();
         thin(dir, &rules, now).unwrap();
-        let mut left = super::names(dir).unwrap();
+        let mut left = names(dir).unwrap();
         left.sort();
-        assert_eq!(left, vec![names[0], names[3], names[4], names[5]]);
-        // Seen from 30 days on, no file is in a daily window.
-        let later = ThinRules {
+        assert_eq!(left, expected);
+        // The newest of the last ten minutes, of the hour 3 hours ago and of the day 2
+        // days ago; nothing past the 7 days.
+        assert_eq!(left, vec![all[2], all[4], all[10]]);
+    }
+
+    #[test]
+    fn a_thinning_pass_deletes_highest_name_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let now = crate::host::now().millis();
+        let names: Vec<_> = (1..=5)
+            .map(|s| aged(dir, 1, s, now, 30 * MILLIS_PER_DAY))
+            .collect();
+        let rules = ThinRules {
+            newest: Some(names[4]),
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        let removed = thin(dir, &rules, now).unwrap();
+        assert_eq!(removed, vec![names[3], names[2], names[1], names[0]]);
+        assert_eq!(super::names(dir).unwrap(), vec![names[4]]);
+        // A floor removes what is below it; the highest always stays.
+        touch(dir, 2, 1);
+        let floored = ThinRules {
+            floor: Some(SnapshotName::new(9, 1).unwrap()),
             newest: None,
             ..rules
         };
-        thin(dir, &later, now + 30 * MILLIS_PER_DAY).unwrap();
-        assert_eq!(super::names(dir).unwrap().len(), 3);
-        // A floor removes files the 3-newest rule would keep; the highest always stays.
-        let floored = ThinRules {
-            floor: Some(SnapshotName::new(9, 1).unwrap()),
-            ..later
-        };
         thin(dir, &floored, now).unwrap();
-        assert_eq!(super::names(dir).unwrap(), vec![names[5]]);
+        assert_eq!(
+            super::names(dir).unwrap(),
+            vec![SnapshotName::new(2, 1).unwrap()]
+        );
     }
 }

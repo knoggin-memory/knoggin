@@ -241,6 +241,15 @@ impl StoreBackend for Counting {
         self.reserves.lock().unwrap().push(bytes);
         self.inner.reserve(store, bytes).await
     }
+
+    async fn restore_failed(
+        &self,
+        store: StoreId,
+        restore: knoggin_http::host::RestoreRef,
+        reason: &'static str,
+    ) -> Result<(), BackendError> {
+        self.inner.restore_failed(store, restore, reason).await
+    }
 }
 
 /// A minimal valid save body.
