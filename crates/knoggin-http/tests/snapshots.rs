@@ -657,10 +657,11 @@ async fn a_local_restore_loads_the_snapshot_and_leaves_a_before_restore_one() {
 }
 
 /// A restore whose save of the unsaved changes is refused for the storage allowance says
-/// so and leaves the store as it was; once there is room, it is asked again at once (it
-/// never started, so the rate does not hold it back) and goes back under the cap.
+/// so and leaves the store as it was. Only the restore's own commit is outside the cap, so
+/// room is freed first; then the restore is asked again at once (it never started, so the
+/// rate does not hold it back).
 #[tokio::test]
-async fn a_store_over_its_cap_with_unsaved_changes_can_be_restored_back_under_it() {
+async fn a_restore_refused_for_storage_can_be_asked_again_once_there_is_room() {
     let env = env().await;
     remember(&env, "first").await;
     let first = point(&env).await;
@@ -678,7 +679,7 @@ async fn a_store_over_its_cap_with_unsaved_changes_can_be_restored_back_under_it
     let last = env.local(Method::GET, &restore_path(&env), None).await;
     assert_eq!(last.json["state"], "cancelled", "{}", last.json);
     assert_eq!(summaries(&env).await, ["first", "second"]);
-    // Room was made.
+    // Room is freed: the next save is not refused.
     let r = env
         .local(Method::POST, &restore_path(&env), Some(ask))
         .await;
