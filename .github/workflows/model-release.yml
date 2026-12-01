@@ -50,7 +50,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/model"
           cd "$RUNNER_TEMP/model"
           for path in onnx/model_q4.onnx onnx/model_q4.onnx_data tokenizer.json; do
-            curl -fsSL --retry 3 -o "${path##*/}" \
+            curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "${path##*/}" \
               "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/$COMMIT/$path"
           done
           printf '%s\n' \
@@ -61,7 +61,7 @@ jobs:
       - name: Install uv
         if: inputs.graph == 'patched'
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/uv.whl" https://files.pythonhosted.org/packages/3d/aa/26d64642d808de4a652579ef950d7cd2d37f080a8babf9c67c6b75fc4c3f/uv-0.13.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/uv.whl" https://files.pythonhosted.org/packages/3d/aa/26d64642d808de4a652579ef950d7cd2d37f080a8babf9c67c6b75fc4c3f/uv-0.13.9-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
           echo "d7f459fe4fd247d830351c75686d3996ace3c6f3f728eb0e85a30b7ada0cef19  $RUNNER_TEMP/uv.whl" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/bin"
           unzip -j -o "$RUNNER_TEMP/uv.whl" uv-0.13.9.data/scripts/uv -d "$RUNNER_TEMP/bin"
