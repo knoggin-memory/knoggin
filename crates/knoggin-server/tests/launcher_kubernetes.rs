@@ -1900,9 +1900,9 @@ fn the_launcher_refuses_settings_it_cannot_start_with() {
     };
     assert_eq!(make(settings(), 1536, ""), Ok(()));
     let too_little = "containers.memory_mib must be between 1024 and 65536 on Kubernetes: a \
-                      user pod's limit holds the model too, and below 1024 MiB no memory \
-                      would be left for memories";
-    for memory in [512, 927, 1023] {
+                      user pod's limit holds the model's 928 MiB too, and 1024 MiB is the \
+                      least that leaves its memories a working budget";
+    for memory in [512, 927, 928, 1000, 1023] {
         assert_eq!(
             make(settings(), memory, ""),
             Err(too_little.to_owned()),

@@ -209,10 +209,11 @@ impl KubernetesLauncher {
         if LaunchSpec::parse(&own.to_string(), &repository, runtime).is_none() {
             return Err(format!(
                 "containers.memory_mib must be between {} and {} on Kubernetes: a user pod's \
-                 limit holds the model too, and below {} MiB no memory would be left for \
-                 memories",
+                 limit holds the model's {} MiB too, and {} MiB is the least that leaves its \
+                 memories a working budget",
                 MEMORY_MIB.start(),
                 MEMORY_MIB.end(),
+                crate::settings::MODEL_RESERVE_BYTES / (1024 * 1024),
                 MEMORY_MIB.start()
             ));
         }
