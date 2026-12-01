@@ -977,7 +977,8 @@ mod thinning {
             [None, None, Some("newest")]
         );
         // A file that is no point never pushes a point out of its window: 5 is built on a
-        // missing file, newer than 4 in 4's hour, and waits only its day.
+        // missing file and newer than 4 in 4's hour and day. 4 keeps its label, and 5 waits
+        // while it tops a window, then goes.
         let late = [
             file(4, None, NOW - HOUR),
             file(5, Some(3), NOW - HOUR + MIN),
@@ -986,15 +987,88 @@ mod thinning {
             with_rules(&late, &rules, NOW),
             [Some("newest"), Some("waiting")]
         );
-        assert_eq!(with_rules(&late, &rules, NOW + DAY), [Some("newest"), None]);
+        assert_eq!(
+            with_rules(&late, &rules, NOW + 6 * DAY),
+            [Some("newest"), Some("waiting")]
+        );
+        assert_eq!(
+            with_rules(&late, &rules, NOW + 7 * DAY),
+            [Some("newest"), None]
+        );
+    }
+
+    #[test]
+    fn a_rebase_in_a_day_keeps_its_daily_point_through_a_listing_fault() {
+        // Full copy 1, change 2 on it; then in 2's day the chain starts again with full copy
+        // 3 and change 4 on it, the day's point. Full copy 5 is the recorded newest.
+        let objects = [
+            file(1, None, NOW - 3 * DAY),
+            file(2, Some(1), NOW - 2 * DAY),
+            file(3, None, NOW - 2 * DAY + HOUR),
+            file(4, Some(3), NOW - 2 * DAY + 2 * HOUR),
+            file(5, None, NOW - HOUR),
+        ];
+        let rules = ThinRules {
+            newest: Some(name(5)),
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [
+                Some("daily"),
+                None,
+                Some("chain"),
+                Some("daily"),
+                Some("newest")
+            ]
+        );
+        // A listing without 3: 4 is no point but still tops its day, so it waits, and 2,
+        // now the day's highest point, keeps its label too.
+        let listed = [objects[0], objects[1], objects[3], objects[4]];
+        assert_eq!(
+            with_rules(&listed, &rules, NOW),
+            [
+                Some("daily"),
+                Some("daily"),
+                Some("waiting"),
+                Some("newest")
+            ]
+        );
+        // 3 is listed again: 4 is the day's point once more.
+        assert_eq!(
+            with_rules(&objects, &rules, NOW + MIN),
+            [
+                Some("daily"),
+                None,
+                Some("chain"),
+                Some("daily"),
+                Some("newest")
+            ]
+        );
+        // 3 is gone for good: 4 waits while its day lasts, then goes with 2 and 1.
+        assert_eq!(
+            with_rules(&listed, &rules, NOW + 4 * DAY),
+            [
+                Some("chain"),
+                Some("daily"),
+                Some("waiting"),
+                Some("newest")
+            ]
+        );
+        assert_eq!(
+            with_rules(&listed, &rules, NOW + 5 * DAY),
+            [None, None, None, Some("newest")]
+        );
     }
 
     #[test]
     fn one_full_copy_missing_from_one_listing_deletes_nothing() {
         // Three chains: full copy 1 with 2 and kept 3; full copy 4 with 5 and the recorded
         // newest 6, all of it older than any window; full copy 7 with 8 and 9, the daily
-        // points of three days, each older than a day. Whichever full copy one listing
-        // misses, no file of it is removed.
+        // points of three days, each older than a day; full copy 10 with 11, and in 11's day
+        // a new start, full copy 12 with 13, the day's point. Whichever full copy one listing
+        // misses, no file the full listing keeps is removed.
         let old = NOW - 30 * DAY;
         let all = [
             file(1, None, old),
@@ -1006,6 +1080,10 @@ mod thinning {
             file(7, None, NOW - 3 * DAY),
             file(8, Some(7), NOW - 2 * DAY),
             file(9, Some(8), NOW - DAY - HOUR),
+            file(10, None, NOW - 5 * DAY),
+            file(11, Some(10), NOW - 4 * DAY),
+            file(12, None, NOW - 4 * DAY + HOUR),
+            file(13, Some(12), NOW - 4 * DAY + 2 * HOUR),
         ];
         let mut marks = [mark(3, MarkKind::Auto)];
         marks[0].kept = true;
@@ -1015,15 +1093,36 @@ mod thinning {
             retention_days: 7,
             ..ThinRules::default()
         };
-        assert!(with_rules(&all, &rules, NOW).iter().all(Option::is_some));
-        for missing in [1, 4, 7] {
-            let listed: Vec<SnapshotObject> = all
+        let full = with_rules(&all, &rules, NOW);
+        assert_eq!(
+            full,
+            [
+                Some("chain"),
+                Some("chain"),
+                Some("pinned"),
+                Some("chain"),
+                Some("chain"),
+                Some("newest"),
+                Some("daily"),
+                Some("daily"),
+                Some("daily"),
+                Some("daily"),
+                None,
+                Some("chain"),
+                Some("newest"),
+            ]
+        );
+        for missing in [1, 4, 7, 10, 12] {
+            let (listed, kept): (Vec<SnapshotObject>, Vec<bool>) = all
                 .iter()
-                .filter(|o| o.name != name(missing))
-                .copied()
-                .collect();
+                .zip(&full)
+                .filter(|(o, _)| o.name != name(missing))
+                .map(|(o, l)| (*o, l.is_some()))
+                .unzip();
             let labels = with_rules(&listed, &rules, NOW);
-            assert!(labels.iter().all(Option::is_some), "{missing}: {labels:?}");
+            for ((o, kept), label) in listed.iter().zip(kept).zip(&labels) {
+                assert!(!kept || label.is_some(), "{missing}: {o:?} in {labels:?}");
+            }
         }
     }
 

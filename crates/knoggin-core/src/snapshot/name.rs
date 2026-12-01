@@ -463,9 +463,10 @@ fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
 /// Step 2. Every file on the path of a retained point that has no label gets `chain`.
 ///
 /// Step 3. Safety rules that override "removed", for a file that is not a point and that no
-/// rule removed: it gets `waiting` while a window lasts that it would win as a point without
-/// pushing out a point (one that holds no point), up to `retention_days`, and otherwise
-/// until it is 24 hours old. Every listed file the recorded newest, a retained restore
+/// rule removed: it gets `waiting` while a window lasts that it would win as a point (it is
+/// the highest of the window's points and such files), up to `retention_days`, and otherwise
+/// until it is 24 hours old. It pushes out no point: the window's highest point keeps its
+/// label. Every listed file the recorded newest, a retained restore
 /// target or another retained file that is not a point is built on gets `chain`, whether or
 /// not its path is complete. The caller deletes the removed files highest name first, so a
 /// pass that stops half-way leaves no file that a remaining one is built on missing.
@@ -508,11 +509,11 @@ pub fn thin(
             *top = (*top).max(o.name);
         }
     }
-    // The windows that a file no rule decided, and that is not a point, would win as one
-    // without pushing out a point: those that hold no point. Such a file waits while the
-    // window lasts, so a full copy missing from one listing removes none of its chain's
-    // window points.
-    let mut orphans: BTreeMap<(RetainedBecause, i64), SnapshotName> = BTreeMap::new();
+    // The windows that a file no rule decided, and that is not a point, would win as one: it
+    // is the highest of the window's points and such files. It waits while the window
+    // lasts, and the window's highest point keeps its label too, so a full copy missing from
+    // one listing removes none of its chain's window points, nor the points it pushes back.
+    let mut orphans = best.clone();
     for o in objects
         .iter()
         .zip(points.iter().zip(&decided))
@@ -520,10 +521,8 @@ pub fn thin(
         .map(|(o, _)| o)
     {
         for key in windows(o.last_modified.millis()).into_iter().flatten() {
-            if !best.contains_key(&key) {
-                let top = orphans.entry(key).or_insert(o.name);
-                *top = (*top).max(o.name);
-            }
+            let top = orphans.entry(key).or_insert(o.name);
+            *top = (*top).max(o.name);
         }
     }
     let wins = |top: &BTreeMap<(RetainedBecause, i64), SnapshotName>, o: &SnapshotObject| {
