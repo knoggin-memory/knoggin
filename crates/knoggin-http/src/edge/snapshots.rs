@@ -22,8 +22,8 @@ use knoggin_core::snapshot::{
 };
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_state::record::{
-    Actor, BeginRefused, Keeper, KeeperId, Mark, MarksFull, Newest, RestoreAsk, RestoreRefused,
-    RestoreState, SnapshotText, StoreRecord, StoreRestore,
+    Actor, BeginRefused, Keeper, KeeperId, Mark, MarksFull, Newest, PendingPurge, RestoreAsk,
+    RestoreRefused, RestoreState, SnapshotText, StoreRecord, StoreRestore,
 };
 use knoggin_state::{StateError, Versioned};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -193,16 +193,20 @@ pub(crate) struct SnapshotView {
     kept: bool,
     kept_by: Option<WhoView>,
     kept_at: Option<Timestamp>,
+    /// Kept, and once the caller stops keeping it nothing else holds it: it is then removed
+    /// 24 hours later.
+    release_removes: bool,
     /// Who made a manual snapshot.
     created_by: Option<WhoView>,
     /// The snapshot sets it is part of.
     set_ids: Vec<Uuid>,
     /// `latest`, `kept`, `until`, `thinning` or `removing`.
     stays: &'static str,
-    /// For `until`, `thinning` (the latest it stays) and `removing`.
+    /// For `until`, `thinning` (the latest it stays) and `removing`; `null` for a point that
+    /// may thin out at any time, and one removed at the next clean-up.
     stays_until: Option<Timestamp>,
-    /// For `removing`: `forget`, `deleted`, or `released` (nothing held it once it was
-    /// released).
+    /// For `removing`: `forget`, `deleted`, `released` (nothing held it once it was
+    /// released), or `expired` (nothing holds it).
     remove_because: Option<&'static str>,
     /// It is from before a forget, so it holds forgotten memories.
     holds_forgotten: bool,
@@ -580,6 +584,30 @@ fn labels(
     thin(files, &rules, Timestamp::from_millis(now))
 }
 
+/// Whether thinning holds `files[i]` no more once `by` stops keeping it: stopping then
+/// removes it 24 hours later.
+fn unheld_after_release(
+    record: &StoreRecord,
+    files: &[SnapshotObject],
+    i: usize,
+    by: KeeperId,
+    retention_days: u32,
+    now: i64,
+) -> bool {
+    let mut r = record.clone();
+    r.release(Newest::from(files[i].name), by, now);
+    labels(&r, files, retention_days, now)[i].is_none()
+}
+
+/// When purge `p` removes what is older: its due time, else, before its full copy, an
+/// estimate from `at`, the forget's snapshot (10 minutes, 24 hours, rounded up to the hour).
+fn purge_due(p: &PendingPurge, at: Option<Timestamp>, now: i64) -> i64 {
+    p.due_ms.unwrap_or_else(|| {
+        let t = at.map_or(now, Timestamp::millis) + 10 * 60_000 + UNDO_WINDOW_MS;
+        (t + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS
+    })
+}
+
 /// The bytes needed to restore `name`: its file and the files it is built on.
 fn restore_bytes(files: &[SnapshotObject], name: SnapshotName) -> u64 {
     let mut total = 0u64;
@@ -735,6 +763,35 @@ fn state_text(s: RestoreState) -> &'static str {
     }
 }
 
+/// `stays`, `staysUntil` and `removeBecause` of a snapshot that neither the forget rules, a
+/// delete marker, a keep nor its own keep-until time holds, from the label `thin` gave it.
+/// A window point stays at most until the last window it is in ends (a point counts at
+/// `now` at the latest); a point held only by a later point, a restore, or while its full
+/// copy is missing has no time of its own; an undo point goes with its forget's clean-up at
+/// `forget_at`; a file no rule holds goes at the next pass.
+fn thinning_stays(
+    label: Option<RetainedBecause>,
+    taken_ms: i64,
+    now: i64,
+    retention_ms: i64,
+    forget_at: Option<i64>,
+) -> (&'static str, Option<i64>, Option<&'static str>) {
+    match label {
+        Some(RetainedBecause::LastHour | RetainedBecause::Hourly | RetainedBecause::Daily) => {
+            let t = taken_ms.min(now);
+            let days_end = t
+                .div_euclid(MILLIS_PER_DAY)
+                .saturating_mul(MILLIS_PER_DAY)
+                .saturating_add(retention_ms);
+            let hours_end = t.saturating_add(24 * HOUR_MS);
+            ("thinning", Some(days_end.max(hours_end)), None)
+        }
+        Some(RetainedBecause::Undo) => ("removing", forget_at, Some("forget")),
+        Some(_) => ("thinning", None, None),
+        None => ("removing", None, Some("expired")),
+    }
+}
+
 /// What one listing shows of a store at `now`.
 struct Listing<'a> {
     edge: &'a EdgeState,
@@ -742,6 +799,8 @@ struct Listing<'a> {
     files: &'a [SnapshotObject],
     labels: Vec<Option<RetainedBecause>>,
     texts: &'a [(SnapshotName, Versioned<SnapshotText>)],
+    /// Who the caller keeps snapshots as.
+    by: KeeperId,
     now: i64,
 }
 
@@ -751,6 +810,7 @@ impl<'a> Listing<'a> {
         record: &'a StoreRecord,
         files: &'a [SnapshotObject],
         texts: &'a [(SnapshotName, Versioned<SnapshotText>)],
+        by: KeeperId,
     ) -> Self {
         let now = edge.now();
         let labels = labels(record, files, edge.inner().config.retention_days, now);
@@ -760,8 +820,26 @@ impl<'a> Listing<'a> {
             files,
             labels,
             texts,
+            by,
             now,
         }
+    }
+
+    /// When the forget whose clean-up removes `name` does so, armed or not.
+    fn forget_at(&self, name: Newest) -> Option<i64> {
+        self.record
+            .pending_purges
+            .iter()
+            .filter(|p| !p.due_by(self.now) && name < p.below)
+            .map(|p| purge_due(p, self.taken_at(p.first), self.now))
+            .min()
+    }
+
+    /// When the snapshot `name` was written, if it is listed.
+    fn taken_at(&self, name: Newest) -> Option<Timestamp> {
+        name.name()
+            .and_then(|n| self.files.iter().find(|o| o.name == n))
+            .map(|o| o.last_modified)
     }
 
     fn label(&self, name: SnapshotName) -> Option<RetainedBecause> {
@@ -821,13 +899,29 @@ impl<'a> Listing<'a> {
         }) {
             ("until", Some(t), None)
         } else {
-            // The daily window it is in ends `retention.days` after its day began.
-            let day = o.last_modified.millis().div_euclid(MILLIS_PER_DAY);
-            let end = day
-                .saturating_mul(MILLIS_PER_DAY)
-                .saturating_add(self.edge.retention_ms());
-            ("thinning", Some(end), None)
+            thinning_stays(
+                label,
+                o.last_modified.millis(),
+                now,
+                self.edge.retention_ms(),
+                self.forget_at(name),
+            )
         };
+        let release_removes = keeper.is_some()
+            && self
+                .files
+                .iter()
+                .position(|f| f.name == o.name)
+                .is_some_and(|i| {
+                    unheld_after_release(
+                        record,
+                        self.files,
+                        i,
+                        self.by,
+                        self.edge.inner().config.retention_days,
+                        now,
+                    )
+                });
         let created_by = mark.filter(|m| m.kind == MarkKind::Manual).map(|m| {
             let kind = match (m.by_key, self.edge.inner().config.role) {
                 (true, _) => "key",
@@ -858,6 +952,7 @@ impl<'a> Listing<'a> {
             kept: keeper.is_some(),
             kept_by: keeper.map(who_kept),
             kept_at: keeper.map(|k| Timestamp::from_millis(k.at_ms)),
+            release_removes,
             created_by,
             set_ids: mark
                 .into_iter()
@@ -925,21 +1020,10 @@ impl<'a> Listing<'a> {
             .filter(|p| !p.due_by(now))
             .min_by_key(|p| p.first)
             .map(|p| {
-                let at = p
-                    .first
-                    .name()
-                    .and_then(|n| self.files.iter().find(|o| o.name == n))
-                    .map(|o| o.last_modified);
-                // Before its full copy: the first forget, 10 minutes, 24 hours, rounded up
-                // to the hour.
-                let estimate = || {
-                    let from = at.map_or(now, Timestamp::millis);
-                    let t = from + 10 * 60_000 + UNDO_WINDOW_MS;
-                    (t + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS
-                };
+                let at = self.taken_at(p.first);
                 PendingForget {
                     at,
-                    removes_older_at: Timestamp::from_millis(p.due_ms.unwrap_or_else(estimate)),
+                    removes_older_at: Timestamp::from_millis(purge_due(p, at, now)),
                     estimated: p.due_ms.is_none(),
                 }
             });
@@ -1075,7 +1159,7 @@ pub(crate) async fn list_snapshots(
     texts.retain(|(n, _)| !gone.contains(n));
     json(
         StatusCode::OK,
-        &Listing::new(&edge, record, &files, &texts).list(hour),
+        &Listing::new(&edge, record, &files, &texts, edge.keeper(&c, 0).by).list(hour),
     )
 }
 
@@ -1117,6 +1201,7 @@ async fn set_text(
 /// The view of snapshot `name` after a change, from a fresh listing.
 async fn view_after(
     edge: &EdgeState,
+    c: &Caller,
     place: &dyn SnapshotPlace,
     record: &StoreRecord,
     name: SnapshotName,
@@ -1128,7 +1213,7 @@ async fn view_after(
         .snapshot_texts(record.id)
         .await
         .map_err(state_error)?;
-    Listing::new(edge, record, &files, &texts).view_of(name)
+    Listing::new(edge, record, &files, &texts, edge.keeper(c, 0).by).view_of(name)
 }
 
 #[utoipa::path(post, path = "/v1/stores/{id}/snapshots", tag = "snapshots", request_body = SnapshotNow,
@@ -1230,7 +1315,7 @@ pub(crate) async fn snapshot_now(
     if created {
         set_text(&edge, id, name, own_name.map(Some), note.map(Some)).await?;
     }
-    let mut view = view_after(&edge, &*place, &after.value, name).await?;
+    let mut view = view_after(&edge, &c, &*place, &after.value, name).await?;
     view.created = Some(created);
     let status = if created {
         StatusCode::CREATED
@@ -1278,7 +1363,7 @@ pub(crate) async fn update_snapshot(
     set_text(&edge, store.value.id, name, own_name, note).await?;
     json(
         StatusCode::OK,
-        &view_after(&edge, &*place, &after, name).await?,
+        &view_after(&edge, &c, &*place, &after, name).await?,
     )
 }
 
@@ -1333,11 +1418,13 @@ async fn change_marks(
                     counted = keep_in(r, at, keeper, bytes, kept_max, now)?;
                 }
                 Some(false) => {
-                    r.release(at, keeper.by, now);
                     // Nothing else retains it: it goes 24 hours from now, and can be kept
                     // again until then.
                     let i = files.iter().position(|o| o.name == name);
-                    if i.is_some_and(|i| labels(r, &files, days, now)[i].is_none()) {
+                    let unheld =
+                        i.is_some_and(|i| unheld_after_release(r, &files, i, keeper.by, days, now));
+                    r.release(at, keeper.by, now);
+                    if unheld {
                         let mark = r.mark_of(at, now).map_err(marks_full)?;
                         mark.delete_due_ms = Some(now.saturating_add(UNDO_WINDOW_MS));
                         mark.released = true;
@@ -1687,4 +1774,100 @@ pub(crate) async fn undo_restore(
         Some(body.restore),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: i64 = MILLIS_PER_DAY;
+
+    #[test]
+    fn a_window_point_stays_at_most_until_its_last_window_ends() {
+        let (week, one_day) = (7 * DAY, DAY);
+        let day = 20_000 * DAY;
+        // A daily point stays until its day's window ends.
+        assert_eq!(
+            thinning_stays(
+                Some(RetainedBecause::Daily),
+                day + 10 * HOUR_MS,
+                day + 11 * HOUR_MS,
+                week,
+                None
+            ),
+            ("thinning", Some(day + week), None)
+        );
+        // With one day of retention, yesterday's last hour is still held by the hourly
+        // window after its daily window ended.
+        let late = day + 23 * HOUR_MS + 30 * 60_000;
+        for label in [RetainedBecause::Hourly, RetainedBecause::LastHour] {
+            assert_eq!(
+                thinning_stays(Some(label), late, day + DAY + 8 * HOUR_MS, one_day, None),
+                ("thinning", Some(late + 24 * HOUR_MS), None)
+            );
+        }
+        // A clock ahead counts the point at now.
+        let now = day + HOUR_MS;
+        assert_eq!(
+            thinning_stays(
+                Some(RetainedBecause::Hourly),
+                now + 5 * HOUR_MS,
+                now,
+                one_day,
+                None
+            ),
+            ("thinning", Some(now + 24 * HOUR_MS), None)
+        );
+    }
+
+    #[test]
+    fn a_point_held_by_no_window_promises_no_time() {
+        let (now, week) = (20_000 * DAY, 7 * DAY);
+        for label in [
+            RetainedBecause::Chain,
+            RetainedBecause::Waiting,
+            RetainedBecause::Restore,
+        ] {
+            assert_eq!(
+                thinning_stays(Some(label), now - DAY, now, week, None),
+                ("thinning", None, None),
+                "{label:?}"
+            );
+        }
+        assert_eq!(
+            thinning_stays(None, now - 9 * DAY, now, week, None),
+            ("removing", None, Some("expired"))
+        );
+    }
+
+    #[test]
+    fn an_undo_point_goes_with_its_forgets_clean_up_armed_or_not() {
+        let (now, week) = (20_000 * DAY, 7 * DAY);
+        let due = now + 25 * HOUR_MS;
+        assert_eq!(
+            thinning_stays(Some(RetainedBecause::Undo), now - DAY, now, week, Some(due)),
+            ("removing", Some(due), Some("forget"))
+        );
+        // Before its full copy: the forget's snapshot, 10 minutes, 24 hours, up to the hour.
+        let one = Newest {
+            generation: 1,
+            sequence: 1,
+        };
+        let waiting = PendingPurge {
+            first: one,
+            below: one,
+            due_ms: None,
+            last_epoch: 0,
+        };
+        let at = now + 5 * 60_000;
+        assert_eq!(
+            purge_due(&waiting, Some(Timestamp::from_millis(at)), now),
+            now + 25 * HOUR_MS
+        );
+        let armed = PendingPurge {
+            due_ms: Some(due),
+            ..waiting
+        };
+        assert_eq!(purge_due(&armed, None, now), due);
+    }
 }

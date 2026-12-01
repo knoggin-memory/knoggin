@@ -10,13 +10,13 @@
     role = 'status',
     children,
     action,
-  }: { title: string; text?: string; warn?: boolean; role?: 'status' | 'alert' | 'note'; children?: Snippet; action?: Snippet } = $props();
+  }: { title?: string; text?: string; warn?: boolean; role?: 'status' | 'alert' | 'note'; children?: Snippet; action?: Snippet } = $props();
 </script>
 
 <div class="banner" class:warn {role}>
   <span class="dot" aria-hidden="true"></span>
   <div class="text">
-    <strong>{title}</strong>
+    {#if title}<strong>{title}</strong>{/if}
     {#if text}<span>{text}</span>{/if}
     {@render children?.()}
   </div>

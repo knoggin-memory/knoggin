@@ -7614,6 +7614,7 @@
           "takenAt",
           "restoreBytes",
           "kept",
+          "releaseRemoves",
           "setIds",
           "stays",
           "holdsForgotten",
@@ -7698,12 +7699,16 @@
               "null"
             ]
           },
+          "releaseRemoves": {
+            "type": "boolean",
+            "description": "Kept, and once the caller stops keeping it nothing else holds it: it is then removed\n24 hours later."
+          },
           "removeBecause": {
             "type": [
               "string",
               "null"
             ],
-            "description": "For `removing`: `forget`, `deleted`, or `released` (nothing held it once it was\nreleased)."
+            "description": "For `removing`: `forget`, `deleted`, `released` (nothing held it once it was\nreleased), or `expired` (nothing holds it)."
           },
           "restoreBytes": {
             "type": "integer",
@@ -7734,7 +7739,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Timestamp",
-                "description": "For `until`, `thinning` (the latest it stays) and `removing`."
+                "description": "For `until`, `thinning` (the latest it stays) and `removing`; `null` for a point that\nmay thin out at any time, and one removed at the next clean-up."
               },
               {
                 "type": "null"

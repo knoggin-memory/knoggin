@@ -4,6 +4,7 @@
      whether it runs in a container of its own. -->
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
+  import { createQuery } from '@tanstack/svelte-query';
   import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import Screen from '$lib/components/Screen.svelte';
@@ -19,10 +20,11 @@
   import { keysQuery, liveKey, storesQuery } from '$lib/queries';
   import { store } from '$lib/store.svelte';
   import { session } from '$lib/session.svelte';
-  import { ApiError, del, downloadExport, patch, post } from '$lib/api/client';
+  import { ApiError, del, downloadExport, get, patch, post } from '$lib/api/client';
+  import type { SnapshotList } from '$lib/api/shapes';
   import { queryClient } from '$lib/query';
   import { ago, count, days, daysUntil, ms } from '$lib/format';
-  import { KEYS_ELSEWHERE } from '$lib/sentences';
+  import { KEYS_ELSEWHERE, SNAPSHOTS } from '$lib/sentences';
   import { appConnect } from '$lib/setup';
 
   const id = $derived(page.params.id ?? '');
@@ -37,6 +39,16 @@
   let deleting = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
+  const undoDays = $derived(session.value?.softDeleteDays ?? 7);
+  // Kept snapshots go with the app once its undo time is over. Where the snapshot list
+  // cannot be read, the dialog says nothing of them.
+  const snapshots = createQuery(() => ({
+    queryKey: ['snapshots', id],
+    queryFn: () => get<SnapshotList>(`/v1/stores/${id}/snapshots`),
+    enabled: deleting && !!id,
+    retry: false,
+  }));
+  const kept = $derived(snapshots.data?.limits.kept ?? 0);
 
   const connect = $derived(
     appConnect({ server: !!session.server, remoteLocal: session.remoteLocal, publicUrl: session.value?.publicUrl ?? null, mcpUrl: session.value?.mcpUrl ?? null }),
@@ -179,8 +191,9 @@
     <AppNameDialog bind:open={renaming} {app} />
     <Dialog bind:open={deleting} title="Delete {app.name}?" alert>
       <p class="dialog-text">
-        Its {count(app.memoryCount)} memories and {live.length} {live.length === 1 ? 'key' : 'keys'} stop working now. You can undo this for {days(session.value?.softDeleteDays ?? 7)}. After that the store and its encryption key are removed for good.
+        Its {count(app.memoryCount)} memories and {live.length} {live.length === 1 ? 'key' : 'keys'} stop working now. You can undo this for {days(undoDays)}. After that the store and its encryption key are removed for good.
       </p>
+      {#if kept}<p class="dialog-text">{SNAPSHOTS.keptGoToo(kept, undoDays)}</p>{/if}
       <button type="button" class="link small start" disabled={busy} onclick={exportFirst}>Export first</button>
       {#if error}<span class="field-error" role="alert">{error}</span>{/if}
       {#snippet actions()}

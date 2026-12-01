@@ -4,7 +4,7 @@
   export type IconName =
     | 'map' | 'explore' | 'timeline' | 'health' | 'collapse' | 'expand' | 'layers'
     | 'chevron' | 'close' | 'more' | 'plus' | 'minus' | 'fit' | 'search'
-    | 'key' | 'apps' | 'plug' | 'users' | 'server' | 'user' | 'up-down';
+    | 'key' | 'apps' | 'plug' | 'users' | 'server' | 'user' | 'up-down' | 'snapshot';
 </script>
 
 <script lang="ts">
@@ -67,5 +67,7 @@
     <circle cx="12" cy="8" r="4" /><path d="M4 20.5c1-4 4-6 8-6s7 2 8 6" />
   {:else if name === 'up-down'}
     <path d="M8 9.5l4-4 4 4M8 14.5l4 4 4-4" />
+  {:else if name === 'snapshot'}
+    <path d="M3.5 12a8.5 8.5 0 1 0 2.5-6l-2.5 2.5M3.5 4v4.5H8M12 7.5V12l3 2" />
   {/if}
 </svg>

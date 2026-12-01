@@ -463,7 +463,8 @@ button.logo { cursor: pointer; }
 .keys-table { grid-template-columns: minmax(140px, 1.2fr) minmax(150px, auto) auto auto auto auto 36px; }
 .apps-table { grid-template-columns: minmax(200px, 1.6fr) auto auto auto auto minmax(96px, auto); }
 .users-table { grid-template-columns: minmax(220px, 1.6fr) auto minmax(150px, auto) auto auto minmax(36px, auto); }
-.snaps-table { grid-template-columns: minmax(130px, 1fr) minmax(190px, auto) minmax(80px, auto) auto auto; }
+.snaps-table { grid-template-columns: minmax(220px, 2fr) auto auto minmax(140px, auto) minmax(220px, auto); }
+.snaps-table.look { grid-template-columns: minmax(220px, 2fr) auto auto minmax(140px, auto); }
 
 /* ── Responsive (same breakpoints as today) ─────────────────── */
 @media (max-width: 900px) {

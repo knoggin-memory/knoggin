@@ -19,6 +19,7 @@
     { href: '/explore', label: 'Explore', icon: 'explore' },
     { href: '/timeline', label: 'Timeline', icon: 'timeline' },
     { href: '/health', label: 'Health', icon: 'health' },
+    { href: '/snapshots', label: 'Snapshots', icon: 'snapshot' },
     { href: '/keys', label: 'API keys', icon: 'key' },
   ];
   const manage = $derived(

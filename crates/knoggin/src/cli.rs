@@ -1721,15 +1721,18 @@ async fn snapshot_store(client: &Client, app: Option<&str>) -> anyhow::Result<St
 
 /// One snapshot of `knoggin snapshots list`.
 fn snapshot_line(s: &Value, offset: i64) -> String {
+    let until = !s["staysUntil"].is_null();
     let stays = match s["stays"].as_str().unwrap_or("") {
         "latest" => "latest".to_owned(),
         "kept" => "kept".to_owned(),
         "until" => format!("until {}", local_time(&s["staysUntil"], offset)),
-        "removing" => format!("removed {}", local_time(&s["staysUntil"], offset)),
-        _ => format!(
+        "removing" if until => format!("removed {}", local_time(&s["staysUntil"], offset)),
+        "removing" => "removed at the next clean-up".to_owned(),
+        _ if until => format!(
             "may thin out before {}",
             local_time(&s["staysUntil"], offset)
         ),
+        _ => "may thin out at any time".to_owned(),
     };
     let name = if s["nameIsDefault"] == true {
         // The default name holds the time in UTC; it is drawn in local time here.
@@ -2420,6 +2423,25 @@ mod tests {
             "0193b7c2  Agent (app, active, isolated), 3 memories"
         );
         assert_eq!(app(false), "0193b7c2  Agent (app, active), 3 memories");
+    }
+
+    #[test]
+    fn a_snapshot_with_no_time_of_its_own_says_so() {
+        let line = |stays: &str, until: serde_json::Value| {
+            super::snapshot_line(
+                &serde_json::json!({
+                    "id": "0000000001-0000000002", "name": "Before the cleanup",
+                    "nameIsDefault": false, "kind": "manual", "stays": stays,
+                    "staysUntil": until, "restoreBytes": 2048
+                }),
+                0,
+            )
+        };
+        let at = serde_json::json!("2026-12-04T10:00:00Z");
+        assert!(line("thinning", at.clone()).contains("may thin out before 2026-12-04 10:00"));
+        assert!(line("thinning", serde_json::Value::Null).contains("may thin out at any time"));
+        assert!(line("removing", at).contains("removed 2026-12-04 10:00"));
+        assert!(line("removing", serde_json::Value::Null).contains("removed at the next clean-up"));
     }
 
     #[test]
