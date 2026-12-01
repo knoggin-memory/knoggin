@@ -6,9 +6,8 @@ Recall through the plugin is read-only: it changes nothing, not even the record 
 
 ## When a forgotten memory can come back
 
-1. **Forgetting erases a memory from the live store at once.**
-2. **A crash before the next snapshot can bring a forgotten memory back** until it is forgotten again. That window is usually a few seconds. It is about 30 seconds while memories are being written without a pause, and longer while storage cannot be reached.
-3. **A forgotten memory can also come back when a container that was asked to park, and still has not saved 2 hours later, is stopped.** This happens on a server only.
-4. **Backups can hold a forgotten memory until they age out:** 7 days by default on a server, which the deployer can change. The backups are encrypted, and nothing reads them unless an admin restores one.
+1. **Forgetting erases a memory from the live store at once,** and the forget answers only once a snapshot without it is saved, so a crash cannot bring it back.
+2. **For a day, older snapshots still hold it.** On a server, whoever runs it can bring it back by restoring one of them in that day; on a local install the older snapshot files stay in your data folder for that day. An agent's key or sign-in token can never bring it back. The older snapshots are then removed, 24 to 26 hours after the forget.
+3. **Bucket backups can keep it longer.** A server whose bucket keeps deleted snapshots for some days (on AWS, `undelete_days`), or whose bucket is itself backed up, holds the memory, encrypted, for that much longer.
 
 Whoever runs the Knoggin server can read every memory on it. On a local install that is you.

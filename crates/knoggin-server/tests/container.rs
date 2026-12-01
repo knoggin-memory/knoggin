@@ -1342,6 +1342,64 @@ async fn a_store_that_just_moved_away_is_unavailable_not_deleting() {
     assert_eq!(v["error"]["code"], "store_deleting");
 }
 
+/// A write that reaches a container whose open store another container holds now (the app
+/// moved, and its new container opened it) is told to try again when its room cannot be
+/// reserved, not that the app is being deleted.
+#[tokio::test]
+async fn a_write_to_a_store_held_elsewhere_now_is_unavailable_not_deleting() {
+    use knoggin_state::record::{Holder, Slot};
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(1 << 30),
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let x = rig.app(a.user, "moving").await;
+    let g = rig.generation();
+    let c = rig.container(quick()).await;
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, GIB)).await;
+    // A read opens the app in this container, which reserves no room.
+    let (status, _, _) = c
+        .forward(a.user, x, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    rig.stores
+        .update(a.user, x, |r| {
+            r.isolated = true;
+            r.holder = Some(Holder {
+                slot: Slot::Store(x),
+                generation: g,
+            });
+            Ok::<(), knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let write = || async {
+        let body = serde_json::json!({ "summary": "late" }).to_string();
+        c.forward(a.user, x, Method::POST, "/v1/memories", body)
+            .await
+    };
+    let (status, headers, body) = write().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "unavailable", "{v}");
+    assert_eq!(headers[http::header::RETRY_AFTER], "2");
+    // A store marked deleted is still answered as being deleted.
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, x, |r| {
+            r.deleted_at_ms = Some(now);
+            Ok::<(), knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, _, body) = write().await;
+    assert_eq!(status, StatusCode::GONE);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(v["error"]["code"], "store_deleting");
+}
+
 // ---- The storage allowance ----
 
 /// Saves one memory of 60,000 bytes of text in `store`: the status and the body.

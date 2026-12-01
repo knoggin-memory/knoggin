@@ -11,11 +11,14 @@
   import DecayCurve from './DecayCurve.svelte';
   import Dialog from './Dialog.svelte';
   import { forget, memoryHistory, memoryNeighbors, memoryRecord, memoryRows, reinforce } from '$lib/api/memories';
+  import { ApiError } from '$lib/api/client';
   import { EDGE_NAME_LABELS } from '$lib/map/encoding';
   import { ago, duration, longDate, ms, phaseLabel, truncateWords } from '$lib/format';
   import { DAY_MS } from '$lib/fsrs';
   import { namespacesQuery, storeKey, thresholdsOf } from '$lib/queries';
   import { status } from '$lib/status.svelte';
+  import { session } from '$lib/session.svelte';
+  import { forgetEffect, NOT_SAVED } from '$lib/sentences';
 
   let {
     id,
@@ -136,7 +139,7 @@
       await client.invalidateQueries({ queryKey: ['store'] });
       void status.poll();
     } catch (e) {
-      error = (e as Error).message;
+      error = e instanceof ApiError && e.reason === 'not_saved' ? NOT_SAVED : (e as Error).message;
     } finally {
       busy = false;
     }
@@ -200,7 +203,7 @@
 
   <Dialog bind:open={confirming} title="Forget this memory?" alert>
     <p class="fade-text">{truncateWords(m.summary ?? 'Summary dropped', 60)}</p>
-    <p class="dialog-text">This memory is removed from the store now. You cannot undo this. Backups can hold it until they expire.</p>
+    <p class="dialog-text">{forgetEffect(!!session.server)}</p>
     {#if error}<p class="field-error" role="alert">{error}</p>{/if}
     {#snippet actions()}
       <button type="button" class="btn-secondary" onclick={() => (confirming = false)}>Keep it</button>

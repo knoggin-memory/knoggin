@@ -593,14 +593,16 @@ impl StoreBackend for RouterBackend {
 
     async fn reserve(&self, store: StoreId, bytes: u64) -> Result<Reserved, BackendError> {
         self.may_ask(store)?;
-        // Not the holder any more: drop the store.
+        // Not the holder any more: the store is live in another container, so the write
+        // that asked is tried again there; its next save here drops it. Marked deleted is
+        // `store_deleting`.
         let answer = self
             .link
             .call(
                 self.slot,
                 &paths::room(store),
                 to_json(&RoomRequest { bytes })?,
-                BackendError::Deleted,
+                BackendError::Unavailable,
             )
             .await?;
         let answer: RoomAnswer =

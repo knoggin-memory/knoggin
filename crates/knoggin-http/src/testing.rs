@@ -175,7 +175,7 @@ impl TestHost {
         }
     }
 
-    /// Makes another store of the user, with its own data key.
+    /// Makes another store of the user.
     pub async fn new_store(&self, name: &str) -> StoreId {
         let id = StoreId::from_uuid(Uuid::now_v7());
         self.stores

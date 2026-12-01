@@ -51,7 +51,7 @@ for hit in client.memories.recall("Which seat does Maya like?"):
 
 context = client.context(topic="trip planning")   # what an agent loads at the start of a task
 client.memories.supersede(saved.id, "Maya prefers aisle seats now")
-client.memories.forget(saved.id)                  # cannot be undone
+client.memories.forget(saved.id)                  # saved before it returns
 ```
 
 `AsyncClient` has the same methods as coroutines. The full set:

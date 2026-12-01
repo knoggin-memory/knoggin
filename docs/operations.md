@@ -52,7 +52,7 @@ Each person may store at most `limits.stored_bytes_per_user` (256 MiB), and each
 - **Container code cannot pass it.** A container must reserve room with the router before it accepts a write, and the router checks every upload against a line a little above the cap (the cap plus a quarter, at least 64 MiB more), so even a container that has been broken into keeps an account's live data under that line.
 - **The bucket holds more than the cap.** The cap counts live data. The bucket also keeps older snapshots for thinning's windows, the undo point of each forget for a day, and whatever a broken-into container uploads within the hourly upload budget. On one host with a small disk, lower `limits.upload_bytes_per_hour`.
 
-The web UI shows "x of y used" on the Apps page and on a shared app's row; `GET /v1/session` carries the caller's `quota`, and each shared app in `GET /v1/stores` its own.
+The web UI shows "x of y used" on the Apps page and on a shared app's row; `GET /v1/session` carries the caller's `quota`, and each shared app in `GET /v1/stores` its own. On a local install with a cap, that figure can trail the room a store has just reserved by up to a minute.
 
 ## Key lifetime
 
@@ -100,6 +100,11 @@ Count containers, not users: one for each active user, one more for each active 
 | CPU per container | A share of the host; bursts to the host | 0.5 vCPU by default, a hard cap |
 | `containers.max` | `max_hosts` times the containers per host | `max_containers` |
 | Memory for a container's open stores, `(memory - 928 MiB) × 0.4` | 243 MiB | 448 MiB at 2,048 MiB |
+| Containers per heavy user | Up to 6: 9 GiB of container memory | Up to 6: 12 GiB at 2,048 MiB |
+| Storage per user | 256 MiB (`limits.stored_bytes_per_user`) for the personal store and every app they own that is not shared; a shared app has 256 MiB of its own (`limits.stored_bytes_per_shared_app`) | The same |
+| Bucket per store | About 38 full snapshots of a store that is written all the time (the newest, one per 10 minutes for an hour, one per hour for a day, one per day for `retention.days`), plus each forget's undo point for a day, a waiting restore's target, and up to eight restore copies set apart; a store that is not written keeps only its newest. With `undelete_days` set, deleted snapshots stay that many days more as old versions | The same |
+
+One host has no compute rows of its own: its user containers take `containers.memory_mib` (1,536 MiB by default) each, and `containers.max` bounds how many run.
 
 [Deploy on AWS](deploy-aws.md#hosts-or-fargate) explains the choice and the host sizes.
 
@@ -121,9 +126,11 @@ When a forget answers, it has been saved: a snapshot without the memory has been
 
 The older snapshots that still hold the memory stay for a day, so a forget can be undone by restoring one of them, and then go: every snapshot below the forget's own is removed 24 to 25 hours after the forget was saved, kept ones included, at the lifecycle task's next pass. Forgets of the same hour share one removal time. The store's newest saved snapshot is never removed. The day is counted from the forget's commit: if a container stops between its upload and its commit, the next container's first save starts the day, and nothing older goes before that store is saved again. Deleting an app is not a forget (it has its own undo period), and neither is a memory that fades away.
 
+Keep the clocks of the routers and the lifecycle task in sync, for example with NTP. A router sets the removal time by its clock, and the lifecycle task carries it out by its own: a lifecycle clock that runs ahead removes the snapshots earlier by as much, and shortens the day to undo a forget; one that runs behind keeps them longer.
+
 ## Restoring a store
 
-1. Find the store's ID, and pick a snapshot from `admin snapshots --store <id>` or the Server status page. Names look like `0000000003-0000000007`.
+1. Find the store's ID, and pick a snapshot from `admin snapshots --store <id>` or the Server status page. Names look like `0000000003-0000000007`. The list shows every snapshot object in the bucket, also uploads that were never committed: a container uploads a snapshot, then commits it, and the store records only its newest committed name. When two snapshots are marked `newest`, the higher one was never committed: its container stopped before the commit, or was broken into and uploaded it. An older snapshot can also be such an upload. Restore one only when you know where it came from. The store's next open loads the higher of the two, and it then becomes the store's newest; if you do not trust it, restore the lower one before the store is opened again.
 2. `admin restore --store <id> --snapshot <name>`. The container that serves the store is asked to park; the command waits up to 150 seconds. If it times out, the restore happens at the container's next park.
 3. At the next open the store loads that snapshot and saves it again as the newest. Until then, writes to it answer `unavailable`.
 
@@ -177,6 +184,15 @@ Until step 3, the state key file holds the old state keys beside the new one; th
 **API keys:** users rotate their own in the web UI ([Apps and API keys](apps-and-keys.md)).
 
 **After a container compromise,** run `admin retire-before now`. It ends every container's keys within minutes: every open of a store makes a new data key, so the containers that follow write under keys the old ones never had. Without it, a container's keys end at its next park, at the latest after `containers.max_lifetime_hours` (24).
+
+## After a router compromise
+
+A compromised router reads every store it opens, and every request and answer that passes through it. Rotate every key ([Rotating keys](#rotating-keys)), replace the router's image and credentials, and find out what it read. Count as read:
+
+- every store used through the router in the window of the compromise, and every store whose container ran during it: the router can send any request, an export too, to a container that is already running, without a new key. Containers run up to `containers.max_lifetime_hours` (24), so take every store opened in that many hours before the window as well;
+- on AWS, every store named in the router's KMS calls in the window. Each open of a store makes its new data key with a `GenerateDataKey` call, and reads its newest snapshot's key with a `Decrypt` call, both by the router's task role (`<name>-router-` followed by a generated suffix; the role `<name>-router-exec-…` only starts the task) and both with the store's ID in their encryption context (`knoggin:store`), recorded in CloudTrail. List both kinds of event for that role, for example in CloudTrail's event history or with CloudTrail Lake; each event's `requestParameters.encryptionContext` names a store.
+
+On one host and on Kubernetes with a key file, nothing records an unwrap: treat every store as read.
 
 ## Recovering a store from the bucket
 

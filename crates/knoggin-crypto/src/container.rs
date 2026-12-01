@@ -100,7 +100,7 @@ pub struct Header {
     pub salt: [u8; SALT_LEN],
     /// Names the master key that wrapped the data key.
     pub kek_id: String,
-    /// The store's data key, wrapped.
+    /// The data key of the store open that wrote this snapshot, wrapped.
     pub wrapped_key: Vec<u8>,
 }
 

@@ -60,7 +60,7 @@ Every secret is a file in `./secrets`, mounted read-only into only the services 
 
 ## Your own bucket
 
-The bundled SeaweedFS is for trials: its internal interfaces have no sign-in, so it sits on a network of its own, `bucket`, which only the lifecycle task and `s3-gate` join. The router reaches the bundled bucket only through that gate, which refuses deletes and overwrites (`s3-gate.Caddyfile`), so the router's self-test finds that its key cannot delete. Only the lifecycle task deletes snapshots, and the bundled bucket keeps no old versions, so a snapshot it deleted is gone for good. For real use:
+The bundled SeaweedFS is for trials: its internal interfaces have no sign-in, so it sits on a network of its own, `bucket`, which only the lifecycle task and `s3-gate` join. The router reaches the bundled bucket only through that gate, which refuses deletes and overwrites (`s3-gate.Caddyfile`), so the router's self-test finds that its key cannot delete. Only the lifecycle task deletes snapshots. A snapshot from before a forget waits 24 to 25 hours before it goes, so that a restore can undo the forget for a day; the bundled bucket keeps no old versions, so after that the delete is final. For real use:
 
 1. Point `[storage]` in `config.toml` at your S3-compatible bucket (`bucket`, `region`, `endpoint_url`, `force_path_style`).
 2. Remove the `KNOGGIN_STORAGE__ENDPOINT_URL` line from the router in `compose.yaml`, so that the router uses that bucket and not the gate.

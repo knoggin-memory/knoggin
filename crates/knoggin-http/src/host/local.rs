@@ -347,9 +347,21 @@ impl super::backend::StoreBackend for LocalBackend {
         };
         // The key that reads the snapshot comes from its own header.
         let read_key = match (snapshot.as_ref().map(|s| s.name), header) {
-            (Some(name), Some(header)) => header_key(&*self.keys, store, name, &header)
-                .await
-                .map_err(key_failed)?,
+            (Some(name), Some(header)) => {
+                let key = header_key(&*self.keys, store, name, &header)
+                    .await
+                    .map_err(key_failed)?;
+                if key.is_none() {
+                    // The host counts the failed snapshot when it falls back.
+                    tracing::warn!(
+                        store_id = %store,
+                        snapshot = %name,
+                        kind = "header_key",
+                        "a snapshot's header gives no key"
+                    );
+                }
+                key
+            }
             _ => None,
         };
         // A new data key for what this open writes.

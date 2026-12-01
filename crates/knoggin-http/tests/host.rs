@@ -361,6 +361,25 @@ async fn a_header_whose_key_does_not_unwrap_falls_back_to_the_older_snapshot() {
     let env = Env::new(false).await;
     let files = one_file_per_open(&env, &["one", "two"]).await;
     break_header_key(&files[1]);
+    #[derive(Clone, Default)]
+    struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let sink = Sink::default();
+    let writer = sink.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     let page = env
         .t
@@ -370,6 +389,9 @@ async fn a_header_whose_key_does_not_unwrap_falls_back_to_the_older_snapshot() {
         .unwrap();
     let summaries: Vec<_> = page.items.iter().map(|m| m.summary.clone()).collect();
     assert_eq!(summaries, [Some("one".to_owned())]);
+    // The snapshot whose header gives no key is logged once.
+    let logs = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+    assert_eq!(logs.matches("kind=\"header_key\"").count(), 1, "{logs}");
 }
 
 #[tokio::test]
