@@ -22,7 +22,7 @@ use axum::body::Body;
 use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use knoggin_core::StoreId;
-use knoggin_core::snapshot::SnapshotName;
+use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
 use knoggin_http::RequestContext;
 use knoggin_http::error::{Code, LockReason};
 use knoggin_http::host::{
@@ -152,7 +152,7 @@ impl Resp {
 #[derive(Debug)]
 pub struct Counting {
     pub inner: Arc<LocalBackend>,
-    pub saves: Mutex<Vec<(tokio::time::Instant, StoreId, SnapshotName)>>,
+    pub saves: Mutex<Vec<(tokio::time::Instant, StoreId, SnapshotFile)>>,
     pub fail_next: AtomicU32,
     pub fail_with: Mutex<BackendError>,
     pub failures: AtomicU32,
@@ -199,6 +199,10 @@ impl Counting {
 
 #[async_trait]
 impl StoreBackend for Counting {
+    fn chain_policy(&self) -> Option<knoggin_core::snapshot::ChainPolicy> {
+        self.inner.chain_policy()
+    }
+
     async fn open(
         &self,
         store: StoreId,
@@ -228,12 +232,15 @@ impl StoreBackend for Counting {
             self.failures.fetch_add(1, Ordering::SeqCst);
             return Err(*self.fail_with.lock().unwrap());
         }
-        let name = snapshot.name;
+        let file = SnapshotFile {
+            name: snapshot.name,
+            prev: snapshot.prev,
+        };
         self.inner.save(store, snapshot).await?;
         self.saves
             .lock()
             .unwrap()
-            .push((tokio::time::Instant::now(), store, name));
+            .push((tokio::time::Instant::now(), store, file));
         Ok(())
     }
 

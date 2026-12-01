@@ -30,7 +30,9 @@ use std::time::Duration;
 use aws_lc_rs::digest;
 use knoggin_core::embed::ModelIdentity;
 use knoggin_core::ops::{ChangeCounters, EmbeddingProgress, ModelState, StoreSummary};
-use knoggin_core::snapshot::{self, SnapshotError, SnapshotName};
+use knoggin_core::snapshot::{
+    ChainPolicy, ChainStats, SnapshotError, SnapshotName, WRITE_CONTENT_FORMAT, must_rebase,
+};
 use knoggin_core::store::request_hash_input;
 use knoggin_core::{MemoryId, Store, StoreId, Timestamp};
 use knoggin_crypto::container::{self, ContainerError};
@@ -226,6 +228,43 @@ struct SaveState {
     next_sequence: u64,
     saved: ChangeCounters,
     restored: Option<RestoreRef>,
+    chain: Option<SavedChain>,
+    rebase: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SavedChain {
+    tip: SnapshotName,
+    stats: ChainStats,
+}
+
+impl SavedChain {
+    fn full(tip: SnapshotName, len: u64) -> Self {
+        Self {
+            tip,
+            stats: ChainStats {
+                base_bytes: len,
+                generations: 1,
+                ..ChainStats::default()
+            },
+        }
+    }
+
+    fn append(&mut self, tip: SnapshotName, len: u64) {
+        self.stats.change_bytes = self.stats.change_bytes.saturating_add(len);
+        self.stats.change_files = self.stats.change_files.saturating_add(1);
+        self.stats.generations = self
+            .stats
+            .generations
+            .saturating_add(u32::from(tip.generation() != self.tip.generation()));
+        self.tip = tip;
+    }
+
+    fn bytes(self) -> u64 {
+        self.stats
+            .base_bytes
+            .saturating_add(self.stats.change_bytes)
+    }
 }
 
 /// One open store.
@@ -510,8 +549,8 @@ struct Decoded {
     current: ChangeCounters,
     summary: StoreSummary,
     estimated: u64,
-    /// The size of the snapshot it was read from.
-    snapshot_bytes: Option<u64>,
+    chain: Option<SavedChain>,
+    rebase: bool,
     /// The account's limit, from the backend's open.
     quota_limit: Option<u64>,
 }
@@ -519,7 +558,7 @@ struct Decoded {
 /// Why loading one snapshot failed.
 enum LoadError {
     /// Not readable under its key, or its content does not decode: try an older one.
-    Corrupt,
+    Corrupt(SnapshotName),
     /// The content format is newer than this build reads.
     FormatTooNew,
     /// The content is larger than the whole budget.
@@ -719,13 +758,13 @@ impl StoreHost {
             let OpenedStore {
                 key,
                 wrapped,
-                read_key,
                 generation,
                 next_sequence,
                 restore,
                 forget_epoch,
                 quota_limit,
-                snapshot,
+                chain,
+                mut rebase,
             } = opened;
             // The counter never goes back: a restored commit always carries one above the
             // record's, so forgets made after it are seen as new.
@@ -734,18 +773,20 @@ impl StoreHost {
             } else {
                 forget_epoch
             };
-            let name = snapshot.as_ref().map(|s| s.name);
             let model = self.config.model.clone();
+            let policy = self.backend.chain_policy();
             let max_len = self.config.memory_budget.unwrap_or(u64::MAX);
             let loaded = tokio::task::spawn_blocking(move || {
                 let now = now();
-                let (mut store, snapshot_bytes) = match snapshot {
+                let mut sources = chain.into_iter();
+                let (mut store, chain) = match sources.next() {
                     None => (Store::create(id, model.clone(), now), None),
-                    Some(source) => {
-                        // No key from its header: unreadable, like a chunk that fails.
-                        let read_key = read_key.ok_or(LoadError::Corrupt)?;
-                        let (store, len) = read_snapshot(id, source, &read_key, max_len)?;
-                        (store, Some(len))
+                    Some(base) => {
+                        let (store, chain, path_needs_full) =
+                            read_chain(id, base, sources, max_len, policy)?;
+                        rebase |= policy.is_some()
+                            && (path_needs_full || store.changes().forgets != raise_to);
+                        (store, Some(chain))
                     }
                 };
                 // Before `saved`: raising the counter alone is not a change to save.
@@ -760,6 +801,7 @@ impl StoreHost {
                 store.on_open(now);
                 if *store.model() != model {
                     store.adopt_model(model);
+                    rebase |= policy.is_some();
                 }
                 store.sweep(now);
                 Ok::<_, LoadError>(Decoded {
@@ -767,7 +809,8 @@ impl StoreHost {
                     current: store.changes(),
                     summary: store.summary(),
                     estimated: store.estimated_bytes(),
-                    snapshot_bytes,
+                    chain,
+                    rebase,
                     quota_limit,
                     store,
                 })
@@ -777,7 +820,7 @@ impl StoreHost {
             // A restore's snapshot that cannot be used ends the restore as failed, and the
             // store opens from its newest: it is never left locked by a restore.
             let unusable = match &loaded {
-                Err(LoadError::Corrupt) => Some("snapshot_unreadable"),
+                Err(LoadError::Corrupt(_)) => Some("snapshot_unreadable"),
                 Err(LoadError::FormatTooNew) => Some("format_too_new"),
                 Err(LoadError::TooLarge) => Some("out_of_memory"),
                 _ => None,
@@ -811,10 +854,10 @@ impl StoreHost {
                 Err(LoadError::Transit) => {
                     return Err(OpenFailure::Other(ApiError::unavailable(2)));
                 }
-                Err(LoadError::Corrupt) => {
+                Err(LoadError::Corrupt(name)) => {
                     tracing::warn!(
                         store_id = %id,
-                        snapshot = %name.map(|n| n.to_string()).unwrap_or_default(),
+                        snapshot = %name,
                         kind = "corrupt",
                         "a snapshot could not be read"
                     );
@@ -823,7 +866,7 @@ impl StoreHost {
                     if restore.is_some() || tries >= MAX_SNAPSHOT_TRIES {
                         return Err(OpenFailure::Locked(LockReason::SnapshotUnreadable));
                     }
-                    after = name;
+                    after = Some(name);
                 }
             }
         }
@@ -846,7 +889,8 @@ impl StoreHost {
             current,
             summary,
             estimated,
-            snapshot_bytes,
+            chain,
+            rebase,
             quota_limit,
         } = decoded;
         let estimated_now = Arc::new(AtomicU64::new(estimated));
@@ -873,6 +917,8 @@ impl StoreHost {
                 next_sequence,
                 saved,
                 restored,
+                chain,
+                rebase,
             }),
             saved: Mutex::new(saved),
             current: Mutex::new(current),
@@ -896,7 +942,7 @@ impl StoreHost {
             events: live::EventLog::new(),
             last_sweep: Mutex::new(now()),
             snapshot_failed: AtomicBool::new(false),
-            snapshot_bytes: Mutex::new(snapshot_bytes),
+            snapshot_bytes: Mutex::new(chain.map(SavedChain::bytes)),
             durable: watch::Sender::new(Durable {
                 forgets: saved.forgets,
                 failures: 0,
@@ -906,7 +952,7 @@ impl StoreHost {
         if current.bookkeeping != saved.bookkeeping {
             lock(&open.timers).bookkeeping_first = Some(Instant::now());
         }
-        if current.forgets != saved.forgets {
+        if rebase || current.forgets != saved.forgets {
             lock(&open.timers).urgent = Some(Instant::now());
         }
         // Over what is left of the budget, read only.
@@ -937,7 +983,10 @@ impl StoreHost {
                 ApiError::unavailable(2)
             }
             BackendError::OverBudget => upload_budget_used(),
-            BackendError::NameTaken | BackendError::OverQuota | BackendError::Unavailable => {
+            BackendError::NameTaken
+            | BackendError::RebaseRequired
+            | BackendError::OverQuota
+            | BackendError::Unavailable => {
                 tracing::warn!(store_id = %id, kind = e.kind(), "opening a store failed");
                 ApiError::unavailable(2)
             }
@@ -1335,7 +1384,7 @@ impl StoreHost {
             .acquire()
             .await
             .map_err(|_| BackendError::Unavailable)?;
-        match schedule::snapshot(self, open).await {
+        match schedule::final_snapshot(self, open).await {
             Ok(()) => {}
             Err(BackendError::OverQuota) if self.only_bookkeeping_unsaved(open) => {}
             Err(e) => return Err(e),
@@ -1363,7 +1412,7 @@ impl StoreHost {
     pub async fn save_all(&self) -> Vec<(StoreId, BackendError)> {
         let mut failed = Vec::new();
         for open in self.open_list() {
-            match schedule::snapshot(self, &open).await {
+            match schedule::final_snapshot(self, &open).await {
                 Ok(()) => {}
                 Err(BackendError::OverQuota) if self.only_bookkeeping_unsaved(&open) => {
                     self.drop_open(&open);
@@ -1539,15 +1588,19 @@ impl<R: Read> Read for Counted<R> {
     }
 }
 
-/// Reads, checks, decrypts and decodes one snapshot, on a blocking thread. Returns the
-/// store and the snapshot's size.
+/// Reads and authenticates one file on a blocking thread.
 fn read_snapshot(
     id: StoreId,
     source: SnapshotSource,
-    key: &DataKey,
     max_len: u64,
-) -> Result<(Store, u64), LoadError> {
-    let SnapshotSource { name, reader } = source;
+) -> Result<(u32, Vec<u8>, u64), LoadError> {
+    let SnapshotSource {
+        file,
+        read_key,
+        reader,
+    } = source;
+    let name = file.name;
+    let key = read_key.ok_or(LoadError::Corrupt(name))?;
     let mut reader = Counted {
         inner: reader,
         read: 0,
@@ -1555,20 +1608,57 @@ fn read_snapshot(
     let from_container = |e: ContainerError| match e {
         ContainerError::Io(_) => LoadError::Transit,
         ContainerError::TooLarge { .. } => LoadError::TooLarge,
-        _ => LoadError::Corrupt,
+        _ => LoadError::Corrupt(name),
     };
     let header = container::read_header_from(&mut reader).map_err(from_container)?;
     header.expect(id, name).map_err(from_container)?;
-    let content = container::open(&header, key, &mut reader as &mut dyn Read, max_len)
+    let content = container::open(&header, &key, &mut reader as &mut dyn Read, max_len)
         .map_err(from_container)?;
-    // The header is trusted only now that a chunk has decrypted under it.
-    let store = snapshot::check_content_format(header.content_format)
-        .and_then(|()| Store::decode(header.content_format, &content))
-        .map_err(|e| match e {
-            SnapshotError::FormatTooNew(_) => LoadError::FormatTooNew,
-            SnapshotError::Corrupt(_) => LoadError::Corrupt,
-        })?;
-    Ok((store, reader.read))
+    Ok((header.content_format, content, reader.read))
+}
+
+/// Opens each change in path order and holds only the current change's plaintext.
+fn read_chain(
+    id: StoreId,
+    base: SnapshotSource,
+    sources: impl Iterator<Item = SnapshotSource>,
+    max_len: u64,
+    policy: Option<ChainPolicy>,
+) -> Result<(Store, SavedChain, bool), LoadError> {
+    let first = base.file.name;
+    if base.file.prev.is_some() {
+        return Err(LoadError::Corrupt(first));
+    }
+    let (format, content, len) = read_snapshot(id, base, max_len)?;
+    let mut chain = SavedChain::full(first, len);
+    let mut rebase = format < WRITE_CONTENT_FORMAT;
+    let mut failed_read = None;
+    let updates = sources.map_while(|source| {
+        let file = source.file;
+        match read_snapshot(id, source, max_len) {
+            Ok((format, content, len)) => {
+                rebase |= policy.is_some_and(|p| {
+                    let new_generation = file.name.generation() != chain.tip.generation();
+                    must_rebase(&p, &chain.stats, len, new_generation).is_some()
+                });
+                chain.append(file.name, len);
+                Some((file, format, content))
+            }
+            Err(e) => {
+                failed_read = Some(e);
+                None
+            }
+        }
+    });
+    let decoded = Store::decode_chain((first, format, &content), updates);
+    if let Some(e) = failed_read {
+        return Err(e);
+    }
+    let store = decoded.map_err(|e| match e {
+        SnapshotError::FormatTooNew(_) => LoadError::FormatTooNew,
+        SnapshotError::Corrupt(_) => LoadError::Corrupt(chain.tip),
+    })?;
+    Ok((store, chain, rebase))
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use knoggin_core::StoreId;
-use knoggin_core::snapshot::SnapshotName;
+use knoggin_core::snapshot::{ChainPolicy, SnapshotFile, SnapshotName};
 use knoggin_core::time::Timestamp;
 use knoggin_crypto::container::{Header, Sealer};
 use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, WrappedKey};
@@ -20,10 +20,14 @@ use crate::error::LockReason;
 /// Opens and saves stores. Used as `Arc<dyn StoreBackend>`.
 #[async_trait]
 pub trait StoreBackend: Send + Sync + fmt::Debug {
+    /// The save policy when the backend supports change files.
+    fn chain_policy(&self) -> Option<ChainPolicy> {
+        None
+    }
+
     /// A new data key for this open's snapshots, the generation, the next sequence, the
-    /// snapshot to load and the key that reads it. With `after`, the newest snapshot below
-    /// that name, because the newest one could not be read. Never a snapshot below the one
-    /// the store's record names as newest.
+    /// path to load and the keys that read it. With `after`, a file at that name could
+    /// not be read. Pick a point below it, at or above the store's recorded newest.
     async fn open(
         &self,
         store: StoreId,
@@ -162,9 +166,6 @@ pub struct OpenedStore {
     pub key: DataKey,
     /// Its wrapped form; every snapshot header carries it and its `kek_id`.
     pub wrapped: WrappedKey,
-    /// The key of the snapshot to load, from that snapshot's own header. `None` when the
-    /// header gives none: the host treats the snapshot as unreadable.
-    pub read_key: Option<DataKey>,
     /// The generation of this open: lease generation on the server, open counter locally.
     pub generation: u64,
     /// The first sequence to write.
@@ -178,8 +179,10 @@ pub struct OpenedStore {
     /// The limit of the store's account. `None`: no cap applies, the host never calls
     /// `reserve` and every commit keeps nothing reserved.
     pub quota_limit: Option<u64>,
-    /// The snapshot to load, or none for a new store.
-    pub snapshot: Option<SnapshotSource>,
+    /// The path to load, full copy first, or empty for a new store.
+    pub chain: Vec<SnapshotSource>,
+    /// Write a fresh full copy after loading the path.
+    pub rebase: bool,
 }
 
 impl fmt::Debug for OpenedStore {
@@ -190,7 +193,8 @@ impl fmt::Debug for OpenedStore {
             .field("restore", &self.restore)
             .field("forget_epoch", &self.forget_epoch)
             .field("quota_limit", &self.quota_limit)
-            .field("snapshot", &self.snapshot.as_ref().map(|s| s.name))
+            .field("chain", &self.chain)
+            .field("rebase", &self.rebase)
             .finish_non_exhaustive()
     }
 }
@@ -221,8 +225,10 @@ pub async fn header_key(
 /// A snapshot to load: its name and a reader over its sealed bytes. The host reads it
 /// inside a blocking task, so a reader that bridges an async download is built lazily.
 pub struct SnapshotSource {
-    /// Its name.
-    pub name: SnapshotName,
+    /// Its name and the file it extends.
+    pub file: SnapshotFile,
+    /// The key for this file. `None` means the header gave no usable key.
+    pub read_key: Option<DataKey>,
     /// The sealed file, header first.
     pub reader: Box<dyn Read + Send>,
 }
@@ -230,7 +236,7 @@ pub struct SnapshotSource {
 impl fmt::Debug for SnapshotSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SnapshotSource")
-            .field("name", &self.name)
+            .field("file", &self.file)
             .finish_non_exhaustive()
     }
 }
@@ -240,6 +246,8 @@ impl fmt::Debug for SnapshotSource {
 pub struct SealedSnapshot {
     /// The name, which the header carries too.
     pub name: SnapshotName,
+    /// The previous file for a change file.
+    pub prev: Option<SnapshotName>,
     /// The header, then each sealed chunk. Sealing happens as the chunks are taken, so
     /// consume it on a blocking thread.
     pub chunks: Sealer,
@@ -265,6 +273,7 @@ impl fmt::Debug for SealedSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SealedSnapshot")
             .field("name", &self.name)
+            .field("prev", &self.prev)
             .field("len", &self.len)
             .field("memory_count", &self.memory_count)
             .field("namespace_count", &self.namespace_count)
@@ -279,6 +288,9 @@ pub enum BackendError {
     /// That sequence exists. Take the next.
     #[error("the snapshot name is taken")]
     NameTaken,
+    /// The backend requires a full copy for the next save.
+    #[error("a full snapshot is required")]
+    RebaseRequired,
     /// The lease is gone: stop serving at once and write nothing more.
     #[error("the lease was lost")]
     LeaseLost,
@@ -309,6 +321,7 @@ impl BackendError {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::NameTaken => "name_taken",
+            Self::RebaseRequired => "rebase_required",
             Self::LeaseLost => "lease_lost",
             Self::Deleted => "deleted",
             Self::OverBudget => "over_budget",
