@@ -42,6 +42,7 @@ const HOUR: i64 = 60 * MINUTE;
 enum PauseAt {
     AfterEvent(AppAction),
     AfterChargedKeep(StoreId),
+    BeforeKeepRollback(StoreId),
     BeforeEvent(AppAction),
     BeforeRestoreSettlement(Uuid),
 }
@@ -59,6 +60,9 @@ impl PauseAt {
                 Self::AfterChargedKeep(store) => {
                     item.sk == store.to_string()
                         && item.doc["kept_bytes"].as_u64().is_some_and(|b| b > 0)
+                }
+                Self::BeforeKeepRollback(store) => {
+                    item.sk == store.to_string() && item.doc["kept_bytes"] == 0
                 }
                 Self::BeforeRestoreSettlement(previous) => {
                     item.doc["restore"].is_null()
@@ -927,6 +931,82 @@ async fn a_same_actor_repeat_does_not_leave_a_refused_owner_charge() {
     let after = env.stores.get(env.personal).await.unwrap().unwrap().value;
     assert_eq!(after.kept_bytes, 0);
     assert!(after.marks.iter().all(|m| m.keepers.is_empty()));
+    assert_eq!(env.stores.used(account).await.unwrap(), LIMIT);
+}
+
+#[tokio::test]
+async fn a_refused_owner_keep_preserves_a_fresh_keep_after_release() {
+    const LIMIT: u64 = 1 << 20;
+    let pause = Arc::new(Mutex::new(None));
+    let env = EdgeEnv::clocked_over(
+        |c| c.stored_bytes_per_user = Some(LIMIT),
+        |inner| {
+            Arc::new(PausingDb {
+                inner,
+                pause: pause.clone(),
+            })
+        },
+    )
+    .await;
+    remember(&env, "one").await;
+    let snap = saved(&env).await;
+    let bytes = item(&env, &snap).await.unwrap()["restoreBytes"]
+        .as_u64()
+        .unwrap();
+    assert!(bytes > 0);
+    let filler = env.app("Filler").await;
+    let account = Account::Owner(env.user);
+    let used = env.stores.used(account).await.unwrap();
+    env.stores
+        .update(env.user, filler, |r| {
+            r.snapshot_bytes = LIMIT - used;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+
+    // Pause after the first request detects the overage and prepares its rollback.
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::BeforeKeepRollback(env.personal));
+    let (first, approved) = tokio::join!(patch(&env, &snap, json!({ "kept": true })), async {
+        wait_for_write(reached).await;
+        let first = env.stores.get(env.personal).await.unwrap().unwrap().value;
+        let refused_keeper = first.marks.iter().flat_map(|m| &m.keepers).next().unwrap();
+        assert_eq!(first.kept_bytes, bytes);
+        assert_eq!(env.stores.used(account).await.unwrap(), LIMIT + bytes);
+
+        let r = patch(&env, &snap, json!({ "kept": false })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert_eq!(r.json["kept"], false);
+        assert_eq!(env.stores.used(account).await.unwrap(), LIMIT);
+        env.stores
+            .update(env.user, filler, |r| {
+                r.snapshot_bytes -= bytes;
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+
+        let r = patch(&env, &snap, json!({ "kept": true })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        assert_eq!(r.json["kept"], true);
+        let approved = env.stores.get(env.personal).await.unwrap().unwrap().value;
+        let keeper = approved
+            .marks
+            .iter()
+            .flat_map(|m| &m.keepers)
+            .next()
+            .unwrap();
+        assert_eq!(keeper.by, refused_keeper.by);
+        assert!(refused_keeper.request_id.is_some() && keeper.request_id.is_some());
+        assert_ne!(keeper.request_id, refused_keeper.request_id);
+        assert_eq!(approved.kept_bytes, bytes);
+        resume.send(()).unwrap();
+        approved
+    });
+    assert_keep_quota(&first);
+    let after = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!(after.kept_bytes, bytes);
+    assert_eq!(after.marks, approved.marks);
     assert_eq!(env.stores.used(account).await.unwrap(), LIMIT);
 }
 

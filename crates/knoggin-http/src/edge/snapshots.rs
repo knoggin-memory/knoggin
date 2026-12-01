@@ -29,8 +29,8 @@ use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{StoreId, UserId};
 use knoggin_state::record::{
     Account, Actor, AppAction, AppEvent, BeginRefused, Keeper, KeeperId, Mark, MarksFull, Newest,
-    PendingPurge, RestoreAsk, RestoreRefused, RestoreState, SnapshotText, StoreRecord,
-    StoreRestore,
+    PendingPurge, ReplacedKeep, RestoreAsk, RestoreRefused, RestoreState, SnapshotText,
+    StoreRecord, StoreRestore,
 };
 use knoggin_state::{StateError, Versioned};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -946,7 +946,7 @@ fn replace_key_made(r: &mut StoreRecord, now: i64) {
 
 /// The previous keep by this actor, if replaced, and whether it added a charge.
 struct KeepChange {
-    previous: Option<(Keeper, u64)>,
+    previous: Option<ReplacedKeep>,
     counted: bool,
 }
 
@@ -971,12 +971,7 @@ fn keep_in(
     // An operator's keep counts against nobody: it adds no bytes, and is never undone for
     // the account's allowance.
     let counted = !keeper.operator && !mark.is_some_and(|m| m.counts_at(now));
-    let previous = mark.and_then(|m| {
-        m.keepers
-            .iter()
-            .find(|k| k.by == keeper.by)
-            .map(|k| (*k, m.counted_bytes))
-    });
+    let previous = mark.and_then(|m| m.keep_for_undo(keeper.by));
     // ponytail: each kept point counts its whole path; points that share files (change
     // files of one chain) count them twice until keeps are counted from one listing
     r.keep(name, keeper, bytes, now).map_err(marks_full)?;
@@ -1027,11 +1022,15 @@ async fn fits_owner_after_keep(
         after.id,
         |old, new| mark_events(edge, None, name, old, new),
         |r| {
-            // A repeat by this actor may have reused the refused owner charge.
+            // A repeat may replace the keeper's request ID while the same charge is held.
             let current = r
                 .marks
                 .iter()
-                .find(|m| m.name == at)
+                .find(|m| {
+                    m.name == at
+                        && m.owner_charge_id.is_some()
+                        && m.owner_charge_id == keeper.request_id
+                })
                 .and_then(|m| m.keepers.iter().find(|k| k.by == keeper.by && !k.operator));
             if let Some(&current) = current {
                 r.undo_keep(at, current, change.previous, now);

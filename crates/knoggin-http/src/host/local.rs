@@ -1327,6 +1327,7 @@ mod tests {
                         request_id: None,
                     }],
                     counted_bytes: MIB,
+                    owner_charge_id: None,
                     by_key: false,
                 });
                 r.kept_bytes = MIB;
