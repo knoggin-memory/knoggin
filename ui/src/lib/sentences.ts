@@ -180,6 +180,9 @@ export const SNAPSHOTS = {
     'Agents using this store wait a few seconds while it restores.',
     'Keys, people and the app’s name do not change.',
   ],
+  /** The extra line of the delete-app dialog when the app has kept snapshots. */
+  keptGoToo: (n: number, days: number) =>
+    `This also removes ${n} kept ${plural(n, 'snapshot', 'snapshots')} when ${days === 1 ? 'the day is' : `the ${days} days are`} over.`,
   bringsBack: (at: string | null) =>
     at ? `This brings back memories that were forgotten on ${at}.` : 'This brings back memories that were forgotten since.',
 };

@@ -70,6 +70,8 @@ describe('fixed sentences', () => {
       'Keys, people and the app’s name do not change.',
     ]);
     expect(SNAPSHOTS.bringsBack('27 Nov 14:05')).toBe('This brings back memories that were forgotten on 27 Nov 14:05.');
+    expect(SNAPSHOTS.keptGoToo(3, 7)).toBe('This also removes 3 kept snapshots when the 7 days are over.');
+    expect(SNAPSHOTS.keptGoToo(1, 1)).toBe('This also removes 1 kept snapshot when the day is over.');
   });
   it('refused snapshot actions', () => {
     expect(snapshotRefusal('would_undo_forget')).toBe('This snapshot is from before a forget. Restoring it brings the forgotten memories back.');
