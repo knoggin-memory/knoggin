@@ -112,7 +112,7 @@ pub fn build(image: &str, skip_model: bool) {
     assert!(build.status().unwrap().success(), "the image build failed");
 }
 
-fn random_hex(bytes: usize) -> String {
+pub fn random_hex(bytes: usize) -> String {
     let mut buf = vec![0u8; bytes];
     aws_lc_rs::rand::fill(&mut buf).unwrap();
     buf.iter().map(|b| format!("{b:02x}")).collect()
@@ -162,7 +162,7 @@ pub fn free_prefix(avoid: &[&str]) -> String {
 
 /// Writes the stack's secret files into `dir` (mode 0700, files 0444), and
 /// returns every secret value, for the log searches.
-fn write_secrets(dir: &Path) -> Vec<String> {
+pub fn write_secrets(dir: &Path) -> Vec<String> {
     std::fs::create_dir(dir).unwrap();
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     let mut values = Vec::new();
@@ -309,6 +309,8 @@ pub struct Stack {
     pub prefix: String,
     pub port: u16,
     pub issuer_port: u16,
+    /// `auth.issuer` of the server: [`ISSUER`] on the one-host stack.
+    pub issuer: String,
     /// `http://127.0.0.1:<port>`, which is also `server.public_url`.
     pub base: String,
     /// Every secret value the stack was configured with.
@@ -403,6 +405,7 @@ impl Stack {
             prefix: free_prefix(avoid),
             port,
             issuer_port,
+            issuer: ISSUER.to_owned(),
             base: format!("http://127.0.0.1:{port}"),
             secrets,
             image: image.to_owned(),
@@ -417,11 +420,18 @@ impl Stack {
     /// A deployed stack at `base`, reached over the network only: nothing to build,
     /// start or tear down, and no secrets of its own.
     pub fn remote(base: &str) -> Self {
+        Self::forwarded(base, ISSUER, 0)
+    }
+
+    /// The same, with the test issuer `issuer` reached at the loopback port
+    /// `issuer_port` (a port-forward into a cluster).
+    pub fn forwarded(base: &str, issuer: &str, issuer_port: u16) -> Self {
         Self {
             project: String::new(),
             prefix: String::new(),
             port: 0,
-            issuer_port: 0,
+            issuer_port,
+            issuer: issuer.to_owned(),
             base: base.to_owned(),
             secrets: Vec::new(),
             image: String::new(),
@@ -670,7 +680,7 @@ impl Stack {
             .unwrap()
             .as_secs();
         let claims = json!({
-            "iss": ISSUER, "sub": sub, "aud": self.base, "iat": now, "exp": now + 3600,
+            "iss": self.issuer, "sub": sub, "aud": self.base, "iat": now, "exp": now + 3600,
             "email": format!("{sub}@test.example"), "email_verified": true, "name": sub,
         });
         self.http
@@ -700,7 +710,7 @@ impl Stack {
         let login_cookie = cookie(login.headers(), "knoggin_login").expect("a login cookie");
         let to = location(login.headers());
         let to = to
-            .strip_prefix(ISSUER)
+            .strip_prefix(self.issuer.as_str())
             .map(|rest| format!("http://127.0.0.1:{}{rest}", self.issuer_port))
             .expect("a redirect to the test issuer");
         let back = self.http.get(&to).send().await.unwrap();

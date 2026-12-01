@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The stand-ins of the Kubernetes suite, in their own namespace: Postgres and the S3
+# stand-in of the one-host stack, by the same pinned digests (tests/images.toml), and the
+# test sign-in service from the image under test. tests/support/kind.rs fills in the
+# @NAMES@, and makes the Secret `deps` (the Postgres logins and the S3 identities) and
+# the ConfigMap `db-init` (deploy/docker/db-init.sh) first.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: "@NS@"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: postgres }
+  template:
+    metadata:
+      labels: { app: postgres }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      containers:
+        - name: postgres
+          image: "@POSTGRES@"
+          env:
+            - { name: POSTGRES_PASSWORD_FILE, value: /run/secrets/postgres_superuser_password }
+            - { name: POSTGRES_DB, value: knoggin }
+          ports:
+            - { containerPort: 5432 }
+          # Over TCP: during its first start Postgres listens on its socket only.
+          readinessProbe:
+            exec:
+              command: [pg_isready, -h, 127.0.0.1, -U, postgres, -d, knoggin]
+            periodSeconds: 2
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql }
+            - { name: secrets, mountPath: /run/secrets, readOnly: true }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+      volumes:
+        - { name: data, emptyDir: {} }
+        - { name: secrets, secret: { secretName: deps } }
+        - { name: init, configMap: { name: db-init, defaultMode: 0555 } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: "@NS@"
+spec:
+  selector: { app: postgres }
+  ports:
+    - { port: 5432, targetPort: 5432 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: object-store
+  namespace: "@NS@"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: object-store }
+  template:
+    metadata:
+      labels: { app: object-store }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      # The image's own user, as on one host.
+      securityContext: { runAsUser: 1000, runAsGroup: 1000 }
+      containers:
+        - name: weed
+          image: "@SEAWEEDFS@"
+          command: [/bin/sh, -c]
+          args:
+            - exec weed server -dir=/data -ip.bind=0.0.0.0 -master.telemetry=false -s3 -s3.port=8333 -s3.port.iceberg=0 -s3.port.lance=0 -s3.config=/config/s3.json
+          ports:
+            - { containerPort: 8333 }
+          readinessProbe:
+            httpGet: { path: /cluster/status, port: 9333 }
+            periodSeconds: 2
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: config, mountPath: /config, readOnly: true }
+      volumes:
+        - { name: data, emptyDir: {} }
+        - name: config
+          secret:
+            secretName: deps
+            items:
+              - { key: s3.json, path: s3.json }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: object-store
+  namespace: "@NS@"
+spec:
+  selector: { app: object-store }
+  ports:
+    - { port: 8333, targetPort: 8333 }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: test-issuer
+  namespace: "@NS@"
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: test-issuer }
+  template:
+    metadata:
+      labels: { app: test-issuer }
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 1
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: issuer
+          image: "@KNOGGIN@"
+          args: [test-issuer, --bind, "0.0.0.0:9000", --issuer-url, "@ISSUER@"]
+          env:
+            - { name: KNOGGIN_TEST_MODE, value: "1" }
+          ports:
+            - { containerPort: 9000 }
+          readinessProbe:
+            tcpSocket: { port: 9000 }
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: test-issuer
+  namespace: "@NS@"
+spec:
+  selector: { app: test-issuer }
+  ports:
+    - { port: 9000, targetPort: 9000 }
