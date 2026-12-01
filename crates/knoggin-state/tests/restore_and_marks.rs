@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The restore and mark methods of the store record: what a restore request checks, how a
+//! restore ends, and how marks count toward the kept bytes and leave again.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use knoggin_core::{StoreId, UserId};
+use knoggin_state::record::{
+    Actor, BeginRefused, Keeper, KeeperId, MAX_MARKS, MarkKind, MarksFull, Newest, OtherRestore,
+    RESTORE_GAP_MS, RestoreAsk, RestoreRefused, RestoreState, StoreKind, StoreRecord,
+};
+use uuid::Uuid;
+
+const MIN: i64 = 60_000;
+const HOUR: i64 = 60 * MIN;
+const DAY: i64 = 24 * HOUR;
+/// 2023-11-14T22:10:00Z.
+const T0: i64 = 1_699_999_800_000;
+
+fn n(generation: u64, sequence: u64) -> Newest {
+    Newest {
+        generation,
+        sequence,
+    }
+}
+
+/// A store whose newest snapshot is 1-9.
+fn record() -> StoreRecord {
+    let mut r = StoreRecord::new(
+        StoreId::from_uuid(Uuid::now_v7()),
+        UserId::from_uuid(Uuid::now_v7()),
+        StoreKind::Personal,
+        "Personal".into(),
+        T0,
+    );
+    r.newest = Some(n(1, 9));
+    r
+}
+
+fn ask(target: Newest) -> RestoreAsk {
+    RestoreAsk {
+        id: Uuid::now_v7(),
+        target,
+        by: Actor::Local,
+        person: true,
+        undo_forgets: false,
+        below_floor: false,
+        undoes: None,
+        scope_restore: None,
+    }
+}
+
+fn keeper(by: KeeperId) -> Keeper {
+    Keeper {
+        by,
+        operator: false,
+        at_ms: T0,
+        until_ms: None,
+    }
+}
+
+#[test]
+fn a_restore_request_writes_both_fields_and_refuses_a_second_one() {
+    let mut r = record();
+    let a = ask(n(1, 3));
+    r.begin_restore(&a, T0).unwrap();
+    assert_eq!(r.restore.unwrap().target, n(1, 3));
+    let last = r.last_restore.clone().unwrap();
+    assert_eq!(
+        (last.id, last.state, last.at_ms, last.recent_ms),
+        (a.id, RestoreState::Waiting, T0, vec![T0])
+    );
+    let before = r.clone();
+    assert_eq!(
+        r.begin_restore(&ask(n(1, 4)), T0 + HOUR),
+        Err(BeginRefused::Refused(RestoreRefused::Waiting))
+    );
+    assert_eq!(r, before, "nothing written when refused");
+}
+
+#[test]
+fn a_store_marked_deleted_takes_no_restore() {
+    let mut r = record();
+    r.deleted_at_ms = Some(T0);
+    assert_eq!(
+        r.begin_restore(&ask(n(1, 3)), T0),
+        Err(BeginRefused::Deleted)
+    );
+}
+
+#[test]
+fn one_restore_in_five_minutes_and_six_an_hour() {
+    let mut r = record();
+    let first = ask(n(1, 3));
+    r.begin_restore(&first, T0).unwrap();
+    r.cancel_restore(Some(T0));
+    assert_eq!(
+        r.begin_restore(&ask(n(1, 4)), T0 + MIN),
+        Err(BeginRefused::RateLimited {
+            retry_after_ms: RESTORE_GAP_MS - MIN
+        })
+    );
+    // The undo of the last restore skips the five minutes.
+    let undo = RestoreAsk {
+        undoes: Some(first.id),
+        ..ask(n(1, 9))
+    };
+    r.begin_restore(&undo, T0 + MIN).unwrap();
+    r.cancel_restore(Some(T0 + MIN));
+    for i in 2..6 {
+        r.begin_restore(&ask(n(1, 4)), T0 + i * 6 * MIN).unwrap();
+        r.cancel_restore(Some(T0 + i * 6 * MIN));
+    }
+    // Six within the hour: the seventh waits until the first is an hour old.
+    let at = T0 + 40 * MIN;
+    assert_eq!(
+        r.begin_restore(&ask(n(1, 4)), at),
+        Err(BeginRefused::RateLimited {
+            retry_after_ms: T0 + HOUR - at
+        })
+    );
+    r.begin_restore(&ask(n(1, 4)), T0 + HOUR).unwrap();
+    assert_eq!(r.last_restore.unwrap().recent_ms.len(), 6);
+}
+
+#[test]
+fn only_a_person_brings_forgotten_memories_back() {
+    let mut r = record();
+    r.note_forget(n(1, 5), 1, T0);
+    for by in [
+        Actor::Key(Uuid::now_v7()),
+        Actor::User(UserId::from_uuid(Uuid::now_v7())),
+    ] {
+        for undo_forgets in [false, true] {
+            let key = RestoreAsk {
+                by,
+                person: false,
+                undo_forgets,
+                ..ask(n(1, 3))
+            };
+            assert_eq!(
+                r.clone().begin_restore(&key, T0 + MIN),
+                Err(BeginRefused::PersonNeeded)
+            );
+        }
+    }
+    // A key may restore a snapshot from after the forget.
+    let key = RestoreAsk {
+        by: Actor::Key(Uuid::now_v7()),
+        person: false,
+        ..ask(n(1, 6))
+    };
+    r.clone().begin_restore(&key, T0 + MIN).unwrap();
+    // A person must confirm.
+    assert_eq!(
+        r.clone().begin_restore(&ask(n(1, 3)), T0 + MIN),
+        Err(BeginRefused::Refused(RestoreRefused::UndoesForgets))
+    );
+    let yes = RestoreAsk {
+        undo_forgets: true,
+        ..ask(n(1, 3))
+    };
+    r.begin_restore(&yes, T0 + MIN).unwrap();
+    assert!(r.last_restore.unwrap().undo_forgets);
+}
+
+#[test]
+fn below_the_floor_is_refused_before_the_person_check() {
+    let mut r = record();
+    r.note_forget(n(1, 5), 1, T0);
+    let key = RestoreAsk {
+        person: false,
+        ..ask(n(1, 3))
+    };
+    assert_eq!(
+        r.begin_restore(&key, T0 + 2 * DAY),
+        Err(BeginRefused::Refused(RestoreRefused::BelowFloor))
+    );
+}
+
+#[test]
+fn a_restore_finishes_only_by_its_own_id_and_marks_what_it_replaced() {
+    let mut r = record();
+    let a = ask(n(1, 3));
+    r.begin_restore(&a, T0).unwrap();
+    r.note_open(n(2, 1), true);
+    assert_eq!(
+        r.last_restore.as_ref().unwrap().state,
+        RestoreState::Running
+    );
+    assert_eq!(
+        r.finish_restore(Uuid::now_v7(), n(2, 1), Some(n(1, 9)), 0, T0 + MIN, 7),
+        Err(OtherRestore)
+    );
+    assert_eq!(
+        r.finish_restore(a.id, n(2, 1), Some(n(1, 9)), 0, T0 + MIN, 7),
+        Ok(false)
+    );
+    assert_eq!(r.restore, None);
+    let last = r.last_restore.clone().unwrap();
+    assert_eq!(
+        (last.state, last.before),
+        (RestoreState::Done, Some(n(1, 9)))
+    );
+    let mark = &r.marks[0];
+    assert_eq!(
+        (mark.name, mark.kind, mark.keep_until_ms),
+        (n(1, 9), MarkKind::BeforeRestore, Some(T0 + MIN + 7 * DAY))
+    );
+    // Finished: a second finish is refused.
+    assert_eq!(
+        r.finish_restore(a.id, n(2, 2), Some(n(2, 1)), 0, T0 + 2 * MIN, 7),
+        Err(OtherRestore)
+    );
+}
+
+#[test]
+fn only_three_before_restore_marks_are_held() {
+    let mut r = record();
+    let mut now = T0;
+    for g in 2..=5 {
+        let a = ask(n(1, 3));
+        r.begin_restore(&a, now).unwrap();
+        let before = r.newest.unwrap();
+        r.finish_restore(a.id, n(g, 1), Some(before), 0, now, 7)
+            .unwrap();
+        r.newest = Some(n(g, 1));
+        now += 10 * MIN;
+    }
+    let mut held: Vec<Newest> = r
+        .marks
+        .iter()
+        .filter(|m| m.kind == MarkKind::BeforeRestore)
+        .map(|m| m.name)
+        .collect();
+    held.sort();
+    assert_eq!(held, [n(2, 1), n(3, 1), n(4, 1)]);
+    // The oldest went back to an ordinary snapshot that nobody keeps: dropped.
+    assert!(r.marks.iter().all(|m| m.name != n(1, 9)));
+}
+
+#[test]
+fn a_failed_cancelled_or_expired_restore_clears_the_waiting_one() {
+    for (end, state, reason) in [
+        (0, RestoreState::Failed, Some("snapshot_missing")),
+        (1, RestoreState::Cancelled, None),
+        (2, RestoreState::Expired, None),
+    ] {
+        let mut r = record();
+        r.begin_restore(&ask(n(1, 3)), T0).unwrap();
+        match end {
+            0 => r.fail_restore("snapshot_missing", Some(T0)),
+            1 => r.cancel_restore(Some(T0)),
+            _ => r.expire_restore(Some(T0)),
+        }
+        assert_eq!(r.restore, None);
+        let last = r.last_restore.unwrap();
+        assert_eq!((last.state, last.reason.as_deref()), (state, reason));
+    }
+    // Ending an ended restore changes nothing.
+    let mut r = record();
+    r.begin_restore(&ask(n(1, 3)), T0).unwrap();
+    r.cancel_restore(Some(T0));
+    r.fail_restore("snapshot_missing", Some(T0));
+    assert_eq!(r.last_restore.unwrap().state, RestoreState::Cancelled);
+}
+
+#[test]
+fn a_keep_counts_its_bytes_once_and_a_release_gives_them_back() {
+    let mut r = record();
+    let user = KeeperId::User(UserId::from_uuid(Uuid::now_v7()));
+    let set = KeeperId::Set(Uuid::now_v7());
+    r.keep(n(1, 4), keeper(user), 100, T0).unwrap();
+    assert_eq!(r.kept_bytes, 100);
+    // A second keeper of a kept snapshot adds nothing; the same keeper again replaces.
+    r.keep(n(1, 4), keeper(set), 100, T0).unwrap();
+    r.keep(n(1, 4), keeper(user), 100, T0).unwrap();
+    assert_eq!((r.kept_bytes, r.marks[0].keepers.len()), (100, 2));
+    r.keep(n(1, 5), keeper(user), 30, T0).unwrap();
+    assert_eq!(r.kept_bytes, 130);
+    r.release(n(1, 4), user, T0);
+    assert_eq!(r.kept_bytes, 130, "the set still keeps it");
+    r.release(n(1, 4), set, T0);
+    assert_eq!(r.kept_bytes, 30);
+    assert!(r.marks.iter().all(|m| m.name != n(1, 4)), "dropped");
+    let thin = r.thin_marks(T0);
+    assert_eq!((thin.len(), thin[0].kept), (1, true));
+}
+
+#[test]
+fn marks_that_protect_nothing_are_dropped() {
+    let mut r = record();
+    let user = KeeperId::User(UserId::from_uuid(Uuid::now_v7()));
+    // A set that is not kept keeps until its time.
+    let until = Keeper {
+        until_ms: Some(T0 + HOUR),
+        ..keeper(KeeperId::Set(Uuid::now_v7()))
+    };
+    r.keep(n(1, 2), until, 10, T0).unwrap();
+    // Manual until a day from now.
+    let manual = r.mark_of(n(1, 3), T0).unwrap();
+    manual.kind = MarkKind::Manual;
+    manual.keep_until_ms = Some(T0 + DAY);
+    // Deleted, due in a day; and kept below a forget.
+    r.mark_of(n(1, 6), T0).unwrap().delete_due_ms = Some(T0 + DAY);
+    r.keep(n(1, 4), keeper(user), 50, T0).unwrap();
+    r.note_forget(n(1, 5), 1, T0);
+    assert_eq!(r.kept_bytes, 60);
+    r.drop_spent_marks(T0 + MIN);
+    assert_eq!(r.marks.len(), 4);
+    // An hour on the set's keep ends: its bytes go, and its mark with them.
+    r.drop_spent_marks(T0 + HOUR);
+    assert_eq!(r.kept_bytes, 50);
+    assert!(r.marks.iter().all(|m| m.name != n(1, 2)));
+    // The forget's day ends: below the floor nothing is kept, kept or not.
+    let due = r.pending_purges[0].due_ms;
+    r.drop_spent_marks(due);
+    assert_eq!(r.kept_bytes, 0);
+    assert_eq!(
+        r.marks.iter().map(|m| m.name).collect::<Vec<_>>(),
+        [n(1, 6)]
+    );
+    // A deleted mark stays an hour past its time, for the pass that removes the snapshot.
+    r.drop_spent_marks(T0 + DAY + HOUR);
+    assert_eq!(r.marks.len(), 1);
+    r.drop_spent_marks(T0 + DAY + HOUR + 1);
+    assert!(r.marks.is_empty());
+}
+
+#[test]
+fn a_new_mark_past_the_limit_is_refused() {
+    let mut r = record();
+    for s in 0..MAX_MARKS as u64 {
+        r.mark_of(n(1, s + 1), T0).unwrap();
+    }
+    assert_eq!(r.mark_of(n(2, 1), T0).err(), Some(MarksFull));
+    assert_eq!(
+        r.keep(n(2, 1), keeper(KeeperId::Local), 1, T0),
+        Err(MarksFull)
+    );
+    // An existing mark is still found.
+    assert!(r.mark_of(n(1, 1), T0).is_ok());
+}

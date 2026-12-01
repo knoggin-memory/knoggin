@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 
+use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::{DataKey, LocalKeyProvider, testing::test_key_set, testing::test_provider};
@@ -28,8 +29,10 @@ use crate::db::{Clock, Cond, Item, MAX_WRITES, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::meta::ProviderCursor;
 use crate::record::{
-    Account, Container, ContainerState, EndKind, Holder, Leader, Lease, LeaseState, ParkReason,
-    Permission, Rollout, Slot, StopReason, StoreKey, StoreKind, StoreRecord, Versioned, utc_day,
+    Account, Actor, ChainFigures, Container, ContainerState, EndKind, Holder, Keeper, KeeperId,
+    Leader, Lease, LeaseState, MarkKind, NameRange, Newest, ParkReason, Permission, RebaseDue,
+    RestoreAsk, Rollout, Slot, SnapshotText, StopReason, StoreKey, StoreKind, StoreRecord,
+    Versioned, utc_day,
 };
 use crate::reseal::{self, Report};
 use crate::seal::FieldKeys;
@@ -113,6 +116,8 @@ pub async fn conformance(db: Arc<dyn StateDb>, clock: &TestClock) {
     leases_and_containers(&db, clock).await;
     leases_are_kept_per_slot(&db, clock).await;
     a_store_record_names_its_slot(&db, &keys, clock).await;
+    marks_restores_and_chain_figures_round_trip(&db, &keys, clock).await;
+    a_snapshot_name_and_note_are_sealed(&db, &keys, clock).await;
     leader_and_rollout(&db, clock).await;
     erase_cases(&db, &keys, clock).await;
     field_key_rotation(&db, &keys).await;
@@ -1928,6 +1933,151 @@ async fn leader_and_rollout(db: &Arc<dyn StateDb>, clock: &TestClock) {
     assert_eq!(meta.provider_cursor().await.unwrap().unwrap().value, empty);
 }
 
+/// Marks, the last restore, left-behind ranges, chain figures and the full-copy wait
+/// round-trip on the store record, and the lifecycle task's view reads the marks and the
+/// restore target without the field key.
+async fn marks_restores_and_chain_figures_round_trip(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    let users = Users::new(db.clone(), keys.clone());
+    let stores = Stores::new(db.clone(), keys.clone());
+    let now = clock.now();
+    let user = make_user(&users, "https://issuer.example", "marks", now)
+        .await
+        .value;
+    let id = user.personal_store_id;
+    let at = |sequence| Newest {
+        generation: 1,
+        sequence,
+    };
+    let mut expected = stores.get_of(user.id, id).await.unwrap().unwrap().value;
+    expected.newest = Some(at(9));
+    expected
+        .begin_restore(
+            &RestoreAsk {
+                id: Uuid::now_v7(),
+                target: at(3),
+                by: Actor::User(user.id),
+                person: true,
+                undo_forgets: false,
+                below_floor: false,
+                undoes: None,
+                scope_restore: Some(Uuid::now_v7()),
+            },
+            now,
+        )
+        .unwrap();
+    let keeper = Keeper {
+        by: KeeperId::User(user.id),
+        operator: true,
+        at_ms: now,
+        until_ms: None,
+    };
+    expected.keep(at(4), keeper, 1234, now).unwrap();
+    let manual = expected.mark_of(at(5), now).unwrap();
+    manual.kind = MarkKind::Manual;
+    manual.keep_until_ms = Some(now + MILLIS_PER_DAY);
+    manual.delete_due_ms = Some(now + 2 * MILLIS_PER_DAY);
+    manual.by_key = true;
+    expected.left_behind.push(NameRange {
+        from: at(1),
+        to: at(2),
+    });
+    expected.chain = Some(ChainFigures {
+        base: at(6),
+        tip: at(9),
+        base_bytes: 5000,
+        change_bytes: 300,
+        change_files: 3,
+        generations: 1,
+    });
+    expected.rebase = Some(RebaseDue {
+        since_ms: now,
+        attempts: 2,
+        next_try_ms: now + 1000,
+    });
+    stores
+        .update(user.id, id, |r| {
+            *r = expected.clone();
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let read = stores.get_of(user.id, id).await.unwrap().unwrap().value;
+    assert_eq!(read, expected);
+    assert_eq!(read.kept_bytes, 1234);
+    // The lifecycle view: no field key.
+    let view = crate::thin_targets(&**db)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|t| t.store == id)
+        .unwrap();
+    assert_eq!(view.thin_marks(now), expected.thin_marks(now));
+    assert_eq!(view.thin_marks(now).len(), 2);
+    assert_eq!(view.restore.map(|r| r.target), Some(at(3)));
+    let again = view.read_again(&**db).await.unwrap().unwrap();
+    assert_eq!(again.thin_marks(now), expected.thin_marks(now));
+}
+
+/// A snapshot's name and note are sealed, open only with the field key, are listed per
+/// store, and go when both are cleared.
+async fn a_snapshot_name_and_note_are_sealed(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    let users = Users::new(db.clone(), keys.clone());
+    let stores = Stores::new(db.clone(), keys.clone());
+    let user = make_user(&users, "https://issuer.example", "texts", clock.now())
+        .await
+        .value;
+    let id = user.personal_store_id;
+    let name = SnapshotName::new(1, 3).unwrap();
+    let text = SnapshotText {
+        name: Some(s("marker-snapshot-name")),
+        note: Some(s("marker-snapshot-note")),
+    };
+    stores.set_snapshot_text(id, name, &text).await.unwrap();
+    let doc = raw(&**db, &keys::snapshot_texts(id), &name.to_string()).await;
+    for field in ["name", "note"] {
+        let sealed = doc[field].as_str().unwrap();
+        assert!(!sealed.contains("marker"), "{field} is sealed");
+    }
+    assert_eq!(
+        stores.snapshot_text(id, name).await.unwrap().unwrap().value,
+        text
+    );
+    let other = Stores::new(db.clone(), numbered_field_keys(9));
+    assert!(other.snapshot_text(id, name).await.is_err());
+    // Only a note.
+    let later = SnapshotName::new(1, 7).unwrap();
+    let note = SnapshotText {
+        name: None,
+        note: Some(s("marker-only-note")),
+    };
+    stores.set_snapshot_text(id, later, &note).await.unwrap();
+    let listed = stores.snapshot_texts(id).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|(n, t)| (*n, t.value.clone()))
+            .collect::<Vec<_>>(),
+        [(name, text), (later, note)]
+    );
+    // Cleared: the item goes.
+    let empty = SnapshotText {
+        name: None,
+        note: None,
+    };
+    stores.set_snapshot_text(id, name, &empty).await.unwrap();
+    stores.set_snapshot_text(id, later, &empty).await.unwrap();
+    assert!(stores.snapshot_texts(id).await.unwrap().is_empty());
+    assert!(stores.snapshot_text(id, name).await.unwrap().is_none());
+}
+
 async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock) {
     let users = Users::new(db.clone(), keys.clone());
     let stores = Stores::new(db.clone(), keys.clone());
@@ -1979,6 +2129,14 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
         .await
         .unwrap();
 
+    let text = SnapshotText {
+        name: Some(s("marker-snapshot-gina")),
+        note: None,
+    };
+    stores
+        .set_snapshot_text(app_id, SnapshotName::new(1, 1).unwrap(), &text)
+        .await
+        .unwrap();
     stores
         .update(gina.id, app_id, |r| {
             r.deleted_at_ms = Some(t0);
@@ -2041,6 +2199,13 @@ async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestC
             .await
             .unwrap()
             .is_empty()
+    );
+    assert!(
+        db.query(&keys::snapshot_texts(app_id), "", 10, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a snapshot's name and note go with the store"
     );
     assert_eq!(
         db.query(&keys::user_store_names(gina.id), "", 10, None)
@@ -2277,7 +2442,7 @@ pub async fn walk_conformance(
     assert_eq!(
         report,
         Report {
-            items_resealed: 17,
+            items_resealed: 18,
             sessions_ended: 1,
             unclaimed_removed: 3,
         }
@@ -2303,6 +2468,17 @@ async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixtur
         .unwrap()
         .value
         .id;
+    Stores::new(db.clone(), keys.clone())
+        .set_snapshot_text(
+            app,
+            SnapshotName::new(1, 1).unwrap(),
+            &SnapshotText {
+                name: Some(s("marker-snapshot-name")),
+                note: Some(s("marker-snapshot-note")),
+            },
+        )
+        .await
+        .unwrap();
     let (_, key_hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
     ApiKeys::new(db.clone(), keys.clone())
         .create(
@@ -2557,6 +2733,7 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
             "key",
             "lease",
             "meta",
+            "snapshots",
             "store",
             "store-keys",
             "sub",

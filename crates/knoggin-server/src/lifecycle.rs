@@ -126,7 +126,9 @@ impl Lifecycle {
                         o.key,
                         SnapshotObject {
                             name,
+                            prev: None,
                             last_modified: o.last_modified,
+                            size_bytes: o.size,
                         },
                     ))
                 })
@@ -138,22 +140,28 @@ impl Lifecycle {
             let pending = target.not_due_firsts(now_ms);
             let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
             let abandoned = target.abandoned_names(&names, now_ms);
+            let marks = target.thin_marks(now_ms);
             let rules = ThinRules {
                 newest: target.newest.and_then(Newest::name),
                 restore: target.restore.and_then(|r| r.target.name()),
                 floor: target.floor_at(now_ms).and_then(Newest::name),
                 pending: &pending,
+                marks: &marks,
                 abandoned: &abandoned,
                 retention_days: self.retention.days,
-                ..ThinRules::default()
             };
             let labels = thin(&objects, &rules, now);
-            let doomed: Vec<String> = keys
+            // Highest name first, so a pass that stops half-way leaves no file that a
+            // remaining one is built on missing.
+            let mut doomed: Vec<(SnapshotName, String)> = keys
                 .into_iter()
+                .zip(&objects)
                 .zip(labels)
                 .filter(|(_, label)| label.is_none())
-                .map(|(key, _)| key)
+                .map(|((key, o), _)| (o.name, key))
                 .collect();
+            doomed.sort_by_key(|d| std::cmp::Reverse(d.0));
+            let doomed: Vec<String> = doomed.into_iter().map(|(_, key)| key).collect();
             delete(&*self.storage, &doomed).await?;
             report.stores_thinned += 1;
             report.snapshots_deleted += doomed.len();

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
-use crate::record::{ApiKey, Record, StoreKey, StoreRecord, User};
+use crate::record::{ApiKey, Record, SnapshotText, StoreKey, StoreRecord, User};
 use crate::seal::FieldKeys;
 use crate::typed::PAGE;
 
@@ -93,6 +93,11 @@ const TABLE: &[Row] = &[
     row("user-store-names", "StoreRef", Action::Rename),
     row("key", "ApiKey", Action::Reseal(ApiKey::SEALED)),
     row("store-keys", "StoreKey", Action::Reseal(StoreKey::SEALED)),
+    row(
+        "snapshots",
+        "SnapshotText",
+        Action::Reseal(SnapshotText::SEALED),
+    ),
     row("session", "Session", Action::Drop),
     row("user-sessions", "SessionIndex", Action::Drop),
     row("lease", "Lease", Action::Rewrite),
@@ -367,6 +372,10 @@ mod tests {
         assert_eq!(at("user#1", "-"), Some("User"));
         assert_eq!(at("users", "1"), Some("{}"));
         assert_eq!(at("user-stores#1", "2"), Some("StoreRecord"));
+        assert_eq!(
+            at("snapshots#1", "0000000001-0000000002"),
+            Some("SnapshotText")
+        );
         assert_eq!(at("user-store-names#1", "ab"), Some("StoreRef"));
         assert_eq!(at("user-emails#ab", "1"), Some("UserRef"));
         assert_eq!(at("lease#user:1", "-"), Some("Lease"));

@@ -1597,7 +1597,9 @@ mod walk {
                 .iter()
                 .map(|(k, o)| SnapshotObject {
                     name: k.name().unwrap(),
+                    prev: None,
                     last_modified: Timestamp::from_millis(o.at),
+                    size_bytes: 0,
                 })
                 .collect();
             let pending = self.r.not_due_firsts(now);

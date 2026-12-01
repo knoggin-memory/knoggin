@@ -444,8 +444,8 @@ pub(crate) struct SnapshotView {
     pub(crate) size_bytes: u64,
     pub(crate) last_modified: Timestamp,
     /// Why it is retained: `newest`, `restore`, `pinned`, `manual`, `before_restore`,
-    /// `deleted`, `undo`, `chain`, `last_hour`, `hourly`, `daily`; `null` when the next
-    /// lifecycle pass removes it.
+    /// `deleted`, `undo`, `chain`, `waiting`, `last_hour`, `hourly`, `daily`; `null` when
+    /// the next lifecycle pass removes it.
     pub(crate) retained_because: Option<String>,
     /// When it will be removed, or `null`.
     pub(crate) remove_at: Option<Timestamp>,

@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use knoggin_core::snapshot::{AbandonedName, SnapshotName};
+use knoggin_core::snapshot::{AbandonedName, Mark as ThinMark, SnapshotName};
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, UserId};
 use serde::Deserialize;
@@ -15,7 +15,9 @@ use serde::de::DeserializeOwned;
 use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::lease_deletes;
-use crate::record::{AbandonedRange, ForgetFields, Newest, PendingPurge, Restore, Slot};
+use crate::record::{
+    AbandonedRange, ForgetFields, Mark, Newest, PendingPurge, Restore, Slot, thin_marks,
+};
 use crate::sessions::delete_session_pairs;
 use crate::typed::{PAGE, read_all};
 use crate::users::LOCAL_IDENTITY;
@@ -81,6 +83,8 @@ pub struct ThinTarget {
     floor_again: Option<PendingPurge>,
     #[serde(default)]
     abandoned: Vec<AbandonedRange>,
+    #[serde(default)]
+    marks: Vec<Mark>,
     deleted_at_ms: Option<i64>,
 }
 
@@ -109,6 +113,11 @@ impl ThinTarget {
     /// `StoreRecord::abandoned_names`.
     pub fn abandoned_names(&self, names: &[SnapshotName], now_ms: i64) -> Vec<AbandonedName> {
         self.fields().abandoned_names(names, now_ms)
+    }
+
+    /// `StoreRecord::thin_marks`.
+    pub fn thin_marks(&self, now_ms: i64) -> Vec<ThinMark> {
+        thin_marks(&self.marks, now_ms)
     }
 
     /// The same store's record read again, for a decision right before a delete: `None`
@@ -283,7 +292,7 @@ where
     }
 }
 
-/// Deletes a store's key records, then its name item, ID item, record and the lease of
+/// Deletes a store's key records and snapshot texts, then its name item, ID item, record and the lease of
 /// its own slot (`lease#store:<id>`, there only if it was isolated or shared). Returns false
 /// if the record changed since it was read (an undo got in first).
 async fn erase_store_records(
@@ -307,6 +316,14 @@ async fn erase_store_records(
         .flatten()
         .collect();
     for chunk in key_writes.chunks(24) {
+        db.write(chunk.to_vec()).await?;
+    }
+    let texts: Vec<Write> = read_all(db, &keys::snapshot_texts(store), "")
+        .await?
+        .into_iter()
+        .map(|i| Write::delete(i.pk, i.sk, Cond::Any))
+        .collect();
+    for chunk in texts.chunks(24) {
         db.write(chunk.to_vec()).await?;
     }
     let names_pk = keys::user_store_names(user);

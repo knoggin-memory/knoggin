@@ -544,7 +544,9 @@ pub async fn snapshot_list(
             Some((
                 SnapshotObject {
                     name,
+                    prev: None,
                     last_modified: o.last_modified,
+                    size_bytes: o.size,
                 },
                 o.size,
             ))
@@ -556,14 +558,15 @@ pub async fn snapshot_list(
     let plain: Vec<SnapshotObject> = objects.iter().map(|(o, _)| *o).collect();
     let names: Vec<SnapshotName> = plain.iter().map(|o| o.name).collect();
     let abandoned = record.abandoned_names(&names, now_ms);
+    let marks = record.thin_marks(now_ms);
     let rules = ThinRules {
         newest: record.newest.and_then(Newest::name),
         restore: record.restore.and_then(|r| r.target.name()),
         floor: record.floor_at(now_ms).and_then(Newest::name),
         pending: &pending,
+        marks: &marks,
         abandoned: &abandoned,
         retention_days,
-        ..ThinRules::default()
     };
     let labels = thin(&plain, &rules, now);
     let items: Vec<Value> = objects

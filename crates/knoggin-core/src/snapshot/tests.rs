@@ -399,7 +399,9 @@ mod thinning {
     fn obj(seq: u64, at: i64) -> SnapshotObject {
         SnapshotObject {
             name: SnapshotName::new(1, seq).unwrap(),
+            prev: None,
             last_modified: Timestamp::from_millis(at),
+            size_bytes: 0,
         }
     }
 
@@ -437,8 +439,9 @@ mod thinning {
         Mark {
             name: name(seq),
             kind,
+            kept: false,
             keep_until_ms: None,
-            delete_at_ms: None,
+            delete_due_ms: None,
         }
     }
 
@@ -587,7 +590,8 @@ mod thinning {
             ]
         );
         // A pinned snapshot below the floor is removed as well.
-        let marks = [mark(3, MarkKind::Pinned)];
+        let mut marks = [mark(3, MarkKind::Auto)];
+        marks[0].kept = true;
         let pinned = ThinRules {
             marks: &marks,
             ..rules
@@ -701,7 +705,7 @@ mod thinning {
     fn a_deleted_snapshot_waits_for_its_time_even_where_a_window_keeps_it() {
         let objects = hourly_six();
         let mut marks = [mark(4, MarkKind::Manual)];
-        marks[0].delete_at_ms = Some(NOW + HOUR);
+        marks[0].delete_due_ms = Some(NOW + HOUR);
         marks[0].keep_until_ms = Some(NOW + DAY);
         let rules = ThinRules {
             marks: &marks,
@@ -727,6 +731,179 @@ mod thinning {
         assert_eq!(
             with_rules(&old, &rules, NOW + 1),
             [None, None, Some("newest")]
+        );
+    }
+
+    #[test]
+    fn a_restore_target_is_retained_even_when_its_delete_is_due() {
+        let objects: Vec<SnapshotObject> = (1..=3).map(|s| obj(s, NOW - 30 * DAY)).collect();
+        let mut marks = [mark(2, MarkKind::Auto)];
+        marks[0].delete_due_ms = Some(NOW - 1);
+        let rules = ThinRules {
+            restore: Some(name(2)),
+            marks: &marks,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(with_rules(&objects, &rules, NOW)[1], Some("restore"));
+        let no_restore = ThinRules {
+            restore: None,
+            ..rules
+        };
+        assert_eq!(with_rules(&objects, &no_restore, NOW)[1], None);
+    }
+
+    #[test]
+    fn only_the_three_newest_before_restore_marks_retain() {
+        let objects: Vec<SnapshotObject> = (1..=6).map(|s| obj(s, NOW - 30 * DAY)).collect();
+        let marks: Vec<Mark> = (1..=5)
+            .map(|s| Mark {
+                keep_until_ms: Some(NOW + DAY),
+                ..mark(s, MarkKind::BeforeRestore)
+            })
+            .collect();
+        let rules = ThinRules {
+            marks: &marks,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [
+                None,
+                None,
+                Some("before_restore"),
+                Some("before_restore"),
+                Some("before_restore"),
+                Some("newest")
+            ]
+        );
+    }
+
+    /// A file named `seq` built on `prev` (`None`: a full copy).
+    fn file(seq: u64, prev: Option<u64>, at: i64) -> SnapshotObject {
+        SnapshotObject {
+            prev: prev.map(name),
+            ..obj(seq, at)
+        }
+    }
+
+    #[test]
+    fn a_retained_point_keeps_every_file_it_is_built_on() {
+        // Full copy 1, changes 2 and 3 on it; full copy 4, change 5 on it. Only 3 is kept
+        // by a mark, 5 is the newest; 2 is needed by 3, 1 by both.
+        let old = NOW - 30 * DAY;
+        let objects = [
+            file(1, None, old),
+            file(2, Some(1), old),
+            file(3, Some(2), old),
+            file(4, None, old),
+            file(5, Some(4), old),
+        ];
+        let mut marks = [mark(3, MarkKind::Auto)];
+        marks[0].kept = true;
+        let rules = ThinRules {
+            marks: &marks,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [
+                Some("chain"),
+                Some("chain"),
+                Some("pinned"),
+                Some("chain"),
+                Some("newest")
+            ]
+        );
+        // Nobody keeps 3: the old chain goes, highest name first by the caller.
+        assert_eq!(
+            with_rules(&objects, &ThinRules::default(), NOW),
+            [None, None, None, Some("chain"), Some("newest")]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_on_a_complete_path_waits_a_day() {
+        // 3 names a missing 2; two files are named 5. Neither is a point.
+        let objects = [
+            file(1, None, NOW - 30 * DAY),
+            file(3, Some(2), NOW - HOUR),
+            file(5, None, NOW - HOUR),
+            file(5, Some(1), NOW - HOUR),
+            file(6, None, NOW - 2 * HOUR),
+        ];
+        let rules = ThinRules {
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [
+                None,
+                Some("waiting"),
+                Some("waiting"),
+                Some("waiting"),
+                Some("newest")
+            ]
+        );
+        // A day later they go; the highest point is still the newest.
+        assert_eq!(
+            with_rules(&objects, &rules, NOW + DAY),
+            [None, None, None, None, Some("newest")]
+        );
+        // Below the floor nothing waits.
+        let floored = ThinRules {
+            floor: Some(name(6)),
+            ..rules
+        };
+        assert_eq!(
+            with_rules(&objects, &floored, NOW),
+            [None, None, None, None, Some("newest")]
+        );
+    }
+
+    #[test]
+    fn what_the_recorded_newest_and_the_restore_target_are_built_on_is_kept() {
+        // The recorded newest 5 is listed twice (so it is no point) and built on 4 and 2;
+        // the restore target 3 is built on 1.
+        let old = NOW - 30 * DAY;
+        let objects = [
+            file(1, None, old),
+            file(2, None, old),
+            file(3, Some(1), old),
+            file(4, Some(2), old),
+            file(5, Some(4), old),
+            file(5, None, old),
+            file(6, None, old),
+        ];
+        let rules = ThinRules {
+            newest: Some(name(5)),
+            restore: Some(name(3)),
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [
+                Some("chain"),
+                Some("chain"),
+                Some("restore"),
+                Some("chain"),
+                Some("newest"),
+                Some("newest"),
+                Some("newest")
+            ]
+        );
+        // A restore target below the floor keeps nothing.
+        let floored = ThinRules {
+            floor: Some(name(4)),
+            ..rules
+        };
+        assert_eq!(
+            with_rules(&objects, &floored, NOW)[..3],
+            [None, Some("chain"), None]
         );
     }
 
