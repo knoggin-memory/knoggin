@@ -11,6 +11,10 @@
 # typed (hidden) and written only when you run `./make-secrets.sh --workos-key`.
 set -eu
 cd "$(dirname "$0")"
+# A hidden prompt that fails or is interrupted must not leave the terminal silent.
+trap 'stty echo 2>/dev/null || true' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 dir="${KNOGGIN_SECRETS_DIR:-$(sed -n 's/^KNOGGIN_SECRETS_DIR=//p' .env 2>/dev/null)}"
 dir="${dir:-./secrets}"
