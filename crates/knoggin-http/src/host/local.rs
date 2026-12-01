@@ -348,8 +348,8 @@ impl LocalBackend {
     }
 
     /// Thins every store folder that has a record whose store is not marked deleted, by
-    /// the record's rules at `now_ms`. The daemon runs it at start and with every erase
-    /// step, so a purge that fell due while the daemon was stopped happens at its next run.
+    /// the record's rules at `now_ms`. The daemon runs it at start and every minute, so a
+    /// purge that fell due while the daemon was stopped happens at its next run.
     pub async fn thin_all(&self, now_ms: i64) {
         let dir = self.stores_dir.clone();
         let listed = tokio::task::spawn_blocking(move || -> io::Result<Vec<StoreId>> {
@@ -799,7 +799,7 @@ fn snapshot_files(dir: &Path) -> io::Result<Vec<SnapshotFile>> {
 }
 
 /// Removes a temporary snapshot file that no save is writing any more: one untouched for
-/// [`STRAY_TEMP_AGE`]. The daemon's hourly pass can run while a store saves, and must not
+/// [`STRAY_TEMP_AGE`]. The daemon's minute pass can run while a store saves, and must not
 /// take that save's file from under it.
 // ponytail: a save that pauses longer (a laptop asleep in the middle of one) loses its file
 // and is tried again; track the names being written if that is ever seen
@@ -1292,7 +1292,7 @@ mod tests {
         };
         let now = crate::host::now().millis();
         // The second chunk is taken once the first is written: a pass runs in between, as
-        // the daemon's hourly one can while a store saves.
+        // the daemon's minute pass can do the same while a store saves.
         let mut thinned = false;
         let chunks = [b"first".to_vec(), b"second".to_vec()]
             .into_iter()

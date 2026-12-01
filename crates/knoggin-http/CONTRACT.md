@@ -102,8 +102,8 @@ Call `flush_records()` once a minute and at shutdown to write each store's lates
 its figures. Saves that hold a new forget or start an extendable chain write the record
 before returning. Every such write (`flush_records`,
 `flush_store(id)`, the save that writes at once) ends with `StoreRecord::drop_spent_marks`,
-as a server commit does. Call `thin_all(now_ms)` at start
-and with every erase step: it thins every store folder by its record's forget rules, so a
+as a server commit does. Call `thin_all(now_ms)` at start and every minute. It thins every
+store folder by its record's forget rules, so a
 purge that fell due while nobody opened the store still happens. `OpenedStore::forget_epoch`
 is the record's forget counter; the host raises the loaded store's counter to it at every open
 (one more on a restore).
