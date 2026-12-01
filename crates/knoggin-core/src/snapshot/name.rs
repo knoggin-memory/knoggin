@@ -455,10 +455,10 @@ fn paths(objects: &[SnapshotObject]) -> (FilesByName, Vec<Option<Vec<usize>>>) {
 ///
 /// Step 2. Every file on the path of a retained point that has no label gets `chain`.
 ///
-/// Step 3. Safety rules that override "removed": every listed file the recorded newest or
-/// a retained restore target is built on gets `chain`, whether or not its path is
-/// complete; a file that is not a point, and no rule removed, gets `waiting` until it is
-/// 24 hours old. The caller deletes the removed files highest name first, so a pass that
+/// Step 3. Safety rules that override "removed": every listed file the recorded newest, a
+/// retained restore target or another retained file that is not a point is built on gets
+/// `chain`, whether or not its path is complete; a file that is not a point, and no rule
+/// removed, gets `waiting` until it is 24 hours old. The caller deletes the removed files highest name first, so a pass that
 /// stops half-way leaves no file that a remaining one is built on missing.
 ///
 /// Windows follow the UTC clock. `last_modified` only places a file in a window; within a
@@ -522,14 +522,24 @@ pub fn thin(
             labels[j].get_or_insert(RetainedBecause::Chain);
         }
     }
-    // Step 3: what the recorded newest and a retained restore target are built on.
+    // Step 3: what the recorded newest, a retained restore target and every other retained
+    // file that is not a point (a kept one whose full copy is missing from this listing)
+    // are built on.
     let restore = rules.restore.filter(|r| {
         names
             .iter()
             .zip(&labels)
             .any(|(n, l)| n == r && l.is_some())
     });
-    let mut todo: Vec<SnapshotName> = rules.newest.into_iter().chain(restore).collect();
+    let unplaced = (0..objects.len())
+        .filter(|&i| !points[i] && labels[i].is_some())
+        .map(|i| names[i]);
+    let mut todo: Vec<SnapshotName> = rules
+        .newest
+        .into_iter()
+        .chain(restore)
+        .chain(unplaced)
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
     while let Some(name) = todo.pop() {
         if !seen.insert(name) {

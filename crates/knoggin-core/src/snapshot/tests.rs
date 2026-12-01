@@ -907,6 +907,68 @@ mod thinning {
         );
     }
 
+    #[test]
+    fn a_kept_file_whose_full_copy_is_missing_keeps_what_it_is_built_on() {
+        // Kept 3 is built on 2 and the full copy 1, which this listing misses: neither 3 nor
+        // 2 is a point, but 2 stays with 3 instead of going after its day.
+        let old = NOW - 30 * DAY;
+        let objects = [
+            file(2, Some(1), old),
+            file(3, Some(2), old),
+            file(4, None, old),
+        ];
+        let mut marks = [mark(3, MarkKind::Auto)];
+        marks[0].kept = true;
+        let rules = ThinRules {
+            marks: &marks,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert_eq!(
+            with_rules(&objects, &rules, NOW),
+            [Some("chain"), Some("pinned"), Some("newest")]
+        );
+        // Kept no longer: both wait out their day like any file that is not a point.
+        assert_eq!(
+            with_rules(&objects, &ThinRules::default(), NOW),
+            [None, None, Some("newest")]
+        );
+    }
+
+    #[test]
+    fn one_full_copy_missing_from_one_listing_deletes_nothing() {
+        // Two chains, all of it older than any window: full copy 1 with 2 and kept 3; full
+        // copy 4 with 5 and the recorded newest 6. Whichever full copy one listing misses,
+        // no file of it is removed.
+        let old = NOW - 30 * DAY;
+        let all = [
+            file(1, None, old),
+            file(2, Some(1), old),
+            file(3, Some(2), old),
+            file(4, None, old),
+            file(5, Some(4), old),
+            file(6, Some(5), old),
+        ];
+        let mut marks = [mark(3, MarkKind::Auto)];
+        marks[0].kept = true;
+        let rules = ThinRules {
+            newest: Some(name(6)),
+            marks: &marks,
+            retention_days: 7,
+            ..ThinRules::default()
+        };
+        assert!(with_rules(&all, &rules, NOW).iter().all(Option::is_some));
+        for missing in [1, 4] {
+            let listed: Vec<SnapshotObject> = all
+                .iter()
+                .filter(|o| o.name != name(missing))
+                .copied()
+                .collect();
+            let labels = with_rules(&listed, &rules, NOW);
+            assert!(labels.iter().all(Option::is_some), "{missing}: {labels:?}");
+        }
+    }
+
     /// The thinning rule as it was before floors, purges and marks: with none of them, the
     /// labels must not change.
     fn before_rules(
