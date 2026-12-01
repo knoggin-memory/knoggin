@@ -326,6 +326,8 @@ pub(crate) struct Limits {
     pub(crate) stored_bytes_per_shared_app: Option<u64>,
     /// Kept snapshots per store; 0 refuses new keeps.
     pub(crate) kept_snapshots_per_store: u32,
+    /// Shared apps one person may own; 0 turns sharing off.
+    pub(crate) shared_apps_per_user: u32,
 }
 
 /// The default storage allowance of a user and of a shared app on a server: 256 MiB.
@@ -348,6 +350,7 @@ impl Default for Limits {
             stored_bytes_per_user: None,
             stored_bytes_per_shared_app: None,
             kept_snapshots_per_store: 10,
+            shared_apps_per_user: 5,
         }
     }
 }
@@ -724,6 +727,7 @@ const KEYS: &[(&str, Kind)] = {
         ("limits.stored_bytes_per_user", Int),
         ("limits.stored_bytes_per_shared_app", Int),
         ("limits.kept_snapshots_per_store", Int),
+        ("limits.shared_apps_per_user", Int),
         ("model.dir", Str),
         ("model.download", Bool),
         ("local.data_dir", Str),
@@ -1813,14 +1817,17 @@ mod tests {
         let router = load(Role::Router, &[]).unwrap();
         assert_eq!(router.stored_bytes_per_user(), Some(256 << 20));
         assert_eq!(router.stored_bytes_per_shared_app(), Some(256 << 20));
+        assert_eq!(router.limits.shared_apps_per_user, 5);
         let set = load(
             Role::Local,
             &[
                 ("KNOGGIN_LIMITS__STORED_BYTES_PER_USER", "1048576"),
                 ("KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP", "0"),
+                ("KNOGGIN_LIMITS__SHARED_APPS_PER_USER", "0"),
             ],
         )
         .unwrap();
+        assert_eq!(set.limits.shared_apps_per_user, 0, "0 turns sharing off");
         assert_eq!(set.stored_bytes_per_user(), Some(1 << 20));
         assert_eq!(set.stored_bytes_per_shared_app(), None, "0 is no cap");
         let off = load(

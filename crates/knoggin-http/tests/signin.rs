@@ -29,6 +29,7 @@ use knoggin_http::error::Code;
 use knoggin_http::local::{LocalState, mode_routes};
 use knoggin_http::store_layer;
 use knoggin_http::testing::issuer::{TEST_SECRET, TestIssuer};
+use knoggin_state::record::{AppAction, AppEvent, Member, MemberRole};
 use serde_json::{Value, json};
 use support::Resp;
 use support::edge::{EdgeEnv, PORT, send};
@@ -83,6 +84,23 @@ impl S {
         f: impl FnOnce(&mut OauthConfig),
         g: impl FnOnce(&mut EdgeConfig),
     ) -> Self {
+        Self::build(role, public, f, g, false).await
+    }
+
+    /// A server whose snapshot files are made on the test's clock too, with `root` as a
+    /// server admin.
+    async fn clocked() -> Self {
+        let admin = |o: &mut OauthConfig| o.admin_subjects = vec!["root".into()];
+        Self::build(Role::Server, PUBLIC, admin, |_| {}, true).await
+    }
+
+    async fn build(
+        role: Role,
+        public: &str,
+        f: impl FnOnce(&mut OauthConfig),
+        g: impl FnOnce(&mut EdgeConfig),
+        clocked: bool,
+    ) -> Self {
         let issuer = TestIssuer::start(true).await.unwrap();
         assert!(TestIssuer::start(false).await.is_err(), "test mode only");
         let mut oauth = OauthConfig {
@@ -107,7 +125,7 @@ impl S {
         f(&mut oauth);
         settle(&mut oauth);
         let mut config = None;
-        let e = EdgeEnv::with(|c| {
+        let set = |c: &mut EdgeConfig| {
             c.role = role;
             c.auth_mode = AuthMode::Oauth;
             c.test_mode = true;
@@ -115,8 +133,12 @@ impl S {
             c.oauth = Some(oauth);
             g(c);
             config = Some(c.clone());
-        })
-        .await;
+        };
+        let e = if clocked {
+            EdgeEnv::clocked(set).await
+        } else {
+            EdgeEnv::with(set).await
+        };
         e.edge.discover().await.unwrap();
         let app = e.app.clone();
         Self {
@@ -136,11 +158,16 @@ impl S {
         let mut config = self.config.clone();
         f(config.oauth.as_mut().unwrap());
         settle(config.oauth.as_mut().unwrap());
+        self.serve(config, self.e.db.clone()).await;
+    }
+
+    /// The same process restarted with `config` over `db`.
+    async fn serve(&mut self, config: EdgeConfig, db: std::sync::Arc<dyn knoggin_state::StateDb>) {
         let e = &self.e;
         let edge = EdgeState::new(
             config.clone(),
             EdgeParts {
-                db: e.db.clone(),
+                db,
                 field_keys: e.fields.clone(),
                 clock: e.clock.clock(),
                 host: Some(e.host.clone()),
@@ -2129,12 +2156,19 @@ fn role_routes(store: &str) -> Vec<(Method, String, Option<Value>)> {
             let path = pattern
                 .replace("{id}", store)
                 .replace("{keyId}", &uuid::Uuid::now_v7().to_string())
+                .replace("{userId}", &uuid::Uuid::now_v7().to_string())
                 .replace("{snapshotId}", "0000000001-0000000001");
             let method = Method::from_bytes(method.as_bytes()).unwrap();
             let body = match (&method, pattern.ends_with("/keys")) {
                 (&Method::POST, true) => Some(json!({ "name": "agent" })),
                 (&Method::POST, false) if pattern.ends_with("/undo") => {
                     Some(json!({ "restore": uuid::Uuid::now_v7() }))
+                }
+                (&Method::POST, false) if pattern.ends_with("/members") => {
+                    Some(json!({ "email": "nobody@test.example", "role": "viewer" }))
+                }
+                (&Method::PATCH, false) if pattern.ends_with("/members/{userId}") => {
+                    Some(json!({ "role": "viewer" }))
                 }
                 (&Method::POST | &Method::PATCH, false) => Some(json!({})),
                 _ => None,
@@ -2351,4 +2385,1294 @@ async fn keys_and_tokens_reach_only_the_routes_with_no_store_id() {
     for pattern in SELECTED {
         assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
     }
+}
+
+// ---- shared apps ----
+
+/// The user ID of the person with `cookie`.
+async fn id_of(s: &S, cookie: &str) -> String {
+    let me = s.cookie(cookie, Method::GET, "/v1/session", None).await;
+    me.json["user"]["id"].as_str().unwrap().to_owned()
+}
+
+impl S {
+    /// Turns sharing of `app` on or off with `cookie`.
+    async fn set_shared(&self, cookie: &str, app: &str, on: bool) -> Resp {
+        self.cookie(
+            cookie,
+            Method::PATCH,
+            &format!("/v1/stores/{app}"),
+            Some(json!({ "shared": on })),
+        )
+        .await
+    }
+
+    /// Adds `who@test.example` to `app` as `role`, with `cookie`.
+    async fn add(&self, cookie: &str, app: &str, who: &str, role: &str) -> Resp {
+        self.cookie(
+            cookie,
+            Method::POST,
+            &format!("/v1/stores/{app}/members"),
+            Some(json!({ "email": format!("{who}@test.example"), "role": role })),
+        )
+        .await
+    }
+
+    /// A browser request on the store `store` (the `Knoggin-Store` header).
+    async fn in_store(
+        &self,
+        cookie: &str,
+        store: &str,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> Resp {
+        let c = format!("{}={cookie}", self.cookie_name());
+        self.call(
+            method,
+            uri,
+            body,
+            &[
+                ("cookie", &c),
+                ("x-knoggin-ui", "1"),
+                ("knoggin-store", store),
+            ],
+        )
+        .await
+    }
+
+    /// The actions of `app`'s changes, read by `cookie`, oldest first.
+    async fn changes(&self, cookie: &str, app: &str) -> Vec<String> {
+        let r = self
+            .cookie(
+                cookie,
+                Method::GET,
+                &format!("/v1/stores/{app}/changes"),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        r.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["action"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+/// bob's shared app with alice as app admin, carol as editor and dave as viewer; root is a
+/// server admin and eve is nobody in it.
+struct Team {
+    s: S,
+    root: String,
+    bob: String,
+    bob_id: String,
+    app: String,
+    alice: String,
+    alice_id: String,
+    carol: String,
+    dave: String,
+    dave_id: String,
+    eve: String,
+}
+
+async fn team() -> Team {
+    team_on(S::new(Role::Server, |o| o.admin_subjects = vec!["root".into()]).await).await
+}
+
+/// [`team`] on the server `s`, whose `root` is a server admin.
+async fn team_on(s: S) -> Team {
+    let root = s.sign_in("root").await.unwrap();
+    let bob = s.sign_in("bob").await.unwrap();
+    let bob_id = id_of(&s, &bob).await;
+    let app = s.new_app(&bob, "Team").await;
+    let r = s.set_shared(&bob, &app, true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["shared"], true);
+    let mut cookies = Vec::new();
+    for (who, role) in [("alice", "admin"), ("carol", "editor"), ("dave", "viewer")] {
+        let cookie = s.sign_in(who).await.unwrap();
+        let r = s.add(&bob, &app, who, role).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        cookies.push(cookie);
+    }
+    let eve = s.sign_in("eve").await.unwrap();
+    let [alice, carol, dave] = <[String; 3]>::try_from(cookies).unwrap();
+    let alice_id = id_of(&s, &alice).await;
+    let dave_id = id_of(&s, &dave).await;
+    Team {
+        s,
+        root,
+        bob,
+        bob_id,
+        app,
+        alice,
+        alice_id,
+        carol,
+        dave,
+        dave_id,
+        eve,
+    }
+}
+
+/// The role table, walked by every role in a shared app: each gets through the store check
+/// where its role is high enough and is refused below it; someone who is not in the app,
+/// a server admin too, gets `not_found` everywhere.
+#[tokio::test]
+async fn every_role_against_the_role_table() {
+    use knoggin_http::edge::access::{ROLES, StoreRole, role_of};
+
+    let t = team().await;
+    let s = &t.s;
+    let routes = role_routes(&t.app);
+    for (method, path, body) in &routes {
+        for (who, cookie) in [("eve", &t.eve), ("a server admin", &t.root)] {
+            let r = s.cookie(cookie, method.clone(), path, body.clone()).await;
+            assert!(no_such_store(&r), "{who}: {method} {path}: {}", r.json);
+        }
+    }
+    // Lowest first; the owner last, as some of these change the app.
+    for (role, cookie) in [
+        (StoreRole::Viewer, &t.dave),
+        (StoreRole::Editor, &t.carol),
+        (StoreRole::Admin, &t.alice),
+        (StoreRole::Owner, &t.bob),
+    ] {
+        for ((method, path, body), (m, pattern, _)) in routes.iter().zip(ROLES) {
+            // Taking someone else out needs an app admin; leaving needs any role.
+            let least = if *m == "DELETE" && pattern.ends_with("/members/{userId}") {
+                StoreRole::Admin
+            } else {
+                role_of(m, pattern).unwrap()
+            };
+            let r = s.cookie(cookie, method.clone(), path, body.clone()).await;
+            if role >= least {
+                assert!(
+                    !no_such_store(&r) && r.status != StatusCode::FORBIDDEN,
+                    "{role:?}: {method} {path}: {}",
+                    r.json
+                );
+            } else {
+                assert_eq!(
+                    r.error(),
+                    Code::PermissionDenied,
+                    "{role:?}: {method} {path}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_viewer_session_cannot_write() {
+    let t = team().await;
+    let s = &t.s;
+    let memory = Some(json!({ "summary": "team decision" }));
+    let r = s
+        .in_store(
+            &t.dave,
+            &t.app,
+            Method::POST,
+            "/v1/memories",
+            memory.clone(),
+        )
+        .await;
+    assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    let r = s
+        .in_store(&t.carol, &t.app, Method::POST, "/v1/memories", memory)
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let r = s
+        .in_store(&t.dave, &t.app, Method::GET, "/v1/memories", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["items"].as_array().unwrap().len(), 1, "{}", r.json);
+}
+
+#[tokio::test]
+async fn adding_by_email_puts_the_person_in_at_once() {
+    let (s, _, bob, bob_id, _) = with_bob().await;
+    let alice = s.sign_in("alice").await.unwrap();
+    let alice_id = id_of(&s, &alice).await;
+    let app = s.new_app(&bob, "Team").await;
+    s.set_shared(&bob, &app, true).await;
+    let r = s
+        .cookie(
+            &bob,
+            Method::POST,
+            &format!("/v1/stores/{app}/members"),
+            Some(json!({ "email": " Alice@Test.Example ", "role": "editor" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["userId"], alice_id.as_str());
+    assert_eq!(r.json["role"], "editor");
+    assert_eq!(r.json["addedBy"], bob_id.as_str());
+    assert_eq!(r.json["status"], "active");
+    // Her next list has the app, with her role and who added her.
+    let r = s.cookie(&alice, Method::GET, "/v1/stores", None).await;
+    let row = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == app.as_str())
+        .unwrap_or_else(|| panic!("{}", r.json))
+        .clone();
+    assert_eq!(row["role"], "editor");
+    assert_eq!(row["shared"], true);
+    assert_eq!(row["owner"]["id"], bob_id.as_str());
+    assert_eq!(row["addedBy"], bob_id.as_str());
+    assert!(row["addedAt"].is_string());
+    let r = s
+        .cookie(&alice, Method::GET, &format!("/v1/stores/{app}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["people"], 2);
+    assert!(r.json["owner"].get("name").is_some(), "{}", r.json);
+    // The owner first, then the people in order of joining.
+    let r = s
+        .cookie(
+            &alice,
+            Method::GET,
+            &format!("/v1/stores/{app}/members"),
+            None,
+        )
+        .await;
+    let people: Vec<(&str, &str)> = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["userId"].as_str().unwrap(), m["role"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        people,
+        [(bob_id.as_str(), "owner"), (alice_id.as_str(), "editor")]
+    );
+    assert_eq!(r.json["items"][1]["email"], "alice@test.example");
+    // The owner's own list says the owner.
+    let r = s.cookie(&bob, Method::GET, "/v1/stores", None).await;
+    let row = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == app.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (row["role"].clone(), row["addedBy"].clone()),
+        (json!("owner"), Value::Null)
+    );
+    // Adding her again, or the owner, is refused.
+    for who in ["alice", "bob"] {
+        assert_eq!(
+            s.add(&bob, &app, who, "viewer").await.error(),
+            Code::AlreadyExists,
+            "{who}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adding_an_unknown_email_is_not_found() {
+    use knoggin_state::{NewStore, NewUser};
+
+    let (s, root, bob, _, _) = with_bob().await;
+    let app = s.new_app(&bob, "Team").await;
+    s.set_shared(&bob, &app, true).await;
+    let r = s.add(&bob, &app, "nobody", "viewer").await;
+    assert_eq!(r.error(), Code::NotFound);
+    assert_eq!(reason(&r), Some("no_such_user"), "{}", r.json);
+    // Someone who is scheduled for deletion is not found either.
+    let carol = s.sign_in("carol").await.unwrap();
+    let carol_id = id_of(&s, &carol).await;
+    let r = s
+        .cookie(
+            &root,
+            Method::DELETE,
+            &format!("/v1/users/{carol_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        reason(&s.add(&bob, &app, "carol", "viewer").await),
+        Some("no_such_user")
+    );
+    // Two accounts with one address: the add names neither.
+    s.sign_in("dan").await.unwrap();
+    let now = s.e.clock.now();
+    s.e.users
+        .create(
+            NewUser {
+                id: knoggin_core::UserId::from_uuid(uuid::Uuid::now_v7()),
+                issuer: "https://other.example".into(),
+                subject: Sensitive::new("dan-elsewhere".into()),
+                email: Some(Sensitive::new("dan@test.example".into())),
+                email_verified: true,
+                name: None,
+            },
+            NewStore {
+                id: knoggin_core::StoreId::from_uuid(uuid::Uuid::now_v7()),
+                name: Sensitive::new("Personal".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let r = s.add(&bob, &app, "dan", "viewer").await;
+    assert_eq!(r.error(), Code::Conflict);
+    assert_eq!(reason(&r), Some("ambiguous_email"), "{}", r.json);
+}
+
+#[tokio::test]
+async fn adding_needs_a_shared_app() {
+    let (s, _, bob, _, _) = with_bob().await;
+    s.sign_in("alice").await.unwrap();
+    let app = s.new_app(&bob, "Team").await;
+    let r = s.add(&bob, &app, "alice", "editor").await;
+    assert_eq!(r.error(), Code::Conflict);
+    assert_eq!(reason(&r), Some("not_shared"), "{}", r.json);
+    s.set_shared(&bob, &app, true).await;
+    for (email, role) in [
+        ("alice@test.example", "owner"),
+        ("ålice@test.example", "editor"),
+    ] {
+        let r = s
+            .cookie(
+                &bob,
+                Method::POST,
+                &format!("/v1/stores/{app}/members"),
+                Some(json!({ "email": email, "role": role })),
+            )
+            .await;
+        assert_eq!(r.error(), Code::InvalidArgument, "{email} {role}");
+    }
+}
+
+#[tokio::test]
+async fn the_31st_add_in_an_hour_is_refused() {
+    let (s, _, bob, _, _) = with_bob().await;
+    let app = s.new_app(&bob, "Team").await;
+    s.set_shared(&bob, &app, true).await;
+    for i in 0..30 {
+        let r = s.add(&bob, &app, &format!("nobody{i}"), "viewer").await;
+        assert_eq!(reason(&r), Some("no_such_user"), "{i}: {}", r.json);
+    }
+    let r = s.add(&bob, &app, "nobody", "viewer").await;
+    assert_eq!(r.error(), Code::RateLimited, "{}", r.json);
+    // At most 30 in any hour: none comes back before the first attempt is an hour old.
+    s.e.clock.advance(2 * 60_000);
+    let r = s.add(&bob, &app, "nobody", "viewer").await;
+    assert_eq!(r.error(), Code::RateLimited, "{}", r.json);
+    s.e.clock.advance(HOUR - 2 * 60_000);
+    let r = s.add(&bob, &app, "nobody", "viewer").await;
+    assert_eq!(reason(&r), Some("no_such_user"), "{}", r.json);
+}
+
+/// A shared app marked deleted is still its owner's until it is erased: it counts toward
+/// the limit, so its undo never takes the owner past it.
+#[tokio::test]
+async fn a_deleted_shared_app_counts_toward_the_limit() {
+    let s = S::with(Role::Server, PUBLIC, |_| {}, |c| c.shared_apps_per_user = 1).await;
+    let bob = s.sign_in("bob").await.unwrap();
+    let (one, two) = (s.new_app(&bob, "One").await, s.new_app(&bob, "Two").await);
+    assert_eq!(s.set_shared(&bob, &one, true).await.status, StatusCode::OK);
+    let r = s
+        .cookie(&bob, Method::DELETE, &format!("/v1/stores/{one}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s.set_shared(&bob, &two, true).await;
+    assert_eq!(reason(&r), Some("shared_app_limit"), "{}", r.json);
+    let r = s
+        .cookie(
+            &bob,
+            Method::POST,
+            &format!("/v1/stores/{one}/undelete"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["shared"], true);
+}
+
+#[tokio::test]
+async fn a_personal_store_cannot_be_shared() {
+    let (s, _, bob, _, personal) = with_bob().await;
+    let r = s.set_shared(&bob, &personal, true).await;
+    assert_eq!(r.error(), Code::InvalidArgument, "{}", r.json);
+    let r = s.add(&bob, &personal, "alice", "viewer").await;
+    assert_eq!(reason(&r), Some("not_shared"), "{}", r.json);
+    // Nor does it have people or changes to list, or a member to change or take out.
+    let alice_id = id_of(&s, &s.sign_in("alice").await.unwrap()).await;
+    let member = format!("/v1/stores/{personal}/members/{alice_id}");
+    for (method, path, body) in [
+        (Method::GET, format!("/v1/stores/{personal}/members"), None),
+        (Method::GET, format!("/v1/stores/{personal}/changes"), None),
+        (
+            Method::PATCH,
+            member.clone(),
+            Some(json!({ "role": "editor" })),
+        ),
+        (Method::DELETE, member, None),
+    ] {
+        let r = s.cookie(&bob, method.clone(), &path, body).await;
+        assert_eq!(r.error(), Code::Conflict, "{method} {path}: {}", r.json);
+        assert_eq!(
+            reason(&r),
+            Some("not_shared"),
+            "{method} {path}: {}",
+            r.json
+        );
+    }
+}
+
+#[tokio::test]
+async fn owning_more_shared_apps_than_the_limit_is_refused_and_sharing_off_needs_nobody_else() {
+    let s = S::with(Role::Server, PUBLIC, |_| {}, |c| c.shared_apps_per_user = 1).await;
+    let bob = s.sign_in("bob").await.unwrap();
+    s.sign_in("alice").await.unwrap();
+    let (one, two) = (s.new_app(&bob, "One").await, s.new_app(&bob, "Two").await);
+    assert_eq!(s.set_shared(&bob, &one, true).await.status, StatusCode::OK);
+    let r = s.set_shared(&bob, &two, true).await;
+    assert_eq!(r.error(), Code::ResourceExhausted);
+    assert_eq!(reason(&r), Some("shared_app_limit"), "{}", r.json);
+    // Sharing and isolation are not changed together, and a shared app keeps its container.
+    let r = s
+        .cookie(
+            &bob,
+            Method::PATCH,
+            &format!("/v1/stores/{one}"),
+            Some(json!({ "isolated": true })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::Conflict, "{}", r.json);
+    assert_eq!(
+        s.add(&bob, &one, "alice", "viewer").await.status,
+        StatusCode::CREATED
+    );
+    let r = s.set_shared(&bob, &one, false).await;
+    assert_eq!(r.error(), Code::Conflict, "{}", r.json);
+    assert_eq!(r.json["error"]["message"], "Remove everyone first.");
+    let alice_id = s
+        .cookie(
+            &bob,
+            Method::GET,
+            &format!("/v1/stores/{one}/members"),
+            None,
+        )
+        .await
+        .json["items"][1]["userId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let r = s
+        .cookie(
+            &bob,
+            Method::DELETE,
+            &format!("/v1/stores/{one}/members/{alice_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    let r = s.set_shared(&bob, &one, false).await;
+    assert_eq!(
+        (r.status, r.json["shared"].clone()),
+        (StatusCode::OK, json!(false))
+    );
+    assert_eq!(s.set_shared(&bob, &two, true).await.status, StatusCode::OK);
+}
+
+/// A database that, at the first write that puts an item under `pk`, first lets `add` land
+/// on the database under it: an add from another request, between the read and the write.
+#[derive(Debug)]
+struct AddsFirst {
+    inner: std::sync::Arc<dyn knoggin_state::StateDb>,
+    members: knoggin_state::Members,
+    pk: String,
+    add: std::sync::Mutex<Option<(Member, AppEvent)>>,
+}
+
+#[async_trait::async_trait]
+impl knoggin_state::StateDb for AddsFirst {
+    async fn get(
+        &self,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        sk_prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.query(pk, sk_prefix, limit, after).await
+    }
+
+    async fn write(
+        &self,
+        writes: Vec<knoggin_state::Write>,
+    ) -> Result<(), knoggin_state::StateError> {
+        let ours = writes
+            .iter()
+            .any(|w| matches!(w, knoggin_state::Write::Put { item, .. } if item.pk == self.pk));
+        let add = if ours {
+            self.add.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some((member, event)) = add {
+            self.members.add(&member, &event).await.unwrap();
+        }
+        self.inner.write(writes).await
+    }
+}
+
+/// Someone added while sharing is being turned off is seen: the turn-off is refused, as it
+/// is when they were in before, and the app stays shared with them in it.
+#[tokio::test]
+async fn an_add_landing_while_sharing_is_turned_off_refuses_it() {
+    let (mut s, _, bob, bob_id, _) = with_bob().await;
+    let alice = s.sign_in("alice").await.unwrap();
+    let alice_id = id_of(&s, &alice).await;
+    let app = s.new_app(&bob, "Team").await;
+    assert_eq!(s.set_shared(&bob, &app, true).await.status, StatusCode::OK);
+    let now = s.e.clock.now();
+    let (owner, person) = (user_id(&bob_id), user_id(&alice_id));
+    let member = Member {
+        store_id: store_id(&app),
+        user_id: person,
+        role: MemberRole::Viewer,
+        joined_ms: now,
+        role_since_ms: now,
+        added_by: Some(owner),
+    };
+    let event = AppEvent {
+        id: uuid::Uuid::now_v7(),
+        at_ms: now,
+        actor: Some(owner),
+        actor_key: None,
+        as_server_admin: false,
+        action: AppAction::MemberAdded,
+        subject: Some(person),
+        detail: None,
+    };
+    // The add lands right before the write of sharing off, the entry of that change being
+    // the only item it puts under the app's changes.
+    let db = std::sync::Arc::new(AddsFirst {
+        inner: s.e.db.clone(),
+        members: knoggin_state::Members::new(s.e.db.clone(), s.e.fields.clone()),
+        pk: format!("store-events#{app}"),
+        add: std::sync::Mutex::new(Some((member, event))),
+    });
+    s.serve(s.config.clone(), db.clone()).await;
+    let r = s.set_shared(&bob, &app, false).await;
+    assert!(db.add.lock().unwrap().is_none(), "the add landed");
+    assert_eq!(r.error(), Code::Conflict, "{}", r.json);
+    assert_eq!(r.json["error"]["message"], "Remove everyone first.");
+    let record = s.e.stores.get(store_id(&app)).await.unwrap().unwrap();
+    assert!(record.value.shared);
+    let r = s
+        .cookie(
+            &bob,
+            Method::GET,
+            &format!("/v1/stores/{app}/members"),
+            None,
+        )
+        .await;
+    assert_eq!(
+        r.json["items"][1]["userId"],
+        alice_id.as_str(),
+        "{}",
+        r.json
+    );
+    assert_eq!(
+        s.changes(&bob, &app).await,
+        ["sharing_on", "member_added"],
+        "no sharing_off was written"
+    );
+}
+
+#[tokio::test]
+async fn sharing_is_refused_with_sign_in_off_and_on_a_local_install() {
+    let local = S::new(Role::Local, |_| {}).await;
+    let alice = local.sign_in("alice").await.unwrap();
+    let app = local.new_app(&alice, "Team").await;
+    let refused =
+        |r: &Resp| r.error() == Code::Conflict && reason(r) == Some("sharing_unavailable");
+    assert!(refused(&local.set_shared(&alice, &app, true).await));
+    let r = local
+        .cookie(
+            &alice,
+            Method::GET,
+            &format!("/v1/stores/{app}/members"),
+            None,
+        )
+        .await;
+    assert!(refused(&r), "{}", r.json);
+    // A server with sign-in off has one user too.
+    let off = EdgeEnv::with(|c| c.role = Role::Server).await;
+    let app = off.app("Team").await;
+    let r = off
+        .local(
+            Method::PATCH,
+            &format!("/v1/stores/{app}"),
+            Some(json!({ "shared": true })),
+        )
+        .await;
+    assert!(refused(&r), "{}", r.json);
+    let r = off
+        .local(Method::GET, &format!("/v1/stores/{app}/changes"), None)
+        .await;
+    assert!(refused(&r), "{}", r.json);
+}
+
+#[tokio::test]
+async fn removing_someone_revokes_their_keys_by_default() {
+    let t = team().await;
+    let s = &t.s;
+    let key = s.new_key(&t.alice, &t.app).await;
+    assert_eq!(s.key_reach(&key).await.0.status, StatusCode::OK);
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::DELETE,
+            &format!("/v1/stores/{}/members/{}", t.app, t.alice_id),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    assert_eq!(s.key_reach(&key).await.0.error(), Code::Unauthenticated);
+    // She is out at once.
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::GET,
+            &format!("/v1/stores/{}", t.app),
+            None,
+        )
+        .await;
+    assert!(no_such_store(&r), "{}", r.json);
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::GET,
+            &format!("/v1/stores/{}/changes", t.app),
+            None,
+        )
+        .await;
+    let last = r.json["items"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["action"], "member_removed");
+    assert_eq!(last["subject"], t.alice_id.as_str());
+    assert_eq!(last["detail"]["revokedKeys"], 1);
+}
+
+#[tokio::test]
+async fn unticking_keeps_their_keys() {
+    let t = team().await;
+    let s = &t.s;
+    let key = s.new_key(&t.alice, &t.app).await;
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::DELETE,
+            &format!(
+                "/v1/stores/{}/members/{}?revokeKeys=false",
+                t.app, t.alice_id
+            ),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    assert_eq!(s.key_reach(&key).await.0.status, StatusCode::OK);
+}
+
+/// A removed person's next request is `not_found`, and the event stream they had open ends
+/// at its next check, within a minute.
+#[tokio::test]
+async fn a_removed_member_gets_not_found_and_their_stream_ends() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let t = team().await;
+    let s = &t.s;
+    let r = s
+        .in_store(&t.dave, &t.app, Method::GET, "/v1/memories", None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let cookie = format!("{}={}", s.cookie_name(), t.dave);
+    let events = s.request(
+        Method::GET,
+        "/v1/ui/events",
+        None,
+        &[
+            ("cookie", &cookie),
+            ("x-knoggin-ui", "1"),
+            ("knoggin-store", &t.app),
+        ],
+    );
+    let stream = s.app.clone().oneshot(events).await.unwrap();
+    assert_eq!(stream.status(), StatusCode::OK);
+    let mut stream = stream.into_body();
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::DELETE,
+            &format!("/v1/stores/{}/members/{}", t.app, t.dave_id),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    let r = s
+        .in_store(&t.dave, &t.app, Method::GET, "/v1/memories", None)
+        .await;
+    assert!(no_such_store(&r), "{}", r.json);
+    let r = s.cookie(&t.dave, Method::GET, "/v1/stores", None).await;
+    assert!(
+        !r.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == t.app.as_str()),
+        "{}",
+        r.json
+    );
+    // A minute on, the stream's check fails and the stream ends with an error (a stream
+    // that ends cleanly was ended by its store closing, later).
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    let mut end = None;
+    for _ in 0..100 {
+        match stream.frame().await {
+            Some(Ok(_)) => {}
+            other => {
+                end = Some(other.is_some_and(|f| f.is_err()));
+                break;
+            }
+        }
+    }
+    assert_eq!(end, Some(true), "the stream ends at its check");
+}
+
+/// A member record left on an app that is no longer shared (written past the routes, which
+/// never leave one) gives nothing: not the app, its list entry or its people.
+#[tokio::test]
+async fn a_member_record_on_an_unshared_store_grants_nothing() {
+    let t = team().await;
+    let s = &t.s;
+    let bob = knoggin_core::UserId::from_uuid(t.bob_id.parse().unwrap());
+    s.e.stores
+        .update(bob, store_id(&t.app), |r| {
+            r.shared = false;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    for cookie in [&t.alice, &t.dave] {
+        let r = s
+            .cookie(cookie, Method::GET, &format!("/v1/stores/{}", t.app), None)
+            .await;
+        assert!(no_such_store(&r), "{}", r.json);
+        let r = s
+            .in_store(cookie, &t.app, Method::GET, "/v1/memories", None)
+            .await;
+        assert!(no_such_store(&r), "{}", r.json);
+        let r = s.cookie(cookie, Method::GET, "/v1/stores", None).await;
+        assert!(
+            !r.json["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["id"] == t.app.as_str()),
+            "{}",
+            r.json
+        );
+    }
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::GET,
+            &format!("/v1/stores/{}/members", t.app),
+            None,
+        )
+        .await;
+    assert!(no_such_store(&r), "{}", r.json);
+}
+
+/// Turning sharing on moves the app to a container of its own: the container that last
+/// opened it is asked to park at once.
+#[tokio::test]
+async fn turning_sharing_on_asks_the_holder_to_park() {
+    use std::sync::{Arc, Mutex};
+
+    use knoggin_state::record::{Holder, Lease, LeaseState, ParkReason, Slot};
+
+    let (s, _, bob, bob_id, _) = with_bob().await;
+    let bob_id = knoggin_core::UserId::from_uuid(bob_id.parse().unwrap());
+    let app = s.new_app(&bob, "Team").await;
+    let asked: Arc<Mutex<Vec<(Slot, ParkReason)>>> = Arc::default();
+    let seen = asked.clone();
+    s.e.edge.set_ask_park(Arc::new(move |slot, reason| {
+        seen.lock().unwrap().push((slot, reason));
+        Box::pin(async {})
+    }));
+    let mut lease = Lease::default();
+    lease.generation = 1;
+    lease.container_id = Some(uuid::Uuid::now_v7());
+    lease.set_state(LeaseState::Warm, s.e.clock.now());
+    knoggin_state::Leases::new(s.e.db.clone())
+        .put(Slot::User(bob_id), &lease, knoggin_state::Cond::Any)
+        .await
+        .unwrap();
+    s.e.stores
+        .update(bob_id, store_id(&app), |r| {
+            r.holder = Some(Holder {
+                slot: Slot::User(bob_id),
+                generation: 1,
+            });
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let r = s.set_shared(&bob, &app, true).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        *asked.lock().unwrap(),
+        [(Slot::User(bob_id), ParkReason::Moved)]
+    );
+}
+
+/// A key rotated by an app admin is made by them: `createdBy` names whoever rotated it.
+#[tokio::test]
+async fn rotating_a_key_records_who_rotated_it() {
+    let t = team().await;
+    let s = &t.s;
+    let keys = format!("/v1/stores/{}/keys", t.app);
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::POST,
+            &keys,
+            Some(json!({ "name": "agent" })),
+        )
+        .await;
+    assert_eq!(r.json["key"]["createdBy"], t.bob_id.as_str(), "{}", r.json);
+    let old = r.json["key"]["id"].as_str().unwrap().to_owned();
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::POST,
+            &format!("{keys}/{old}/rotate"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(
+        r.json["key"]["createdBy"],
+        t.alice_id.as_str(),
+        "{}",
+        r.json
+    );
+    let new = r.json["key"]["id"].clone();
+    let r = s.cookie(&t.carol, Method::GET, &keys, None).await;
+    let listed = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|k| k["id"] == new)
+        .cloned()
+        .unwrap();
+    assert_eq!(listed["createdBy"], t.alice_id.as_str());
+}
+
+#[tokio::test]
+async fn the_owner_cannot_leave() {
+    let t = team().await;
+    let r =
+        t.s.cookie(
+            &t.bob,
+            Method::DELETE,
+            &format!("/v1/stores/{}/members/{}", t.app, t.bob_id),
+            None,
+        )
+        .await;
+    assert_eq!(r.error(), Code::Conflict, "{}", r.json);
+    assert_eq!(
+        r.json["error"]["message"],
+        "Hand the app to someone else first."
+    );
+}
+
+#[tokio::test]
+async fn an_app_admin_cannot_remove_the_owner() {
+    let t = team().await;
+    let s = &t.s;
+    let owner = format!("/v1/stores/{}/members/{}", t.app, t.bob_id);
+    let r = s.cookie(&t.alice, Method::DELETE, &owner, None).await;
+    assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::PATCH,
+            &owner,
+            Some(json!({ "role": "viewer" })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    // An editor takes nobody out; a viewer may leave.
+    let dave = format!("/v1/stores/{}/members/{}", t.app, t.dave_id);
+    let r = s.cookie(&t.carol, Method::DELETE, &dave, None).await;
+    assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    let r = s.cookie(&t.dave, Method::DELETE, &dave, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    let r = s
+        .cookie(&t.dave, Method::GET, &format!("/v1/stores/{}", t.app), None)
+        .await;
+    assert!(no_such_store(&r), "{}", r.json);
+}
+
+/// Every change of a shared app is in its list of changes, oldest first; an app that is
+/// not shared keeps no list.
+#[tokio::test]
+async fn every_change_writes_its_record() {
+    let t = team().await;
+    let s = &t.s;
+    let app = format!("/v1/stores/{}", t.app);
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::PATCH,
+            &format!("{app}/members/{}", t.dave_id),
+            Some(json!({ "role": "editor" })),
+        )
+        .await;
+    assert_eq!(r.json["role"], "editor", "{}", r.json);
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::POST,
+            &format!("{app}/keys"),
+            Some(json!({ "name": "laptop-agent" })),
+        )
+        .await;
+    let key = r.json["key"]["id"].as_str().unwrap().to_owned();
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::POST,
+            &format!("{app}/keys/{key}/rotate"),
+            None,
+        )
+        .await;
+    let key = r.json["key"]["id"].as_str().unwrap().to_owned();
+    let r = s
+        .cookie(&t.alice, Method::DELETE, &format!("{app}/keys/{key}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::PATCH,
+            &app,
+            Some(json!({ "name": "Team 2" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s
+        .cookie(
+            &t.dave,
+            Method::DELETE,
+            &format!("{app}/members/{}", t.dave_id),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::DELETE,
+            &format!("{app}/members/{}", t.alice_id),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        s.cookie(&t.bob, Method::DELETE, &app, None).await.status,
+        StatusCode::OK
+    );
+    let r = s
+        .cookie(&t.bob, Method::POST, &format!("{app}/undelete"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let carol_id = id_of(s, &t.carol).await;
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::DELETE,
+            &format!("{app}/members/{carol_id}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        s.set_shared(&t.bob, &t.app, false).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        s.changes(&t.bob, &t.app).await,
+        [
+            "sharing_on",
+            "member_added",
+            "member_added",
+            "member_added",
+            "member_role_changed",
+            "key_created",
+            "key_rotated",
+            "key_revoked",
+            "app_renamed",
+            "member_left",
+            "member_removed",
+            "app_deleted",
+            "app_undeleted",
+            "member_removed",
+            "sharing_off",
+        ]
+    );
+    let r = s
+        .cookie(&t.bob, Method::GET, &format!("{app}/changes?limit=2"), None)
+        .await;
+    let items = r.json["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["actor"], t.bob_id.as_str());
+    assert_eq!(items[1]["detail"]["role"], "admin");
+    let cursor = r.json["nextCursor"].as_str().unwrap();
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::GET,
+            &format!("{app}/changes?limit=2&cursor={cursor}"),
+            None,
+        )
+        .await;
+    assert_eq!(r.json["items"][0]["detail"]["role"], "editor", "{}", r.json);
+    // Now that it is not shared, a change is recorded nowhere.
+    s.new_key(&t.bob, &t.app).await;
+    assert_eq!(s.changes(&t.bob, &t.app).await.len(), 15);
+}
+
+/// In a shared app a keep is the app's: the owner stops a keep that someone who has since
+/// been taken out made, also once the app is no longer shared.
+#[tokio::test]
+async fn a_keep_by_someone_taken_out_can_be_stopped_by_the_owner() {
+    let t = team().await;
+    let s = &t.s;
+    let r = s
+        .in_store(
+            &t.carol,
+            &t.app,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "kept for the team" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    s.e.host.save(store_id(&t.app)).await.unwrap();
+    s.e.backend.flush_store(store_id(&t.app)).await.unwrap();
+    let snapshots = format!("/v1/stores/{}/snapshots", t.app);
+    let r = s.cookie(&t.alice, Method::GET, &snapshots, None).await;
+    let id = r.json["items"][0]["id"].as_str().unwrap().to_owned();
+    let one = format!("{snapshots}/{id}");
+    let r = s
+        .cookie(&t.alice, Method::PATCH, &one, Some(json!({ "kept": true })))
+        .await;
+    assert_eq!(r.json["kept"], true, "{}", r.json);
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::DELETE,
+            &format!("/v1/stores/{}/members/{}", t.app, t.alice_id),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let carol_id = id_of(s, &t.carol).await;
+    for id in [&carol_id, &t.dave_id] {
+        let r = s
+            .cookie(
+                &t.bob,
+                Method::DELETE,
+                &format!("/v1/stores/{}/members/{id}", t.app),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    }
+    let r = s.set_shared(&t.bob, &t.app, false).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s
+        .cookie(&t.bob, Method::PATCH, &one, Some(json!({ "kept": false })))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["kept"], false, "{}", r.json);
+    let record =
+        s.e.stores
+            .get(store_id(&t.app))
+            .await
+            .unwrap()
+            .unwrap()
+            .value;
+    assert_eq!(record.kept_bytes, 0);
+}
+
+/// Snapshot and restore actions in a shared app are in its changes, each with the person
+/// who did it and the snapshot; a restore that brings forgotten memories back says so.
+#[tokio::test]
+async fn snapshot_and_restore_actions_write_their_records() {
+    use knoggin_core::snapshot::SnapshotName;
+    use knoggin_state::record::{Actor, Newest, RestoreAsk};
+
+    let t = team_on(S::clocked().await).await;
+    let s = &t.s;
+    let id = store_id(&t.app);
+    let save = || async {
+        s.e.host.save(id).await.unwrap();
+        s.e.backend.flush_store(id).await.unwrap();
+    };
+    let r = s
+        .in_store(
+            &t.carol,
+            &t.app,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": "the marker" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let gone = r.json["id"].as_str().unwrap().to_owned();
+    save().await;
+    let snapshots = format!("/v1/stores/{}/snapshots", t.app);
+    let r = s.cookie(&t.alice, Method::GET, &snapshots, None).await;
+    let first = r.json["items"][0]["id"].as_str().unwrap().to_owned();
+    let r = s
+        .in_store(
+            &t.carol,
+            &t.app,
+            Method::DELETE,
+            &format!("/v1/memories/{gone}"),
+            None,
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.json);
+    save().await;
+    let one = format!("{snapshots}/{first}");
+    for body in [json!({ "kept": true }), json!({ "kept": false })] {
+        let r = s.cookie(&t.alice, Method::PATCH, &one, Some(body)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    }
+    // Stopping a keep nobody holds changes nothing and records nothing.
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::PATCH,
+            &one,
+            Some(json!({ "kept": false })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s.cookie(&t.alice, Method::DELETE, &one, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::PATCH,
+            &one,
+            Some(json!({ "deleted": false })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let restore = format!("/v1/stores/{}/restore", t.app);
+    let finished = || async {
+        for _ in 0..1000 {
+            let r = s.cookie(&t.alice, Method::GET, &restore, None).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+            if !matches!(r.json["state"].as_str(), Some("waiting" | "running")) {
+                return r.json;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the restore did not finish");
+    };
+    let r = s
+        .cookie(
+            &t.alice,
+            Method::POST,
+            &restore,
+            Some(json!({ "snapshot": first, "undoForgets": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let done = finished().await;
+    assert_eq!(done["state"], "done", "{done}");
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::POST,
+            &format!("{restore}/undo"),
+            Some(json!({ "restore": done["id"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished().await["state"], "done");
+    // A restore whose open has not happened yet, cancelled by an app admin.
+    s.e.clock.advance(HOUR);
+    let bob = knoggin_core::UserId::from_uuid(t.bob_id.parse().unwrap());
+    let now = s.e.clock.now();
+    s.e.stores
+        .update(bob, id, |r| {
+            let ask = RestoreAsk {
+                id: uuid::Uuid::now_v7(),
+                target: Newest::from(first.parse::<SnapshotName>().unwrap()),
+                by: Actor::User(bob),
+                person: true,
+                undo_forgets: true,
+                below_floor: false,
+                undoes: None,
+                scope_restore: None,
+            };
+            r.begin_restore(&ask, now).unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let r = s.cookie(&t.alice, Method::DELETE, &restore, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    assert_eq!(
+        s.changes(&t.bob, &t.app).await[4..],
+        [
+            "snapshot_kept",
+            "snapshot_released",
+            "snapshot_deleted",
+            "snapshot_undeleted",
+            "restore_started",
+            "forget_undone",
+            "restore_undone",
+            "restore_cancelled",
+        ]
+    );
+    let r = s
+        .cookie(
+            &t.bob,
+            Method::GET,
+            &format!("/v1/stores/{}/changes", t.app),
+            None,
+        )
+        .await;
+    let kept = &r.json["items"][4];
+    assert_eq!(kept["actor"], t.alice_id.as_str(), "{kept}");
+    assert_eq!(kept["detail"]["snapshot"], first.as_str(), "{kept}");
+    assert_eq!(r.json["items"][10]["actor"], t.bob_id.as_str());
 }

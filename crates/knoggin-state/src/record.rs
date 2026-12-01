@@ -1922,6 +1922,156 @@ impl Record for SnapshotText {
     const SEALED: &'static [&'static str] = &["name", "note"];
 }
 
+/// What a person other than the owner is in a shared app, lowest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemberRole {
+    /// Reads and exports.
+    Viewer,
+    /// Also writes memories.
+    Editor,
+    /// An app admin: also people, keys, snapshots and the app's name.
+    Admin,
+}
+
+impl MemberRole {
+    /// `viewer`, `editor` or `admin`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Editor => "editor",
+            Self::Admin => "admin",
+        }
+    }
+}
+
+/// `store-members#<store id>` / `<user id>`, and the same document at
+/// `user-apps#<user id>` / `<store id>`: a person in a shared app. Both copies are written
+/// in one write. The owner has none.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Member {
+    /// The app.
+    pub store_id: StoreId,
+    /// The person.
+    pub user_id: UserId,
+    /// Their role.
+    pub role: MemberRole,
+    /// When they were added.
+    pub joined_ms: i64,
+    /// When they got the role they have now.
+    pub role_since_ms: i64,
+    /// Who added them.
+    pub added_by: Option<UserId>,
+}
+
+impl Record for Member {}
+
+/// What an entry of "Changes to this app" records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAction {
+    /// The owner turned sharing on.
+    SharingOn,
+    /// The owner turned sharing off.
+    SharingOff,
+    /// Someone was added.
+    MemberAdded,
+    /// Someone's role changed.
+    MemberRoleChanged,
+    /// Someone was taken out.
+    MemberRemoved,
+    /// Someone left.
+    MemberLeft,
+    /// The app has a new owner.
+    OwnerChanged,
+    /// A key was made.
+    KeyCreated,
+    /// A key was rotated.
+    KeyRotated,
+    /// A key was revoked.
+    KeyRevoked,
+    /// The app was renamed.
+    AppRenamed,
+    /// The app was deleted.
+    AppDeleted,
+    /// The app's deletion was undone.
+    AppUndeleted,
+    /// A snapshot was kept.
+    SnapshotKept,
+    /// A snapshot is no longer kept.
+    SnapshotReleased,
+    /// A snapshot was deleted.
+    SnapshotDeleted,
+    /// A snapshot's deletion was undone.
+    SnapshotUndeleted,
+    /// A restore was asked for.
+    RestoreStarted,
+    /// A restore was undone.
+    RestoreUndone,
+    /// A restore was cancelled.
+    RestoreCancelled,
+    /// A forget was undone by a restore.
+    ForgetUndone,
+}
+
+impl AppAction {
+    /// The action's `snake_case` name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SharingOn => "sharing_on",
+            Self::SharingOff => "sharing_off",
+            Self::MemberAdded => "member_added",
+            Self::MemberRoleChanged => "member_role_changed",
+            Self::MemberRemoved => "member_removed",
+            Self::MemberLeft => "member_left",
+            Self::OwnerChanged => "owner_changed",
+            Self::KeyCreated => "key_created",
+            Self::KeyRotated => "key_rotated",
+            Self::KeyRevoked => "key_revoked",
+            Self::AppRenamed => "app_renamed",
+            Self::AppDeleted => "app_deleted",
+            Self::AppUndeleted => "app_undeleted",
+            Self::SnapshotKept => "snapshot_kept",
+            Self::SnapshotReleased => "snapshot_released",
+            Self::SnapshotDeleted => "snapshot_deleted",
+            Self::SnapshotUndeleted => "snapshot_undeleted",
+            Self::RestoreStarted => "restore_started",
+            Self::RestoreUndone => "restore_undone",
+            Self::RestoreCancelled => "restore_cancelled",
+            Self::ForgetUndone => "forget_undone",
+        }
+    }
+}
+
+/// 365 days: an entry of "Changes to this app" expires this long after it was written.
+pub const APP_EVENT_TTL_MS: i64 = 365 * MILLIS_PER_DAY;
+
+/// `store-events#<store id>` / `<event id>`: one entry of a shared app's "Changes to this
+/// app", written in the same write as the change it records.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppEvent {
+    /// A UUIDv7, so that the entries of a store sort by time.
+    pub id: Uuid,
+    /// When.
+    pub at_ms: i64,
+    /// The person who did it; `None` for the system.
+    pub actor: Option<UserId>,
+    /// The key that did it.
+    pub actor_key: Option<Uuid>,
+    /// A server admin acting on an app they are not in.
+    pub as_server_admin: bool,
+    /// What.
+    pub action: AppAction,
+    /// The person it was done to.
+    pub subject: Option<UserId>,
+    /// Sealed JSON: a key's name, the old and new role or name.
+    pub detail: Option<Sensitive<String>>,
+}
+
+impl Record for AppEvent {
+    const SEALED: &'static [&'static str] = &["detail"];
+}
+
 /// The two permissions of an API key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Permission {

@@ -807,6 +807,17 @@ async fn one_container_keeps_a_users_stores_apart() {
 /// before and during the move, is there afterwards.
 #[tokio::test]
 async fn turning_isolation_on_loses_no_write() {
+    moving_loses_no_write(|s| s.isolated = true).await;
+}
+
+/// The same move for an app whose owner shares it.
+#[tokio::test]
+async fn turning_sharing_on_moves_the_store_without_losing_writes() {
+    moving_loses_no_write(|s| s.shared = true).await;
+}
+
+/// Writes to an app before and while `change` moves it to a container of its own.
+async fn moving_loses_no_write(change: fn(&mut knoggin_state::record::StoreRecord)) {
     let d = Deployment::new(false).await;
     let r = d.router("0.1.0").await;
     let (user, _) = local_user(&d).await;
@@ -840,11 +851,11 @@ async fn turning_isolation_on_loses_no_write() {
     let first = d.lease(user).await;
     assert_eq!(first.state, LeaseState::Warm);
 
-    // Isolation on, through the state layer.
+    // The change, through the state layer.
     d.stores()
         .await
         .update(user, app_id, |s| {
-            s.isolated = true;
+            change(s);
             Ok::<_, knoggin_state::StateError>(())
         })
         .await

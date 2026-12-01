@@ -92,7 +92,7 @@ describe('fixed sentences', () => {
   });
   it('too many app containers, to the owner and to anyone else', () => {
     expect(containersPerUser(true)).toBe('Too many of your isolated and shared apps are open at once. Try again in a few minutes.');
-    expect(containersPerUser(false)).toBe('Too many of this app owner’s apps are open at once. Try again in a few minutes.');
+    expect(containersPerUser(false)).toBe('This app cannot start right now because its owner has too many apps running. Try again in a few minutes.');
   });
   it('a forget: what it does, and one not saved yet', () => {
     expect(forgetEffect(true)).toBe('This memory is removed from the store now. Older snapshots keep it for a day, in which whoever runs this server can bring it back; then they are removed.');

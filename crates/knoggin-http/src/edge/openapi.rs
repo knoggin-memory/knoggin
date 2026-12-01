@@ -48,7 +48,9 @@ pub(crate) struct ErrorBody {
     /// `unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`
     /// on `unavailable`; `quota` or `snapshot_limit` on `resource_exhausted`;
     /// `containers_per_user` on `rate_limited`; `restore_in_progress`, `below_floor`,
-    /// `would_undo_forget` or `snapshot_gone` on `conflict`.
+    /// `would_undo_forget`, `snapshot_gone`, `sharing_unavailable`, `not_shared` or
+    /// `ambiguous_email` on `conflict`; `no_such_user` on `not_found`; `member_limit`,
+    /// `membership_limit` or `shared_app_limit` on `resource_exhausted`.
     #[ts(optional)]
     reason: Option<String>,
     /// Only on `store_locked` from `GET /v1/session` on a locked local install.
@@ -377,6 +379,11 @@ struct Idempotency {
         super::snapshots::restore,
         super::snapshots::cancel_restore,
         super::snapshots::undo_restore,
+        super::members::list_members,
+        super::members::add_member,
+        super::members::change_member,
+        super::members::remove_member,
+        super::members::list_changes,
         crate::local::store_status,
         crate::local::admin_status,
         crate::local::snapshots,

@@ -29,16 +29,17 @@ use crate::db::{Clock, Cond, Item, MAX_WRITES, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::meta::ProviderCursor;
 use crate::record::{
-    Account, Actor, ChainFigures, Container, ContainerState, EndKind, Holder, Keeper, KeeperId,
-    Leader, Lease, LeaseState, MarkKind, NameRange, Newest, ParkReason, PendingPurge, Permission,
-    RebaseDue, RestoreAsk, Rollout, Slot, SnapshotText, StopReason, StoreKey, StoreKind,
-    StoreRecord, Versioned, utc_day,
+    Account, Actor, AppAction, AppEvent, ChainFigures, Container, ContainerState, EndKind, Holder,
+    Keeper, KeeperId, Leader, Lease, LeaseState, MarkKind, Member, MemberRole, NameRange, Newest,
+    ParkReason, PendingPurge, Permission, RebaseDue, RestoreAsk, Rollout, Slot, SnapshotText,
+    StopReason, StoreKey, StoreKind, StoreRecord, Versioned, utc_day,
 };
 use crate::reseal::{self, Report};
 use crate::seal::FieldKeys;
 use crate::stores::{MAX_APPS, store_writes};
 use crate::{
-    ApiKeys, Containers, Leases, Meta, NewApiKey, NewStore, NewUser, Sessions, Stores, Users, erase,
+    ApiKeys, Containers, Leases, Members, Meta, NewApiKey, NewStore, NewUser, Sessions, Stores,
+    Users, erase,
 };
 
 /// Where the suite starts its clock: 2027-01-15.
@@ -119,7 +120,12 @@ pub async fn conformance(db: Arc<dyn StateDb>, clock: &TestClock) {
     marks_restores_and_chain_figures_round_trip(&db, &keys, clock).await;
     a_snapshot_name_and_note_are_sealed(&db, &keys, clock).await;
     leader_and_rollout(&db, clock).await;
+    // Before the shared-app cases: its erase runs count every store that is due.
     erase_cases(&db, &keys, clock).await;
+    member_copies_are_written_and_removed_together(&db, &keys, clock).await;
+    a_member_record_on_an_unshared_store_is_refused(&db, &keys, clock).await;
+    erasing_a_store_removes_members_events_and_snapshot_text(&db, &keys, clock).await;
+    erasing_a_user_removes_their_memberships_sets_and_email_index(&db, &keys, clock).await;
     field_key_rotation(&db, &keys).await;
 }
 
@@ -2093,6 +2099,466 @@ async fn a_snapshot_name_and_note_are_sealed(
     assert!(stores.snapshot_text(id, name).await.unwrap().is_none());
 }
 
+// ---- shared apps ----
+
+/// An owner with a shared app and a second person, each new.
+async fn shared_app(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    now: i64,
+    who: &str,
+) -> (UserId, StoreId, UserId) {
+    let users = Users::new(db.clone(), keys.clone());
+    let stores = Stores::new(db.clone(), keys.clone());
+    let owner = make_user(
+        &users,
+        "https://issuer.example",
+        &format!("{who}-owner"),
+        now,
+    )
+    .await
+    .value
+    .id;
+    let app = new_store(&format!("marker-app-{who}"));
+    let app_id = app.id;
+    stores.create_app(owner, app, now).await.unwrap();
+    stores
+        .update(owner, app_id, |r| {
+            r.shared = true;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let person = make_user(
+        &users,
+        "https://issuer.example",
+        &format!("{who}-person"),
+        now,
+    )
+    .await
+    .value
+    .id;
+    (owner, app_id, person)
+}
+
+fn app_event(action: AppAction, actor: UserId, subject: UserId, at_ms: i64) -> AppEvent {
+    AppEvent {
+        id: Uuid::now_v7(),
+        at_ms,
+        actor: Some(actor),
+        actor_key: None,
+        as_server_admin: false,
+        action,
+        subject: Some(subject),
+        detail: Some(s(r#"{"role":"marker-detail"}"#)),
+    }
+}
+
+fn member_of(store: StoreId, user: UserId, role: MemberRole, by: UserId, at: i64) -> Member {
+    Member {
+        store_id: store,
+        user_id: user,
+        role,
+        joined_ms: at,
+        role_since_ms: at,
+        added_by: Some(by),
+    }
+}
+
+async fn member_copies_are_written_and_removed_together(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    let members = Members::new(db.clone(), keys.clone());
+    let api = ApiKeys::new(db.clone(), keys.clone());
+    let now = clock.now();
+    let (owner, app, ana) = shared_app(db, keys, now, "copies").await;
+    let added = member_of(app, ana, MemberRole::Editor, owner, now);
+    members
+        .add(&added, &app_event(AppAction::MemberAdded, owner, ana, now))
+        .await
+        .unwrap();
+    assert_eq!(members.get(app, ana).await.unwrap().unwrap().value, added);
+    let theirs = members.apps_of(ana).await.unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!(theirs[0].value, added);
+    assert_eq!(members.list(app).await.unwrap().len(), 1);
+    // Someone in it already, and the owner, are refused.
+    for user in [ana, owner] {
+        let again = member_of(app, user, MemberRole::Viewer, owner, now);
+        assert!(matches!(
+            members
+                .add(&again, &app_event(AppAction::MemberAdded, owner, user, now))
+                .await,
+            Err(StateError::AlreadyExists)
+        ));
+    }
+    let events = members.events(app, 10, None).await.unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].action, AppAction::MemberAdded);
+    assert_eq!(
+        events[0].detail.as_ref().unwrap().expose(),
+        r#"{"role":"marker-detail"}"#
+    );
+    let stored = raw(&**db, &keys::store_events(app), &events[0].id.to_string()).await;
+    assert!(
+        !stored["detail"].as_str().unwrap().contains("marker-detail"),
+        "the detail is sealed"
+    );
+    let entry = db
+        .get(&keys::store_events(app), &events[0].id.to_string())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        entry.expires_ms,
+        Some(now + crate::record::APP_EVENT_TTL_MS),
+        "an entry expires after a year"
+    );
+
+    // A role change moves both copies.
+    let later = now + 1000;
+    let changed = members
+        .set_role(
+            app,
+            ana,
+            MemberRole::Admin,
+            &app_event(AppAction::MemberRoleChanged, owner, ana, later),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (changed.role, changed.role_since_ms),
+        (MemberRole::Admin, later)
+    );
+    assert_eq!(changed.joined_ms, now);
+    assert_eq!(members.get(app, ana).await.unwrap().unwrap().value, changed);
+    assert_eq!(members.apps_of(ana).await.unwrap()[0].value, changed);
+
+    // A removal takes both copies and revokes the keys it names, in one write.
+    let (_, hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
+    let key = api
+        .create(
+            owner,
+            ana,
+            app,
+            NewApiKey {
+                id: Uuid::now_v7(),
+                hash,
+                prefix,
+                key_expires_ms: now + 90 * MILLIS_PER_DAY,
+            },
+            s("marker-key-ana"),
+            vec![Permission::Read],
+            now,
+        )
+        .await
+        .unwrap();
+    members
+        .remove(
+            app,
+            ana,
+            &app_event(AppAction::MemberRemoved, owner, ana, later),
+            &[key.id],
+            later,
+        )
+        .await
+        .unwrap();
+    assert!(members.get(app, ana).await.unwrap().is_none());
+    assert!(members.apps_of(ana).await.unwrap().is_empty());
+    assert_eq!(
+        api.get(&hash).await.unwrap().unwrap().value.revoked_ms,
+        Some(later)
+    );
+    let actions: Vec<_> = members
+        .events(app, 10, None)
+        .await
+        .unwrap()
+        .iter()
+        .map(|e| e.action)
+        .collect();
+    assert_eq!(
+        actions,
+        [
+            AppAction::MemberAdded,
+            AppAction::MemberRoleChanged,
+            AppAction::MemberRemoved
+        ]
+    );
+    assert!(matches!(
+        members
+            .remove(
+                app,
+                ana,
+                &app_event(AppAction::MemberRemoved, owner, ana, later),
+                &[],
+                later
+            )
+            .await,
+        Err(StateError::NotFound)
+    ));
+
+    // More than 8 keys: all of them are revoked, in writes of their own before the removal,
+    // so that a removal that stops part-way leaves the person in and can be asked again.
+    members
+        .add(
+            &added,
+            &app_event(AppAction::MemberAdded, owner, ana, later),
+        )
+        .await
+        .unwrap();
+    let mut made = Vec::new();
+    for i in 0..9 {
+        let (_, hash, prefix) = knoggin_crypto::token::new_api_key().unwrap();
+        let k = api
+            .create(
+                owner,
+                ana,
+                app,
+                NewApiKey {
+                    id: Uuid::now_v7(),
+                    hash,
+                    prefix,
+                    key_expires_ms: now + 90 * MILLIS_PER_DAY,
+                },
+                s(&format!("k{i}")),
+                vec![Permission::Read],
+                now,
+            )
+            .await
+            .unwrap();
+        made.push((k.id, hash));
+    }
+    let ids: Vec<Uuid> = made.iter().map(|(id, _)| *id).collect();
+    let stopping = Members::new(StopsAfter::new(db.clone(), 3), keys.clone());
+    let stopped = stopping
+        .remove(
+            app,
+            ana,
+            &app_event(AppAction::MemberRemoved, owner, ana, later),
+            &ids,
+            later,
+        )
+        .await;
+    assert!(
+        matches!(stopped, Err(StateError::Unavailable(_))),
+        "{stopped:?}"
+    );
+    assert!(members.get(app, ana).await.unwrap().is_some(), "still in");
+    members
+        .remove(
+            app,
+            ana,
+            &app_event(AppAction::MemberRemoved, owner, ana, later),
+            &ids,
+            later,
+        )
+        .await
+        .unwrap();
+    assert!(members.get(app, ana).await.unwrap().is_none());
+    for (_, hash) in &made {
+        assert!(
+            api.get(hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .revoked_ms
+                .is_some()
+        );
+    }
+}
+
+async fn a_member_record_on_an_unshared_store_is_refused(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    let members = Members::new(db.clone(), keys.clone());
+    let stores = Stores::new(db.clone(), keys.clone());
+    let now = clock.now();
+    let (owner, app, bo) = shared_app(db, keys, now, "unshared").await;
+    stores
+        .update(owner, app, |r| {
+            r.shared = false;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let bo_in = member_of(app, bo, MemberRole::Viewer, owner, now);
+    let event = app_event(AppAction::MemberAdded, owner, bo, now);
+    assert!(matches!(
+        members.add(&bo_in, &event).await,
+        Err(StateError::NotShared)
+    ));
+    assert!(members.get(app, bo).await.unwrap().is_none());
+    assert!(members.apps_of(bo).await.unwrap().is_empty());
+    assert!(members.events(app, 10, None).await.unwrap().is_empty());
+    // Nor a personal store, nor an app marked deleted.
+    let personal = Users::new(db.clone(), keys.clone())
+        .get(owner)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .personal_store_id;
+    assert!(matches!(
+        members
+            .add(
+                &member_of(personal, bo, MemberRole::Viewer, owner, now),
+                &event
+            )
+            .await,
+        Err(StateError::NotShared)
+    ));
+    stores
+        .update(owner, app, |r| {
+            r.shared = true;
+            r.deleted_at_ms = Some(now);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        members.add(&bo_in, &event).await,
+        Err(StateError::StoreDeleted)
+    ));
+    assert!(matches!(
+        members
+            .add(
+                &member_of(
+                    StoreId::from_uuid(Uuid::now_v7()),
+                    bo,
+                    MemberRole::Viewer,
+                    owner,
+                    now
+                ),
+                &event
+            )
+            .await,
+        Err(StateError::NotFound)
+    ));
+}
+
+/// Erase runs at this time: past the undo period of anything marked at `at`.
+fn past_undo(at: i64) -> i64 {
+    at + 7 * MILLIS_PER_DAY + 10 * 60 * 1000 + 1
+}
+
+async fn erasing_a_store_removes_members_events_and_snapshot_text(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    let members = Members::new(db.clone(), keys.clone());
+    let stores = Stores::new(db.clone(), keys.clone());
+    let now = clock.now();
+    let (owner, app, cy) = shared_app(db, keys, now, "erase-store").await;
+    members
+        .add(
+            &member_of(app, cy, MemberRole::Editor, owner, now),
+            &app_event(AppAction::MemberAdded, owner, cy, now),
+        )
+        .await
+        .unwrap();
+    stores
+        .set_snapshot_text(
+            app,
+            SnapshotName::new(1, 1).unwrap(),
+            &SnapshotText {
+                name: Some(s("marker-snapshot-erase")),
+                note: None,
+            },
+        )
+        .await
+        .unwrap();
+    stores.mark_deleted(owner, app, now).await.unwrap();
+    erase(db.clone(), past_undo(now), 7, |_| async {
+        Ok::<(), ()>(())
+    })
+    .await
+    .unwrap();
+    assert!(stores.get(app).await.unwrap().is_none());
+    for pk in [
+        keys::store_members(app),
+        keys::store_events(app),
+        keys::snapshot_texts(app),
+        keys::user_apps(cy),
+    ] {
+        assert!(
+            db.query(&pk, "", 10, None).await.unwrap().is_empty(),
+            "{pk} is empty"
+        );
+    }
+    assert!(
+        Users::new(db.clone(), keys.clone())
+            .get(cy)
+            .await
+            .unwrap()
+            .is_some(),
+        "the person stays"
+    );
+}
+
+async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    let members = Members::new(db.clone(), keys.clone());
+    let users = Users::new(db.clone(), keys.clone());
+    let now = clock.now();
+    let (owner, app, di) = shared_app(db, keys, now, "erase-user").await;
+    members
+        .add(
+            &member_of(app, di, MemberRole::Viewer, owner, now),
+            &app_event(AppAction::MemberAdded, owner, di, now),
+        )
+        .await
+        .unwrap();
+    let hash = users
+        .get(di)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .email_hash
+        .unwrap();
+    users
+        .update(di, |u| {
+            u.deleted_at_ms = Some(now);
+            u.deleted_by = Some(crate::record::DeletedBy::Admin);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    erase(db.clone(), past_undo(now), 7, |_| async {
+        Ok::<(), ()>(())
+    })
+    .await
+    .unwrap();
+    assert!(users.get(di).await.unwrap().is_none());
+    assert!(members.apps_of(di).await.unwrap().is_empty());
+    assert!(members.get(app, di).await.unwrap().is_none());
+    assert!(
+        db.get(&keys::user_emails(&hash), &di.to_string())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // The app and its changes stay with its owner.
+    assert!(
+        Stores::new(db.clone(), keys.clone())
+            .get(app)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(members.events(app, 10, None).await.unwrap().len(), 1);
+    assert!(users.get(owner).await.unwrap().is_some());
+}
+
 async fn erase_cases(db: &Arc<dyn StateDb>, keys: &Arc<FieldKeys>, clock: &TestClock) {
     let users = Users::new(db.clone(), keys.clone());
     let stores = Stores::new(db.clone(), keys.clone());
@@ -2457,7 +2923,7 @@ pub async fn walk_conformance(
     assert_eq!(
         report,
         Report {
-            items_resealed: 18,
+            items_resealed: 21,
             sessions_ended: 1,
             unclaimed_removed: 3,
         }
@@ -2491,6 +2957,22 @@ async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixtur
                 name: Some(s("marker-snapshot-name")),
                 note: Some(s("marker-snapshot-note")),
             },
+        )
+        .await
+        .unwrap();
+    // The app is shared with one more person, with its entry in the app's changes.
+    Stores::new(db.clone(), keys.clone())
+        .update(user.id, app, |r| {
+            r.shared = true;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let other = uid();
+    Members::new(db.clone(), keys.clone())
+        .add(
+            &member_of(app, other, MemberRole::Editor, user.id, now),
+            &app_event(AppAction::MemberAdded, user.id, other, now),
         )
         .await
         .unwrap();
@@ -2750,9 +3232,12 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
             "meta",
             "snapshots",
             "store",
+            "store-events",
             "store-keys",
+            "store-members",
             "sub",
             "user",
+            "user-apps",
             "user-emails",
             "user-store-names",
             "user-stores",

@@ -60,7 +60,7 @@ export function modelCause(reason: string | null): string {
 export function containersPerUser(owner: boolean): string {
   return owner
     ? 'Too many of your isolated and shared apps are open at once. Try again in a few minutes.'
-    : 'Too many of this app owner’s apps are open at once. Try again in a few minutes.';
+    : 'This app cannot start right now because its owner has too many apps running. Try again in a few minutes.';
 }
 
 /** `unavailable` for `not_saved`: the memory is forgotten, but no snapshot without it is

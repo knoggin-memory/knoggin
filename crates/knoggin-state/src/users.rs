@@ -203,7 +203,8 @@ impl Users {
                 u.email_hash = verified_hash(fields, u);
                 Ok(r)
             },
-            |old, new| {
+            |old: &Versioned<User>, new| {
+                let old = &old.value;
                 if old.id != new.id
                     || old.issuer != new.issuer
                     || old.subject != new.subject

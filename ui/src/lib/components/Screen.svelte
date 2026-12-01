@@ -12,6 +12,9 @@
   import { session } from '$lib/session.svelte';
   import { containersPerUser, lockSentence, modelCause, plural } from '$lib/sentences';
   import { count } from '$lib/format';
+  import { queryClient } from '$lib/query';
+  import { store } from '$lib/store.svelte';
+  import type { Store } from '$lib/api/shapes';
 
   let { title, loose = false, children }: { title: string; loose?: boolean; children: Snippet } = $props();
 
@@ -26,6 +29,10 @@
   const limitedFor = $derived(status.rateLimitedUntil ? Math.ceil((status.rateLimitedUntil - now) / 1000) : 0);
   const idleMinutes = $derived(session.value?.idleSeconds ? Math.round(session.value.idleSeconds / 60) : null);
   const mb = (b: number) => Math.round(b / 1_000_000);
+  // Whether the reader owns the store in use; a store not in the cached list is their own.
+  const readerOwns = $derived(
+    limitedFor > 0 && (queryClient.getQueryData<Store[]>(['stores'])?.find((s) => s.id === store.id)?.role ?? 'owner') === 'owner',
+  );
 </script>
 
 <main class="screen" class:loose>
@@ -68,8 +75,8 @@
   {/if}
   {#if limitedFor > 0}
     {#if status.rateLimitedReason === 'containers_per_user'}
-      <!-- Every store the UI lists is the reader's own, so the owner reads this. -->
-      <Banner warn title={containersPerUser(true)} />
+      <!-- The app's owner is told it is their apps; someone they share it with, that it is the owner's. -->
+      <Banner warn title={containersPerUser(readerOwns)} />
     {:else}
       <Banner warn title="Too many requests. Try again in {limitedFor} {plural(limitedFor, 'second', 'seconds')}." />
     {/if}

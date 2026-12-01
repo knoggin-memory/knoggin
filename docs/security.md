@@ -68,6 +68,10 @@ A deleted account or app can be brought back for `retention.soft_delete_days` (7
 
 Without the WorkOS event sync, removing a person at the identity provider alone does not stop their API keys: remove them in Knoggin too ([Sign-in](sign-in.md#removing-someone)). A person who has left may still hold the key of a shared app; rotate it.
 
+### Shared apps
+
+Everyone in a shared app can read everything in it. An app admin can add anyone who has signed in to the server, without asking them, and so learns whether an address has an account here; adds are limited to 30 in any hour per person ([Apps and API keys](apps-and-keys.md#shared-apps)). Taking someone out of an app revokes the keys they made unless the app admin keeps them. Each change of people, roles, keys and snapshots is recorded with the app, and logged as one line (`kind = "audit"`) with IDs only; on an app that is not shared, a change of its keys, name or deletion is logged that way too.
+
 ### Namespaces
 
 Namespaces sort memories inside one store; they are not a wall. Any key to a store can list, read and export every namespace in it. Namespace names are equal ignoring letter case.

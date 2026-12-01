@@ -226,6 +226,9 @@ pub enum StateError {
     /// The store is marked deleted (`store_deleting`).
     #[error("the store is marked deleted")]
     StoreDeleted,
+    /// A person can be put only into an app that is shared (`not_shared`).
+    #[error("the store is not shared")]
+    NotShared,
 }
 
 /// The state database. Used as `Arc<dyn StateDb>`; reads are strongly consistent.

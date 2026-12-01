@@ -10,6 +10,6 @@ export type SessionApp = {
  */
 name: string, 
 /**
- * Whether the app is shared with other people. Apps are not shared yet, so `false`.
+ * Whether the app is shared with other people.
  */
 shared: boolean, };

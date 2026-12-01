@@ -35,6 +35,18 @@ pub(crate) fn key(hash: &str) -> String {
 pub(crate) fn store_keys(store: impl Display) -> String {
     format!("store-keys#{store}")
 }
+/// `store-members#<store id>` / `<user id>`: the people in a shared app.
+pub(crate) fn store_members(store: impl Display) -> String {
+    format!("store-members#{store}")
+}
+/// `user-apps#<user id>` / `<store id>`: the shared apps a person is in.
+pub(crate) fn user_apps(user: impl Display) -> String {
+    format!("user-apps#{user}")
+}
+/// `store-events#<store id>` / `<event id>`: "Changes to this app".
+pub(crate) fn store_events(store: impl Display) -> String {
+    format!("store-events#{store}")
+}
 /// `snapshots#<store id>` / `<snapshot name>`: a snapshot's own name and note.
 pub(crate) fn snapshot_texts(store: impl Display) -> String {
     format!("snapshots#{store}")

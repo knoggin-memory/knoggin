@@ -6,14 +6,18 @@
 
 use knoggin_core::StoreId;
 use knoggin_state::Versioned;
-use knoggin_state::record::StoreRecord;
+use knoggin_state::record::{MemberRole, StoreRecord};
+use serde::Serialize;
+use utoipa::ToSchema;
 
 use super::EdgeState;
 use super::check::{Caller, state_error};
 use crate::error::ApiError;
 
-/// What a person is in a store, lowest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// What a person is in a store, lowest first: `viewer`, `editor`, `admin` (an app admin)
+/// or `owner`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
 pub enum StoreRole {
     /// Reads and exports.
     Viewer,
@@ -23,6 +27,16 @@ pub enum StoreRole {
     Admin,
     /// The owner: the user the store sits under.
     Owner,
+}
+
+impl From<MemberRole> for StoreRole {
+    fn from(role: MemberRole) -> Self {
+        match role {
+            MemberRole::Viewer => Self::Viewer,
+            MemberRole::Editor => Self::Editor,
+            MemberRole::Admin => Self::Admin,
+        }
+    }
 }
 
 /// The role table: every route that names a store by `{id}`, by method and path pattern,
@@ -58,6 +72,20 @@ pub const ROLES: &[(&str, &str, StoreRole)] = &[
     ("POST", "/v1/stores/{id}/restore", StoreRole::Admin),
     ("DELETE", "/v1/stores/{id}/restore", StoreRole::Admin),
     ("POST", "/v1/stores/{id}/restore/undo", StoreRole::Admin),
+    ("GET", "/v1/stores/{id}/members", StoreRole::Viewer),
+    ("POST", "/v1/stores/{id}/members", StoreRole::Admin),
+    (
+        "PATCH",
+        "/v1/stores/{id}/members/{userId}",
+        StoreRole::Admin,
+    ),
+    // Anyone may leave; taking someone else out needs an app admin, which the route checks.
+    (
+        "DELETE",
+        "/v1/stores/{id}/members/{userId}",
+        StoreRole::Viewer,
+    ),
+    ("GET", "/v1/stores/{id}/changes", StoreRole::Admin),
 ];
 
 /// The one route that names a store and has no row in [`ROLES`]: a server admin reads any
@@ -118,25 +146,40 @@ pub fn role_of(method: &str, pattern: &str) -> Option<StoreRole> {
 }
 
 impl EdgeState {
-    /// The store `id` and what `caller` is in it, at least `least`. Someone with no role in
-    /// the store gets `not_found`, the answer for a store that does not exist; a role below
-    /// `least` is `permission_denied`. Read on every request, with no cache. A store marked
-    /// deleted is returned too: the route decides what that means.
+    /// The store `id` and what `caller` is in it, at least `least`. The user a store sits
+    /// under is its owner (one read); anyone else has the role of their member record, which
+    /// counts only while the store is shared. Someone with no role in the store gets
+    /// `not_found`, the answer for a store that does not exist; a role below `least` is
+    /// `permission_denied`. Read on every request, with no cache. A store marked deleted is
+    /// returned too: the route decides what that means.
     pub async fn store_access(
         &self,
         caller: &Caller,
         id: StoreId,
         least: StoreRole,
     ) -> Result<(Versioned<StoreRecord>, StoreRole), ApiError> {
-        let store = self
-            .inner()
-            .stores
-            .get_of(caller.user.value.id, id)
-            .await
-            .map_err(state_error)?
-            .ok_or_else(|| ApiError::not_found("No such store"))?;
-        // The user a store sits under is its owner; nothing else gives a role in it yet.
-        let role = StoreRole::Owner;
+        let inner = self.inner();
+        let user = caller.user.value.id;
+        let no_store = || ApiError::not_found("No such store");
+        let (store, role) = match inner.stores.get_of(user, id).await.map_err(state_error)? {
+            Some(store) => (store, StoreRole::Owner),
+            None => {
+                let member = inner
+                    .members
+                    .get(id, user)
+                    .await
+                    .map_err(state_error)?
+                    .ok_or_else(no_store)?;
+                let store = inner
+                    .stores
+                    .get(id)
+                    .await
+                    .map_err(state_error)?
+                    .filter(|s| s.value.shared)
+                    .ok_or_else(no_store)?;
+                (store, member.value.role.into())
+            }
+        };
         if role < least {
             return Err(ApiError::permission_denied(match least {
                 StoreRole::Viewer | StoreRole::Editor => "This needs an editor",

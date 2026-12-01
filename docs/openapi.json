@@ -2045,6 +2045,62 @@
         }
       }
     },
+    "/v1/stores/{id}/changes": {
+      "get": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "list_changes",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppChangePage"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/stores/{id}/keys": {
       "get": {
         "tags": [
@@ -2215,6 +2271,193 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CreatedApiKey"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/stores/{id}/members": {
+      "get": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "list_members",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberList"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "add_member",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddMember"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/stores/{id}/members/{userId}": {
+      "delete": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "remove_member",
+        "parameters": [
+          {
+            "name": "revokeKeys",
+            "in": "query",
+            "description": "Revoke the live keys the person made; default true. Ignored when you leave",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Out of the app"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "change_member",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangeMember"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Member"
                 }
               }
             }
@@ -3774,6 +4017,25 @@
           }
         }
       },
+      "AddMember": {
+        "type": "object",
+        "description": "The body of `POST /v1/stores/{id}/members`.",
+        "required": [
+          "email",
+          "role"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "description": "The address the person signs in with."
+          },
+          "role": {
+            "type": "string",
+            "description": "`admin`, `editor` or `viewer`."
+          }
+        },
+        "additionalProperties": false
+      },
       "AdminStatus": {
         "type": "object",
         "description": "`GET /v1/admin/status`. On a local install the server-only parts are `null`.",
@@ -3983,6 +4245,154 @@
               }
             },
             "description": "The items."
+          }
+        }
+      },
+      "AppChange": {
+        "type": "object",
+        "description": "One entry of `GET /v1/stores/{id}/changes`.",
+        "required": [
+          "id",
+          "at",
+          "asServerAdmin",
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`sharing_on`, `sharing_off`, `member_added`, `member_role_changed`,\n`member_removed`, `member_left`, `owner_changed`, `key_created`, `key_rotated`,\n`key_revoked`, `app_renamed`, `app_deleted`, `app_undeleted`, and the snapshot and\nrestore actions."
+          },
+          "actor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId",
+                "description": "The person who did it; `null` for the system."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "actorKey": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The key that did it."
+          },
+          "asServerAdmin": {
+            "type": "boolean",
+            "description": "A server admin who is not in the app did it."
+          },
+          "at": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "detail": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "What changed: a key's name, the old and new role or name."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "subject": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId",
+                "description": "The person it was done to."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "AppChangePage": {
+        "type": "object",
+        "description": "A page of a list (`nextCursor` is `null` on the last page).",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "One entry of `GET /v1/stores/{id}/changes`.",
+              "required": [
+                "id",
+                "at",
+                "asServerAdmin",
+                "action"
+              ],
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "description": "`sharing_on`, `sharing_off`, `member_added`, `member_role_changed`,\n`member_removed`, `member_left`, `owner_changed`, `key_created`, `key_rotated`,\n`key_revoked`, `app_renamed`, `app_deleted`, `app_undeleted`, and the snapshot and\nrestore actions."
+                },
+                "actor": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/UserId",
+                      "description": "The person who did it; `null` for the system."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "actorKey": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid",
+                  "description": "The key that did it."
+                },
+                "asServerAdmin": {
+                  "type": "boolean",
+                  "description": "A server admin who is not in the app did it."
+                },
+                "at": {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                "detail": {
+                  "type": [
+                    "object",
+                    "null"
+                  ],
+                  "description": "What changed: a key's name, the old and new role or name."
+                },
+                "id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "subject": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/UserId",
+                      "description": "The person it was done to."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "The items."
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque cursor of the next page."
           }
         }
       },
@@ -4215,6 +4625,20 @@
             "description": "`<web origin>/?t=<code>`."
           }
         }
+      },
+      "ChangeMember": {
+        "type": "object",
+        "description": "The body of `PATCH /v1/stores/{id}/members/{userId}`.",
+        "required": [
+          "role"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "description": "`admin`, `editor` or `viewer`."
+          }
+        },
+        "additionalProperties": false
       },
       "ClientInfo": {
         "type": "object",
@@ -4739,7 +5163,7 @@
               "string",
               "null"
             ],
-            "description": "A fixed word, where the code has one: the lock reason on `store_locked`;\n`account_removed` or `not_allowed` on `permission_denied`; `wrong_address` on\n`unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`\non `unavailable`; `quota` or `snapshot_limit` on `resource_exhausted`;\n`containers_per_user` on `rate_limited`; `restore_in_progress`, `below_floor`,\n`would_undo_forget` or `snapshot_gone` on `conflict`."
+            "description": "A fixed word, where the code has one: the lock reason on `store_locked`;\n`account_removed` or `not_allowed` on `permission_denied`; `wrong_address` on\n`unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`\non `unavailable`; `quota` or `snapshot_limit` on `resource_exhausted`;\n`containers_per_user` on `rate_limited`; `restore_in_progress`, `below_floor`,\n`would_undo_forget`, `snapshot_gone`, `sharing_unavailable`, `not_shared` or\n`ambiguous_email` on `conflict`; `no_such_user` on `not_found`; `member_limit`,\n`membership_limit` or `shared_app_limit` on `resource_exhausted`."
           },
           "requestId": {
             "type": "string",
@@ -5460,6 +5884,121 @@
           "state_missing",
           "state_rolled_back"
         ]
+      },
+      "Member": {
+        "type": "object",
+        "description": "One person of `GET /v1/stores/{id}/members`.",
+        "required": [
+          "userId",
+          "role",
+          "joinedAt",
+          "roleSince",
+          "status"
+        ],
+        "properties": {
+          "addedBy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "joinedAt": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/StoreRole"
+          },
+          "roleSince": {
+            "$ref": "#/components/schemas/Timestamp"
+          },
+          "status": {
+            "type": "string",
+            "description": "`active`, or `deleted` while the person's account is scheduled for deletion."
+          },
+          "userId": {
+            "$ref": "#/components/schemas/UserId"
+          }
+        }
+      },
+      "MemberList": {
+        "type": "object",
+        "description": "A list that is not paged.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "One person of `GET /v1/stores/{id}/members`.",
+              "required": [
+                "userId",
+                "role",
+                "joinedAt",
+                "roleSince",
+                "status"
+              ],
+              "properties": {
+                "addedBy": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/UserId"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "email": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "joinedAt": {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "role": {
+                  "$ref": "#/components/schemas/StoreRole"
+                },
+                "roleSince": {
+                  "$ref": "#/components/schemas/Timestamp"
+                },
+                "status": {
+                  "type": "string",
+                  "description": "`active`, or `deleted` while the person's account is scheduled for deletion."
+                },
+                "userId": {
+                  "$ref": "#/components/schemas/UserId"
+                }
+              }
+            },
+            "description": "The items."
+          }
+        }
       },
       "Memory": {
         "type": "object",
@@ -7438,7 +7977,7 @@
           },
           "shared": {
             "type": "boolean",
-            "description": "Whether the app is shared with other people. Apps are not shared yet, so `false`."
+            "description": "Whether the app is shared with other people."
           }
         }
       },
@@ -7481,7 +8020,7 @@
               "boolean",
               "null"
             ],
-            "description": "An API key only: `true` when the app is shared and the person who made the key is\nno longer its owner or an admin of it. Apps are not shared yet, so `false`."
+            "description": "An API key only: `true` when the app is shared and the person who made the key is\nno longer its owner or an admin of it. Not worked out yet, so `false`."
           },
           "permissions": {
             "type": "array",
@@ -8019,9 +8558,34 @@
           "namespaceCount",
           "status",
           "isolated",
-          "snapshotBytes"
+          "snapshotBytes",
+          "role",
+          "shared",
+          "owner"
         ],
         "properties": {
+          "addedAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp",
+                "description": "When the caller was added; `null` for the owner."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "addedBy": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/UserId",
+                "description": "Who added the caller to the app; `null` for the owner."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "createdAt": {
             "$ref": "#/components/schemas/Timestamp"
           },
@@ -8084,6 +8648,19 @@
             "format": "int64",
             "minimum": 0
           },
+          "owner": {
+            "$ref": "#/components/schemas/StoreOwner",
+            "description": "The user the store sits under."
+          },
+          "people": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`GET /v1/stores/{id}` of a shared app only: how many people are in it, the owner\nincluded.",
+            "minimum": 0
+          },
           "quota": {
             "oneOf": [
               {
@@ -8094,6 +8671,14 @@
                 "type": "null"
               }
             ]
+          },
+          "role": {
+            "$ref": "#/components/schemas/StoreRole",
+            "description": "What the caller is in the store."
+          },
+          "shared": {
+            "type": "boolean",
+            "description": "Shared with other people."
           },
           "snapshotBytes": {
             "type": "integer",
@@ -8176,9 +8761,34 @@
                 "namespaceCount",
                 "status",
                 "isolated",
-                "snapshotBytes"
+                "snapshotBytes",
+                "role",
+                "shared",
+                "owner"
               ],
               "properties": {
+                "addedAt": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Timestamp",
+                      "description": "When the caller was added; `null` for the owner."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "addedBy": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/UserId",
+                      "description": "Who added the caller to the app; `null` for the owner."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "createdAt": {
                   "$ref": "#/components/schemas/Timestamp"
                 },
@@ -8241,6 +8851,19 @@
                   "format": "int64",
                   "minimum": 0
                 },
+                "owner": {
+                  "$ref": "#/components/schemas/StoreOwner",
+                  "description": "The user the store sits under."
+                },
+                "people": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "description": "`GET /v1/stores/{id}` of a shared app only: how many people are in it, the owner\nincluded.",
+                  "minimum": 0
+                },
                 "quota": {
                   "oneOf": [
                     {
@@ -8251,6 +8874,14 @@
                       "type": "null"
                     }
                   ]
+                },
+                "role": {
+                  "$ref": "#/components/schemas/StoreRole",
+                  "description": "What the caller is in the store."
+                },
+                "shared": {
+                  "type": "boolean",
+                  "description": "Shared with other people."
                 },
                 "snapshotBytes": {
                   "type": "integer",
@@ -8443,6 +9074,35 @@
           }
         },
         "additionalProperties": false
+      },
+      "StoreOwner": {
+        "type": "object",
+        "description": "The owner of a store.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`GET /v1/stores/{id}` only: the owner's name, or `null`."
+          }
+        }
+      },
+      "StoreRole": {
+        "type": "string",
+        "description": "What a person is in a store, lowest first: `viewer`, `editor`, `admin` (an app admin)\nor `owner`.",
+        "enum": [
+          "viewer",
+          "editor",
+          "admin",
+          "owner"
+        ]
       },
       "StoreStateView": {
         "type": "string",
@@ -9283,6 +9943,13 @@
               "string",
               "null"
             ]
+          },
+          "shared": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Share the app with other people on this server, or stop (the owner only)."
           }
         },
         "additionalProperties": false
