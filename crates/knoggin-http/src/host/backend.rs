@@ -39,6 +39,19 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
     /// was granted, which may be less or nothing. Called only for a store opened with a
     /// `quota_limit`.
     async fn reserve(&self, store: StoreId, bytes: u64) -> Result<Reserved, BackendError>;
+
+    /// The snapshot that `restore` loads cannot be used, for `reason` (`snapshot_unreadable`,
+    /// `out_of_memory` or `format_too_new`): the restore ends as failed,
+    /// so that the next `open` hands out the store's newest. An error leaves the store
+    /// locked, as a backend that does not end restores this way does.
+    async fn restore_failed(
+        &self,
+        _store: StoreId,
+        _restore: RestoreRef,
+        _reason: &'static str,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unavailable)
+    }
 }
 
 /// What a `reserve` granted, and the account's figures after it.

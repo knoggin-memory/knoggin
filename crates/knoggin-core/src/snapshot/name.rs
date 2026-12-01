@@ -327,18 +327,9 @@ pub struct ThinRules<'a> {
 }
 
 impl ThinRules<'_> {
-    /// Rules 0 to 8 of [`thin`] for each of `names`, every one a full copy:
-    /// `Some(Some(label))` retained, `Some(None)` removed, `None` where none of them
-    /// decides. The local backend's own thinning applies the same rules before its own.
-    pub fn decide(
-        &self,
-        names: &[SnapshotName],
-        now: Timestamp,
-    ) -> Vec<Option<Option<RetainedBecause>>> {
-        self.decide_points(names, &vec![true; names.len()], now.millis())
-    }
-
-    /// Rules 0 to 8 for each of `names`; `points[i]` says whether that file is a point.
+    /// Rules 0 to 8 of [`thin`] for each of `names`: `Some(Some(label))` retained,
+    /// `Some(None)` removed, `None` where none of them decides. `points[i]` says whether
+    /// that file is a point.
     /// Only points are the highest point or an undo point; the other rules read names.
     fn decide_points(
         &self,
