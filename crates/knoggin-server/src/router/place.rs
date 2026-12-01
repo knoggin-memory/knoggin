@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use knoggin_core::StoreId;
 use knoggin_core::snapshot::SnapshotObject;
 use knoggin_http::ApiError;
-use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb, save_refused};
+use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
 use knoggin_state::record::{LeaseState, Slot, StoreRecord};
 
 use crate::lease::{Fleet, StoreCallFailed, db_error, peer_of};
@@ -121,8 +121,9 @@ impl RouterPlace {
     /// again and the close runs there: a save it refuses for the storage allowance or the
     /// upload budget comes back as that refusal. No park is asked for on the strength of a
     /// park the container began itself: one that fails would stand, and stop the container
-    /// with its unsaved changes 2 hours later. A close answered by the container itself
-    /// takes back a park a close with no answer asked for, for the same reason.
+    /// with its unsaved changes 2 hours later. Every close but one that ends in a park
+    /// takes back a park a close with no answer asked for, for the same reason: the
+    /// container answered, whatever it said, so it serves.
     async fn close(
         &self,
         record: &StoreRecord,
@@ -134,24 +135,19 @@ impl RouterPlace {
             let Some(generation) = self.warm(slot).await? else {
                 return Ok(true);
             };
-            match self
+            let answered = self
                 .fleet
                 .store_call(slot, record.user_id, record.id, LinkVerb::Close)
-                .await
-            {
+                .await;
+            if !matches!(answered, Err(StoreCallFailed::Parking)) {
+                self.fleet.withdraw_restore_park(slot, generation).await;
+            }
+            match answered {
                 Ok(answer) if answer.state == StoreCallState::Locked => {
                     return Err(ApiError::unavailable(5));
                 }
-                Ok(_) => {
-                    self.fleet.withdraw_restore_park(slot, generation).await;
-                    return Ok(true);
-                }
-                Err(StoreCallFailed::Refused(e)) => {
-                    if save_refused(&e) {
-                        self.fleet.withdraw_restore_park(slot, generation).await;
-                    }
-                    return Err(e);
-                }
+                Ok(_) => return Ok(true),
+                Err(StoreCallFailed::Refused(e)) => return Err(e),
                 Err(StoreCallFailed::Parking) => {}
             }
             if self.warm(slot).await? != Some(generation) {
