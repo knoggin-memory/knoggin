@@ -23,6 +23,7 @@ Alert when the lifecycle task has not logged `a lifecycle pass ended` for an hou
 | `knoggin_containers` | Containers by `state` |
 | `knoggin_claims_total`, `knoggin_claim_seconds` | Claims by `outcome`. Failed claims after an upgrade point at a bad build. `user_cap` and `user_churn` are claims refused by `containers.max_per_user` (below) |
 | `knoggin_container_ends_total` | Containers ending, by `reason`; `memory` means a container ran out of memory |
+| `knoggin_isolation_warnings_total` | On Kubernetes, by `check`: a user container found the network not fenced, or may swap. Alert on any increase ([Deploy on Kubernetes](deploy-kubernetes.md#the-isolation-warning)) |
 | `knoggin_rollout_stalled` | 1 when no container of a new build becomes ready |
 | `knoggin_container_snapshot_failures_total`, `knoggin_upload_budget_refused_total` | Snapshots that could not be saved |
 | `knoggin_container_embed_queue_depth`, `knoggin_container_open_stores` | Load on the containers |
@@ -69,6 +70,7 @@ Admin commands run where the router runs, with its config, and act on the state 
 
 - **One host:** `docker compose exec router knoggin admin <command>`.
 - **AWS:** a one-off task with the router's task definition ([Deploy on AWS](deploy-aws.md#admin-commands)).
+- **Kubernetes:** `kubectl -n <namespace> exec deploy/<name>-router -- knoggin admin <command>` (`<name>` is the release name, or `<release>-knoggin`; [Deploy on Kubernetes](deploy-kubernetes.md#upgrades-admin-commands-uninstall)).
 
 | Command | What it does |
 | --- | --- |
@@ -107,6 +109,7 @@ A user's container never changes build in place. It parks, and the user's next r
 
 - **One host:** set the new digest in `.env`, then `docker compose pull && docker compose up -d`. Everyone is parked; users see `unavailable` for about a minute.
 - **AWS:** copy the new image into ECR, set `image` and run `tofu apply`. Routers roll one at a time. New claims switch to the new build as soon as one of its containers is ready. Containers of the old build park when idle, and at the latest after `containers.max_lifetime_hours` (24).
+- **Kubernetes:** run `helm upgrade` with the new chart, then `helm test`. Routers roll one at a time, and containers of the old build park as on AWS ([Deploy on Kubernetes](deploy-kubernetes.md#upgrades-admin-commands-uninstall)).
 
 During a rollout on AWS, watch `knoggin_claims_total` with a failed `outcome`. A build that starts but fails its first claim takes every new claim until you roll back, and `knoggin_rollout_stalled` stays 0 because its containers do become ready. To roll back, apply the previous digest. To move everyone to a new build sooner, run `admin retire-before now`.
 
@@ -197,5 +200,5 @@ If the newest snapshot cannot be read, try the one before it.
 
 ## See also
 
-- [Deploy on one host](deploy-one-host.md), [Deploy on AWS](deploy-aws.md)
+- [Deploy on one host](deploy-one-host.md), [Deploy on AWS](deploy-aws.md), [Deploy on Kubernetes](deploy-kubernetes.md)
 - [Security](security.md)

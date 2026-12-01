@@ -29,7 +29,7 @@ Everything stays on your machine, encrypted at rest under `~/.knoggin/`. The emb
 docker compose up -d
 ```
 
-`deploy/docker/README.md` lists the settings to fill in first. On AWS, use the OpenTofu module in `deploy/aws/`; [`docs/deploy-aws.md`](docs/deploy-aws.md) covers variables, sizing and upgrades.
+`deploy/docker/README.md` lists the settings to fill in first. On AWS, use the OpenTofu module in `deploy/aws/`; [`docs/deploy-aws.md`](docs/deploy-aws.md) covers variables, sizing and upgrades. On Kubernetes, use the Helm chart in [knoggin-memory/helm-charts](https://github.com/knoggin-memory/helm-charts); [`docs/deploy-kubernetes.md`](docs/deploy-kubernetes.md) covers what the cluster must give and the settings.
 
 ## Connect an agent
 
@@ -58,7 +58,7 @@ cosign verify ghcr.io/knoggin-memory/knoggin@sha256:<digest> \
 
 - [Getting started](docs/getting-started.md)
 - [Local install](docs/local-install.md) and [moving from recalld](docs/migrate-from-recalld.md)
-- Deploying [on one host](docs/deploy-one-host.md) or [on AWS](docs/deploy-aws.md)
+- Deploying [on one host](docs/deploy-one-host.md), [on AWS](docs/deploy-aws.md) or [on Kubernetes](docs/deploy-kubernetes.md)
 - [Connecting agents](docs/connect-agents.md)
 - [Sign-in](docs/sign-in.md), [apps and keys](docs/apps-and-keys.md), [the Python SDK](docs/python-sdk.md)
 - [Security](docs/security.md) and [operations](docs/operations.md)
