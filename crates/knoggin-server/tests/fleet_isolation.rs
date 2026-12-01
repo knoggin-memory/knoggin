@@ -32,6 +32,7 @@ use knoggin_server::broker::api::paths;
 use knoggin_server::link::{
     CertPin, Peers, forwarding_client, router_client, write_container_call, write_router_call,
 };
+use knoggin_server::storage::{Fault, names};
 use knoggin_state::record::{Container, LeaseState, ParkReason, Slot};
 use serde_json::json;
 use uuid::Uuid;
@@ -1170,6 +1171,24 @@ async fn a_restore_through_the_route_closes_and_opens_the_store_and_is_undone() 
     assert_eq!(snap["name"], "Before the change");
     let target = snap["id"].as_str().unwrap().to_owned();
     assert_eq!(save(&r, None, "after").await.0, 201);
+    let store_status = || async {
+        json(
+            r.req(
+                reqwest::Method::GET,
+                &format!("/v1/stores/{personal}/status"),
+            )
+            .send()
+            .await
+            .unwrap(),
+        )
+        .await
+    };
+    let (_, status) = store_status().await;
+    assert_eq!(
+        status.get("restore"),
+        Some(&serde_json::Value::Null),
+        "{status}"
+    );
     let (status, asked) = json(
         r.req(
             reqwest::Method::POST,
@@ -1195,18 +1214,16 @@ async fn a_restore_through_the_route_closes_and_opens_the_store_and_is_undone() 
     let done = || async { last().await["state"] == "done" };
     assert!(eventually(LIMIT, done).await, "{}", last().await);
     assert_eq!(summaries(&r, None).await, (200, vec!["before".to_owned()]));
-    let (_, status) = json(
-        r.req(
-            reqwest::Method::GET,
-            &format!("/v1/stores/{personal}/status"),
-        )
-        .send()
-        .await
-        .unwrap(),
-    )
-    .await;
+    let (_, status) = store_status().await;
     assert_eq!(status["restore"]["id"], asked["id"], "{status}");
     assert_eq!(status["restore"]["state"], "done");
+    // The status needs no bucket: with the bucket failing it still answers, and still
+    // carries the restore.
+    d.storage.set_fault(Fault::Fail).await.unwrap();
+    let (code, status) = store_status().await;
+    d.storage.set_fault(Fault::None).await.unwrap();
+    assert_eq!(code, 200, "{status}");
+    assert_eq!(status["restore"]["id"], asked["id"], "{status}");
     let (status, undo) = json(
         r.req(reqwest::Method::POST, "/v1/restore/undo")
             .json(&json!({ "restore": asked["id"] }))
@@ -1242,5 +1259,193 @@ async fn a_restore_through_the_route_closes_and_opens_the_store_and_is_undone() 
         kinds.iter().filter(|k| **k == "before_restore").count(),
         2,
         "{list}"
+    );
+}
+
+/// The restore routes `auth` may not send `undoForgets` on: every one, with and without
+/// the store's ID. Each is refused, and nothing is asked.
+async fn undo_forgets_refused(d: &Deployment, r: &RouterHandle, auth: &str, store: StoreId) {
+    let (status, snaps) = json(
+        r.req(reqwest::Method::GET, "/v1/snapshots")
+            .bearer_auth(auth)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{snaps}");
+    let target = snaps["items"][0]["id"].clone();
+    assert!(target.is_string(), "{snaps}");
+    let restore = || json!({ "snapshot": target, "undoForgets": true });
+    let undo = || json!({ "restore": Uuid::now_v7(), "undoForgets": true });
+    for (path, body) in [
+        ("/v1/restore".to_owned(), restore()),
+        ("/v1/restore/undo".to_owned(), undo()),
+        (format!("/v1/stores/{store}/restore"), restore()),
+        (format!("/v1/stores/{store}/restore/undo"), undo()),
+    ] {
+        let (status, answer) = json(
+            r.req(reqwest::Method::POST, &path)
+                .bearer_auth(auth)
+                .json(&body)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            (status, answer["error"]["code"].as_str()),
+            (403, Some("permission_denied")),
+            "{path}: {answer}"
+        );
+    }
+    let record = d.stores().await.get(store).await.unwrap().unwrap().value;
+    assert_eq!((record.restore, record.last_restore), (None, None));
+}
+
+/// No API key, whatever its permissions, and no access token brings forgotten memories
+/// back through a restore on a server.
+#[tokio::test]
+async fn a_key_can_never_send_undo_forgets() {
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (_, personal) = local_user(&d).await;
+    assert_eq!(save(&r, None, "one").await.0, 201);
+    let (status, snap) = json(
+        r.req(reqwest::Method::POST, "/v1/snapshots")
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 201, "{snap}");
+    for permissions in [
+        json!(["memory:read"]),
+        json!(["memory:read", "memory:write"]),
+        json!(["memory:read", "memory:write", "snapshots:manage"]),
+    ] {
+        let (status, key) = json(
+            r.req(
+                reqwest::Method::POST,
+                &format!("/v1/stores/{personal}/keys"),
+            )
+            .json(&json!({ "name": "k", "permissions": permissions }))
+            .send()
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, 201, "{key}");
+        undo_forgets_refused(&d, &r, key["secret"].as_str().unwrap(), personal).await;
+    }
+    // An access token, on a server with sign-in.
+    let d = Deployment::new(true).await;
+    let r = d.router("0.1.0").await;
+    let token = d.token(&r.url, "alice");
+    assert_eq!(save(&r, Some(&token), "hi").await.0, 201);
+    let (status, snap) = json(
+        r.req(reqwest::Method::POST, "/v1/snapshots")
+            .bearer_auth(&token)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 201, "{snap}");
+    let user = d.user_of("alice").await;
+    let personal = d
+        .users()
+        .await
+        .get(user)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .personal_store_id;
+    undo_forgets_refused(&d, &r, &token, personal).await;
+}
+
+/// A keep on a server counts the size the bucket lists for its snapshot toward the
+/// account's storage allowance, and a keep past the allowance is refused and undone.
+#[tokio::test]
+async fn a_keep_on_a_server_counts_its_snapshots_bucket_size() {
+    use knoggin_server::storage::ObjectStorage as _;
+    let d = Deployment::new(false).await;
+    let r = d
+        .router_with("0.1.0", |t| t.edge.stored_bytes_per_user = Some(1 << 30))
+        .await
+        .unwrap();
+    let (user, personal) = local_user(&d).await;
+    assert_eq!(save(&r, None, "kept").await.0, 201);
+    let (status, kept) = json(
+        r.req(reqwest::Method::POST, "/v1/snapshots")
+            .json(&json!({ "keep": true }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 201, "{kept}");
+    assert!(kept["keptBy"].is_object(), "{kept}");
+    let name: knoggin_core::snapshot::SnapshotName = kept["id"].as_str().unwrap().parse().unwrap();
+    let key = names::snapshot_key(personal, name);
+    let listed = d.storage.list(&key).await.unwrap();
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    let stores = d.stores().await;
+    let record = stores.get(personal).await.unwrap().unwrap().value;
+    assert_eq!(record.kept_bytes, listed[0].size);
+    assert!(record.kept_bytes > 0);
+    // An older snapshot in the bucket, then the account is at its allowance: keeping it
+    // is refused, and undone.
+    let second = knoggin_core::snapshot::SnapshotName::new(1, 1).unwrap();
+    d.storage.insert(
+        &names::snapshot_key(personal, second),
+        vec![0u8; 1000],
+        knoggin_core::Timestamp::from_millis((d.clock)()),
+    );
+    // Another store of the account fills the rest of the allowance.
+    let other = StoreId::from_uuid(Uuid::now_v7());
+    stores
+        .create_app(
+            user,
+            knoggin_state::NewStore {
+                id: other,
+                name: knoggin_core::Sensitive::new("filler".into()),
+            },
+            (d.clock)(),
+        )
+        .await
+        .unwrap();
+    stores
+        .update(user, other, |rec| {
+            rec.snapshot_bytes = 1 << 30;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, refused) = json(
+        r.req(reqwest::Method::PATCH, &format!("/v1/snapshots/{second}"))
+            .json(&json!({ "kept": true }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(refused["error"]["reason"], "quota", "{status}: {refused}");
+    let record = stores.get(personal).await.unwrap().unwrap().value;
+    assert_eq!(
+        record.kept_bytes, listed[0].size,
+        "only the first keep counts"
+    );
+    assert!(
+        record
+            .marks
+            .iter()
+            .filter(|m| m.name.name() == Some(second))
+            .all(|m| m.keepers.is_empty()),
+        "{:?}",
+        record.marks
     );
 }

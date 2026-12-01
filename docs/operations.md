@@ -28,7 +28,7 @@ Alert when the lifecycle task has not logged `a lifecycle pass ended` for an hou
 | `knoggin_container_snapshot_failures_total`, `knoggin_upload_budget_refused_total` | Snapshots that could not be saved |
 | `knoggin_container_embed_queue_depth`, `knoggin_container_open_stores` | Load on the containers |
 | `knoggin_reconcile_seconds`, `knoggin_hosts_draining` | The router's own loop |
-| `knoggin_restores_total` | Restores that ended, by `result`: `done`, `failed`, `expired`, `cancelled` |
+| `knoggin_restores_total` | Restores that ended, by `result`: `done`, `failed`, `expired`, `cancelled`. A cancel counts when it comes through the web app or the API; `knoggin admin restore --cancel` runs in its own process and is not counted |
 | `knoggin_state_items_refused_total` | Records in the state database that do not open with the state key. Any at all means a record was changed outside Knoggin |
 | `knoggin_provider_events_lag_seconds` | With the WorkOS event sync on: how old the last event the router handled was, set at every pass. It grows while nobody is deleted at WorkOS, and when the router cannot read the events; the logs then say `provider_events_failed` |
 

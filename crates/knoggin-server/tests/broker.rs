@@ -441,7 +441,7 @@ async fn open_picks_the_snapshot_the_rules_name() {
         kek_id: "local:00000000000000ff".into(),
         blob: vec![0; 60],
     };
-    let header = Header::new(c.store, g, 1, 0, 1, unknown);
+    let header = Header::new(c.store, g, 1, 0, 1, unknown.clone());
     let sealed = seal_to_vec(header, DataKey::from_bytes([1; 32]), b"x".to_vec());
     put_bytes(&rig, c.store, g, 1, sealed);
     let (status, body) = open(&rig, id_c, c, "").await;
@@ -449,6 +449,44 @@ async fn open_picks_the_snapshot_the_rules_name() {
         (status, code(&body).1.as_deref()),
         (StatusCode::LOCKED, Some("master_key_missing"))
     );
+
+    // A restore to such a snapshot fails as `key_unavailable` and locks nothing: the next
+    // open hands out the store's newest.
+    let e = rig.account().await;
+    let id_e = warm_lease(&rig, e.slot(), g).await;
+    let header = Header::new(e.store, g, 1, 0, 1, unknown);
+    let sealed = seal_to_vec(header, DataKey::from_bytes([1; 32]), b"x".to_vec());
+    put_bytes(&rig, e.store, g, 1, sealed);
+    put_sealed(&rig, e.store, g, 2, b"newest".to_vec()).await;
+    let now = rig.clock.now();
+    rig.stores
+        .update(e.user, e.store, move |r| {
+            r.newest = Some(Newest {
+                generation: g,
+                sequence: 2,
+            });
+            waiting(r, restore_of(g, 1, now));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, body) = open(&rig, id_e, e, "").await;
+    assert_eq!(
+        (status, code(&body).0.as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    );
+    let record = rig.stores.get(e.store).await.unwrap().unwrap().value;
+    assert_eq!(record.restore, None);
+    let last = record.last_restore.unwrap();
+    assert_eq!(
+        (last.state, last.reason.as_deref()),
+        (RestoreState::Failed, Some("key_unavailable"))
+    );
+    let (status, body) = open(&rig, id_e, e, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let answer = opened(&body);
+    assert!(answer.restore.is_none());
+    assert_eq!(answer.snapshot.unwrap().sequence, 2);
 }
 
 #[tokio::test]

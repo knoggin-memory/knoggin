@@ -242,6 +242,32 @@ async fn the_21st_manual_snapshot_is_refused() {
     let r = snapshot_now(&env, json!({})).await;
     assert_eq!(r.error(), Code::ResourceExhausted);
     assert_eq!(r.json["error"]["reason"], "snapshot_limit");
+    // All 20 are a person's: a key's is refused too, and replaces none of them.
+    let (key, _) = env
+        .key(env.personal, json!(["memory:read", "memory:write"]), 90)
+        .await;
+    let r = env
+        .bearer(
+            support::edge::fixed(),
+            &key,
+            Method::POST,
+            "/v1/snapshots",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(r.error(), Code::ResourceExhausted, "{}", r.json);
+    assert_eq!(r.json["error"]["reason"], "snapshot_limit");
+    let listed = list(&env).await;
+    assert_eq!(listed["limits"]["manual"], 20);
+    assert!(
+        listed["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["kind"] == "manual")
+            .all(|s| s["createdBy"]["kind"] != "key"),
+        "{listed}"
+    );
     // Kept manual snapshots do not count: keeping one makes room.
     let oldest = list(&env).await["items"]
         .as_array()
@@ -651,8 +677,9 @@ async fn a_local_restore_loads_the_snapshot_and_leaves_a_before_restore_one() {
     );
     let status = format!("/v1/stores/{}/status", env.personal);
     let r = env.local(Method::GET, &status, None).await;
-    assert!(
-        r.json.get("restore").is_none(),
+    assert_eq!(
+        r.json.get("restore"),
+        Some(&Value::Null),
         "no restore yet: {}",
         r.json
     );
@@ -729,6 +756,43 @@ async fn a_restore_refused_for_storage_can_be_asked_again_once_there_is_room() {
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
     assert_eq!(finished(&env).await["state"], "done");
     assert_eq!(summaries(&env).await, ["first"]);
+}
+
+/// A restore whose open fails while it waits is opened again until it loads; one whose
+/// store still cannot be opened three hours after it was asked for ends as failed.
+#[tokio::test]
+async fn a_restores_open_is_tried_again_while_it_waits() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    saved(&env).await;
+    *env.place.refuse_opens.lock().unwrap() = 1;
+    let ask = json!({ "snapshot": first });
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(*env.place.refuse_opens.lock().unwrap(), 0);
+    assert_eq!(summaries(&env).await, ["first"]);
+
+    env.clock.advance(HOUR);
+    *env.place.refuse_opens.lock().unwrap() = u32::MAX;
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.json["state"], "waiting", "{}", r.json);
+    env.clock.advance(3 * HOUR);
+    let failed = finished(&env).await;
+    assert_eq!(
+        (&failed["state"], &failed["reason"]),
+        (&json!("failed"), &json!("unknown")),
+        "{failed}"
+    );
 }
 
 /// An undo whose save before the close is refused for storage leaves the restore it undoes as

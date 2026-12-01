@@ -94,9 +94,9 @@ async fn store_status(
     let mut view = status_of(&s, &record.value, id).await?;
     // The store's last restore, as the daemon's status carries it: the shell shows it on
     // every screen.
-    if let Some(restore) = last_restore_json(&s.edge, &record.value).await? {
-        view["restore"] = restore;
-    }
+    view["restore"] = last_restore_json(&s.edge, &record.value)
+        .await?
+        .unwrap_or(Value::Null);
     ok(&view)
 }
 

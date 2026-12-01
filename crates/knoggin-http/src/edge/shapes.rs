@@ -483,9 +483,7 @@ pub(crate) struct StoreStatusView {
     pub(crate) full: bool,
     pub(crate) model: Option<ModelState>,
     pub(crate) embedding: Option<EmbeddingProgress>,
-    /// The store's last restore, where this mode serves snapshots and the store has one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
+    /// The store's last restore; `null` when it has none.
     pub(crate) restore: Option<super::snapshots::RestoreView>,
 }
 

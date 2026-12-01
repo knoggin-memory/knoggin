@@ -17,7 +17,7 @@ use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
 use knoggin_server::lifecycle::Lifecycle;
 use knoggin_server::settings::RetentionSettings;
 use knoggin_server::storage::{MemoryStorage, ObjectStorage, names};
-use knoggin_state::record::{Newest, Restore};
+use knoggin_state::record::{Keeper, KeeperId, Newest, Restore, StoreRecord};
 use knoggin_state::testing::TestClock;
 use knoggin_state::{LocalFileDb, NewStore, NewUser, StateDb, StateError, Stores, Users};
 use uuid::Uuid;
@@ -391,12 +391,12 @@ async fn the_highest_snapshot_survives_a_floor_above_everything() {
 }
 
 /// The bucket, and a store record write while a pass lists the store's snapshots: what a
-/// restore asked for in the middle of a pass looks like to the lifecycle task.
+/// restore asked for or a keep in the middle of a pass looks like to the lifecycle task.
 struct WritesDuringList {
     inner: Arc<MemoryStorage>,
     stores: Stores,
     store: (UserId, StoreId),
-    target: Newest,
+    write: Box<dyn Fn(&mut StoreRecord) + Send + Sync>,
 }
 
 #[async_trait::async_trait]
@@ -406,16 +406,9 @@ impl ObjectStorage for WritesDuringList {
         prefix: &str,
     ) -> Result<Vec<knoggin_server::storage::ObjectInfo>, knoggin_server::storage::StorageError>
     {
-        let target = self.target;
         self.stores
             .update(self.store.0, self.store.1, |r| {
-                r.restore = Some(Restore {
-                    target,
-                    forget_epoch: r.forget_epoch,
-                    undo_forgets: true,
-                    requested_ms: 0,
-                    opened_after: None,
-                });
+                (self.write)(r);
                 Ok::<_, StateError>(())
             })
             .await
@@ -455,7 +448,15 @@ async fn the_record_is_read_again_before_deleting() {
             inner: w.storage.clone(),
             stores: w.stores.clone(),
             store: (user, store),
-            target: at(1, 3),
+            write: Box::new(|r| {
+                r.restore = Some(Restore {
+                    target: at(1, 3),
+                    forget_epoch: r.forget_epoch,
+                    undo_forgets: true,
+                    requested_ms: 0,
+                    opened_after: None,
+                });
+            }),
         }),
         retention: w.lifecycle.retention,
     };
@@ -465,6 +466,55 @@ async fn the_record_is_read_again_before_deleting() {
         .unwrap();
     // The restore written after the pass read its list of stores keeps its target.
     assert!(w.keys_of(store).contains(&keys[2]));
+}
+
+/// A keep written while a pass lists the store's snapshots keeps its snapshot: the pass
+/// reads the record again before it deletes. Released, the snapshot goes at the next pass.
+#[tokio::test]
+async fn a_keep_written_during_a_pass_keeps_its_snapshot() {
+    let w = world().await;
+    let (user, store) = w.user().await;
+    let now = w.clock.now();
+    let old = w.put(store, 1, 1, now - 30 * DAY);
+    let newest = w.put(store, 1, 2, now);
+    w.stores
+        .update(user, store, |r| {
+            r.newest = Some(at(1, 2));
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let keeper = Keeper {
+        by: KeeperId::User(user),
+        operator: false,
+        at_ms: now,
+        until_ms: None,
+    };
+    let lifecycle = Lifecycle {
+        db: w.db.clone(),
+        postgres: None,
+        storage: Arc::new(WritesDuringList {
+            inner: w.storage.clone(),
+            stores: w.stores.clone(),
+            store: (user, store),
+            write: Box::new(move |r| r.keep(at(1, 1), keeper, 4, now).unwrap()),
+        }),
+        retention: w.lifecycle.retention,
+    };
+    lifecycle
+        .run_once(Timestamp::from_millis(now))
+        .await
+        .unwrap();
+    assert_eq!(w.keys_of(store), [old.clone(), newest.clone()]);
+    w.stores
+        .update(user, store, |r| {
+            r.release(at(1, 1), KeeperId::User(user), now);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    w.run().await;
+    assert_eq!(w.keys_of(store), [newest]);
 }
 
 /// The bucket, recording the keys of each delete call in the order given.

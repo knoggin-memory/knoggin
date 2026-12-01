@@ -1661,10 +1661,17 @@ async fn the_admin_snapshot_list_labels_every_object() {
     assert_eq!(items[0]["retainedBecause"], "newest");
     assert_eq!(items[0]["sizeBytes"], 9);
     assert_eq!(items[1]["retainedBecause"], serde_json::Value::Null);
-    for item in items {
+    for (item, seq) in items.iter().zip([2, 1]) {
         assert_eq!(item["removeAt"], serde_json::Value::Null);
         assert_eq!(item["removeBecause"], serde_json::Value::Null);
         assert_eq!(item["holdsForgotten"], false);
+        // Where it is: the object's path, a full copy built on nothing.
+        assert_eq!(
+            item["path"],
+            names::snapshot_key(a.store, SnapshotName::new(7, seq).unwrap())
+        );
+        assert_eq!(item["storage"], "full");
+        assert_eq!(item["prev"], serde_json::Value::Null);
     }
 }
 
