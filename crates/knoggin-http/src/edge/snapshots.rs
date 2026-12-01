@@ -625,9 +625,10 @@ fn manual_count(r: &StoreRecord, now: i64) -> usize {
         .count()
 }
 
-/// `keeper` keeps `name`, within the store's limit of kept snapshots. A delete marker on it
-/// is taken back. Returns whether the keep counts new bytes: nobody kept it before, so the
-/// account's allowance is checked (`fits_after_keep`).
+/// `keeper` keeps `name`, within the store's limit of kept snapshots, which counts only
+/// marks that still protect something. A delete marker on it is taken back. Returns whether
+/// the keep counts new bytes: nobody kept it before, so the account's allowance is checked
+/// (`fits_after_keep`).
 fn keep_in(
     r: &mut StoreRecord,
     name: Newest,
@@ -636,6 +637,7 @@ fn keep_in(
     max: u32,
     now: i64,
 ) -> Result<bool, ApiError> {
+    r.drop_spent_marks(now);
     let already = r
         .marks
         .iter()
@@ -1547,18 +1549,20 @@ async fn begin(
         undoes,
         scope_restore: None,
     };
+    let mut earlier = None;
     let (_, after) = edge
         .change(record, |r| {
+            earlier.clone_from(&r.last_restore);
             r.begin_restore(&ask, now)
                 .map_err(|why| Refused(begin_refused(why)))
         })
         .await?;
+    // Ended before the store was closed for it: it never started, and leaves the store's
+    // last restore and the restore rate as they were.
     let end = |reason: ApiError| async move {
         let now = edge.now();
         edge.change(record, |r| {
-            if r.last_restore.as_ref().is_some_and(|l| l.id == ask.id) {
-                r.cancel_restore(Some(now));
-            }
+            r.withdraw_restore(ask.id, earlier.clone(), now);
             Ok(())
         })
         .await?;
@@ -1582,8 +1586,14 @@ async fn begin(
             "a restore brings forgotten memories back"
         );
     }
-    if place.call(record.id, StoreVerb::Close).await.is_err() {
-        return end(ApiError::unavailable(5)).await;
+    if let Err(e) = place.call(record.id, StoreVerb::Close).await {
+        // The storage allowance and the upload budget say why the save failed.
+        let why = if e.reason == Some(crate::error::QUOTA) || e.code == Code::RateLimited {
+            e
+        } else {
+            ApiError::unavailable(5)
+        };
+        return end(why).await;
     }
     let edge2 = edge.clone();
     let id = record.id;

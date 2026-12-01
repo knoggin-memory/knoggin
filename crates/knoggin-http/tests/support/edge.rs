@@ -76,10 +76,12 @@ impl KeyProvider for CountingKeys {
 }
 
 /// The daemon's snapshot place, with a step a test runs once, right after the next listing
-/// (as thinning would between a route's listing and its record write).
+/// (as thinning would between a route's listing and its record write), and a refusal the
+/// next `close` answers instead of closing (as a save the account has no room for).
 pub struct HookedPlace {
     inner: LocalPlace,
     pub after_files: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub refuse_close: Mutex<Option<ApiError>>,
 }
 
 #[async_trait::async_trait]
@@ -98,6 +100,11 @@ impl SnapshotPlace for HookedPlace {
     }
 
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
+        if verb == StoreVerb::Close
+            && let Some(e) = self.refuse_close.lock().unwrap().take()
+        {
+            return Err(e);
+        }
         self.inner.call(store, verb).await
     }
 }
@@ -197,6 +204,7 @@ impl EdgeEnv {
                 backend: backend.clone(),
             },
             after_files: Mutex::new(None),
+            refuse_close: Mutex::new(None),
         });
         edge.set_snapshot_place(place.clone());
         let modes = mode_routes(LocalState {

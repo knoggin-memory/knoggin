@@ -32,7 +32,7 @@ use crate::edge::shapes::StoreStatusView;
 use crate::edge::snapshots::{SnapshotPlace, StoreVerb};
 use crate::edge::{Arrival, Caller};
 use crate::error::{ApiError, Code, LockReason};
-use crate::host::{BackendError, LocalBackend, StoreHost};
+use crate::host::{LocalBackend, StoreHost};
 use crate::store_api::extract::JsonBody;
 
 /// What every local web session token starts with.
@@ -195,30 +195,22 @@ impl SnapshotPlace for LocalPlace {
     }
 
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
-        let failed = |e: BackendError| match e {
-            BackendError::Locked(reason) => ApiError::store_locked(reason),
-            BackendError::Deleted => ApiError::store_deleting(),
-            BackendError::Internal => ApiError::internal(),
-            other => {
-                tracing::warn!(store_id = %store, kind = other.kind(), "saving a store failed");
-                ApiError::unavailable(2)
-            }
-        };
-        match verb {
-            StoreVerb::Save => self.host.save(store).await.map_err(failed)?,
-            StoreVerb::Close => self.host.close(store).await.map_err(failed)?,
+        let saved = match verb {
+            StoreVerb::Save => self.host.save(store).await,
+            StoreVerb::Close => self.host.close(store).await,
             StoreVerb::Open => {
                 self.host.clear_lock(store);
-                self.host.open(store).await?
+                self.host.open(store).await?;
+                return Ok(());
             }
         };
-        if verb != StoreVerb::Open {
-            self.backend.flush_store(store).await.map_err(|e| {
-                tracing::warn!(store_id = %store, error = %e, "the store record could not be written");
-                ApiError::unavailable(1)
-            })?;
+        if let Err(e) = saved {
+            return Err(self.host.save_error(store, e).await);
         }
-        Ok(())
+        self.backend.flush_store(store).await.map_err(|e| {
+            tracing::warn!(store_id = %store, error = %e, "the store record could not be written");
+            ApiError::unavailable(1)
+        })
     }
 }
 

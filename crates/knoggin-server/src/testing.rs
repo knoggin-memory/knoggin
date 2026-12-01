@@ -718,19 +718,8 @@ async fn store_route(State(s): State<Stub>, request: Request) -> Response {
         }
         Behaviour::Unauthorized => json(StatusCode::UNAUTHORIZED, &serde_json::json!({})),
         Behaviour::Parking => parking(),
-        Behaviour::RateLimited => {
-            let mut r = json(
-                StatusCode::TOO_MANY_REQUESTS,
-                &serde_json::json!({"error": {"code": "rate_limited", "message": "slow down"}}),
-            );
-            r.headers_mut()
-                .insert(header::RETRY_AFTER, HeaderValue::from_static("7"));
-            r
-        }
-        Behaviour::StorageFull => json(
-            StatusCode::INSUFFICIENT_STORAGE,
-            &serde_json::json!({"error": {"code": "resource_exhausted", "reason": "quota", "message": "full"}}),
-        ),
+        Behaviour::RateLimited => rate_limited(),
+        Behaviour::StorageFull => storage_full(),
         Behaviour::NotFound => json(
             StatusCode::NOT_FOUND,
             &serde_json::json!({"error": {"code": "not_found", "message": "no"}}),
@@ -755,6 +744,25 @@ async fn store_route(State(s): State<Stub>, request: Request) -> Response {
     }
 }
 
+/// The 429 of `Behaviour::RateLimited`.
+fn rate_limited() -> Response {
+    let mut r = json(
+        StatusCode::TOO_MANY_REQUESTS,
+        &serde_json::json!({"error": {"code": "rate_limited", "message": "slow down"}}),
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("7"));
+    r
+}
+
+/// The 507 of `Behaviour::StorageFull`.
+fn storage_full() -> Response {
+    json(
+        StatusCode::INSUFFICIENT_STORAGE,
+        &serde_json::json!({"error": {"code": "resource_exhausted", "reason": "quota", "message": "full"}}),
+    )
+}
+
 /// The 503 of a parking container.
 fn parking() -> Response {
     let mut r = StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -766,8 +774,10 @@ fn parking() -> Response {
 }
 
 /// The store call, by the behaviour of forwarded requests: `Echo` answers the store
-/// closed (`save`, `close`) or open (`open`, `compact`), `Parking` the parking 503, the
-/// hanging ones nothing, and every other a 503 `unavailable`, as a failed save.
+/// closed (`save`, `close`) or open (`open`, `compact`), `Parking` the parking 503,
+/// `RateLimited` and `StorageFull` their refusals (a save over the upload budget or the
+/// storage allowance), the hanging ones nothing, and every other a 503 `unavailable`, as a
+/// failed save.
 async fn store_call(State(s): State<Stub>, headers: HeaderMap, body: Body) -> Response {
     if verify_router_call(&s.launch.router_token(), &headers).is_err() {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -789,6 +799,8 @@ async fn store_call(State(s): State<Stub>, headers: HeaderMap, body: Body) -> Re
             },
         ),
         Behaviour::Parking => parking(),
+        Behaviour::RateLimited => rate_limited(),
+        Behaviour::StorageFull => storage_full(),
         Behaviour::Hang | Behaviour::Dead | Behaviour::BigStatus | Behaviour::DripStatus => {
             std::future::pending::<()>().await;
             unreachable!()

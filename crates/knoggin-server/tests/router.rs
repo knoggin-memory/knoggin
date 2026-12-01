@@ -2500,6 +2500,36 @@ async fn a_store_call_tells_a_parking_container_from_a_failed_save() {
     assert_eq!(answer.state, StoreCallState::Closed);
 }
 
+/// A save that a container refuses for the storage allowance or the upload budget reaches
+/// the store call's caller as that refusal, not as a plain `unavailable`.
+#[tokio::test]
+async fn a_store_calls_save_refused_for_storage_or_uploads_says_why() {
+    use knoggin_server::lease::StoreCallFailed;
+    use knoggin_server::link::api::StoreVerb;
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    warm(&f, u).await;
+    let slot = Slot::User(u);
+    let store = StoreId::from_uuid(Uuid::now_v7());
+    for verb in [StoreVerb::Save, StoreVerb::Close] {
+        *w.control.behaviour.lock().unwrap() = Behaviour::StorageFull;
+        match f.store_call(slot, u, store, verb).await {
+            Err(StoreCallFailed::Refused(e)) => {
+                assert_eq!((e.code, e.reason), (Code::ResourceExhausted, Some("quota")));
+            }
+            other => panic!("{verb:?}: {other:?}"),
+        }
+        *w.control.behaviour.lock().unwrap() = Behaviour::RateLimited;
+        match f.store_call(slot, u, store, verb).await {
+            Err(StoreCallFailed::Refused(e)) => {
+                assert_eq!((e.code, e.retry_after), (Code::RateLimited, Some(7)));
+            }
+            other => panic!("{verb:?}: {other:?}"),
+        }
+    }
+}
+
 /// At most `SYSTEM_JOBS` of the store call's `open` and `compact` run at once on a
 /// router: the next claims nothing until one ends.
 #[tokio::test]

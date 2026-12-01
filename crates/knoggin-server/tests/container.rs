@@ -1018,6 +1018,82 @@ async fn the_memory_budget_refuses_writes_and_locks_a_store_that_cannot_fit() {
     assert_eq!(status.locks.len(), 1);
 }
 
+/// One store call to `c` for `store`: the status and the answer's body.
+async fn store_call(
+    c: &support::Container,
+    store: knoggin_core::StoreId,
+    verb: knoggin_server::link::api::StoreVerb,
+) -> (StatusCode, Bytes) {
+    let body = serde_json::to_vec(&knoggin_server::link::api::StoreCall {
+        store_id: store,
+        verb,
+    })
+    .unwrap();
+    let (status, _, body) = c.call(Method::POST, paths::STORE, body, None).await;
+    (status, body)
+}
+
+/// A store locked because its newest snapshot does not fit the memory budget is restored to
+/// an older one that does: the restore's open loads it instead of answering the lock again.
+#[tokio::test]
+async fn a_restore_opens_a_store_locked_as_too_large() {
+    use knoggin_server::link::api::{StoreCallAnswer, StoreCallState, StoreVerb};
+    const MODEL: u64 = 928 * 1024 * 1024;
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let mut c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, GIB)).await;
+    assert_eq!(c.save(a, "small").await, StatusCode::CREATED);
+    let (status, body) = store_call(&c, a.store, StoreVerb::Save).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let saved: StoreCallAnswer = serde_json::from_slice(&body).unwrap();
+    let target = saved.committed.unwrap();
+    for i in 0..60 {
+        let summary = format!("memory number {i} {}", "with some words ".repeat(30));
+        assert_eq!(c.save(a, &summary).await, StatusCode::CREATED);
+    }
+    c.stop();
+    assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
+
+    // A budget of 20,000 bytes: the newest snapshot does not fit, and that is remembered.
+    rig.clock.advance(5_000);
+    let small = rig.container(quick()).await;
+    let g2 = rig.generation();
+    rig.lease(a.slot(), &small, g2).await;
+    small
+        .claim(a.slot(), g2, settings(600, MODEL + 50_000))
+        .await;
+    let (status, _, body) = small
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::LOCKED);
+    assert_eq!(reason(&body).1, "out_of_memory");
+
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            let target = knoggin_state::record::Newest {
+                generation: target.generation,
+                sequence: target.sequence,
+            };
+            r.ask_restore(target, false, false, now).unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, body) = store_call(&small, a.store, StoreVerb::Open).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let opened: StoreCallAnswer = serde_json::from_slice(&body).unwrap();
+    assert_eq!(opened.state, StoreCallState::Open, "{opened:?}");
+    let (status, _, body) = small
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(memories_of(&body), ["small"]);
+}
+
 #[tokio::test]
 async fn a_cgroup_limit_below_the_claim_sets_the_memory_budget() {
     const MODEL: u64 = 928 * 1024 * 1024;
@@ -1574,6 +1650,51 @@ async fn a_container_whose_account_is_full_refuses_rest_and_mcp_writes_until_a_f
         save_big(&c, a.user, a.store, 1_000).await.0,
         StatusCode::CREATED
     );
+}
+
+/// A store call's save that the account has no room for answers `quota`, as a write does,
+/// so a restore that needs it can say why; the store stays open with its changes.
+#[tokio::test]
+async fn a_store_calls_save_over_the_allowance_answers_quota() {
+    use knoggin_server::link::api::StoreVerb;
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(1 << 20),
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, GIB)).await;
+    assert_eq!(
+        save_big(&c, a.user, a.store, 0).await.0,
+        StatusCode::CREATED
+    );
+    // Since the write, what the store counts was given back and kept snapshots fill the
+    // account past its hard line.
+    rig.stores
+        .update(a.user, a.store, |r| {
+            (r.snapshot_bytes, r.reserved_bytes, r.kept_bytes) = (0, 0, 256 << 20);
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    for verb in [StoreVerb::Save, StoreVerb::Close] {
+        let (status, body) = store_call(&c, a.store, verb).await;
+        assert_eq!(
+            status,
+            StatusCode::INSUFFICIENT_STORAGE,
+            "{verb:?}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(reason(&body), ("resource_exhausted".into(), "quota".into()));
+    }
+    let (status, _, body) = c
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(memories_of(&body), ["memory 0"]);
 }
 
 #[tokio::test]

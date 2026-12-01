@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use http::{Method, StatusCode};
 use knoggin_core::snapshot::SnapshotName;
-use knoggin_http::error::Code;
+use knoggin_http::error::{ApiError, Code};
 use knoggin_http::host::StoreState;
 use knoggin_state::record::{Actor, Keeper, KeeperId, Newest, RestoreAsk};
 use serde_json::{Value, json};
@@ -438,6 +438,33 @@ async fn zero_kept_limit_refuses_new_keeps_and_holds_old_ones() {
     assert_eq!(item(&env, &old).await.unwrap()["stays"], "kept");
 }
 
+/// A kept snapshot that a forget's floor removed no longer counts toward the store's
+/// limit of kept snapshots, even before anything else writes the store's record.
+#[tokio::test]
+async fn a_kept_snapshot_below_a_forgets_floor_frees_its_place() {
+    let env = EdgeEnv::clocked(|c| c.kept_snapshots_per_store = 1).await;
+    let gone = remember(&env, "forgotten").await;
+    let old = saved(&env).await;
+    let r = patch(&env, &old, json!({ "kept": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = env
+        .local(Method::DELETE, &format!("/v1/memories/{gone}"), None)
+        .await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let newest = saved(&env).await;
+    // The forget's day is over: everything below it goes, kept snapshots included.
+    env.clock.advance(26 * HOUR);
+    let r = patch(&env, &newest, json!({ "kept": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    let old = Newest::from(old.parse::<SnapshotName>().unwrap());
+    assert!(
+        record.marks.iter().all(|m| m.name != old),
+        "{:?}",
+        record.marks
+    );
+}
+
 #[tokio::test]
 async fn a_keep_past_the_storage_allowance_is_undone() {
     let env = EdgeEnv::clocked(|c| c.stored_bytes_per_user = Some(1 << 20)).await;
@@ -627,6 +654,114 @@ async fn a_local_restore_loads_the_snapshot_and_leaves_a_before_restore_one() {
         )
         .await;
     assert_eq!(r.error(), Code::RateLimited);
+}
+
+/// A restore whose save of the unsaved changes is refused for the storage allowance says
+/// so and leaves the store as it was. Only the restore's own commit is outside the cap, so
+/// room is freed first; then the restore is asked again at once (it never started, so the
+/// rate does not hold it back).
+#[tokio::test]
+async fn a_restore_refused_for_storage_can_be_asked_again_once_there_is_room() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    let second = remember(&env, "second").await;
+    saved(&env).await;
+    // A read leaves the store with changes no snapshot holds yet.
+    touch(&env, &second).await;
+    *env.place.refuse_close.lock().unwrap() = Some(ApiError::quota(2 << 20, 1 << 20));
+    let ask = json!({ "snapshot": first });
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask.clone()))
+        .await;
+    assert_eq!(r.error(), Code::ResourceExhausted, "{}", r.json);
+    assert_eq!(r.json["error"]["reason"], "quota");
+    // It never started: the store has no restore to show.
+    let last = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(last.error(), Code::NotFound, "{}", last.json);
+    assert_eq!(summaries(&env).await, ["first", "second"]);
+    // Room is freed: the next save is not refused.
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first"]);
+}
+
+/// An undo whose save before the close is refused for storage leaves the restore it undoes as
+/// the store's last finished one, so the same undo is asked again.
+#[tokio::test]
+async fn an_undo_refused_for_storage_can_be_asked_again() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    saved(&env).await;
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let done = finished(&env).await;
+    let undo = format!("{}/undo", restore_path(&env));
+    let ask = json!({ "restore": done["id"] });
+    *env.place.refuse_close.lock().unwrap() = Some(ApiError::quota(2 << 20, 1 << 20));
+    let r = env.local(Method::POST, &undo, Some(ask.clone())).await;
+    assert_eq!(r.json["error"]["reason"], "quota", "{}", r.json);
+    let last = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(
+        last.json, done,
+        "the restore it undoes is the last one again"
+    );
+    let r = env.local(Method::POST, &undo, Some(ask)).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["undoes"], done["id"]);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
+}
+
+/// A restore whose snapshot was removed just after the request does not hold back the next
+/// one either.
+#[tokio::test]
+async fn a_restore_of_a_snapshot_just_removed_does_not_count_toward_the_rate() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    let second = point(&env).await;
+    remember(&env, "third").await;
+    saved(&env).await;
+    let path = env
+        .backend
+        .store_dir(env.personal)
+        .join(format!("{first}.kgs"));
+    // Removed between the request's checks and its own listing.
+    *env.place.after_files.lock().unwrap() = Some(Box::new(move || {
+        std::fs::remove_file(path).unwrap();
+    }));
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::Conflict, "{}", r.json);
+    assert_eq!(r.json["error"]["reason"], "snapshot_gone");
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": second })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
 }
 
 /// Restores the store to its first point and undoes that; returns the restore's ID and

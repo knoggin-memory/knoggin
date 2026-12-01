@@ -98,6 +98,15 @@ const ROOM_CALL_MAX: u64 = 64 << 20;
 /// `Retry-After` of a write whose room could not be reserved.
 const ROOM_RETRY: u32 = 2;
 
+/// The refusal of a save while the account's hourly upload budget is used up.
+fn upload_budget_used() -> ApiError {
+    ApiError::new(
+        Code::RateLimited,
+        "Too many snapshot uploads; try again later",
+    )
+    .with_retry_after(UPLOAD_BLOCKED_RETRY)
+}
+
 /// What a host is built with.
 #[derive(Debug, Clone)]
 pub struct HostConfig {
@@ -927,11 +936,7 @@ impl StoreHost {
                 self.on_lease_lost();
                 ApiError::unavailable(2)
             }
-            BackendError::OverBudget => ApiError::new(
-                Code::RateLimited,
-                "Too many snapshot uploads; try again later",
-            )
-            .with_retry_after(UPLOAD_BLOCKED_RETRY),
+            BackendError::OverBudget => upload_budget_used(),
             BackendError::NameTaken | BackendError::OverQuota | BackendError::Unavailable => {
                 tracing::warn!(store_id = %id, kind = e.kind(), "opening a store failed");
                 ApiError::unavailable(2)
@@ -1053,6 +1058,30 @@ impl StoreHost {
             },
         };
         ApiError::quota(r.used, r.limit)
+    }
+
+    /// Why a save that a caller waits for (`save`, `close`) failed: the storage allowance
+    /// (`quota`, with the account's figures) and the upload budget (`rate_limited`) say so,
+    /// as do a lock and a deleted store; anything else is `unavailable`.
+    pub async fn save_error(&self, id: StoreId, e: BackendError) -> ApiError {
+        match e {
+            BackendError::OverQuota => {
+                // A failed save leaves the store open.
+                let open = lock(&self.entries).get(&id).and_then(|e| e.open());
+                match open {
+                    Some(open) => self.quota_error(&open).await,
+                    None => ApiError::unavailable(ROOM_RETRY),
+                }
+            }
+            BackendError::OverBudget => upload_budget_used(),
+            BackendError::Locked(reason) => ApiError::store_locked(reason),
+            BackendError::Deleted => ApiError::store_deleting(),
+            BackendError::Internal => ApiError::internal(),
+            other => {
+                tracing::warn!(store_id = %id, kind = other.kind(), "saving a store failed");
+                ApiError::unavailable(2)
+            }
+        }
     }
 
     /// Refuses a client write over the budget, on a read-only store, while uploads are
