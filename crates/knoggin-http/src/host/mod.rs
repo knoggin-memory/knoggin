@@ -42,7 +42,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 pub use backend::{
-    BackendError, OpenedStore, Reserved, Room, RoomCommit, RoomLock, SealedSnapshot,
+    BackendError, OpenedStore, Reserved, RestoreRef, Room, RoomCommit, RoomLock, SealedSnapshot,
     SnapshotSource, StoreBackend, header_key,
 };
 pub use embedder::{EmbedWaits, Embedder, Providers};
@@ -216,7 +216,7 @@ struct Durable {
 struct SaveState {
     next_sequence: u64,
     saved: ChangeCounters,
-    restored: Option<SnapshotName>,
+    restored: Option<RestoreRef>,
 }
 
 /// One open store.
@@ -251,7 +251,7 @@ pub(crate) struct OpenStore {
     /// A save was refused for the account's storage line: client writes are refused until
     /// a save goes through; forgets are taken.
     quota_blocked: AtomicBool,
-    /// Opened from a snapshot an admin chose to restore, and no save of it committed yet:
+    /// Opened from a restore's target, and no save of it committed yet:
     /// the store is saved at once and takes no client write until then, so that nothing
     /// is saved under a name the next open would pass over.
     restoring: AtomicBool,
@@ -285,6 +285,14 @@ impl fmt::Debug for OpenStore {
 }
 
 impl OpenStore {
+    /// The newest snapshot this open committed, if any.
+    fn committed(&self) -> Option<SnapshotName> {
+        let sequence = self.last_sequence.load(Ordering::Relaxed);
+        SnapshotName::new(self.generation, sequence)
+            .ok()
+            .filter(|_| sequence > 0)
+    }
+
     /// The store's live events.
     pub(crate) fn events(&self) -> &live::EventLog {
         &self.events
@@ -712,7 +720,7 @@ impl StoreHost {
             } = opened;
             // The counter never goes back: a restored commit always carries one above the
             // record's, so forgets made after it are seen as new.
-            let raise_to = if restore {
+            let raise_to = if restore.is_some() {
                 forget_epoch.saturating_add(1)
             } else {
                 forget_epoch
@@ -737,7 +745,7 @@ impl StoreHost {
                 // A snapshot whose counter is above the record's was uploaded but never
                 // committed (a crash in between): its forget has no purge yet. It counts
                 // as unsaved, so the store saves at once and that commit schedules it.
-                if !restore {
+                if restore.is_none() {
                     saved.forgets = saved.forgets.min(forget_epoch);
                 }
                 store.on_open(now);
@@ -759,7 +767,6 @@ impl StoreHost {
             .map_err(|e| OpenFailure::Other(ApiError::from_join(&e)))?;
             match loaded {
                 Ok(decoded) => {
-                    let restored = if restore { name } else { None };
                     let open = self.install(
                         id,
                         decoded,
@@ -767,7 +774,7 @@ impl StoreHost {
                         wrapped,
                         generation,
                         next_sequence,
-                        restored,
+                        restore,
                     );
                     self.reserve_pending_vectors(&open);
                     return Ok(open);
@@ -790,7 +797,7 @@ impl StoreHost {
                     );
                     metrics::counter!("knoggin_snapshot_failures_total").increment(1);
                     tries += 1;
-                    if restore || tries >= MAX_SNAPSHOT_TRIES {
+                    if restore.is_some() || tries >= MAX_SNAPSHOT_TRIES {
                         return Err(OpenFailure::Locked(LockReason::SnapshotUnreadable));
                     }
                     after = name;
@@ -808,7 +815,7 @@ impl StoreHost {
         wrapped: WrappedKey,
         generation: u64,
         next_sequence: u64,
-        restored: Option<SnapshotName>,
+        restored: Option<RestoreRef>,
     ) -> Arc<OpenStore> {
         let Decoded {
             store,
@@ -1211,13 +1218,41 @@ impl StoreHost {
         }
     }
 
-    /// Writes a final snapshot of one store if it has unsaved changes, then drops it.
-    /// A store whose save fails stays open.
-    pub async fn close(&self, id: StoreId) -> Result<(), BackendError> {
+    // The store call's verbs on one store (the router's on a server, the daemon's
+    // locally): `save`, `close` and `open`. Nothing else in the host pauses.
+
+    /// Saves one open store now if it has unsaved changes and waits for the commit; a store
+    /// that is not open is left alone. Returns the newest snapshot this open of it
+    /// committed.
+    pub async fn save(&self, id: StoreId) -> Result<Option<SnapshotName>, BackendError> {
         let Some(open) = lock(&self.entries).get(&id).and_then(|e| e.open()) else {
-            return Ok(());
+            return Ok(None);
         };
-        self.close_open(&open).await
+        schedule::snapshot(self, &open).await?;
+        Ok(open.committed())
+    }
+
+    /// Writes a final snapshot of one store if it has unsaved changes, then drops it.
+    /// A store whose save fails stays open. Returns the newest snapshot that open of it
+    /// committed.
+    pub async fn close(&self, id: StoreId) -> Result<Option<SnapshotName>, BackendError> {
+        let Some(open) = lock(&self.entries).get(&id).and_then(|e| e.open()) else {
+            return Ok(None);
+        };
+        self.close_open(&open).await?;
+        Ok(open.committed())
+    }
+
+    /// Opens one store, as its first request would, and waits for the load. Returns the
+    /// newest snapshot this open of it committed. A store that cannot be opened is
+    /// `store_locked` (`lock_of` says why).
+    pub async fn open(&self, id: StoreId) -> Result<Option<SnapshotName>, ApiError> {
+        Ok(self.open_store(id).await?.committed())
+    }
+
+    /// Why a store cannot be opened, while that holds.
+    pub fn lock_of(&self, id: StoreId) -> Option<LockReason> {
+        self.cached_lock(id)
     }
 
     async fn close_open(&self, open: &Arc<OpenStore>) -> Result<(), BackendError> {

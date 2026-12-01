@@ -21,9 +21,11 @@
 //!
 //! Every commit carries the store's forget counter. A commit whose counter is above the
 //! record's schedules the purge of every older snapshot 24 to 25 hours later
-//! (`StoreRecord::note_forget`); a commit that completes a restore applies the undo rule
-//! (`StoreRecord::restore_committed`). `open` answers the record's counter, so the store's
-//! counter never goes back.
+//! (`StoreRecord::note_forget`). `open` hands out a waiting restore with its ID
+//! (`StoreRecord::restore_to_load`), and only a commit that names that ID completes it
+//! (`StoreRecord::finish_restore`: the snapshot newest until then marked before-restore, and
+//! the undo rule). `open` answers the record's counter, so the store's counter never goes
+//! back. Every commit ends by dropping the marks that protect nothing.
 //!
 //! The storage allowance of an account (a user's own stores, or one shared app) is kept by
 //! four rules on each store's counted size (newest snapshot plus reserved room): `open`
@@ -52,13 +54,12 @@ use axum::routing::{any, post};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use knoggin_core::snapshot::SnapshotName;
-use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, container};
 use knoggin_http::error::{Code, LockReason, QUOTA};
 use knoggin_http::host::{ROOM_CHUNK, header_key};
 use knoggin_state::record::{
-    Account, Holder, Lease, LeaseState, Newest, ParkReason, Slot, StoreRecord,
+    Account, Holder, Lease, LeaseState, Newest, NotCommitted, ParkReason, Slot, StoreRecord,
 };
 use knoggin_state::{Clock, Leases, StateError, Stores, Versioned};
 use serde::Serialize;
@@ -68,7 +69,8 @@ pub use limits::{PeerGuard, PeerLimits};
 
 use self::api::{
     BrokerCode, CommitRequest, KeyText, MAX_ROOM_BYTES, OpenAnswer, OpenRequest, RESTORE_CHANGED,
-    RoomAnswer, RoomRequest, SnapshotLink, SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
+    RestoreLink, RoomAnswer, RoomRequest, SnapshotLink, SnapshotsRequest, UPLOAD_BUDGET,
+    UploadLink, paths,
 };
 use self::limits::{CallLimits, CallSlot, HourlyBytes};
 use crate::json;
@@ -540,19 +542,24 @@ async fn open(
         return Err(unreadable());
     }
     let now_ms = (broker.config.clock)();
-    let (restore_target, dropped) =
-        match restore_check(&record.value, &listed, now_ms, broker.config.retention_days) {
-            Ok(target) => (target, None),
-            Err(reason) => {
+    let is_listed = |n: Newest| listed.iter().any(|(l, _)| Newest::from(*l) == n);
+    let (restore, dropped) =
+        match record
+            .value
+            .restore_to_load(is_listed, now_ms, broker.config.retention_days)
+        {
+            Ok(restore) => (restore, None),
+            Err(why) => {
                 tracing::warn!(
                     store_id = %record.value.id,
                     kind = "restore_dropped",
-                    reason,
+                    reason = why.as_str(),
                     "a waiting restore was dropped; the store opens from its newest"
                 );
-                (None, Some(reason))
+                (None, Some(why))
             }
         };
+    let restore_target = restore.map(|(_, target)| target);
     let next_sequence = record.value.first_sequence(
         generation,
         listed
@@ -569,10 +576,8 @@ async fn open(
     // restore this open loads notes where its uploads begin.
     let mut next = record.value.clone();
     next.holder = Some(me);
-    match dropped {
-        Some("forgot_meanwhile") => next.fail_restore("forgot_meanwhile", Some(now_ms)),
-        Some(_) => next.expire_restore(Some(now_ms)),
-        None => {}
+    if let Some(why) = dropped {
+        next.drop_restore(why, Some(now_ms));
     }
     let names: Vec<SnapshotName> = listed.iter().map(|(n, _)| *n).collect();
     let link_ttl_ms = i64::try_from(broker.config.link_ttl.as_millis()).unwrap_or(i64::MAX);
@@ -719,38 +724,14 @@ async fn open(
         wrapped_key: URL_SAFE_NO_PAD.encode(&wrapped.blob),
         kek_id: wrapped.kek_id,
         read_key: read_key.map(|k| KeyText(k.to_base64url())),
-        restore: restore_target.is_some(),
+        restore: restore.map(|(id, from)| RestoreLink {
+            id,
+            from: from.to_string(),
+        }),
         forget_epoch: record.value.forget_epoch,
         quota_limit_bytes: limit,
         snapshot,
     }))
-}
-
-/// The restore checks of `open`: the target of a restore that waits, `None` when none
-/// waits, or why the restore is dropped. It is dropped as `expired` when its target is not
-/// listed, lies below the floor or in an evicted abandoned range (`restore_expired`), or it
-/// waited longer than `retention.days`; as
-/// `forgot_meanwhile` when a forget was committed after it was asked for
-/// (`StoreRecord::forgot_meanwhile`), even when a person confirmed that forgotten memories
-/// may come back.
-fn restore_check(
-    record: &StoreRecord,
-    listed: &[(SnapshotName, u64)],
-    now_ms: i64,
-    retention_days: u32,
-) -> Result<Option<SnapshotName>, &'static str> {
-    let Some(restore) = record.restore else {
-        return Ok(None);
-    };
-    let target = restore.target.name().ok_or("expired")?;
-    let too_old = now_ms - restore.requested_ms > i64::from(retention_days) * MILLIS_PER_DAY;
-    if !listed.iter().any(|(n, _)| *n == target) || record.restore_expired(now_ms) || too_old {
-        return Err("expired");
-    }
-    if record.forgot_meanwhile() {
-        return Err("forgot_meanwhile");
-    }
-    Ok(Some(target))
 }
 
 /// A key error in `open`: a master key the key set lacks locks the store; anything else is
@@ -956,14 +937,16 @@ async fn commit(
         ),
         None => None,
     };
-    let restored_name = match &request.restored {
-        Some(text) => Some(
-            text.parse::<SnapshotName>()
+    let restored = match &request.restored {
+        Some(link) => Some((
+            link.id,
+            link.from
+                .parse::<SnapshotName>()
                 .map_err(|_| BrokerError::invalid())?,
-        ),
+        )),
         None => None,
     };
-    let restored = restored_name.map(Newest::from);
+    let restored_name = restored.map(|(_, from)| from);
     // Rule 4 counts the object as the bucket lists it, never the size the body claims.
     let real = listed_size(&broker, record.value.id, name).await?;
     let limit = broker.limit_of(record.value.account());
@@ -983,6 +966,7 @@ async fn commit(
     }
     let real = real.unwrap_or(0);
     let now_ms = (broker.config.clock)();
+    let retention_days = broker.config.retention_days;
     // An object larger than the store counts can only come from a link granted before the
     // store's counted size fell: it is checked against the hard line like a larger link,
     // then the record is written again. The update decides on the record it writes, so a
@@ -1004,67 +988,82 @@ async fn commit(
                 if r.abandoned(Newest::from(name)) {
                     return Err(CommitError::RestoreChanged);
                 }
-                match restored {
-                    // The restore was cancelled or replaced since this open.
-                    Some(target) if r.restore.map(|x| x.target) != Some(target) => {
-                        return Err(CommitError::RestoreChanged);
+                let outcome = 'commit: {
+                    match restored {
+                        Some((id, from)) => match r.restore_commit_check(id, from.into(), now_ms) {
+                            Ok(()) => {}
+                            // Cancelled, ended or replaced since this open, even by a restore
+                            // of the same target.
+                            Err(NotCommitted::Changed) => return Err(CommitError::RestoreChanged),
+                            // Its day is over (its first save retried through an outage past
+                            // the purge), or a forget came after it: the restore ends, and
+                            // what was uploaded for it is abandoned.
+                            Err(NotCommitted::Dropped(why)) => {
+                                r.drop_restore(why, Some(now_ms));
+                                break 'commit Committed::Dropped(why.as_str());
+                            }
+                        },
+                        // Even when the name is not above `newest`: a late commit still holds
+                        // the forget it carries.
+                        None => r.note_forget(Newest::from(name), request.forget_epoch, now_ms),
                     }
-                    // Its target fell below the floor after the open (its first save retried
-                    // through an outage past the purge): the day is over. The restore is
-                    // dropped as expired, and what was uploaded for it is abandoned.
-                    Some(_) if r.restore_expired(now_ms) => {
-                        r.expire_restore(Some(now_ms));
-                        return Ok(Committed::Dropped("expired"));
+                    // Only ever raise `newest`; a lower name is answered as done.
+                    if r.newest.and_then(name_of).is_some_and(|n| n >= name) {
+                        break 'commit Committed::Done(false);
                     }
-                    // A forget was committed after the restore was asked for: dropped like at
-                    // open, with or without a person's yes, so that forget is never undone.
-                    Some(_) if r.forgot_meanwhile() => {
-                        r.fail_restore("forgot_meanwhile", Some(now_ms));
-                        return Ok(Committed::Dropped("forgot_meanwhile"));
+                    // A mismatched `restored` was refused above.
+                    let spared = match restored {
+                        Some(_) => r
+                            .counted_bytes()
+                            .max(restore_bytes)
+                            .saturating_add(ROOM_CHUNK),
+                        None => r.counted_bytes(),
+                    };
+                    if limit.is_some() && real > spared {
+                        return Err(CommitError::Grew);
                     }
-                    Some(_) => {}
-                    // Even when the name is not above `newest`: a late commit still holds the
-                    // forget it carries.
-                    None => r.note_forget(Newest::from(name), request.forget_epoch, now_ms),
-                }
-                // Only ever raise `newest`; a lower name is answered as done.
-                if r.newest.and_then(name_of).is_some_and(|n| n >= name) {
-                    return Ok(Committed::Done(false));
-                }
-                // A mismatched `restored` was refused above.
-                let spared = match restored {
-                    Some(_) => r
-                        .counted_bytes()
-                        .max(restore_bytes)
-                        .saturating_add(ROOM_CHUNK),
-                    None => r.counted_bytes(),
+                    // What was newest until now: a restore's undo point.
+                    let before = r.newest;
+                    r.newest = Some(Newest::from(name));
+                    // Rule 4: the store counts at the object's size and keeps reserved at most
+                    // the room it held beyond it. Without a cap nothing stays reserved.
+                    let counted = r.counted_bytes();
+                    r.snapshot_bytes = real;
+                    r.reserved_bytes = match limit {
+                        Some(_) => request.keep_bytes.min(counted.saturating_sub(real)),
+                        None => 0,
+                    };
+                    // Abandoned ranges now below `newest` may no longer matter.
+                    r.fold_due(now_ms);
+                    r.memory_count = request.memory_count;
+                    r.namespace_count = request.namespace_count;
+                    if let Some(ms) = last_write_ms {
+                        r.last_write_ms = Some(ms);
+                        r.last_write_client = request
+                            .last_write_client
+                            .clone()
+                            .map(knoggin_core::Sensitive::new);
+                    }
+                    // The restore's steps, in this same update: `before` marked
+                    // before-restore, the restore done, the undo rules.
+                    let undid = match restored {
+                        Some((id, _)) => r
+                            .finish_restore(
+                                id,
+                                Newest::from(name),
+                                before,
+                                request.forget_epoch,
+                                now_ms,
+                                retention_days,
+                            )
+                            .map_err(|_| CommitError::RestoreChanged)?,
+                        None => false,
+                    };
+                    Committed::Done(undid)
                 };
-                if limit.is_some() && real > spared {
-                    return Err(CommitError::Grew);
-                }
-                r.newest = Some(Newest::from(name));
-                // Rule 4: the store counts at the object's size and keeps reserved at most the
-                // room it held beyond it. Without a cap nothing stays reserved.
-                let counted = r.counted_bytes();
-                r.snapshot_bytes = real;
-                r.reserved_bytes = match limit {
-                    Some(_) => request.keep_bytes.min(counted.saturating_sub(real)),
-                    None => 0,
-                };
-                // Abandoned ranges now below `newest` may no longer matter.
-                r.fold_due(now_ms);
-                r.memory_count = request.memory_count;
-                r.namespace_count = request.namespace_count;
-                if let Some(ms) = last_write_ms {
-                    r.last_write_ms = Some(ms);
-                    r.last_write_client = request
-                        .last_write_client
-                        .clone()
-                        .map(knoggin_core::Sensitive::new);
-                }
-                Ok(Committed::Done(restored.is_some_and(|target| {
-                    r.restore_committed(target, Newest::from(name), request.forget_epoch, now_ms)
-                })))
+                // Last, at every commit: marks that protect nothing go.
+                r.drop_spent_marks(now_ms);
+                Ok(outcome)
             })
             .await;
         match (updated, limit) {

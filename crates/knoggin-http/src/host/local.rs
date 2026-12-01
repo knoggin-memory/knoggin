@@ -28,11 +28,11 @@ use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::container::{self, ContainerError, Header};
 use knoggin_crypto::{KeyError, KeyProvider, KeyScope};
-use knoggin_state::record::{Account, Newest, StoreRecord};
+use knoggin_state::record::{Account, Newest, NotCommitted, RestoreDrop, StoreRecord};
 use knoggin_state::{Clock, StateError, Stores};
 
 use super::backend::{
-    BackendError, OpenedStore, Reserved, SealedSnapshot, SnapshotSource, header_key,
+    BackendError, OpenedStore, Reserved, RestoreRef, SealedSnapshot, SnapshotSource, header_key,
 };
 use crate::error::LockReason;
 
@@ -176,6 +176,84 @@ impl LocalBackend {
         Ok(())
     }
 
+    /// A restore's save, its commit: written into the record at once with the restore's
+    /// steps (`StoreRecord::finish_restore`), so a later save that is lost before a flush
+    /// never sends the next open back to the restore's target. Refused as `Deleted` (the
+    /// host drops the store, and the next open reads the record again) when the record no
+    /// longer waits for that restore or the restore ends without this save, as the broker
+    /// refuses such a commit.
+    async fn commit_restore(
+        &self,
+        store: StoreId,
+        save: &LastSave,
+        restored: RestoreRef,
+    ) -> Result<(), BackendError> {
+        let now = (self.clock)();
+        let name = Newest::from(save.name);
+        // The newest save of the open before, when no flush has written it yet.
+        let (user, unflushed) = self
+            .saves()
+            .get(&store)
+            .map(|t| (t.user, t.last.as_ref().map(|l| Newest::from(l.name))))
+            .ok_or(BackendError::Unavailable)?;
+        let retention_days = self.retention_days;
+        let written = self
+            .records
+            .update(user, store, |r| {
+                let outcome = match r.restore_commit_check(restored.id, restored.from.into(), now) {
+                    Err(NotCommitted::Changed) => return Err(LocalCommit::Changed),
+                    Err(NotCommitted::Dropped(why)) => {
+                        r.drop_restore(why, Some(now));
+                        Err(LocalCommit::Dropped(why))
+                    }
+                    Ok(()) => {
+                        let before = r.newest.max(unflushed).filter(|b| *b < name);
+                        r.newest = r.newest.max(Some(name));
+                        r.snapshot_bytes = save.len;
+                        r.memory_count = save.memory_count;
+                        r.namespace_count = save.namespace_count;
+                        r.last_write_ms = save.last_write_ms;
+                        r.last_write_client = save.last_write_client.clone().map(Sensitive::new);
+                        r.finish_restore(
+                            restored.id,
+                            name,
+                            before,
+                            save.forget_epoch,
+                            now,
+                            retention_days,
+                        )
+                        .map_err(|_| LocalCommit::Changed)?;
+                        Ok(())
+                    }
+                };
+                r.drop_spent_marks(now);
+                // A dropped restore is written, then refused.
+                Ok(outcome)
+            })
+            .await;
+        match written {
+            Ok((Ok(()), _)) => {}
+            Ok((Err(LocalCommit::Dropped(why)), _)) => {
+                tracing::warn!(
+                    store_id = %store,
+                    kind = "restore_dropped",
+                    reason = why.as_str(),
+                    "a restore was dropped at its save; the store opens from its newest"
+                );
+                return Err(BackendError::Deleted);
+            }
+            Ok((Err(_), _)) | Err(LocalCommit::Changed | LocalCommit::Dropped(_)) => {
+                return Err(BackendError::Deleted);
+            }
+            Err(LocalCommit::State(e)) => return Err(state_error(&e)),
+        }
+        if let Some(t) = self.saves().get_mut(&store) {
+            t.recorded = t.recorded.max(Some(save.name));
+            t.forget_epoch = t.forget_epoch.max(save.forget_epoch);
+        }
+        Ok(())
+    }
+
     fn saves(&self) -> std::sync::MutexGuard<'_, HashMap<StoreId, Tracked>> {
         self.saves.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -208,17 +286,20 @@ impl LocalBackend {
     /// logged and the next pass tries again.
     async fn thin_store(&self, record: &StoreRecord, now_ms: i64) {
         let dir = self.store_dir(record.id);
-        let newest = record.newest.and_then(Newest::name);
-        let floor = record.floor_at(now_ms).and_then(Newest::name);
-        let pending = record.not_due_firsts(now_ms);
+        let record = record.clone();
         let retention_days = self.retention_days;
         let thinned = tokio::task::spawn_blocking(move || {
+            let pending = record.not_due_firsts(now_ms);
+            let marks = record.thin_marks(now_ms);
+            let abandoned = record.abandoned_names(&names(&dir)?, now_ms);
             let rules = ThinRules {
-                newest,
-                floor,
+                newest: record.newest.and_then(Newest::name),
+                restore: record.restore.and_then(|r| r.target.name()),
+                floor: record.floor_at(now_ms).and_then(Newest::name),
                 pending: &pending,
+                marks: &marks,
+                abandoned: &abandoned,
                 retention_days,
-                ..ThinRules::default()
             };
             thin(&dir, &rules, now_ms)
         })
@@ -296,6 +377,21 @@ fn used(saves: &HashMap<StoreId, Tracked>, user: UserId, records: &[StoreRecord]
         .fold(0, u64::saturating_add)
 }
 
+/// Why a local restore's save does not commit it.
+enum LocalCommit {
+    /// The record no longer waits for that restore.
+    Changed,
+    /// The restore ended without it.
+    Dropped(RestoreDrop),
+    State(StateError),
+}
+
+impl From<StateError> for LocalCommit {
+    fn from(e: StateError) -> Self {
+        Self::State(e)
+    }
+}
+
 fn state_error(e: &StateError) -> BackendError {
     tracing::warn!(kind = %state_kind(e), "the state database failed");
     BackendError::Unavailable
@@ -326,14 +422,48 @@ impl super::backend::StoreBackend for LocalBackend {
         if record.deleted_at_ms.is_some() {
             return Err(BackendError::Deleted);
         }
+        let now = (self.clock)();
         let floor = record.newest.and_then(Newest::name);
         if after.is_none() {
             // `pick` then takes the highest name, which thinning always keeps.
-            self.thin_store(&record, (self.clock)()).await;
+            self.thin_store(&record, now).await;
         }
         let dir = self.store_dir(store);
+        // The restore checks of the broker's open, with the same reasons.
+        let target_there = match record.restore.and_then(|r| r.target.name()) {
+            Some(name) => tokio::fs::try_exists(dir.join(name.file_name()))
+                .await
+                .map_err(|e| {
+                    tracing::warn!(kind = ?e.kind(), "reading the store folder failed");
+                    BackendError::Unavailable
+                })?,
+            None => false,
+        };
+        let listed = |n: Newest| target_there && record.restore.is_some_and(|r| r.target == n);
+        let mut next = record.clone();
+        let restore = match record.restore_to_load(listed, now, self.retention_days) {
+            Ok(restore) => restore,
+            Err(why) => {
+                tracing::warn!(
+                    store_id = %store,
+                    kind = "restore_dropped",
+                    reason = why.as_str(),
+                    "a waiting restore was dropped; the store opens from its newest"
+                );
+                next.drop_restore(why, Some(now));
+                None
+            }
+        };
+        // A restore's target is loaded as it is: no fall-back to another file.
+        if restore.is_some() && after.is_some() {
+            return Err(BackendError::Locked(LockReason::SnapshotUnreadable));
+        }
+        let target = restore.map(|(_, from)| from);
+        let skip = next.clone();
         let (generation, snapshot, header, size) = tokio::task::spawn_blocking(move || {
-            let (generation, snapshot, header) = pick(&dir, floor, after)?;
+            let (generation, snapshot, header) = pick(&dir, floor, after, target, &|n| {
+                skip.abandoned(Newest::from(n))
+            })?;
             let size = snapshot.as_ref().map_or(0, |s| {
                 fs::metadata(dir.join(s.name.file_name())).map_or(0, |m| m.len())
             });
@@ -341,6 +471,28 @@ impl super::backend::StoreBackend for LocalBackend {
         })
         .await
         .map_err(|e| joined(&e))??;
+        // What this open writes starts at its own generation: abandoned ranges end there,
+        // and a restore it loads notes where its saves begin.
+        next.note_open(
+            Newest {
+                generation,
+                sequence: 1,
+            },
+            restore.is_some(),
+        );
+        if next != record {
+            let user = record.user_id;
+            self.records
+                .update(user, store, |r| {
+                    if *r != record {
+                        return Err(StateError::Conflict);
+                    }
+                    *r = next.clone();
+                    Ok(())
+                })
+                .await
+                .map_err(|e| state_error(&e))?;
+        }
         let key_failed = |e: KeyError| match e {
             KeyError::UnknownMasterKey { .. } => BackendError::Locked(LockReason::MasterKeyMissing),
             _ => BackendError::Unavailable,
@@ -367,14 +519,14 @@ impl super::backend::StoreBackend for LocalBackend {
         // A new data key for what this open writes.
         let scope = KeyScope { store, generation };
         let (key, wrapped) = self.keys.generate(scope).await.map_err(key_failed)?;
-        self.remember_open(store, &record, floor, size);
+        self.remember_open(store, &next, floor, size);
         Ok(OpenedStore {
             key,
             wrapped,
             read_key,
             generation,
             next_sequence: 1,
-            restore: false,
+            restore: restore.map(|(id, from)| RestoreRef { id, from }),
             forget_epoch: record.forget_epoch,
             quota_limit: self.quota(),
             snapshot,
@@ -393,7 +545,7 @@ impl super::backend::StoreBackend for LocalBackend {
             last_write_client,
             forget_epoch,
             room,
-            ..
+            restored,
         } = snapshot;
         tokio::task::spawn_blocking(move || write_file(&dir, name, chunks))
             .await
@@ -414,6 +566,10 @@ impl super::backend::StoreBackend for LocalBackend {
             None => None,
         };
         let keep = lock.as_ref().map_or(0, |l| l.keep());
+        // A restore's save is its commit: the record is written now, or the save fails.
+        if let Some(restored) = restored {
+            self.commit_restore(store, &save, restored).await?;
+        }
         let holds_forget = self.saves().get_mut(&store).map(|t| {
             t.last = Some(save.clone());
             let counted = t.snapshot_bytes.saturating_add(t.reserved);
@@ -541,11 +697,15 @@ fn remove_stray(entry: &fs::DirEntry) -> io::Result<()> {
 }
 
 /// The generation of this open, the snapshot to load and its header (`None` when it does
-/// not parse), including when a snapshot is missing on a local install.
+/// not parse), including when a snapshot is missing on a local install: a restore's
+/// `target`, else the newest at or above `floor` and below `after` that is not `skip`ped
+/// (what a restore cleared without its commit wrote).
 fn pick(
     dir: &Path,
     floor: Option<SnapshotName>,
     after: Option<SnapshotName>,
+    target: Option<SnapshotName>,
+    skip: &dyn Fn(SnapshotName) -> bool,
 ) -> Result<(u64, Option<SnapshotSource>, Option<Header>), BackendError> {
     let io_error = |e: io::Error| {
         tracing::warn!(kind = ?e.kind(), "reading the store folder failed");
@@ -556,14 +716,17 @@ fn pick(
     if SnapshotName::new(generation, 1).is_err() {
         return Err(BackendError::Unavailable);
     }
-    let chosen = all
-        .iter()
-        .copied()
-        .filter(|n| floor.is_none_or(|f| *n >= f))
-        .find(|n| after.is_none_or(|a| *n < a));
+    let chosen = match target {
+        Some(t) => all.contains(&t).then_some(t),
+        None => all
+            .iter()
+            .copied()
+            .filter(|n| floor.is_none_or(|f| *n >= f) && !skip(*n))
+            .find(|n| after.is_none_or(|a| *n < a)),
+    };
     let Some(name) = chosen else {
         // Never an empty store over data that should exist or that could not be read.
-        if after.is_some() || floor.is_some() {
+        if after.is_some() || floor.is_some() || target.is_some() {
             return Err(BackendError::Locked(LockReason::SnapshotUnreadable));
         }
         return Ok((generation, None, None));
@@ -778,9 +941,13 @@ mod tests {
 
     #[test]
     fn pick_takes_the_newest_at_or_above_the_floor_and_below_after() {
+        let none = |_| false;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        assert!(matches!(pick(dir, None, None), Ok((1, None, None))));
+        assert!(matches!(
+            pick(dir, None, None, None, &none),
+            Ok((1, None, None))
+        ));
         let a = touch(dir, 1, 1);
         let b = touch(dir, 1, 2);
         let c = touch(dir, 2, 1);
@@ -795,19 +962,61 @@ mod tests {
             .unwrap()
             .set_modified(std::time::SystemTime::now() - STRAY_TEMP_AGE)
             .unwrap();
-        let (generation, snap, _) = pick(dir, None, None).unwrap();
+        let (generation, snap, _) = pick(dir, None, None, None, &none).unwrap();
         assert_eq!((generation, snap.unwrap().name), (3, c));
         assert!(!stray.exists());
         assert!(writing.exists());
-        assert_eq!(pick(dir, None, Some(c)).unwrap().1.unwrap().name, b);
-        assert_eq!(pick(dir, Some(a), Some(b)).unwrap().1.unwrap().name, a);
+        assert_eq!(
+            pick(dir, None, Some(c), None, &none)
+                .unwrap()
+                .1
+                .unwrap()
+                .name,
+            b
+        );
+        assert_eq!(
+            pick(dir, Some(a), Some(b), None, &none)
+                .unwrap()
+                .1
+                .unwrap()
+                .name,
+            a
+        );
+        // A restore's target, even below the floor; never a skipped name.
+        assert_eq!(
+            pick(dir, Some(c), None, Some(a), &none)
+                .unwrap()
+                .1
+                .unwrap()
+                .name,
+            a
+        );
+        let skipped = |n: SnapshotName| n == c;
+        assert_eq!(
+            pick(dir, None, None, None, &skipped)
+                .unwrap()
+                .1
+                .unwrap()
+                .name,
+            b
+        );
         assert!(matches!(
-            pick(dir, Some(b), Some(b)),
+            pick(
+                dir,
+                None,
+                None,
+                Some(SnapshotName::new(1, 9).unwrap()),
+                &none
+            ),
+            Err(BackendError::Locked(LockReason::SnapshotUnreadable))
+        ));
+        assert!(matches!(
+            pick(dir, Some(b), Some(b), None, &none),
             Err(BackendError::Locked(LockReason::SnapshotUnreadable))
         ));
         let empty = tempfile::tempdir().unwrap();
         assert!(matches!(
-            pick(empty.path(), Some(a), None),
+            pick(empty.path(), Some(a), None, None, &none),
             Err(BackendError::Locked(LockReason::SnapshotUnreadable))
         ));
     }

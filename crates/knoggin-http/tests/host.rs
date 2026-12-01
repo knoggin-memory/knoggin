@@ -1292,7 +1292,7 @@ async fn the_local_open_answers_the_records_forget_counter() {
     let opened = knoggin_http::host::StoreBackend::open(&*env.t.backend, env.t.store, None)
         .await
         .unwrap();
-    assert_eq!((opened.forget_epoch, opened.restore), (1, false));
+    assert_eq!((opened.forget_epoch, opened.restore), (1, None));
 }
 
 #[tokio::test]
@@ -1343,4 +1343,76 @@ async fn a_forget_sent_again_after_its_record_write_was_lost_schedules_its_purge
     let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
     assert_eq!(record.forget_epoch, 1, "{record:?}");
     assert_eq!(record.pending_purges.len(), 1, "{record:?}");
+}
+
+/// A restore of `name` asked for at the backend's clock, as the restore route writes it.
+async fn ask_restore(env: &Env, name: knoggin_core::snapshot::SnapshotName) {
+    let now = env.t.clock.now();
+    env.t
+        .stores
+        .update(env.t.user, env.t.store, |r| {
+            r.ask_restore(name.into(), false, false, now).unwrap();
+            Ok::<(), knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+}
+
+/// A local restore loads its snapshot, and its first save writes the record at once with
+/// the restore done: a write saved after it survives a crash before any flush, instead of
+/// the next open going back to the restore's snapshot.
+#[tokio::test]
+async fn a_local_restore_then_a_write_then_a_kill_keeps_the_write() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "first").await;
+    let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    save(&env, &ctx, "second").await;
+    let second = env.t.host.close(env.t.store).await.unwrap().unwrap();
+    env.t.backend.flush_records().await.unwrap();
+    ask_restore(&env, first).await;
+    assert_eq!(listed(&env, &ctx).await, 1, "the restore is loaded");
+    env.t.host.save(env.t.store).await.unwrap();
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(record.restore, None);
+    let last = record.last_restore.unwrap();
+    assert_eq!(
+        (last.state, last.before),
+        (
+            knoggin_state::record::RestoreState::Done,
+            Some(second.into())
+        )
+    );
+    assert!(record.newest > Some(second.into()));
+    save(&env, &ctx, "third").await;
+    env.t.host.save(env.t.store).await.unwrap().unwrap();
+    let mut got = after_a_crash(&env).await;
+    got.sort();
+    assert_eq!(got, ["first", "third"]);
+}
+
+/// A local restore whose snapshot is gone by the open fails as `snapshot_missing`, and the
+/// store opens from its newest, as on a server.
+#[tokio::test]
+async fn a_local_restore_whose_snapshot_is_gone_fails_and_the_store_opens() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    save(&env, &ctx, "first").await;
+    let first = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    save(&env, &ctx, "second").await;
+    env.t.host.close(env.t.store).await.unwrap();
+    env.t.backend.flush_records().await.unwrap();
+    ask_restore(&env, first).await;
+    std::fs::remove_file(env.t.backend.store_dir(env.t.store).join(first.file_name())).unwrap();
+    assert_eq!(listed(&env, &ctx).await, 2, "the newest is loaded");
+    let record = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(record.restore, None);
+    let last = record.last_restore.unwrap();
+    assert_eq!(
+        (last.state, last.reason.as_deref()),
+        (
+            knoggin_state::record::RestoreState::Failed,
+            Some("snapshot_missing")
+        )
+    );
 }

@@ -8,6 +8,7 @@ use std::fmt;
 
 use knoggin_http::error::Code;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Paths of the broker's routes.
@@ -67,6 +68,17 @@ pub struct OpenRequest {
     pub after: Option<NameParts>,
 }
 
+/// A restore on the link: in `open`'s answer the one handed out, in a commit the one it
+/// completes. Only a commit naming the record's unfinished restore by `id` completes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreLink {
+    /// The restore's ID.
+    pub id: Uuid,
+    /// `<generation>-<sequence>` of the snapshot it loads.
+    pub from: String,
+}
+
 /// A data key as base64url text, wiped on drop and never printed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KeyText(pub Zeroizing<String>);
@@ -108,8 +120,9 @@ pub struct OpenAnswer {
     /// as unreadable.
     #[serde(default)]
     pub read_key: Option<KeyText>,
-    /// The snapshot is the one an admin chose to restore.
-    pub restore: bool,
+    /// The snapshot is a restore's target: its ID, which the restore's commit names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore: Option<RestoreLink>,
     /// The record's forget counter: the store's counter is raised to it at open (one more
     /// on a restore), so it never goes back.
     #[serde(default)]
@@ -221,9 +234,9 @@ pub struct CommitRequest {
     pub last_write_client: Option<String>,
     /// The file's length.
     pub size_bytes: u64,
-    /// `<generation>-<sequence>` of the restored snapshot, until a commit succeeds.
+    /// The restore this open loaded, until a commit succeeds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub restored: Option<String>,
+    pub restored: Option<RestoreLink>,
     /// The store's forget counter in this snapshot.
     #[serde(default)]
     pub forget_epoch: u64,
@@ -303,7 +316,10 @@ mod tests {
             wrapped_key: "w".into(),
             kek_id: "local:1".into(),
             read_key: Some(KeyText(Zeroizing::new("r".into()))),
-            restore: false,
+            restore: Some(RestoreLink {
+                id: Uuid::nil(),
+                from: "0000000002-0000000005".into(),
+            }),
             forget_epoch: 4,
             quota_limit_bytes: Some(256 << 20),
             snapshot: Some(SnapshotLink {
@@ -323,14 +339,23 @@ mod tests {
         assert_eq!(json["forgetEpoch"], 4);
         assert_eq!(json["quotaLimitBytes"], 256 << 20);
         assert_eq!(json["snapshot"]["sizeBytes"], 10);
+        assert_eq!(json["restore"]["from"], "0000000002-0000000005");
+        assert_eq!(json["restore"]["id"], Uuid::nil().to_string());
         assert_eq!(serde_json::from_value::<OpenAnswer>(json).unwrap(), answer);
         assert!(!format!("{answer:?}").contains("https://x"));
         let commit: CommitRequest = serde_json::from_str(
             r#"{"memoryCount":1,"namespaceCount":2,"lastWriteAt":"2026-11-23T10:15:30.123Z",
-                "lastWriteClient":"c","sizeBytes":3,"restored":"0000000001-0000000002"}"#,
+                "lastWriteClient":"c","sizeBytes":3,
+                "restored":{"id":"00000000-0000-0000-0000-000000000000","from":"0000000001-0000000002"}}"#,
         )
         .unwrap();
-        assert_eq!(commit.restored.as_deref(), Some("0000000001-0000000002"));
+        assert_eq!(
+            commit.restored,
+            Some(RestoreLink {
+                id: Uuid::nil(),
+                from: "0000000001-0000000002".into()
+            })
+        );
         assert_eq!(commit.keep_bytes, 0, "absent is nothing kept");
         assert_eq!(
             serde_json::to_value(RoomAnswer {
