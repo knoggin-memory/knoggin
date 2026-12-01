@@ -466,3 +466,72 @@ async fn the_record_is_read_again_before_deleting() {
     // The restore written after the pass read its list of stores keeps its target.
     assert!(w.keys_of(store).contains(&keys[2]));
 }
+
+/// The bucket, recording the keys of each delete call in the order given.
+struct RecordsDeletes {
+    inner: Arc<MemoryStorage>,
+    deleted: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStorage for RecordsDeletes {
+    async fn list(
+        &self,
+        prefix: &str,
+    ) -> Result<Vec<knoggin_server::storage::ObjectInfo>, knoggin_server::storage::StorageError>
+    {
+        self.inner.list(prefix).await
+    }
+    async fn presign_get(
+        &self,
+        key: &str,
+        ttl: std::time::Duration,
+        now: Timestamp,
+    ) -> Result<knoggin_server::storage::SignedRequest, knoggin_server::storage::StorageError> {
+        self.inner.presign_get(key, ttl, now).await
+    }
+    async fn presign_put_new(
+        &self,
+        key: &str,
+        len: u64,
+        ttl: std::time::Duration,
+        now: Timestamp,
+    ) -> Result<knoggin_server::storage::SignedRequest, knoggin_server::storage::StorageError> {
+        self.inner.presign_put_new(key, len, ttl, now).await
+    }
+    async fn delete(&self, keys: &[String]) -> Result<(), knoggin_server::storage::StorageError> {
+        self.deleted.lock().unwrap().extend_from_slice(keys);
+        self.inner.delete(keys).await
+    }
+}
+
+#[tokio::test]
+async fn thinning_deletes_the_highest_name_first() {
+    let w = world().await;
+    let (_, store) = w.user().await;
+    let now = w.clock.now();
+    // Out of every window, across two generations; the newest stays.
+    let old: Vec<String> = [(1, 1), (1, 2), (1, 10), (2, 1), (2, 3)]
+        .into_iter()
+        .map(|(g, s)| w.put(store, g, s, now - 30 * DAY))
+        .collect();
+    let newest = w.put(store, 3, 1, now);
+    let storage = Arc::new(RecordsDeletes {
+        inner: w.storage.clone(),
+        deleted: std::sync::Mutex::new(Vec::new()),
+    });
+    let lifecycle = Lifecycle {
+        db: w.db.clone(),
+        postgres: None,
+        storage: storage.clone(),
+        retention: w.lifecycle.retention,
+    };
+    lifecycle
+        .run_once(Timestamp::from_millis(now))
+        .await
+        .unwrap();
+    let mut highest_first = old;
+    highest_first.reverse();
+    assert_eq!(*storage.deleted.lock().unwrap(), highest_first);
+    assert_eq!(w.keys_of(store), [newest]);
+}
