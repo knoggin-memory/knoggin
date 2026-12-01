@@ -4,6 +4,9 @@ import type { Quota } from "./Quota";
 import type { StoreId } from "./StoreId";
 import type { StoreKind } from "./StoreKind";
 import type { StoreLifecycle } from "./StoreLifecycle";
+import type { StoreOwner } from "./StoreOwner";
+import type { StoreRole } from "./StoreRole";
+import type { UserId } from "./UserId";
 
 /**
  * An account-level store record, not its memories.
@@ -21,4 +24,29 @@ snapshotBytes: number,
  * A shared app's own storage allowance and its usage; absent for any other store, and
  * when shared apps have no cap.
  */
-quota?: Quota, };
+quota?: Quota, 
+/**
+ * What the caller is in the store.
+ */
+role: StoreRole, 
+/**
+ * Shared with other people.
+ */
+shared: boolean, 
+/**
+ * The user the store sits under.
+ */
+owner: StoreOwner, 
+/**
+ * Who added the caller to the app; `null` for the owner.
+ */
+addedBy: UserId | null, 
+/**
+ * When the caller was added; `null` for the owner.
+ */
+addedAt: string | null, 
+/**
+ * `GET /v1/stores/{id}` of a shared app only: how many people are in it, the owner
+ * included.
+ */
+people?: number, };

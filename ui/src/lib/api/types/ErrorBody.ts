@@ -16,7 +16,9 @@ field?: string,
  * `unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`
  * on `unavailable`; `quota` or `snapshot_limit` on `resource_exhausted`;
  * `containers_per_user` on `rate_limited`; `restore_in_progress`, `below_floor`,
- * `would_undo_forget` or `snapshot_gone` on `conflict`.
+ * `would_undo_forget`, `snapshot_gone`, `sharing_unavailable`, `not_shared` or
+ * `ambiguous_email` on `conflict`; `no_such_user` on `not_found`; `member_limit`,
+ * `membership_limit` or `shared_app_limit` on `resource_exhausted`.
  */
 reason?: string, 
 /**

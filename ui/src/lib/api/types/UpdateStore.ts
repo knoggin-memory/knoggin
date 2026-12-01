@@ -8,4 +8,8 @@ export type UpdateStore = { name?: string,
 /**
  * Serve the app from a container of its own (a server only).
  */
-isolated?: boolean, };
+isolated?: boolean, 
+/**
+ * Share the app with other people on this server, or stop (the owner only).
+ */
+shared?: boolean, };
