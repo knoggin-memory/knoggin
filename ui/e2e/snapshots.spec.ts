@@ -66,13 +66,14 @@ test('snapshot now, rename, keep, restore and undo, delete and undo delete, and 
   await expect(row.getByText('Kept', { exact: true })).toHaveAttribute('title', /^Kept by you on /);
   await row.getByRole('button', { name: 'Stop keeping' }).click();
   await expect(row.getByRole('button', { name: 'Keep' })).toBeVisible();
-  await expect(row.getByText(/^until /)).toBeVisible();
+  await expect(row.getByText('Latest', { exact: true })).toBeVisible();
 
   // A later write, saved by the daemon, then a restore to the named snapshot.
   const later = `Later fact ${run}`;
   await api(d, 'POST', '/v1/memories', { summary: later }, h);
   await expect.poll(async () => (await list()).items[0]?.kind, { timeout: 20_000 }).toBe('automatic');
   await page.reload();
+  await expect(row.getByText(/^until /)).toBeVisible();
   await row.getByRole('button', { name: 'Restore' }).click();
   const restore = page.getByRole('dialog', { name: new RegExp(`^Restore ${appName} to ${name} \\(`) });
   await expect(restore.getByText('Agents using this store wait a few seconds while it restores.')).toBeVisible();
