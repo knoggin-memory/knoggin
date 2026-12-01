@@ -230,7 +230,9 @@ fn state_files_exist(data: &Path) -> std::io::Result<bool> {
 }
 
 fn snapshots_exist(data: &Path) -> std::io::Result<bool> {
-    has_file(&data.join("stores"), true, &|n| n.ends_with(".kgs"))
+    has_file(&data.join("stores"), true, &|n| {
+        n.ends_with(".kgs") || n.ends_with(".kgc")
+    })
 }
 
 /// An install whose key and state file could be read.
