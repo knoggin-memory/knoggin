@@ -5,8 +5,9 @@
 
 use knoggin_core::{StoreId, UserId};
 use knoggin_state::record::{
-    Actor, BeginRefused, Keeper, KeeperId, MAX_MARKS, MarkKind, MarksFull, Newest, OtherRestore,
-    RESTORE_GAP_MS, RestoreAsk, RestoreRefused, RestoreState, StoreKind, StoreRecord,
+    AbandonedRange, Actor, BeginRefused, Keeper, KeeperId, MAX_KEEPERS, MAX_MARKS, Mark, MarkKind,
+    MarksFull, NameRange, Newest, OtherRestore, PendingPurge, RESTORE_GAP_MS, RestoreAsk,
+    RestoreRefused, RestoreState, StoreKind, StoreRecord,
 };
 use uuid::Uuid;
 
@@ -499,4 +500,105 @@ fn the_operators_restore_and_a_commit_keep_both_fields_together() {
     r.finish_restore(id, n(3, 1), Some(n(2, 1)), 1, T0 + HOUR, 7)
         .unwrap();
     assert_eq!(r.last_restore.unwrap().state, RestoreState::Done);
+}
+
+#[test]
+fn a_mark_takes_a_bounded_number_of_keepers() {
+    let mut r = record();
+    let sets: Vec<KeeperId> = (0..MAX_KEEPERS)
+        .map(|_| KeeperId::Set(Uuid::now_v7()))
+        .collect();
+    for &set in &sets {
+        r.keep(n(1, 4), keeper(set), 10, T0).unwrap();
+    }
+    let before = r.clone();
+    let user = KeeperId::User(UserId::from_uuid(Uuid::now_v7()));
+    assert_eq!(r.keep(n(1, 4), keeper(user), 10, T0), Err(MarksFull));
+    assert_eq!(r, before, "nothing written when refused");
+    // A keeper already there keeps again; once one goes, a new one has room.
+    r.keep(n(1, 4), keeper(sets[0]), 10, T0).unwrap();
+    assert_eq!(r.marks[0].keepers.len(), MAX_KEEPERS);
+    r.release(n(1, 4), sets[0], T0);
+    r.keep(n(1, 4), keeper(user), 10, T0).unwrap();
+    assert_eq!((r.marks[0].keepers.len(), r.kept_bytes), (MAX_KEEPERS, 10));
+}
+
+#[test]
+fn a_failed_restore_stores_only_a_known_reason() {
+    for (given, stored) in [
+        ("snapshot_missing", "snapshot_missing"),
+        ("forgot_meanwhile", "forgot_meanwhile"),
+        ("out_of_memory", "out_of_memory"),
+        ("not_a_reason", "unknown"),
+        ("Snapshot Missing", "unknown"),
+        ("", "unknown"),
+    ] {
+        let mut r = record();
+        r.begin_restore(&ask(n(1, 3)), T0).unwrap();
+        r.fail_restore(given, Some(T0));
+        assert_eq!(r.last_restore.unwrap().reason.as_deref(), Some(stored));
+    }
+    let mut r = record();
+    r.begin_restore(&ask(n(1, 3)), T0).unwrap();
+    r.fail_restore(&"a".repeat(400_000), Some(T0));
+    assert_eq!(r.last_restore.unwrap().reason.as_deref(), Some("unknown"));
+}
+
+/// The widest a time is: ms since 1970 have 13 digits until the year 2286.
+const LATEST: i64 = 9_999_999_999_999;
+
+#[test]
+fn a_store_record_at_every_limit_stays_well_under_one_item() {
+    let mut r = record();
+    r.begin_restore(&ask(n(1, 3)), T0).unwrap();
+    r.fail_restore(&"a".repeat(400_000), Some(T0));
+    let wide = n(u64::MAX, u64::MAX);
+    // A restore's undo point may take one place over the limit.
+    r.marks = (0..=MAX_MARKS)
+        .map(|_| Mark {
+            name: wide,
+            kind: MarkKind::BeforeRestore,
+            marked_ms: LATEST,
+            keep_until_ms: Some(LATEST),
+            delete_due_ms: Some(LATEST),
+            keepers: (0..MAX_KEEPERS)
+                .map(|_| Keeper {
+                    by: KeeperId::User(UserId::from_uuid(Uuid::now_v7())),
+                    operator: false,
+                    at_ms: LATEST,
+                    until_ms: Some(LATEST),
+                })
+                .collect(),
+            counted_bytes: u64::MAX,
+            by_key: false,
+        })
+        .collect();
+    let purge = PendingPurge {
+        first: wide,
+        below: wide,
+        due_ms: Some(LATEST),
+        last_epoch: u64::MAX,
+    };
+    r.pending_purges = vec![purge; 26];
+    r.floor_again = Some(purge);
+    r.left_behind = vec![
+        NameRange {
+            from: wide,
+            to: wide
+        };
+        8
+    ];
+    r.abandoned = vec![
+        AbandonedRange {
+            from: wide,
+            to: Some(wide),
+            target: wide,
+            evicted: true,
+            evicted_ms: Some(LATEST),
+        };
+        16
+    ];
+    let bytes = serde_json::to_vec(&r).unwrap().len();
+    // DynamoDB takes items of up to 400 KB; the whole record stays under half of that.
+    assert!(bytes < 200 * 1024, "{bytes} bytes");
 }

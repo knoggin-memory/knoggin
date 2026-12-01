@@ -501,12 +501,31 @@ impl From<RestoreRefused> for BeginRefused {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OtherRestore;
 
-/// The store record holds `MAX_MARKS` marks already.
+/// The store record holds `MAX_MARKS` marks already, or the mark `MAX_KEEPERS` keepers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarksFull;
 
 /// At most this many marks on one store record.
 pub const MAX_MARKS: usize = 96;
+/// At most this many keepers on one mark. The store record is one item, of at most 400 KB
+/// in DynamoDB, written whole at every commit. As JSON a keeper takes at most about 120
+/// bytes (a UUID and two 13-digit times) and a mark about 250 besides its keepers, so 97
+/// marks (`MAX_MARKS` and a restore's undo point) of 12 keepers take at most
+/// 97 x (250 + 12 x 120) = about 164 KB, and the rest of the record a few KB more: well
+/// under half the item.
+pub const MAX_KEEPERS: usize = 12;
+/// The reasons `StoreRecord::fail_restore` stores; any other is stored as
+/// `UNKNOWN_FAILURE`.
+const RESTORE_FAILURES: &[&str] = &[
+    "snapshot_unreadable",
+    "snapshot_missing",
+    "out_of_memory",
+    "format_too_new",
+    "key_unavailable",
+    "forgot_meanwhile",
+];
+/// What `fail_restore` stores for a reason it does not know.
+const UNKNOWN_FAILURE: &str = "unknown";
 /// At most one restore of a store in this long (an undo of its last restore excepted).
 pub const RESTORE_GAP_MS: i64 = 5 * 60 * 1000;
 /// At most this many restores of a store in an hour.
@@ -1528,10 +1547,15 @@ impl StoreRecord {
         Ok(undid)
     }
 
-    /// The unfinished restore ends without its commit, as `Failed` with `reason` (a
-    /// `snake_case` reason). What it may have uploaded is abandoned (`abandon_restore`, at
-    /// `now_ms` of the router's clock, `None` off the router).
+    /// The unfinished restore ends without its commit, as `Failed` with `reason`: one of
+    /// `snapshot_unreadable`, `snapshot_missing`, `out_of_memory`, `format_too_new`,
+    /// `key_unavailable` or `forgot_meanwhile`, and `unknown` for anything else. The text
+    /// given is never stored: a container reports the reason. What the restore may have
+    /// uploaded is abandoned (`abandon_restore`, at `now_ms` of the router's clock, `None`
+    /// off the router).
     pub fn fail_restore(&mut self, reason: &str, now_ms: Option<i64>) {
+        let known = RESTORE_FAILURES.iter().find(|&&r| r == reason);
+        let reason = known.copied().unwrap_or(UNKNOWN_FAILURE);
         self.end_restore(RestoreState::Failed, Some(reason), now_ms);
     }
 
@@ -1592,7 +1616,8 @@ impl StoreRecord {
         &mut self.marks[i]
     }
 
-    /// `keeper` keeps snapshot `name` (replacing an earlier keep by the same one). When
+    /// `keeper` keeps snapshot `name` (replacing an earlier keep by the same one); refused
+    /// when the mark has `MAX_KEEPERS` other keepers, or there is no room for it. When
     /// nobody kept it before (keepers whose time is over are dropped first, with what they
     /// counted), it counts `counted_bytes` (what restoring it needs that no other kept
     /// snapshot holds already) toward `kept_bytes` from now on.
@@ -1605,6 +1630,9 @@ impl StoreRecord {
     ) -> Result<(), MarksFull> {
         let mark = self.mark_of(name, now_ms)?;
         let was_kept = mark.kept_at(now_ms);
+        if mark.keepers.len() >= MAX_KEEPERS && mark.keepers.iter().all(|k| k.by != keeper.by) {
+            return Err(MarksFull);
+        }
         mark.keepers.retain(|k| k.by != keeper.by);
         mark.keepers.push(keeper);
         if !was_kept && mark.kept_at(now_ms) {
