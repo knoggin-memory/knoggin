@@ -833,8 +833,9 @@ impl Fleet {
     /// Takes back a standing `Restore` park request of the slot's container while it is
     /// warm under `generation`: that container answered a store's close itself, so it serves
     /// and the close the request stood for has run. A park that fails leaves no request
-    /// that stops the container 2 hours later.
-    pub async fn withdraw_restore_park(&self, slot: Slot, generation: u64) {
+    /// that stops the container 2 hours later. If the app changed owners, the previous
+    /// owner's container now parks for the move.
+    pub async fn withdraw_restore_park(self: &Arc<Self>, slot: Slot, generation: u64) {
         for _ in 0..5 {
             let Ok(Some(read)) = self.leases.get(slot).await else {
                 return;
@@ -846,8 +847,40 @@ impl Fleet {
             {
                 return;
             }
-            match self.leases.put(slot, &next, read.cond()).await {
-                Ok(()) => return,
+            let updated = async {
+                let ownership = if let Slot::Store(store) = slot {
+                    let (owner, check) = self
+                        .stores
+                        .claim_owner(store)
+                        .await?
+                        .ok_or(StateError::NotFound)?;
+                    let id = next.container_id.ok_or(StateError::NotFound)?;
+                    let charged_to = self
+                        .containers
+                        .get(id)
+                        .await?
+                        .and_then(|c| c.value.charged_to);
+                    if charged_to != Some(owner) {
+                        next.request_park(ParkReason::Moved, self.now());
+                    }
+                    // A transfer can leave the restore park in place without changing
+                    // the lease version. Check ownership in the same write.
+                    Some(check)
+                } else {
+                    None
+                };
+                let mut writes = Leases::writes(slot, &next, read.cond())?;
+                writes.extend(ownership);
+                self.db.write(writes).await
+            }
+            .await;
+            match updated {
+                Ok(()) => {
+                    if next.park_requested() == Some(ParkReason::Moved) {
+                        self.deliver_move(&next);
+                    }
+                    return;
+                }
                 Err(StateError::Conflict) => {}
                 Err(e) => {
                     tracing::warn!(kind = "lease", slot = %slot, error = %e, "a park request was not taken back");

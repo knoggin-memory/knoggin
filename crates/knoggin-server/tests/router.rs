@@ -3048,6 +3048,74 @@ async fn a_standing_upgrade_park_cannot_serve_new_requests_after_hand_over() {
     );
 }
 
+#[tokio::test]
+async fn ending_a_restore_after_hand_over_keeps_the_old_peer_parked_for_the_move() {
+    use knoggin_http::edge::snapshots::SnapshotPlace;
+    use knoggin_server::router::place::RouterPlace;
+    use knoggin_state::record::DeletedBy;
+    use knoggin_state::removal::{self, Removal};
+
+    let w = World::new().await;
+    let keys = Arc::new(test_field_keys());
+    let (owner, admin, app) = app_with_an_admin(&w, &keys).await;
+    let slot = app.slot();
+    w.control.exit_on_park.store(false, Ordering::SeqCst);
+    let f = w.fleet(BUILD, true, |_| {});
+    let old = f
+        .acquire(slot, owner, Duration::from_secs(8))
+        .await
+        .unwrap()
+        .value;
+    let id = old.container_id.unwrap();
+    let state = Removal::new(w.db.clone(), keys, 5);
+    let place = RouterPlace::new(f.clone());
+    removal::request_park(&w.leases(), slot, ParkReason::Restore, w.clock.now())
+        .await
+        .unwrap();
+    place.restore_ended(app.id).await;
+    assert_eq!(w.lease_of(slot).await, old);
+
+    removal::request_park(&w.leases(), slot, ParkReason::Restore, w.clock.now())
+        .await
+        .unwrap();
+    removal::remove_user(&state, owner, DeletedBy::Admin, None, w.clock.now())
+        .await
+        .unwrap();
+    assert_eq!(
+        w.lease_of(slot).await.park_requested(),
+        Some(ParkReason::Restore)
+    );
+
+    place.restore_ended(app.id).await;
+    let lease = w.lease_of(slot).await;
+    assert_eq!(lease.generation, old.generation);
+    assert_eq!(lease.container_id, Some(id));
+    assert_eq!(lease.park_requested(), Some(ParkReason::Moved));
+    let events = Request::get("/v1/ui/events").body(Body::empty()).unwrap();
+    let r = send_as(&f, ctx_for(admin, app.id), serving(&app), events).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(w.control.seen.lock().unwrap().is_empty());
+
+    f.finish_parked(id).await.unwrap();
+    let fresh = f
+        .acquire(slot, owner, Duration::from_secs(8))
+        .await
+        .unwrap()
+        .value;
+    assert!(fresh.generation > old.generation);
+    assert_ne!(fresh.container_id, Some(id));
+    assert_eq!(
+        w.containers()
+            .get(fresh.container_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .charged_to,
+        Some(admin)
+    );
+}
+
 #[derive(Debug)]
 struct SlowWarmLookup {
     db: Arc<dyn StateDb>,
