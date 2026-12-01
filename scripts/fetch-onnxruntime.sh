@@ -41,7 +41,7 @@ downloads=target/onnxruntime/downloads
 archive="$downloads/$sha256"
 mkdir -p "$downloads"
 if [ ! -f "$archive" ] || [ "$(hash "$archive")" != "$sha256" ]; then
-    curl --fail --location --silent --show-error --retry 3 \
+    curl --fail --location --silent --show-error --retry 5 --retry-all-errors --retry-delay 2 \
         --connect-timeout 10 -o "$archive.part" "$url"
     actual=$(hash "$archive.part")
     if [ "$actual" != "$sha256" ]; then

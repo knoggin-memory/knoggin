@@ -26,7 +26,7 @@ RUN set -eu; \
         amd64) arch=x64; sum=84c4773bcf4a217f4083cd7b2a91e4cee6103cf42426c1282ef37d308f55a410 ;; \
         *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL --retry 3 -o /tmp/pnpm.tar.gz \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o /tmp/pnpm.tar.gz \
         "https://github.com/pnpm/pnpm/releases/download/v12.21.0/pnpm-linux-$arch.tar.gz"; \
     echo "$sum  /tmp/pnpm.tar.gz" | sha256sum -c -; \
     mkdir /opt/pnpm; \
@@ -74,10 +74,10 @@ RUN set -eu; \
                about=3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4 ;; \
         *) echo "unsupported TARGETARCH $TARGETARCH" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL --retry 3 -o auditable.tar.xz \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o auditable.tar.xz \
         "https://github.com/rust-secure-code/cargo-auditable/releases/download/v0.7.7/cargo-auditable-$arch-unknown-linux-gnu.tar.xz"; \
     echo "$auditable  auditable.tar.xz" | sha256sum -c -; \
-    curl -fsSL --retry 3 -o about.tar.gz \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o about.tar.gz \
         "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-$arch-unknown-linux-musl.tar.gz"; \
     echo "$about  about.tar.gz" | sha256sum -c -; \
     mkdir /tools; \
@@ -123,12 +123,12 @@ RUN set -eu; \
     dir="/out/$identity"; \
     mkdir -p "$dir"; \
     cd "$dir"; \
-    curl -fsSL --retry 3 -o model_q4.onnx "$release/model_q4.onnx"; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o model_q4.onnx "$release/model_q4.onnx"; \
     for path in onnx/model_q4.onnx_data tokenizer.json; do \
         name="${path##*/}"; \
-        curl -fsSL --retry 3 -o "$name" \
+        curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$name" \
             "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/$commit/$path" \
-        || curl -fsSL --retry 3 -o "$name" "$release/$name"; \
+        || curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$name" "$release/$name"; \
     done; \
     printf '%s\n' \
         "1afd951bf447f631786cc1302921f94d4bc30f602ee6a61e8e517d0a3203c8a8  model_q4.onnx" \
