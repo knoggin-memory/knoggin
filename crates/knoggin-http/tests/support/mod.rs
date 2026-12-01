@@ -155,6 +155,8 @@ pub struct Counting {
     pub saves: Mutex<Vec<(tokio::time::Instant, StoreId, SnapshotFile)>>,
     pub fail_next: AtomicU32,
     pub fail_with: Mutex<BackendError>,
+    /// Full copies fail with `Unavailable` while set.
+    pub fail_full: AtomicBool,
     pub failures: AtomicU32,
     /// The next successful save answers unavailable after publishing its file.
     pub lose_save_answer: AtomicBool,
@@ -178,6 +180,7 @@ impl Counting {
             saves: Mutex::new(Vec::new()),
             fail_next: AtomicU32::new(0),
             fail_with: Mutex::new(BackendError::Unavailable),
+            fail_full: AtomicBool::new(false),
             failures: AtomicU32::new(0),
             lose_save_answer: AtomicBool::new(false),
             opens: AtomicU32::new(0),
@@ -226,6 +229,10 @@ impl StoreBackend for Counting {
         let stall = self.stall_save.lock().unwrap().take();
         if let Some(stall) = stall {
             let _ = stall.await;
+        }
+        if snapshot.prev.is_none() && self.fail_full.load(Ordering::SeqCst) {
+            self.failures.fetch_add(1, Ordering::SeqCst);
+            return Err(BackendError::Unavailable);
         }
         if self
             .fail_next

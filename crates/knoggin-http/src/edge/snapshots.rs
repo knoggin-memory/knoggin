@@ -22,8 +22,8 @@ use axum::{Extension, Router};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::Sensitive;
 use knoggin_core::snapshot::{
-    HOUR_MS, MarkKind, RetainedBecause, SnapshotName, SnapshotObject, ThinRules, UNDO_WINDOW_MS,
-    thin,
+    HOUR_MS, MarkKind, RetainedBecause, SnapshotFile, SnapshotName, SnapshotObject, ThinRules,
+    UNDO_WINDOW_MS, path, thin,
 };
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{StoreId, UserId};
@@ -1930,9 +1930,8 @@ async fn restore_to(
             let name: SnapshotName = s
                 .parse()
                 .map_err(|_| ApiError::invalid_argument("snapshot", "not a snapshot ID"))?;
-            files
-                .iter()
-                .any(|o| o.name == name)
+            let floor = record.floor_at(edge.now()).and_then(Newest::name);
+            complete_restore_point(&restore_files(&files), name, floor)
                 .then_some(name)
                 .ok_or_else(no_snapshot)?
         }
@@ -1953,6 +1952,27 @@ async fn restore_to(
     begin(edge, &a, &*place, record, target, undo_forgets, None).await
 }
 
+fn restore_files(files: &[SnapshotObject]) -> Vec<SnapshotFile> {
+    files
+        .iter()
+        .map(|file| SnapshotFile {
+            name: file.name,
+            prev: file.prev,
+        })
+        .collect()
+}
+
+/// A retained file may still be waiting for part of its path. Leave the checks on
+/// targets below the forget floor to the restore record.
+fn complete_restore_point(
+    files: &[SnapshotFile],
+    target: SnapshotName,
+    floor: Option<SnapshotName>,
+) -> bool {
+    path(files, target)
+        .is_some_and(|path| floor.is_none_or(|floor| target < floor || path[0].name >= floor))
+}
+
 /// The newest point at or before `at`.
 fn pick_at(
     edge: &EdgeState,
@@ -1960,26 +1980,27 @@ fn pick_at(
     files: &[SnapshotObject],
     at: Timestamp,
 ) -> Result<SnapshotName, ApiError> {
-    let labels = labels(
-        record,
-        files,
-        edge.inner().config.retention_days,
-        edge.now(),
-    );
-    let points: Vec<&SnapshotObject> = files
+    let now = edge.now();
+    let labels = labels(record, files, edge.inner().config.retention_days, now);
+    let paths = restore_files(files);
+    let floor = record.floor_at(now).and_then(Newest::name);
+    let mut retained: Vec<&SnapshotObject> = files
         .iter()
         .zip(&labels)
         .filter(|(_, l)| l.is_some())
         .map(|(o, _)| o)
         .collect();
-    if let Some(o) = points
-        .iter()
-        .filter(|o| o.last_modified <= at)
-        .max_by_key(|o| (o.last_modified, o.name))
-    {
+    retained.sort_unstable_by_key(|o| (o.last_modified, o.name));
+    let (before, after) = retained.split_at(retained.partition_point(|o| o.last_modified <= at));
+    let complete = |o: &&SnapshotObject| complete_restore_point(&paths, o.name, floor);
+    if let Some(o) = before.iter().copied().rev().find(complete) {
         return Ok(o.name);
     }
-    let oldest = points.iter().map(|o| o.last_modified).min();
+    let oldest = after
+        .iter()
+        .copied()
+        .find(complete)
+        .map(|o| o.last_modified);
     Err(ApiError::not_found(
         match oldest.and_then(Timestamp::utc_day_minute) {
             Some(t) => format!("The oldest snapshot is from {t} UTC."),
@@ -2094,12 +2115,9 @@ async fn begin(
         Err::<Response, _>(reason)
     };
     // Written first, then the listing: a removal that raced the request is seen here.
-    if !place
-        .files(record.id)
-        .await?
-        .iter()
-        .any(|o| o.name == target)
-    {
+    let files = place.files(record.id).await?;
+    let floor = after.value.floor_at(now).and_then(Newest::name);
+    if !complete_restore_point(&restore_files(&files), target, floor) {
         return end(snapshot_gone()).await;
     }
     if undo_forgets && after.value.holds_forgotten(target.into()) {
@@ -2436,12 +2454,9 @@ async fn undo(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Undo
         .and_then(|l| l.before)
         .and_then(Newest::name)
         .ok_or_else(|| conflict("Only the store's last finished restore can be undone."))?;
-    if !place
-        .files(record.id)
-        .await?
-        .iter()
-        .any(|o| o.name == before)
-    {
+    let files = place.files(record.id).await?;
+    let floor = record.floor_at(edge.now()).and_then(Newest::name);
+    if !complete_restore_point(&restore_files(&files), before, floor) {
         return Err(snapshot_gone());
     }
     begin(

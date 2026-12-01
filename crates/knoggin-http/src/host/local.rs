@@ -19,7 +19,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -36,6 +36,7 @@ use knoggin_state::{Clock, StateError, Stores};
 use super::backend::{
     BackendError, OpenedStore, Reserved, RestoreRef, SealedSnapshot, SnapshotSource, header_key,
 };
+use super::{LoadError, MAX_SNAPSHOT_TRIES, read_chain};
 use crate::error::LockReason;
 
 /// A temporary file nothing has written to for this long belongs to no save in progress:
@@ -52,6 +53,8 @@ pub struct LocalBackend {
     /// `limits.stored_bytes_per_user`; 0 is no limit.
     quota: AtomicU64,
     saves: Mutex<HashMap<StoreId, Tracked>>,
+    /// A flush must take its pending save after any in-progress open reconciles it.
+    record_flushes: Mutex<HashMap<StoreId, Weak<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for LocalBackend {
@@ -70,6 +73,8 @@ struct Tracked {
     recorded: Option<SnapshotName>,
     forget_epoch: u64,
     last: Option<LastSave>,
+    /// The newest readable point on the normal line when this restore opened.
+    before_restore: Option<SnapshotName>,
     /// The bytes needed to read the newest snapshot.
     snapshot_bytes: u64,
     /// Room reserved since.
@@ -107,6 +112,7 @@ impl LocalBackend {
             clock,
             quota: AtomicU64::new(0),
             saves: Mutex::new(HashMap::new()),
+            record_flushes: Mutex::new(HashMap::new()),
         }
     }
 
@@ -129,17 +135,14 @@ impl LocalBackend {
     /// its record, for the stores where they changed. The daemon calls it once a minute
     /// and at shutdown; it also finishes a forget's record write that failed at its save.
     pub async fn flush_records(&self) -> Result<(), StateError> {
-        let dirty: Vec<(StoreId, UserId, LastSave)> = self
+        let stores: Vec<_> = self
             .saves()
             .iter()
-            .filter_map(|(id, t)| {
-                let last = t.last.clone()?;
-                let changed = t.recorded != Some(last.name) || last.forget_epoch > t.forget_epoch;
-                changed.then_some((*id, t.user, last))
-            })
+            .filter(|(_, tracked)| tracked.last.is_some())
+            .map(|(&id, _)| id)
             .collect();
-        for (id, user, save) in dirty {
-            self.write_record(id, user, &save).await?;
+        for id in stores {
+            self.flush_store(id).await?;
         }
         Ok(())
     }
@@ -147,6 +150,7 @@ impl LocalBackend {
     /// `flush_records` for one store: its last save reaches its record now, so the record
     /// names the store's newest snapshot.
     pub async fn flush_store(&self, store: StoreId) -> Result<(), StateError> {
+        let _flush = self.lock_record_flush(store).await;
         let dirty = self.saves().get(&store).and_then(|t| {
             let last = t.last.clone()?;
             (t.recorded != Some(last.name) || last.forget_epoch > t.forget_epoch)
@@ -213,11 +217,17 @@ impl LocalBackend {
     ) -> Result<(), BackendError> {
         let now = (self.clock)();
         let name = Newest::from(save.name);
-        // The newest save of the open before, when no flush has written it yet.
-        let (user, unflushed) = self
+        let (user, before) = self
             .saves()
             .get(&store)
-            .map(|t| (t.user, t.last.as_ref().map(|l| Newest::from(l.name))))
+            .map(|t| {
+                (
+                    t.user,
+                    t.before_restore
+                        .filter(|b| *b < save.name)
+                        .map(Newest::from),
+                )
+            })
             .ok_or(BackendError::Unavailable)?;
         let retention_days = self.retention_days;
         let written = self
@@ -230,7 +240,6 @@ impl LocalBackend {
                         Err(LocalCommit::Dropped(why))
                     }
                     Ok(()) => {
-                        let before = r.newest.max(unflushed).filter(|b| *b < name);
                         r.newest = r.newest.max(Some(name));
                         r.snapshot_bytes = save.len;
                         r.memory_count = save.memory_count;
@@ -282,34 +291,153 @@ impl LocalBackend {
         self.saves.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    async fn lock_record_flush(&self, store: StoreId) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .record_flushes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(lock) = locks.get(&store).and_then(Weak::upgrade) {
+                lock
+            } else {
+                locks.retain(|_, lock| lock.strong_count() != 0);
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(store, Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
+    }
+
     /// Notes an open, which counts the store at the size of the file it loads with nothing
     /// reserved.
     fn remember_open(
         &self,
-        store: StoreId,
         record: &StoreRecord,
-        recorded: Option<SnapshotName>,
         size: u64,
-        after: Option<SnapshotName>,
+        selected: Option<SnapshotName>,
+        before_restore: Option<SnapshotName>,
     ) {
+        let recorded = record.newest.and_then(Newest::name);
         let mut saves = self.saves();
-        let t = saves.entry(store).or_insert(Tracked {
+        let t = saves.entry(record.id).or_insert(Tracked {
             user: record.user_id,
             recorded,
             forget_epoch: record.forget_epoch,
             last: None,
+            before_restore: None,
             snapshot_bytes: 0,
             reserved: 0,
         });
         t.user = record.user_id;
         t.recorded = t.recorded.max(recorded);
         t.forget_epoch = t.forget_epoch.max(record.forget_epoch);
-        if let Some(bad) = after
-            && t.last.as_ref().is_some_and(|last| last.name >= bad)
+        if t.last
+            .as_ref()
+            .is_some_and(|last| Some(last.name) != selected)
         {
             t.last = None;
         }
+        t.before_restore = before_restore;
         (t.snapshot_bytes, t.reserved) = (size, 0);
+    }
+
+    /// Read the path's headers to get each file's own key and its on-disk size.
+    async fn read_sources(
+        &self,
+        store: StoreId,
+        dir: &Path,
+        path: Vec<SnapshotFile>,
+    ) -> Result<(Vec<SnapshotSource>, u64, Option<String>), BackendError> {
+        let dir = dir.to_owned();
+        let (dir, headers) = tokio::task::spawn_blocking(move || {
+            let headers = path
+                .into_iter()
+                .map(|file| Ok((file, read_header(&dir, file)?)))
+                .collect::<Result<Vec<_>, BackendError>>()?;
+            Ok::<_, BackendError>((dir, headers))
+        })
+        .await
+        .map_err(|e| joined(&e))??;
+        let base_kek = headers
+            .first()
+            .and_then(|(_, (header, _))| header.as_ref())
+            .map(|h| h.kek_id.clone());
+        let mut size = 0u64;
+        let mut sources = Vec::with_capacity(headers.len());
+        for (file, (header, len)) in headers {
+            size = size.saturating_add(len);
+            let mut read_key = None;
+            if let Some(header) = header {
+                read_key = header_key(&*self.keys, store, file.name, &header)
+                    .await
+                    .map_err(key_failed)?;
+                if read_key.is_none() {
+                    tracing::warn!(
+                        store_id = %store,
+                        snapshot = %file.name,
+                        kind = "header_key",
+                        "a snapshot's header gives no key"
+                    );
+                }
+            }
+            sources.push(SnapshotSource {
+                file,
+                read_key,
+                reader: Box::new(LazyFile::Pending(dir.join(file.file_name()))),
+            });
+        }
+        Ok((sources, size, base_kek))
+    }
+
+    /// A cold restore can be the first open after a save reached disk. Check the normal
+    /// line with the same decoder and corruption fallback as a normal open. A previous
+    /// attempt at this restore may also have uploaded a file, which belongs to its target.
+    async fn readable_before_restore(
+        &self,
+        record: &StoreRecord,
+        dir: &Path,
+        files: &[SnapshotFile],
+        floor: Option<SnapshotName>,
+    ) -> Result<Option<SnapshotName>, BackendError> {
+        let store = record.id;
+        let recorded = record.newest.and_then(Newest::name);
+        let opened_after = record.restore.and_then(|r| r.opened_after);
+        let skip = |name: SnapshotName| {
+            let name = Newest::from(name);
+            record.abandoned(name) || opened_after.is_some_and(|after| name > after)
+        };
+        let mut after = None;
+        for _ in 0..MAX_SNAPSHOT_TRIES {
+            let Ok(path) = pick(files, recorded, floor, after, None, &skip) else {
+                break;
+            };
+            let Some(tip) = path.last().map(|f| f.name) else {
+                break;
+            };
+            if floor.is_some_and(|floor| path[0].name < floor) {
+                break;
+            }
+            let (sources, size, _) = match self.read_sources(store, dir, path).await {
+                Ok(sources) => sources,
+                Err(BackendError::Locked(LockReason::MasterKeyMissing)) => break,
+                Err(error) => return Err(error),
+            };
+            let verified = tokio::task::spawn_blocking(move || {
+                let mut sources = sources.into_iter();
+                let base = sources.next().ok_or(LoadError::Corrupt(tip))?;
+                read_chain(store, base, sources, size, None).map(|_| ())
+            })
+            .await
+            .map_err(|e| joined(&e))?;
+            match verified {
+                Ok(()) => return Ok(Some(tip)),
+                Err(LoadError::Corrupt(name)) => after = Some(name),
+                Err(LoadError::Transit) => return Err(BackendError::Unavailable),
+                Err(LoadError::FormatTooNew | LoadError::TooLarge) => break,
+            }
+        }
+        Ok(None)
     }
 
     /// Thins one store's files by its record at `now_ms`. Thinning is tidying: a failure is
@@ -450,6 +578,7 @@ impl super::backend::StoreBackend for LocalBackend {
         store: StoreId,
         after: Option<SnapshotName>,
     ) -> Result<OpenedStore, BackendError> {
+        let flush = self.lock_record_flush(store).await;
         let record = self
             .records
             .get(store)
@@ -499,7 +628,8 @@ impl super::backend::StoreBackend for LocalBackend {
         if restore.is_some() && after.is_some() {
             return Err(BackendError::Locked(LockReason::SnapshotUnreadable));
         }
-        let (generation, path) = pick(
+        let generation = next_generation(&files, &next)?;
+        let path = pick(
             &files,
             recorded,
             floor,
@@ -507,6 +637,13 @@ impl super::backend::StoreBackend for LocalBackend {
             restore.map(|(_, from)| from),
             &|n| next.abandoned(n.into()),
         )?;
+        let tip = path.last().map(|file| file.name);
+        let before_restore = if restore.is_some() {
+            self.readable_before_restore(&next, &dir, &files, floor)
+                .await?
+        } else {
+            None
+        };
         // What this open writes starts at its own generation: abandoned ranges end there,
         // and a restore it loads notes where its saves begin.
         next.note_open(
@@ -529,72 +666,35 @@ impl super::backend::StoreBackend for LocalBackend {
                 .await
                 .map_err(|e| state_error(&e))?;
         }
-        let key_failed = |e: KeyError| match e {
-            KeyError::UnknownMasterKey { .. } => BackendError::Locked(LockReason::MasterKeyMissing),
-            _ => BackendError::Unavailable,
-        };
-        // The key that reads the snapshot comes from its own header.
-        let headers = {
-            let dir = dir.clone();
-            let path = path.clone();
-            tokio::task::spawn_blocking(move || {
-                path.into_iter()
-                    .map(|file| read_header(&dir, file))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .await
-            .map_err(|e| joined(&e))??
-        };
         // A new data key for what this open writes.
         let scope = KeyScope { store, generation };
         let (key, wrapped) = self.keys.generate(scope).await.map_err(key_failed)?;
-        let size = headers
-            .iter()
-            .map(|(_, size)| *size)
-            .fold(0, u64::saturating_add);
+        let (chain, size, base_kek) = match self.read_sources(store, &dir, path).await {
+            Err(BackendError::Locked(LockReason::MasterKeyMissing))
+                if let Some((id, from)) = restore =>
+            {
+                self.restore_failed(store, RestoreRef { id, from }, "key_unavailable")
+                    .await?;
+                drop(flush);
+                return self.open(store, None).await;
+            }
+            result => result?,
+        };
         // Older full copies can stand on their own even before their record is flushed.
         // Anchor one recovered ahead of its record before writing changes based on it.
-        let rebase = headers.first().is_some_and(|(header, size)| {
-            header
-                .as_ref()
-                .is_some_and(|header| header.kek_id != wrapped.kek_id)
-                || floor.is_some_and(|floor| path[0].name < floor)
-                || (path.len() == 1
-                    && can_anchor(*size)
-                    && recorded.is_some_and(|n| n < path[0].name))
+        let rebase = chain.first().is_some_and(|base| {
+            base_kek.is_some_and(|kek| kek != wrapped.kek_id)
+                || floor.is_some_and(|floor| base.file.name < floor)
+                || (chain.len() == 1
+                    && can_anchor(size)
+                    && recorded.is_some_and(|n| n < base.file.name))
         });
-        let mut chain = Vec::with_capacity(path.len());
-        for (file, (header, _)) in path.into_iter().zip(headers) {
-            let read_key = if let Some(header) = header {
-                let name = file.name;
-                let result = header_key(&*self.keys, store, name, &header).await;
-                if let (Err(KeyError::UnknownMasterKey { .. }), Some((id, from))) =
-                    (&result, restore)
-                {
-                    self.restore_failed(store, RestoreRef { id, from }, "key_unavailable")
-                        .await?;
-                    return self.open(store, None).await;
-                }
-                let read_key = result.map_err(key_failed)?;
-                if read_key.is_none() {
-                    tracing::warn!(
-                        store_id = %store,
-                        snapshot = %name,
-                        kind = "header_key",
-                        "a snapshot's header gives no key"
-                    );
-                }
-                read_key
-            } else {
-                None
-            };
-            chain.push(SnapshotSource {
-                file,
-                read_key,
-                reader: Box::new(LazyFile::Pending(dir.join(file.file_name()))),
-            });
-        }
-        self.remember_open(store, &next, recorded, size, after);
+        let selected = if restore.is_some() {
+            before_restore
+        } else {
+            tip
+        };
+        self.remember_open(&next, size, selected, before_restore);
         Ok(OpenedStore {
             key,
             wrapped,
@@ -822,8 +922,32 @@ fn read_error(e: io::Error) -> BackendError {
     BackendError::Unavailable
 }
 
+fn key_failed(e: KeyError) -> BackendError {
+    match e {
+        KeyError::UnknownMasterKey { .. } => BackendError::Locked(LockReason::MasterKeyMissing),
+        _ => BackendError::Unavailable,
+    }
+}
+
 fn can_anchor(len: u64) -> bool {
     len >= 2 * PER_FILE_BYTES
+}
+
+/// A range remains unavailable for writes after thinning removes its files. Include its
+/// boundaries and unfinished restore allocations when picking a fresh generation.
+fn next_generation(files: &[SnapshotFile], record: &StoreRecord) -> Result<u64, BackendError> {
+    let highest = record
+        .abandoned
+        .iter()
+        .flat_map(|range| [Some(range.from), range.to])
+        .chain([record.newest, record.restore.and_then(|r| r.opened_after)])
+        .flatten()
+        .map(|name| name.generation)
+        .chain(files.first().map(|file| file.name.generation()))
+        .max();
+    let generation = highest.map_or(1, |g| g.saturating_add(1));
+    SnapshotName::new(generation, 1).map_err(|_| BackendError::Unavailable)?;
+    Ok(generation)
 }
 
 /// A restore names its own path. Otherwise start at the recorded newest, follow valid
@@ -836,12 +960,7 @@ fn pick(
     after: Option<SnapshotName>,
     target: Option<SnapshotName>,
     skip: &dyn Fn(SnapshotName) -> bool,
-) -> Result<(u64, Vec<SnapshotFile>), BackendError> {
-    let highest = files.first().map(|f| f.name).max(recorded);
-    let generation = highest.map_or(1, |n| n.generation().saturating_add(1));
-    if SnapshotName::new(generation, 1).is_err() {
-        return Err(BackendError::Unavailable);
-    }
+) -> Result<Vec<SnapshotFile>, BackendError> {
     let chosen = if let Some(target) = target {
         snapshot::path(files, target).filter(|path| floor.is_none_or(|f| path[0].name >= f))
     } else {
@@ -863,14 +982,14 @@ fn pick(
             })
     };
     match chosen {
-        Some(path) => Ok((generation, path)),
+        Some(path) => Ok(path),
         None if after.is_none()
             && recorded.is_none()
             && floor.is_none()
             && target.is_none()
             && files.iter().all(|file| skip(file.name)) =>
         {
-            Ok((generation, Vec::new()))
+            Ok(Vec::new())
         }
         None => Err(BackendError::Locked(LockReason::SnapshotUnreadable)),
     }
@@ -1159,17 +1278,21 @@ mod tests {
         let none = |_| false;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        let pick_dir = |recorded, after, target, skip: &dyn Fn(SnapshotName) -> bool| {
-            pick(
-                &snapshot_files(dir).unwrap(),
-                recorded,
-                None,
-                after,
-                target,
-                skip,
-            )
-            .map(|(generation, path)| (generation, path.last().map(|f| f.name)))
-        };
+        let pick_dir =
+            |recorded: Option<SnapshotName>, after, target, skip: &dyn Fn(SnapshotName) -> bool| {
+                let files = snapshot_files(dir).unwrap();
+                let mut record = StoreRecord::new(
+                    StoreId::from_bytes([1; 16]),
+                    UserId::from_bytes([2; 16]),
+                    knoggin_state::record::StoreKind::Personal,
+                    "personal".to_owned(),
+                    0,
+                );
+                record.newest = recorded.map(Newest::from);
+                let generation = next_generation(&files, &record)?;
+                pick(&files, recorded, None, after, target, skip)
+                    .map(|path| (generation, path.last().map(|f| f.name)))
+            };
         assert_eq!(pick_dir(None, None, None, &none), Ok((1, None)));
         let a = touch(dir, 1, 1);
         let b = touch(dir, 1, 2);

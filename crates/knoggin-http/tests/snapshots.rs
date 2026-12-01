@@ -16,7 +16,7 @@ mod support;
 use std::time::Duration;
 
 use http::{Method, StatusCode};
-use knoggin_core::snapshot::SnapshotName;
+use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
 use knoggin_http::error::{ApiError, Code};
 use knoggin_http::host::StoreState;
 use knoggin_state::record::{Actor, Keeper, KeeperId, Newest, RestoreAsk};
@@ -1407,6 +1407,72 @@ async fn a_restore_by_time_picks_the_newest_snapshot_at_or_before_it() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     assert_eq!(r.json["target"]["snapshot"], first);
+}
+
+#[tokio::test]
+async fn a_waiting_change_does_not_hide_a_complete_restore_point() {
+    use std::time::UNIX_EPOCH;
+
+    let env = env().await;
+    remember(&env, "complete").await;
+    let complete: SnapshotName = saved(&env).await.parse().unwrap();
+    let dir = env.backend.store_dir(env.personal);
+    let waiting = SnapshotFile {
+        name: SnapshotName::new(complete.generation() + 1, 2).unwrap(),
+        prev: Some(SnapshotName::new(complete.generation() + 1, 1).unwrap()),
+    };
+    let waiting_path = dir.join(waiting.file_name());
+    std::fs::write(&waiting_path, b"waiting for its predecessor").unwrap();
+    let age = 48 * HOUR;
+    for (path, at) in [
+        (dir.join(complete.file_name()), env.clock.now() - age),
+        (waiting_path.clone(), env.clock.now() - age + 1000),
+    ] {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis(at.try_into().unwrap()))
+            .unwrap();
+    }
+
+    thin(&env).await;
+    assert!(waiting_path.exists(), "a window winner waits past 24 hours");
+    let waiting_id = waiting.name.to_string();
+    let entry = item(&env, &waiting_id).await.unwrap();
+    assert_eq!(entry["retainedBecause"], json!(["waiting"]));
+    let at = entry["takenAt"].clone();
+    let uri = restore_path(&env);
+    for dry_run in [true, false] {
+        let r = env
+            .local(
+                Method::POST,
+                &uri,
+                Some(json!({ "snapshot": waiting_id, "dryRun": dry_run })),
+            )
+            .await;
+        assert_eq!(r.error(), Code::NotFound);
+        assert_eq!(r.json["error"]["message"], "No such snapshot");
+    }
+    let r = env
+        .local(
+            Method::POST,
+            &uri,
+            Some(json!({ "at": at, "dryRun": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["target"]["snapshot"], complete.to_string());
+
+    let r = env
+        .local(Method::POST, &uri, Some(json!({ "at": at })))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["target"]["snapshot"], complete.to_string());
+    assert_eq!(finished(&env).await["state"], "done");
+    env.clock.advance(7 * 24 * HOUR);
+    thin(&env).await;
+    assert!(!waiting_path.exists(), "the retention window has ended");
 }
 
 #[tokio::test]

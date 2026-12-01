@@ -145,8 +145,7 @@ pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<
     save(host, open, false).await
 }
 
-/// When the chain needs compacting at close, save the outstanding changes before taking
-/// the full copy, provided the extra file fits the backend's limits.
+/// Save the outstanding changes before attempting a full copy, if a change file fits.
 pub(super) async fn final_snapshot(
     host: &StoreHost,
     open: &Arc<OpenStore>,
@@ -215,7 +214,7 @@ async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<
                 if fits && (!rebase || final_change) {
                     change = Some((content, mark));
                     prev = Some(chain.tip);
-                    rebase_after = rebase;
+                    rebase_after = closing;
                 }
             }
             let (content, mark) = change.unwrap_or_else(|| guard.encode_full());
