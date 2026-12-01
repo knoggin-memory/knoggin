@@ -149,7 +149,8 @@
     {#if session.server && !deleted}
       <section class="card" aria-label="Settings">
         <div class="card-head"><h2 class="card-title">Settings</h2></div>
-        <IsolatedCheck id="app-isolated" checked={isolated} disabled={busy} onchange={setIsolated} />
+        <!-- A shared app always runs on its own; the server refuses the change. -->
+        <IsolatedCheck id="app-isolated" checked={isolated || app.shared} disabled={busy || app.shared} onchange={setIsolated} />
       </section>
     {/if}
 
