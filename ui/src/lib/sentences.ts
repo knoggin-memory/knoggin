@@ -122,4 +122,42 @@ export const KEYS_ELSEWHERE = 'Keys are managed on the machine that runs Knoggin
 /** Deleting your own account on a server: the apps you share go on without you. */
 export const LEAVE_SHARED_APPS = 'You will leave the apps you share. They keep working for everyone else.';
 
+/** Why a restore failed (`Restore.reason`). The store is unchanged either way. */
+export function restoreFailed(reason: string | null): string {
+  switch (reason) {
+    case 'snapshot_unreadable':
+      return 'The snapshot could not be read. The store is unchanged.';
+    case 'snapshot_missing':
+      return 'The snapshot no longer exists. The store is unchanged.';
+    case 'out_of_memory':
+      return 'The snapshot is too large to load. The store is unchanged.';
+    case 'format_too_new':
+      return 'A newer version of Knoggin made this snapshot. The store is unchanged.';
+    case 'key_unavailable':
+      return 'The key that protects this snapshot could not be opened. The store is unchanged.';
+    case 'forgot_meanwhile':
+      return 'A memory was forgotten after the restore was asked for, and restoring would bring it back. The store is unchanged. Ask again to go ahead.';
+    default:
+      return 'The snapshot could not be used. The store is unchanged.';
+  }
+}
+
+/** A refused snapshot action (`error.reason`), or `null` for a reason without its own sentence. */
+export function snapshotRefusal(reason: string | null): string | null {
+  switch (reason) {
+    case 'restore_in_progress':
+      return 'A restore of this store is not finished yet.';
+    case 'below_floor':
+      return 'This snapshot is older than a forget made more than a day ago and is being removed.';
+    case 'would_undo_forget':
+      return 'This snapshot is from before a forget. Restoring it brings the forgotten memories back.';
+    case 'snapshot_gone':
+      return 'That snapshot was just removed.';
+    case 'snapshot_limit':
+      return 'This store holds as many of these snapshots as it may. Delete one, or stop keeping one, first.';
+    default:
+      return null;
+  }
+}
+
 export const plural = (n: number, one: string, many: string) => (n === 1 ? one : many);

@@ -136,9 +136,21 @@ knoggin restore --cancel             # a restore that is not finished
 
 `restore` shows the snapshot it goes back to and asks first; `--yes` does not ask, `--dry-run` only shows, and `--json` needs `--yes`. It waits until the store is restored, then says how to undo it. Each takes `--app <name>`. The store closes, loads the snapshot and saves it as its newest: changes made after that point leave the live store. They stay in a **before restore** snapshot for `retention.days` (the 3 newest are held), and `knoggin restore --undo` brings them back. Agents using the store wait a few seconds meanwhile. Keys, apps and their names do not change. A store is restored at most once in 5 minutes and 6 times an hour; an undo does not wait the 5 minutes.
 
-**Forgets.** For a day after a forget, a snapshot from before it still holds the forgotten memory. Restoring one is refused unless you add `--undo-forgets`: then the forgotten memories come back. An API key can never do that. A restore is not a forget: a memory that newer snapshots hold and the restore dropped thins out with them on the normal schedule.
+**Forgets.** For a day after a forget, a snapshot from before it still holds the forgotten memory. Restoring one is refused unless you add `--undo-forgets`: then the forgotten memories come back. An API key can never do that. Forgets in the same hour share one clean-up, so the point a restore can go back to is from before the first of them. A restore is not a forget: a memory that newer snapshots hold and the restore dropped thins out with them on the normal schedule. To be sure a memory is gone, forget it. A memory that a restore dropped cannot be forgotten (the forget answers `not_found`); it stays in the before-restore snapshot for `retention.days`, where `knoggin restore --undo` brings it back.
 
-**When a restore does not go through**, the store opens from its newest snapshot, unchanged, and `restore` says why: the snapshot could not be read, no longer exists, is too large for this machine, was made by a newer version, or its key could not be opened; a memory was forgotten after you asked, and restoring would bring it back; or, for any other cause, it could not be used. A restore whose snapshot was removed first is dropped.
+**When a restore does not go through**, the store opens from its newest snapshot, unchanged, and `restore` says why. The reason, as the API gives it:
+
+| Reason | What happened |
+|---|---|
+| `snapshot_unreadable` | The snapshot could not be read |
+| `snapshot_missing` | It no longer exists |
+| `out_of_memory` | It is too large for this machine |
+| `format_too_new` | A newer version of Knoggin made it |
+| `key_unavailable` | The key that protects it could not be opened |
+| `forgot_meanwhile` | A memory was forgotten after you asked, and restoring would bring it back |
+| `unknown` | Any other cause: the snapshot could not be used |
+
+A restore whose snapshot was removed first is dropped.
 
 ## When your data is locked
 
