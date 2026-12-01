@@ -180,6 +180,9 @@ pub enum Op {
         hash: u8,
         slot: u8,
         content: Content,
+        /// Saves the summary of this existing memory again, so that the answer reports it
+        /// as a near duplicate and the entry carries its text.
+        copy: Option<u8>,
     },
 }
 
@@ -244,8 +247,8 @@ pub fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(name, multiplier, created_days_ago)| Op::ImportNamespace { name, multiplier, created_days_ago }),
         2 => (slot(), slot(), 0..5_u8, any::<bool>())
             .prop_map(|(source, target, edge_type, auto)| Op::ImportEdge { source, target, edge_type, auto }),
-        2 => (0..3_u8, 0..2_u8, slot(), content())
-            .prop_map(|(key, hash, slot, content)| Op::Idempotent { key, hash, slot, content }),
+        2 => (0..3_u8, 0..2_u8, slot(), content(), prop::option::of(slot()))
+            .prop_map(|(key, hash, slot, content, copy)| Op::Idempotent { key, hash, slot, content, copy }),
     ]
 }
 
@@ -558,11 +561,15 @@ impl Harness {
                 hash,
                 slot,
                 content,
+                copy,
             } => {
                 let mut v = self.save_request(content, None);
                 v["checkDuplicates"] = json!(true);
+                if let Some(m) = copy.and_then(|c| self.store.memory(self.pick(c))) {
+                    v["summary"] = json!(m.summary);
+                }
                 let req: StoreMemory = serde_json::from_value(v).unwrap();
-                let vector = self.vector_for(content, true);
+                let vector = Some(self.provider.vector(&req.summary));
                 let id = mid(*slot);
                 self.store
                     .run_idempotent(
