@@ -795,6 +795,46 @@ async fn a_restores_open_is_tried_again_while_it_waits() {
     );
 }
 
+/// A restore whose open is refused because the save before it was (the container's park
+/// failed, and the close ran where it serves again) ends as one whose close failed does: it
+/// never started, and the restore before it is the store's last one again and can still be
+/// undone.
+#[tokio::test]
+async fn a_restore_whose_save_is_refused_at_its_open_ends_and_keeps_the_last_restore() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    saved(&env).await;
+    let ask = json!({ "snapshot": first });
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask.clone()))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let done = finished(&env).await;
+    assert_eq!(done["state"], "done", "{done}");
+    env.clock.advance(HOUR);
+    *env.place.refuse_open.lock().unwrap() = Some(ApiError::quota(2 << 20, 1 << 20));
+    let r = env
+        .local(Method::POST, &restore_path(&env), Some(ask))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let last = finished(&env).await;
+    assert_eq!(
+        (&last["id"], &last["state"]),
+        (&done["id"], &json!("done")),
+        "{last}"
+    );
+    assert!(env.place.refuse_open.lock().unwrap().is_none());
+    let undo = format!("{}/undo", restore_path(&env));
+    let r = env
+        .local(Method::POST, &undo, Some(json!({ "restore": done["id"] })))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
+}
+
 /// An undo whose save before the close is refused for storage leaves the restore it undoes as
 /// the store's last finished one, so the same undo is asked again.
 #[tokio::test]

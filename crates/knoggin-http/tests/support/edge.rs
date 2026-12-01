@@ -84,6 +84,9 @@ pub struct HookedPlace {
     pub refuse_close: Mutex<Option<ApiError>>,
     /// How many opens to answer `unavailable` before one goes through.
     pub refuse_opens: Mutex<u32>,
+    /// A refusal the next `open` answers instead of opening (as a container whose park
+    /// failed refuses the save of the close sent before it).
+    pub refuse_open: Mutex<Option<ApiError>>,
 }
 
 #[async_trait::async_trait]
@@ -104,6 +107,11 @@ impl SnapshotPlace for HookedPlace {
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
         if verb == StoreVerb::Close
             && let Some(e) = self.refuse_close.lock().unwrap().take()
+        {
+            return Err(e);
+        }
+        if verb == StoreVerb::Open
+            && let Some(e) = self.refuse_open.lock().unwrap().take()
         {
             return Err(e);
         }
@@ -215,6 +223,7 @@ impl EdgeEnv {
             after_files: Mutex::new(None),
             refuse_close: Mutex::new(None),
             refuse_opens: Mutex::new(0),
+            refuse_open: Mutex::new(None),
         });
         edge.set_snapshot_place(place.clone());
         let modes = mode_routes(LocalState {

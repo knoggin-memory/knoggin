@@ -2314,7 +2314,8 @@ impl Lease {
         self.generation.saturating_add(1).max(secs)
     }
 
-    /// Changes the state. Parking also clears the park request: no other write does.
+    /// Changes the state. Parking also clears the park request; besides that only
+    /// `withdraw_park` does.
     pub fn set_state(&mut self, state: LeaseState, now: i64) {
         if state == LeaseState::Parked {
             self.park_requested = None;
@@ -2332,6 +2333,17 @@ impl Lease {
         }
         self.park_requested = Some(reason);
         self.park_requested_ms = Some(now);
+        true
+    }
+
+    /// Takes back a standing park request of `reason`: what it stood for was done another
+    /// way. Returns whether one was taken back.
+    pub fn withdraw_park(&mut self, reason: ParkReason) -> bool {
+        if self.park_requested != Some(reason) {
+            return false;
+        }
+        self.park_requested = None;
+        self.park_requested_ms = None;
         true
     }
 

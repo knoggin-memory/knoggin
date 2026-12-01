@@ -215,7 +215,9 @@ pub fn broker(
             let fleet = fleet.clone();
             Arc::new(move |slot, reason| {
                 let fleet = fleet.clone();
-                Box::pin(async move { fleet.ask_park(slot, reason).await })
+                Box::pin(async move {
+                    fleet.ask_park(slot, reason).await;
+                })
             })
         },
     })
@@ -568,7 +570,9 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         let fleet = fleet.clone();
         Arc::new(move |slot, reason| {
             let fleet = fleet.clone();
-            Box::pin(async move { fleet.ask_park(slot, reason).await })
+            Box::pin(async move {
+                fleet.ask_park(slot, reason).await;
+            })
         })
     });
     let events = match (&settings.provider_events, &edge.oauth) {

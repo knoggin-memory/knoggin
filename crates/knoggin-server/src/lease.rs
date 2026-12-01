@@ -741,27 +741,55 @@ impl Fleet {
         Err(StateError::Unavailable("the lease kept changing".into()))
     }
 
+    /// Takes back a standing `Restore` park request of the slot's container while it is
+    /// warm under `generation`: that container answered a store's close itself, so it serves
+    /// and the close the request stood for has run. A park that fails leaves no request
+    /// that stops the container 2 hours later.
+    pub async fn withdraw_restore_park(&self, slot: Slot, generation: u64) {
+        for _ in 0..5 {
+            let Ok(Some(read)) = self.leases.get(slot).await else {
+                return;
+            };
+            let mut next = read.value.clone();
+            if next.state != LeaseState::Warm
+                || next.generation != generation
+                || !next.withdraw_park(ParkReason::Restore)
+            {
+                return;
+            }
+            match self.leases.put(slot, &next, read.cond()).await {
+                Ok(()) => return,
+                Err(StateError::Conflict) => {}
+                Err(e) => {
+                    tracing::warn!(kind = "lease", slot = %slot, error = %e, "a park request was not taken back");
+                    return;
+                }
+            }
+        }
+    }
+
     /// The broker's way to ask a slot's container to park: records the request on the
     /// lease, then sends `park` to the container at once as one of the router's own tasks
     /// (a recorded request alone reaches it only at the reconcile loop's next pass). An
     /// open retried while a store moves asks again each time: `park` is sent only by the
     /// call that recorded the request; sending it again is left to the reconcile loop,
-    /// which delivers recorded requests on every pass.
-    pub async fn ask_park(self: &Arc<Self>, slot: Slot, reason: ParkReason) {
+    /// which delivers recorded requests on every pass. False when the request could not be
+    /// recorded.
+    pub async fn ask_park(self: &Arc<Self>, slot: Slot, reason: ParkReason) -> bool {
         match self.record_park(slot, reason).await {
             Ok(true) => {}
-            Ok(false) => return,
+            Ok(false) => return true,
             Err(e) => {
                 tracing::warn!(kind = "lease", slot = %slot, error = %e, "a park request was not recorded");
-                return;
+                return false;
             }
         }
         let Ok(Some(lease)) = self.leases.get(slot).await else {
-            return;
+            return true;
         };
         let l = &lease.value;
         if l.state == LeaseState::Parked {
-            return;
+            return true;
         }
         if let (Some(id), Some(peer)) = (
             l.container_id,
@@ -774,6 +802,7 @@ impl Fleet {
                 }
             });
         }
+        true
     }
 
     /// "Mark gone" for a container. `reason` is written and the container stopped if it
@@ -1142,9 +1171,13 @@ impl Fleet {
                 );
                 Err(ApiError::unavailable(2).into())
             }
+            // Parking stands for the close only once the park is asked for.
             Err(CallFailed::Link) if verb == StoreVerb::Close => {
-                self.ask_park(slot, ParkReason::Restore).await;
-                Err(StoreCallFailed::Parking)
+                if self.ask_park(slot, ParkReason::Restore).await {
+                    Err(StoreCallFailed::Parking)
+                } else {
+                    Err(ApiError::unavailable(2).into())
+                }
             }
             Err(CallFailed::Link) => Err(ApiError::unavailable(2).into()),
         }

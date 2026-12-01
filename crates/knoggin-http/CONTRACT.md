@@ -131,6 +131,8 @@ The store status carries `restore` always: the store's last restore, or `null`.
 After a restore's close the route opens the store in the background (`open_for_restore`): a
 failed open is tried again every 2 s while that restore still waits, and one still waiting 3
 hours after it was asked for (past a server's 2-hour park limit) ends `failed`, reason `unknown`.
+An open refused for the storage allowance or the upload budget (`edge::snapshots::save_refused`:
+the save of a close sent again after a park failed) withdraws the restore, as a failed close does.
 
 `LocalBackend::set_quota(limit)` sets `limits.stored_bytes_per_user` (`None`, the default, is no
 cap). With a limit, `open` answers `quota_limit`, `reserve` grants up to the limit over every

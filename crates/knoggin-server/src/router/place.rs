@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use knoggin_core::StoreId;
 use knoggin_core::snapshot::SnapshotObject;
 use knoggin_http::ApiError;
-use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
-use knoggin_state::record::{LeaseState, ParkReason, Slot, StoreRecord};
+use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb, save_refused};
+use knoggin_state::record::{LeaseState, Slot, StoreRecord};
 
 use crate::lease::{Fleet, StoreCallFailed, db_error, peer_of};
 use crate::link::api::{StoreCallState, StoreVerb as LinkVerb};
@@ -19,7 +19,7 @@ use crate::storage::names;
 
 /// How long a Snapshot now waits for a parking container to save the store.
 const SAVE_PARK_WAIT: Duration = Duration::from_secs(20);
-/// How long a restore's open waits for a park that was asked for to end.
+/// How long a restore's open waits for a parking container to end its park.
 const OPEN_PARK_WAIT: Duration = Duration::from_secs(150);
 /// How long the status of the store's container may take.
 const STATUS_LIMIT: Duration = Duration::from_secs(2);
@@ -95,44 +95,72 @@ impl RouterPlace {
         Ok(slots)
     }
 
-    /// One store call to the container of `slot`.
-    async fn send(
-        &self,
-        record: &StoreRecord,
-        slot: Slot,
-        verb: StoreVerb,
-    ) -> Result<(), ApiError> {
+    /// Saves the store in the container of `slot` (`save`).
+    async fn save(&self, record: &StoreRecord, slot: Slot) -> Result<(), ApiError> {
         let generation = self.warm(slot).await?;
-        let link = match verb {
-            StoreVerb::Save => LinkVerb::Save,
-            StoreVerb::Close => LinkVerb::Close,
-            StoreVerb::Open => LinkVerb::Open,
-        };
         match self
             .fleet
-            .store_call(slot, record.user_id, record.id, link)
+            .store_call(slot, record.user_id, record.id, LinkVerb::Save)
             .await
         {
             Ok(answer) if answer.state == StoreCallState::Locked => Err(ApiError::unavailable(5)),
             Ok(_) => Ok(()),
-            // The container parks, which saves and closes every store it holds.
-            Err(StoreCallFailed::Parking) => match (verb, generation) {
-                // A close is done once it has. The park is recorded as asked for, whoever
-                // began it, so the restore's open waits for it, and the reconcile loop asks
-                // again should the park fail and the container serve on.
-                (StoreVerb::Close, Some(g)) => {
-                    if self.warm(slot).await? == Some(g) {
-                        self.fleet.ask_park(slot, ParkReason::Restore).await;
-                    }
-                    Ok(())
-                }
-                (StoreVerb::Close, None) => Ok(()),
-                // A Snapshot now marks the newest snapshot, so it waits until the park has
-                // saved it.
-                (StoreVerb::Save, Some(g)) if self.parked(slot, g, SAVE_PARK_WAIT).await => Ok(()),
+            // A Snapshot now marks the newest snapshot, so it waits until the park has saved
+            // it.
+            Err(StoreCallFailed::Parking) => match generation {
+                Some(g) if self.parked(slot, g, SAVE_PARK_WAIT).await => Ok(()),
                 _ => Err(ApiError::unavailable(5)),
             },
             Err(StoreCallFailed::Refused(e)) => Err(e),
+        }
+    }
+
+    /// Closes the store in the container of `slot`; `Ok(false)` while that container still
+    /// parks after `limit`. A parking container saves and closes every store it holds, so it
+    /// is asked again until its park has ended. Should the park fail, the container serves
+    /// again and the close runs there: a save it refuses for the storage allowance or the
+    /// upload budget comes back as that refusal. No park is asked for on the strength of a
+    /// park the container began itself: one that fails would stand, and stop the container
+    /// with its unsaved changes 2 hours later. A close answered by the container itself
+    /// takes back a park a close with no answer asked for, for the same reason.
+    async fn close(
+        &self,
+        record: &StoreRecord,
+        slot: Slot,
+        limit: Duration,
+    ) -> Result<bool, ApiError> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let Some(generation) = self.warm(slot).await? else {
+                return Ok(true);
+            };
+            match self
+                .fleet
+                .store_call(slot, record.user_id, record.id, LinkVerb::Close)
+                .await
+            {
+                Ok(answer) if answer.state == StoreCallState::Locked => {
+                    return Err(ApiError::unavailable(5));
+                }
+                Ok(_) => {
+                    self.fleet.withdraw_restore_park(slot, generation).await;
+                    return Ok(true);
+                }
+                Err(StoreCallFailed::Refused(e)) => {
+                    if save_refused(&e) {
+                        self.fleet.withdraw_restore_park(slot, generation).await;
+                    }
+                    return Err(e);
+                }
+                Err(StoreCallFailed::Parking) => {}
+            }
+            if self.warm(slot).await? != Some(generation) {
+                return Ok(true);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 }
@@ -187,29 +215,37 @@ impl SnapshotPlace for RouterPlace {
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
         let record = self.record(store).await?;
         match verb {
-            StoreVerb::Save => self.send(&record, record.slot(), verb).await,
+            StoreVerb::Save => self.save(&record, record.slot()).await,
             // In the middle of a slot change the old holder may still have the store open:
-            // it is closed there too, as the broker lets nobody open the store before.
+            // it is closed there too, as the broker lets nobody open the store before. A
+            // container that parks closes it with its park; the open waits for that.
             StoreVerb::Close => {
                 for slot in self.slots(&record).await? {
-                    self.send(&record, slot, verb).await?;
+                    self.close(&record, slot, Duration::ZERO).await?;
                 }
                 Ok(())
             }
+            // The store is closed first wherever it may be open: the restore is loaded only
+            // once the container that held the store has saved it, by the close or by its
+            // park.
             StoreVerb::Open => {
-                // A park asked for (by a close answered by a parking container, or that got
-                // no answer) ends first: the restore is loaded only once the container that
-                // held the store has saved it and gone.
                 for slot in self.slots(&record).await? {
-                    let lease = self.fleet.leases.get(slot).await.map_err(db_error)?;
-                    if let Some(l) = lease.filter(|l| {
-                        l.value.state == LeaseState::Warm && l.value.park_requested().is_some()
-                    }) && !self.parked(slot, l.value.generation, OPEN_PARK_WAIT).await
-                    {
+                    if !self.close(&record, slot, OPEN_PARK_WAIT).await? {
                         return Err(ApiError::unavailable(5));
                     }
                 }
-                self.send(&record, record.slot(), verb).await
+                match self
+                    .fleet
+                    .store_call(record.slot(), record.user_id, record.id, LinkVerb::Open)
+                    .await
+                {
+                    Ok(answer) if answer.state == StoreCallState::Locked => {
+                        Err(ApiError::unavailable(5))
+                    }
+                    Ok(_) => Ok(()),
+                    Err(StoreCallFailed::Parking) => Err(ApiError::unavailable(5)),
+                    Err(StoreCallFailed::Refused(e)) => Err(e),
+                }
             }
         }
     }

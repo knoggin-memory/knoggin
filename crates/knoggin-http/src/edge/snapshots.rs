@@ -2051,6 +2051,7 @@ async fn begin(
     // leaves the store's last restore and the restore rate as they were; one an open began
     // loading meanwhile is cancelled, so its commit is refused. The system ends it.
     let detail = &detail;
+    let before = earlier.clone();
     let end = |reason: ApiError| async move {
         let now = edge.now();
         let ended = |old: &StoreRecord, new: &StoreRecord| {
@@ -2066,7 +2067,7 @@ async fn begin(
         };
         let (cancelled, _) = edge
             .change_noted(record, ended, |r| {
-                let ours = !r.withdraw_restore(ask.id, earlier.clone(), now)
+                let ours = !r.withdraw_restore(ask.id, before.clone(), now)
                     && r.waiting_restore().is_some_and(|(id, _)| id == ask.id);
                 if ours {
                     r.cancel_restore(Some(now));
@@ -2099,14 +2100,19 @@ async fn begin(
     }
     if let Err(e) = place.call(record.id, StoreVerb::Close).await {
         // The storage allowance and the upload budget say why the save failed.
-        let why = if e.reason == Some(crate::error::QUOTA) || e.code == Code::RateLimited {
+        let why = if save_refused(&e) {
             e
         } else {
             ApiError::unavailable(5)
         };
         return end(why).await;
     }
-    tokio::spawn(open_for_restore(edge.clone(), record.clone(), ask.id));
+    tokio::spawn(open_for_restore(
+        edge.clone(),
+        record.clone(),
+        ask.id,
+        earlier,
+    ));
     let files = place.files(record.id).await?;
     let last = after
         .value
@@ -2125,11 +2131,25 @@ const RESTORE_OPEN_MS: i64 = 3 * 60 * 60 * 1000;
 /// The pause between two tries of a restore's open.
 const RESTORE_OPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// A save refused for the storage allowance or the upload budget: a store call says why it
+/// failed with these.
+pub fn save_refused(e: &ApiError) -> bool {
+    e.reason == Some(crate::error::QUOTA) || e.code == Code::RateLimited
+}
+
 /// Opens the store so that its open loads the restore `id`. While that restore still
 /// waits after a failed open (the container that held the store is still parking, say),
 /// the open is tried again; one still waiting `RESTORE_OPEN_MS` after it was asked for
-/// ends as failed.
-async fn open_for_restore(edge: EdgeState, record: StoreRecord, id: Uuid) {
+/// ends as failed. An open refused because the save before it was (a park that failed,
+/// and the store closed where its container serves again) ends the restore as a close
+/// whose save failed does: it never started, and `earlier`, the last restore before it,
+/// is the store's last restore again.
+async fn open_for_restore(
+    edge: EdgeState,
+    record: StoreRecord,
+    id: Uuid,
+    earlier: Option<StoreRestore>,
+) {
     let Ok(place) = edge.place() else {
         return;
     };
@@ -2143,6 +2163,18 @@ async fn open_for_restore(edge: EdgeState, record: StoreRecord, id: Uuid) {
         let Err(e) = place.call(record.id, StoreVerb::Open).await else {
             return;
         };
+        if save_refused(&e) {
+            let now = edge.now();
+            let ended = edge
+                .change(&record, |r| {
+                    Ok(r.withdraw_restore(id, earlier.clone(), now))
+                })
+                .await;
+            if matches!(ended, Ok((true, _))) {
+                tracing::warn!(store_id = %record.id, kind = ?e.code, reason = e.reason, "a restore ended: the save before it was refused");
+            }
+            return;
+        }
         let Ok(Some(asked)) = edge.reread(&record).await.map(|r| waits(&r)) else {
             return;
         };
