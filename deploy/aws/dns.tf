@@ -36,6 +36,7 @@ resource "aws_route53_resolver_firewall_domain_list" "allow" {
     ["amazonaws.com", "*.amazonaws.com"],
     ["${var.name}.internal", "*.${var.name}.internal"],
     [local.issuer_host],
+    var.workos_api_key_secret_arn == null ? [] : ["api.workos.com"],
     var.dns_allow,
   ))
 }

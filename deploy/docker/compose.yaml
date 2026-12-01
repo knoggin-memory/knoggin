@@ -4,7 +4,7 @@
 #
 # .env keys: KNOGGIN_IMAGE (the released image, by digest), KNOGGIN_DOMAIN (the public
 # host name), KNOGGIN_NET_PREFIX (default 10.200), KNOGGIN_SECRETS_DIR (default
-# ./secrets), COMPOSE_PROFILES (tls, and local-s3 for the bundled bucket).
+# ./secrets), KNOGGIN_WORKOS_API_KEY_FILE (optional), COMPOSE_PROFILES (tls, and local-s3 for the bundled bucket).
 
 name: knoggin
 
@@ -69,6 +69,7 @@ services:
       - internal_key.pem
       - launcher_token
       - web_client_secret
+      - workos_api_key
     healthcheck:
       test: [CMD, /usr/local/bin/knoggin, healthcheck, --url, "http://127.0.0.1:8080/readyz"]
       interval: 10s
@@ -295,3 +296,6 @@ secrets:
   internal_key.pem: { file: "${KNOGGIN_SECRETS_DIR:-./secrets}/internal_key.pem" }
   launcher_token: { file: "${KNOGGIN_SECRETS_DIR:-./secrets}/launcher_token" }
   web_client_secret: { file: "${KNOGGIN_SECRETS_DIR:-./secrets}/web_client_secret" }
+  # Off unless KNOGGIN_WORKOS_API_KEY_FILE names the key's file: the router then gets an
+  # empty file that config.toml never reads.
+  workos_api_key: { file: "${KNOGGIN_WORKOS_API_KEY_FILE:-/dev/null}" }

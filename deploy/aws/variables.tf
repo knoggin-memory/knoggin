@@ -160,6 +160,72 @@ variable "allowed_email_domains" {
   default     = []
 }
 
+variable "allowed_emails" {
+  description = "Emails that may use Knoggin (auth.allowed_emails). The router refuses to start unless this or allowed_email_domains is set, or open_sign_up is true."
+  type        = list(string)
+  default     = []
+}
+
+variable "open_sign_up" {
+  description = "Give everyone your identity provider admits an account and a container (auth.open_sign_up). Cannot be combined with allowed_emails or allowed_email_domains."
+  type        = bool
+  default     = false
+}
+
+variable "workos_api_key_secret_arn" {
+  description = "With AuthKit: Secrets Manager entry that holds the WorkOS API key, filled by hand. Knoggin then removes a person within a minute of their deletion in WorkOS, and the DNS firewall allows api.workos.com. null leaves it off."
+  type        = string
+  default     = null
+}
+
+variable "stored_bytes_per_user" {
+  description = "The most one person may store over their own stores, in bytes (limits.stored_bytes_per_user). 0 turns the cap off."
+  type        = number
+  default     = 268435456
+  nullable    = false
+
+  validation {
+    condition     = var.stored_bytes_per_user == 0 || (var.stored_bytes_per_user >= 1048576 && floor(var.stored_bytes_per_user) == var.stored_bytes_per_user)
+    error_message = "stored_bytes_per_user must be 0 or a whole number of at least 1 MiB (1048576)."
+  }
+}
+
+variable "stored_bytes_per_shared_app" {
+  description = "The most one shared app may store, in bytes (limits.stored_bytes_per_shared_app). 0 turns the cap off."
+  type        = number
+  default     = 268435456
+  nullable    = false
+
+  validation {
+    condition     = var.stored_bytes_per_shared_app == 0 || (var.stored_bytes_per_shared_app >= 1048576 && floor(var.stored_bytes_per_shared_app) == var.stored_bytes_per_shared_app)
+    error_message = "stored_bytes_per_shared_app must be 0 or a whole number of at least 1 MiB (1048576)."
+  }
+}
+
+variable "key_max_days" {
+  description = "The longest lifetime, in days, anyone may give an API key (limits.key_max_days), 1 to 3650."
+  type        = number
+  default     = 365
+  nullable    = false
+
+  validation {
+    condition     = var.key_max_days >= 1 && var.key_max_days <= 3650 && floor(var.key_max_days) == var.key_max_days
+    error_message = "key_max_days must be a whole number from 1 to 3650."
+  }
+}
+
+variable "max_containers_per_user" {
+  description = "Most containers one person may have at once (containers.max_per_user): their own and all five shared apps is 6. 0 turns the bound off."
+  type        = number
+  default     = 6
+  nullable    = false
+
+  validation {
+    condition     = var.max_containers_per_user == 0 || (var.max_containers_per_user >= 2 && floor(var.max_containers_per_user) == var.max_containers_per_user)
+    error_message = "max_containers_per_user must be 0 or a whole number of at least 2: the smallest bound is the user's own container and one app."
+  }
+}
+
 variable "undelete_days" {
   description = "Days the bucket itself keeps a deleted snapshot, on top of Knoggin's 24-hour undo window. 0 turns this off. Above 0, a forgotten memory and an erased store stay in the bucket that many more days (plus up to a day, because S3 expires on its own schedule), readable only with operator credentials. S3 cannot return a bucket to unversioned: once this was above 0, an apply with 0 fails and also removes the rule that expires old versions, so they stay for good until an apply with 1 or more puts the rule back. Use 1, not 0, to shorten it."
   type        = number

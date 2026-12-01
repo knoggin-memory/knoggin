@@ -35,8 +35,9 @@ A user's container loads that user's stores from the bucket, serves them, and pa
 From `deploy/docker/`:
 
 1. `cp .env.example .env`. Set `KNOGGIN_IMAGE` to the release image by digest (the release notes give it) and `KNOGGIN_DOMAIN` to your host name.
-2. `cp config.example.toml config.toml`. Fill in `[auth]`: the issuer, the web client ID, and who is an admin (`admin_subjects` is safer than `admin_emails`). Set who may use Knoggin with `allowed_emails` or `allowed_email_domains`: the router does not start until one is set, or until you set `open_sign_up = true` to give everyone your provider admits an account. A domain list is only as strict as the domain; a public mail domain is open sign-up by another name. Set `containers.max`: the host's memory less 2 GiB, divided by `containers.memory_mib` (1,536 by default). 4 fits a host with 8 GiB.
+2. `cp config.example.toml config.toml`. Fill in `[auth]`: the issuer, the web client ID, and who is an admin (`admin_subjects` is safer than `admin_emails`). Set who may use Knoggin with `allowed_emails` or `allowed_email_domains`: the router does not start until one is set, or until you set `open_sign_up = true` to give everyone your provider admits an account. A domain list is only as strict as the domain; a public mail domain is open sign-up by another name. Set `containers.max`: the host's memory less 2 GiB, divided by `containers.memory_mib` (1,536 by default). 4 fits a host with 8 GiB. `limits.stored_bytes_per_user`, `limits.stored_bytes_per_shared_app` (0 turns a cap off), `limits.key_max_days` and `containers.max_per_user` (6; 1 is refused) are in the file with their defaults.
 3. `./make-secrets.sh`, once. It writes every secret into `./secrets` (folder mode 0700, files 0444) and asks for the web client secret. **Copy `secrets/master_key` and `secrets/state_key` somewhere away from this host.** Without either, the data cannot be read.
+With AuthKit, to remove a person within a minute of their deletion in WorkOS ([Sign-in](sign-in.md)): run `./make-secrets.sh --workos-key` (it asks for the key, hidden), set `KNOGGIN_WORKOS_API_KEY_FILE=./secrets/workos_api_key` in `.env` and `workos_api_key_file = "/run/secrets/workos_api_key"` in `config.toml`. Without them nothing changes.
 4. `docker compose up -d`.
 5. Check: `docker compose exec router knoggin admin selftest` tests the database, the key and the bucket.
 
@@ -48,6 +49,7 @@ Every secret is a file in `./secrets`, mounted read-only into only the services 
 
 | File | Used by | What it is |
 | --- | --- | --- |
+| `workos_api_key` | router | Optional: the WorkOS API key (see Start) |
 | `master_key` | router | Wraps every snapshot's data key |
 | `state_key` | router, lifecycle | Seals and authenticates every record in Postgres: a row changed without it does not open |
 | `postgres_url`, `postgres_url_lifecycle`, `postgres_url_backup`, `postgres_superuser_password` | router, lifecycle, backup, db | Database logins. The lifecycle login can only read and delete; the backup login can only read |

@@ -37,6 +37,10 @@ module "knoggin" {
   internal_cert_arn          = var.internal_cert_arn
   internal_key_arn           = var.internal_key_arn
   admin_subjects             = var.admin_subjects
+  allowed_emails             = var.allowed_emails
+  allowed_email_domains      = var.allowed_email_domains
+  open_sign_up               = var.open_sign_up
+  workos_api_key_secret_arn  = var.workos_api_key_secret_arn
   user_compute               = var.user_compute
   max_containers             = var.max_containers
   container_memory_mib       = var.container_memory_mib
@@ -90,6 +94,26 @@ variable "internal_key_arn" {
 
 variable "admin_subjects" {
   type = list(string)
+}
+
+variable "allowed_emails" {
+  type    = list(string)
+  default = []
+}
+
+variable "allowed_email_domains" {
+  type    = list(string)
+  default = []
+}
+
+variable "open_sign_up" {
+  type    = bool
+  default = false
+}
+
+variable "workos_api_key_secret_arn" {
+  type    = string
+  default = null
 }
 
 variable "user_compute" {

@@ -479,7 +479,9 @@ fn provider_events(config: &Config) -> anyhow::Result<Option<ProviderEventsSetti
         return Ok(None);
     };
     if key.expose().trim().is_empty() {
-        bail!("auth.workos_api_key_file is empty");
+        bail!(
+            "auth.workos_api_key_file is empty (on the one-host stack, set KNOGGIN_WORKOS_API_KEY_FILE in .env so Compose mounts the file)"
+        );
     }
     Ok(Some(ProviderEventsSettings {
         api_key: SecretText::new(key.expose()),

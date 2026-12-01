@@ -20,10 +20,11 @@ host.
 
 1. `cp .env.example .env` and set `KNOGGIN_IMAGE` (the release's image, by digest) and
    `KNOGGIN_DOMAIN`.
-2. `cp config.example.toml config.toml` and fill in `[auth]` and `containers.max`.
+2. `cp config.example.toml config.toml` and fill in `[auth]` (including who may use Knoggin: the router does not start until `allowed_emails` or `allowed_email_domains` is set, or `open_sign_up = true`) and `containers.max`.
 3. `./make-secrets.sh` once. It writes `./secrets` (mode 0700, files 0444) and asks for
    the web client secret. **Keep a copy of `secrets/master_key` and `secrets/state_key`
    away from this host**: without either, the data cannot be read.
+   Optional, with AuthKit: `./make-secrets.sh --workos-key` asks for the key (hidden) and writes `secrets/workos_api_key`; set both `KNOGGIN_WORKOS_API_KEY_FILE=./secrets/workos_api_key` in `.env` and `workos_api_key_file` in `config.toml`: the router stops at start if only `config.toml` names it. Without the `.env` variable the secret is an empty file the router does not read.
 4. `docker compose up -d`.
 
 Admin commands run in the router: `docker compose exec router knoggin admin selftest`.

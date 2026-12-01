@@ -23,7 +23,7 @@ entries and applies `examples/complete`.
 | `router.tf` | The router's task definition, its service and the load balancer |
 | `lifecycle.tf` | The lifecycle task and its schedule (every 10 minutes) |
 | `iam.tf` | Every role and its policy |
-| `secrets.tf` | Which Secrets Manager entry becomes which router setting |
+| `secrets.tf` | Which Secrets Manager entry becomes which router setting; the WorkOS API key only when `workos_api_key_secret_arn` is set, and then `dns.tf` also allows `api.workos.com` |
 
 ## Hosts or Fargate
 
@@ -42,6 +42,10 @@ the first apply; switching later is a planned outage (`docs/deploy-aws.md`).
 
 ## Read before you apply
 
+- **Say who may sign in.** Set `allowed_emails` or `allowed_email_domains`, or
+  `open_sign_up = true`, never both: the plan fails otherwise, as the router would refuse
+  to start. `stored_bytes_per_user`, `stored_bytes_per_shared_app`, `key_max_days` and
+  `max_containers_per_user` set the matching router limits (`docs/deploy-aws.md`).
 - **The DNS firewall covers the whole VPC.** It allows only names under `amazonaws.com`,
   `<name>.internal`, the host of `auth_issuer` and the names in `dns_allow`; every other
   lookup gets no answer. Anything else you run in this VPC falls under the same list. If
