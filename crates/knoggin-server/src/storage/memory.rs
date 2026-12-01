@@ -113,6 +113,7 @@ struct Shared {
     clock: Clock,
     fault: watch::Sender<Fault>,
     seen: Mutex<Vec<SeenRequest>>,
+    lists: Mutex<Vec<String>>,
     addr: SocketAddr,
     weakness: Mutex<Option<Weakness>>,
 }
@@ -166,6 +167,7 @@ impl MemoryStorage {
             clock,
             fault: watch::Sender::new(Fault::None),
             seen: Mutex::new(Vec::new()),
+            lists: Mutex::new(Vec::new()),
             addr: listener.local_addr()?,
             weakness: Mutex::new(None),
         });
@@ -255,6 +257,11 @@ impl MemoryStorage {
         lock(&self.shared.seen).clone()
     }
 
+    /// The bucket listings requested, oldest first.
+    pub fn lists(&self) -> Vec<String> {
+        lock(&self.shared.lists).clone()
+    }
+
     async fn admit(&self) -> Result<(), StorageError> {
         let mut rx = self.shared.fault.subscribe();
         let fault = *rx
@@ -337,6 +344,7 @@ impl MemoryStorage {
 #[async_trait]
 impl ObjectStorage for MemoryStorage {
     async fn list(&self, prefix: &str) -> Result<Vec<ObjectInfo>, StorageError> {
+        lock(&self.shared.lists).push(prefix.to_owned());
         self.admit().await?;
         if self.shared.weak(Weakness::StaleListing) {
             return Ok(Vec::new());

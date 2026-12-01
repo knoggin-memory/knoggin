@@ -8,9 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use knoggin_core::Timestamp;
-use knoggin_core::snapshot::{SnapshotName, SnapshotObject, ThinRules, thin};
+use knoggin_core::snapshot::{RetainedBecause, SnapshotName, SnapshotObject};
 use knoggin_core::time::MILLIS_PER_DAY;
-use knoggin_state::record::Newest;
 use knoggin_state::{PostgresDb, StateDb, StateError, erase, thin_targets};
 use tokio::sync::watch;
 
@@ -113,6 +112,7 @@ impl Lifecycle {
         now: Timestamp,
         report: &mut LifecycleReport,
     ) -> Result<(), LifecycleError> {
+        let mut waiting = 0;
         for listed in thin_targets(&*self.db).await? {
             let prefix = names::snapshot_prefix(listed.store);
             let (keys, objects): (Vec<String>, Vec<SnapshotObject>) = self
@@ -121,51 +121,51 @@ impl Lifecycle {
                 .await?
                 .into_iter()
                 .filter_map(|o| {
-                    let name = names::name_in(&prefix, &o.key)?;
-                    Some((
-                        o.key,
-                        SnapshotObject {
-                            name,
-                            prev: None,
-                            last_modified: o.last_modified,
-                            size_bytes: o.size,
-                        },
-                    ))
+                    let object = names::listed(&prefix, &o)?;
+                    Some((o.key, object))
                 })
                 .unzip();
             let Some(target) = listed.read_again(&*self.db).await? else {
                 continue;
             };
-            let now_ms = now.millis();
-            let pending = target.not_due_firsts(now_ms);
-            let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
-            let abandoned = target.abandoned_names(&names, now_ms);
-            let marks = target.thin_marks(now_ms);
-            let rules = ThinRules {
-                newest: target.newest.and_then(Newest::name),
-                restore: target.restore.and_then(|r| r.target.name()),
-                floor: target.floor_at(now_ms).and_then(Newest::name),
-                pending: &pending,
-                marks: &marks,
-                abandoned: &abandoned,
-                retention_days: self.retention.days,
-            };
-            let labels = thin(&objects, &rules, now);
-            // Highest name first, so a pass that stops half-way leaves no file that a
-            // remaining one is built on missing.
-            let mut doomed: Vec<(SnapshotName, String)> = keys
+            let labels = target.thin_snapshots(&objects, self.retention.days, now);
+            waiting += labels
+                .iter()
+                .filter(|l| **l == Some(RetainedBecause::Waiting))
+                .count();
+            // Submit a child in an earlier batch than its parent. A multi-object delete
+            // may succeed for only some keys, so order inside a request is insufficient.
+            let mut doomed: Vec<(SnapshotName, Option<SnapshotName>, String)> = keys
                 .into_iter()
-                .zip(&objects)
+                .zip(objects)
                 .zip(labels)
                 .filter(|(_, label)| label.is_none())
-                .map(|((key, o), _)| (o.name, key))
+                .map(|((key, o), _)| (o.name, o.prev, key))
                 .collect();
             doomed.sort_by_key(|d| std::cmp::Reverse(d.0));
-            let doomed: Vec<String> = doomed.into_iter().map(|(_, key)| key).collect();
-            delete(&*self.storage, &doomed).await?;
+            let parents: std::collections::BTreeSet<_> =
+                doomed.iter().filter_map(|d| d.1).collect();
+            let mut batches = Vec::new();
+            let mut batch = Vec::new();
+            for (name, _, key) in doomed {
+                if parents.contains(&name) && !batch.is_empty() {
+                    batches.push(std::mem::take(&mut batch));
+                }
+                batch.push(key);
+            }
+            if !batch.is_empty() {
+                batches.push(batch);
+            }
+            for batch in batches {
+                if !target.still_current(&*self.db).await? {
+                    break;
+                }
+                delete(&*self.storage, &batch).await?;
+                report.snapshots_deleted += batch.len();
+            }
             report.stores_thinned += 1;
-            report.snapshots_deleted += doomed.len();
         }
+        metrics::gauge!("knoggin_snapshot_files_waiting").set(waiting as f64);
         Ok(())
     }
 }

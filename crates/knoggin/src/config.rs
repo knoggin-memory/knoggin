@@ -319,6 +319,7 @@ pub(crate) struct Limits {
     pub(crate) per_user_burst: f64,
     pub(crate) store_concurrency: u32,
     pub(crate) upload_bytes_per_hour: Option<u64>,
+    pub(crate) download_bytes_per_hour: Option<u64>,
     pub(crate) key_max_days: u32,
     /// The most one user may store; 0 is no cap. Unset: 256 MiB on a server, 0 locally.
     pub(crate) stored_bytes_per_user: Option<u64>,
@@ -346,6 +347,7 @@ impl Default for Limits {
             per_user_burst: 200.0,
             store_concurrency: 64,
             upload_bytes_per_hour: None,
+            download_bytes_per_hour: None,
             key_max_days: 365,
             stored_bytes_per_user: None,
             stored_bytes_per_shared_app: None,
@@ -723,6 +725,7 @@ const KEYS: &[(&str, Kind)] = {
         ("limits.per_user_burst", Float),
         ("limits.store_concurrency", Int),
         ("limits.upload_bytes_per_hour", Int),
+        ("limits.download_bytes_per_hour", Int),
         ("limits.key_max_days", Int),
         ("limits.stored_bytes_per_user", Int),
         ("limits.stored_bytes_per_shared_app", Int),

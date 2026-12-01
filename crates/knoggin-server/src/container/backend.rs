@@ -4,7 +4,7 @@
 //! over the pinned link to the router's blob route on one host, straight to the bucket
 //! on AWS. Once the broker answers `lease_lost`, it calls the broker never again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use futures_util::{Stream, StreamExt, TryStreamExt};
 use http::{HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
 use knoggin_core::StoreId;
-use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
+use knoggin_core::snapshot::{ChainPolicy, SnapshotFile, SnapshotName};
 use knoggin_crypto::{DataKey, WrappedKey};
 use knoggin_http::error::{Code, LockReason, QUOTA};
 use knoggin_http::host::{
@@ -29,9 +29,9 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::broker::api::{
-    BrokerCode, CommitRequest, ErrorBody, ErrorEnvelope, NameParts, OpenAnswer, OpenRequest,
-    RESTORE_CHANGED, RestoreFailedRequest, RestoreLink, RoomAnswer, RoomRequest, SnapshotsRequest,
-    UPLOAD_BUDGET, UploadLink, paths,
+    BrokerCode, ChainLink, CommitRequest, ErrorBody, ErrorEnvelope, NAME_TAKEN, OpenAnswer,
+    OpenPoint, OpenRequest, REBASE_REQUIRED, RESTORE_CHANGED, RestoreFailedRequest, RestoreLink,
+    RoomAnswer, RoomRequest, SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
 };
 use crate::link::{
     LaunchSecret, MAX_ANSWER_BYTES, RouterClient, TRANSFER_IDLE, write_container_call,
@@ -79,6 +79,10 @@ fn refusal(link: &Link, error: Option<ErrorBody>) -> BackendError {
     };
     let reason = error.reason.as_deref();
     match error.code.as_str() {
+        c if c == Code::Conflict.as_str() && reason == Some(NAME_TAKEN) => BackendError::NameTaken,
+        c if c == Code::Conflict.as_str() && reason == Some(REBASE_REQUIRED) => {
+            BackendError::RebaseRequired
+        }
         c if c == BrokerCode::LeaseLost.as_str() => {
             link.lost.send_replace(true);
             BackendError::LeaseLost
@@ -337,6 +341,7 @@ pub struct RouterBackend {
     link: Arc<Link>,
     slot: Slot,
     pending: Mutex<HashMap<StoreId, Pending>>,
+    confirm: Mutex<HashSet<StoreId>>,
 }
 
 impl std::fmt::Debug for RouterBackend {
@@ -353,6 +358,7 @@ impl RouterBackend {
             link,
             slot,
             pending: Mutex::new(HashMap::new()),
+            confirm: Mutex::new(HashSet::new()),
         }
     }
 
@@ -363,6 +369,74 @@ impl RouterBackend {
             Slot::Store(own) if own != store => Err(BackendError::Deleted),
             Slot::Store(_) | Slot::User(_) => Ok(()),
         }
+    }
+
+    fn sources(
+        &self,
+        store: StoreId,
+        answer: &OpenAnswer,
+        keys: &HashMap<u64, DataKey>,
+    ) -> Result<Vec<SnapshotSource>, BackendError> {
+        let Some(last) = answer.chain.last() else {
+            return Ok(Vec::new());
+        };
+        let last = link_file(last)?.name;
+        let refresh = OpenPoint {
+            next_sequence: answer.next_sequence,
+            tip: last.into(),
+        };
+        let refreshed = Arc::new(tokio::sync::Mutex::new(None));
+        let mut files = Vec::with_capacity(answer.chain.len());
+        let mut links = Vec::new();
+        for link in &answer.chain {
+            let file = link_file(link)?;
+            if file.prev != files.last().map(|(f, _): &(SnapshotFile, _)| f.name) {
+                return Err(BackendError::Unavailable);
+            }
+            files.push((file, keys.get(&link.generation).cloned()));
+            if keys.contains_key(&link.generation) {
+                links.push(link.clone());
+            }
+        }
+        let link = self.link.clone();
+        let slot = self.slot;
+        let downloads = futures_util::stream::iter(links)
+            .map(move |file| {
+                let link = link.clone();
+                let refreshed = refreshed.clone();
+                async move { download(link, slot, store, file, refresh, refreshed).await }
+            })
+            .buffered(3);
+        let downloads = Arc::new(tokio::sync::Mutex::new(Box::pin(downloads)));
+        let runtime = tokio::runtime::Handle::current();
+        Ok(files
+            .into_iter()
+            .map(|(file, read_key)| {
+                let reader: Box<dyn io::Read + Send> = if read_key.is_some() {
+                    let downloads = downloads.clone();
+                    let stream = futures_util::stream::once(async move {
+                        downloads
+                            .lock()
+                            .await
+                            .next()
+                            .await
+                            .ok_or_else(|| io::Error::other("snapshot download missing"))?
+                    })
+                    .try_flatten();
+                    Box::new(SyncIoBridge::new_with_handle(
+                        StreamReader::new(idle_limited(Box::pin(stream))),
+                        runtime.clone(),
+                    ))
+                } else {
+                    Box::new(io::empty())
+                };
+                SnapshotSource {
+                    file,
+                    read_key,
+                    reader,
+                }
+            })
+            .collect())
     }
 
     fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<StoreId, Pending>> {
@@ -396,12 +470,110 @@ impl RouterBackend {
     }
 }
 
+fn link_file(link: &ChainLink) -> Result<SnapshotFile, BackendError> {
+    Ok(SnapshotFile {
+        name: SnapshotName::new(link.generation, link.sequence)
+            .map_err(|_| BackendError::Unavailable)?,
+        prev: link
+            .prev
+            .map(SnapshotName::try_from)
+            .transpose()
+            .map_err(|_| BackendError::Unavailable)?,
+    })
+}
+
+async fn download(
+    link: Arc<Link>,
+    slot: Slot,
+    store: StoreId,
+    original: ChainLink,
+    refresh: OpenPoint,
+    refreshed: Arc<tokio::sync::Mutex<Option<Vec<ChainLink>>>>,
+) -> io::Result<BodyStream> {
+    let failed = |_| io::Error::other("snapshot download failed");
+    let refreshed_link = |links: &[ChainLink]| {
+        links
+            .iter()
+            .find(|l| {
+                l.generation == original.generation
+                    && l.sequence == original.sequence
+                    && l.prev == original.prev
+                    && l.size_bytes == original.size_bytes
+            })
+            .cloned()
+    };
+    let signed = refreshed
+        .lock()
+        .await
+        .as_deref()
+        .and_then(refreshed_link)
+        .unwrap_or_else(|| original.clone());
+    let first = link
+        .send_signed(
+            slot,
+            Method::GET,
+            &signed.url,
+            &signed.headers,
+            None,
+            BackendError::Unavailable,
+        )
+        .await;
+    match first {
+        Ok((status, stream)) if status.is_success() => return Ok(stream),
+        Ok((status, _)) if status == StatusCode::FORBIDDEN => {}
+        Err(BackendError::Unavailable) => {}
+        _ => return Err(failed(BackendError::Unavailable)),
+    }
+    let mut state = refreshed.lock().await;
+    if state
+        .as_deref()
+        .and_then(refreshed_link)
+        .is_none_or(|l| l.expires_ms <= signed.expires_ms)
+    {
+        let answer = link
+            .call(
+                slot,
+                &paths::refresh(store),
+                to_json(&refresh).map_err(failed)?,
+                BackendError::Unavailable,
+            )
+            .await
+            .map_err(failed)?;
+        *state =
+            Some(serde_json::from_slice(&answer).map_err(|_| failed(BackendError::Unavailable))?);
+    }
+    let signed = state
+        .as_deref()
+        .and_then(refreshed_link)
+        .ok_or_else(|| failed(BackendError::Unavailable))?;
+    drop(state);
+    let (status, stream) = link
+        .send_signed(
+            slot,
+            Method::GET,
+            &signed.url,
+            &signed.headers,
+            None,
+            BackendError::Unavailable,
+        )
+        .await
+        .map_err(failed)?;
+    if status.is_success() {
+        Ok(stream)
+    } else {
+        Err(failed(BackendError::Unavailable))
+    }
+}
+
 fn to_json(value: &impl serde::Serialize) -> Result<Vec<u8>, BackendError> {
     serde_json::to_vec(value).map_err(|_| BackendError::Internal)
 }
 
 #[async_trait]
 impl StoreBackend for RouterBackend {
+    fn chain_policy(&self) -> Option<ChainPolicy> {
+        Some(ChainPolicy::SERVER)
+    }
     async fn open(
         &self,
         store: StoreId,
@@ -409,10 +581,7 @@ impl StoreBackend for RouterBackend {
     ) -> Result<OpenedStore, BackendError> {
         self.may_ask(store)?;
         let request = OpenRequest {
-            after: after.map(|n| NameParts {
-                generation: n.generation(),
-                sequence: n.sequence(),
-            }),
+            after: after.map(Into::into),
         };
         // The broker answers a store outside this container's slot `not_found`; marked
         // deleted is `store_deleting`. A live store that has just changed slot reaches its
@@ -438,56 +607,24 @@ impl StoreBackend for RouterBackend {
             )
             .map_err(|_| BackendError::Unavailable)?,
         };
-        let read_key = answer
-            .read_key
-            .as_ref()
-            .map(|k| DataKey::from_base64url(&k.0))
-            .transpose()
-            .map_err(|_| BackendError::Unavailable)?;
-        let snapshot = match &answer.snapshot {
-            None => None,
-            // No key for it: nothing to download; the host treats it as unreadable.
-            Some(link) if read_key.is_none() => Some(SnapshotSource {
-                file: SnapshotFile {
-                    name: SnapshotName::new(link.generation, link.sequence)
-                        .map_err(|_| BackendError::Unavailable)?,
-                    prev: None,
-                },
-                read_key: None,
-                reader: Box::new(io::empty()),
-            }),
-            Some(link) => {
-                let name = SnapshotName::new(link.generation, link.sequence)
-                    .map_err(|_| BackendError::Unavailable)?;
-                let (status, stream) = self
-                    .link
-                    // Another container opened the store since: it is live there, and the
-                    // client's next try reaches it.
-                    .send_signed(
-                        self.slot,
-                        Method::GET,
-                        &link.url,
-                        &link.headers,
-                        None,
-                        BackendError::Unavailable,
-                    )
-                    .await?;
-                if !status.is_success() {
-                    tracing::warn!(store_id = %store, status = status.as_u16(), "a snapshot download was refused");
-                    return Err(BackendError::Unavailable);
-                }
-                // The host reads it on a blocking thread; the bridge gets this runtime.
-                let reader = SyncIoBridge::new_with_handle(
-                    StreamReader::new(idle_limited(stream)),
-                    tokio::runtime::Handle::current(),
-                );
-                Some(SnapshotSource {
-                    file: SnapshotFile { name, prev: None },
-                    read_key,
-                    reader: Box::new(reader),
-                })
-            }
-        };
+        let read_keys: HashMap<u64, DataKey> = answer
+            .keys
+            .iter()
+            .filter_map(|k| Some((k.generation, k.read_key.as_ref()?)))
+            .map(|(generation, k)| {
+                DataKey::from_base64url(&k.0)
+                    .map(|key| (generation, key))
+                    .map_err(|_| BackendError::Unavailable)
+            })
+            .collect::<Result<_, _>>()?;
+        let chain = self.sources(store, &answer, &read_keys)?;
+        let mut confirm = crate::lock(&self.confirm);
+        if answer.confirm_recovered {
+            confirm.insert(store);
+        } else {
+            confirm.remove(&store);
+        }
+        drop(confirm);
         Ok(OpenedStore {
             key,
             wrapped,
@@ -505,16 +642,39 @@ impl StoreBackend for RouterBackend {
                 .transpose()?,
             forget_epoch: answer.forget_epoch,
             quota_limit: answer.quota_limit_bytes,
-            chain: snapshot.into_iter().collect(),
-            rebase: false,
+            chain,
+            rebase: answer.rebase,
         })
+    }
+
+    async fn confirm_open(
+        &self,
+        store: StoreId,
+        tip: Option<SnapshotName>,
+        next_sequence: u64,
+    ) -> Result<(), BackendError> {
+        let confirm = crate::lock(&self.confirm).remove(&store);
+        if let Some(tip) = tip
+            && confirm
+        {
+            let request = OpenPoint {
+                next_sequence,
+                tip: tip.into(),
+            };
+            self.link
+                .call(
+                    self.slot,
+                    &paths::opened(store),
+                    to_json(&request)?,
+                    BackendError::Unavailable,
+                )
+                .await?;
+        }
+        Ok(())
     }
 
     async fn save(&self, store: StoreId, snapshot: SealedSnapshot) -> Result<(), BackendError> {
         self.may_ask(store)?;
-        if snapshot.prev.is_some() {
-            return Err(BackendError::RebaseRequired);
-        }
         let leftover = self.pending().get(&store).map(|p| (p.name, p.body.clone()));
         if let Some((pending, body)) = leftover {
             self.commit(store, pending, body).await?;
@@ -526,7 +686,7 @@ impl StoreBackend for RouterBackend {
         }
         let SealedSnapshot {
             name,
-            prev: _,
+            prev,
             chunks,
             len,
             path_bytes: _,
@@ -540,6 +700,7 @@ impl StoreBackend for RouterBackend {
         } = snapshot;
         let request = SnapshotsRequest {
             sequence: name.sequence(),
+            prev: prev.map(Into::into),
             size_bytes: len,
         };
         let bytes = self
@@ -599,6 +760,9 @@ impl StoreBackend for RouterBackend {
         if status == StatusCode::PRECONDITION_FAILED {
             return Err(BackendError::NameTaken);
         }
+        if !status.is_success() {
+            return Err(BackendError::Unavailable);
+        }
         // Under the store's room lock until the commit is answered: no reserve of the store
         // runs while the broker sets what stays reserved.
         let lock = match &room {
@@ -606,6 +770,7 @@ impl StoreBackend for RouterBackend {
             None => None,
         };
         let commit = CommitRequest {
+            prev: prev.map(Into::into),
             memory_count,
             namespace_count,
             last_write_at: last_write_at.and_then(|t| t.to_rfc3339()),

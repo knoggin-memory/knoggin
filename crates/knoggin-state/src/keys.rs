@@ -7,6 +7,8 @@ use crate::seal::{FieldKeys, hex};
 
 /// The sort key of a partition with one item.
 pub(crate) const ONE: &str = "-";
+/// Sort key beside the store's ID index, for its current writer's upload receipts.
+pub(crate) const SNAPSHOT_GRANTS: &str = "snapshot-grants";
 
 pub(crate) fn user(id: impl Display) -> String {
     format!("user#{id}")

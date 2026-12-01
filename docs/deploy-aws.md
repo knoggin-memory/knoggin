@@ -93,6 +93,8 @@ Replace `["admin","selftest"]` with the command you need. The output is in the r
 
 For a second safety net, set `undelete_days` (1 to 30). The bucket then keeps a deleted snapshot as an old version for about that many days to one more (S3 expires on its own schedule), readable only with operator credentials; a forgotten memory or an erased store stays there that long too. [Operations](operations.md#bring-a-deleted-snapshot-back-from-bucket-versions) shows how to bring one back. S3 cannot return a bucket to unversioned: once `undelete_days` was above 0, an apply with 0 fails and also removes the rule that expires old versions, so they stay in the bucket for good. If that happens, apply 1 or more at once to put the rule back. To shorten the window, use 1, not 0.
 
+Knoggin thins snapshots by their restore paths. Leave current objects under `stores/` free of age-based expiration rules so a change file can still reach its full copy.
+
 ## The source offer
 
 Knoggin is licensed under the AGPL, which gives the users of a network service the right to its source. Every deployment links to it: the setting `source_url` (default `https://github.com/knoggin-memory/knoggin`) appears in the web UI, in the session route and at the end of the MCP server instructions. **If you deploy a changed version, set `source_url` to where your changed source is.** Set it with the module's `router_env` variable: `router_env = { KNOGGIN_SOURCE_URL = "https://..." }`.

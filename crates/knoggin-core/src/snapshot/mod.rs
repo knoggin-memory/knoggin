@@ -40,6 +40,7 @@ pub use chain::{ChainPolicy, ChainStats, DirtyMark, PER_FILE_BYTES, RebaseReason
 pub use name::{
     AbandonedName, BEFORE_RESTORE_HELD, HOUR_MS, Mark, MarkKind, NameError, RetainedBecause,
     SnapshotFile, SnapshotName, SnapshotObject, ThinRules, UNDO_WINDOW_MS, path, thin,
+    thin_protecting,
 };
 
 /// Writes content of `N` sections: `write(out, i)` appends section `i`, then the table in

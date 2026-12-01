@@ -6,9 +6,11 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use knoggin_core::snapshot::{AbandonedName, Mark as ThinMark, SnapshotName};
+use knoggin_core::snapshot::{
+    AbandonedName, Mark as ThinMark, RetainedBecause, SnapshotName, SnapshotObject,
+};
 use knoggin_core::time::MILLIS_PER_DAY;
-use knoggin_core::{StoreId, UserId};
+use knoggin_core::{StoreId, Timestamp, UserId};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -16,9 +18,11 @@ use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::lease_deletes;
 use crate::record::{
-    AbandonedRange, ForgetFields, Mark, Newest, PendingPurge, Restore, Slot, thin_marks,
+    AbandonedRange, ForgetFields, Holder, Mark, Newest, PendingPurge, Restore, Slot, SnapshotGrant,
+    SnapshotWriter, thin_marks,
 };
 use crate::sessions::delete_session_pairs;
+use crate::stores::read_snapshot_grants;
 use crate::typed::{PAGE, read_all};
 use crate::users::LOCAL_IDENTITY;
 
@@ -85,6 +89,14 @@ pub struct ThinTarget {
     abandoned: Vec<AbandonedRange>,
     #[serde(default)]
     marks: Vec<Mark>,
+    #[serde(default)]
+    holder: Option<Holder>,
+    #[serde(skip)]
+    grants: Vec<SnapshotGrant>,
+    #[serde(default)]
+    snapshot_writer: Option<SnapshotWriter>,
+    #[serde(skip)]
+    version: u64,
     deleted_at_ms: Option<i64>,
 }
 
@@ -120,6 +132,31 @@ impl ThinTarget {
         thin_marks(&self.marks, now_ms)
     }
 
+    /// The retention label of each file in listing order.
+    pub fn thin_snapshots(
+        &self,
+        objects: &[SnapshotObject],
+        retention_days: u32,
+        now: Timestamp,
+    ) -> Vec<Option<RetainedBecause>> {
+        self.fields().thin_snapshots(
+            &self.marks,
+            self.snapshot_writer.as_ref(),
+            &self.grants,
+            objects,
+            retention_days,
+            now,
+        )
+    }
+
+    /// Whether the record used for this thinning decision is still current.
+    pub async fn still_current(&self, db: &dyn StateDb) -> Result<bool, StateError> {
+        Ok(self
+            .read_again(db)
+            .await?
+            .is_some_and(|current| &current == self))
+    }
+
     /// The same store's record read again, for a decision right before a delete: `None`
     /// once it is gone or marked deleted.
     pub async fn read_again(&self, db: &dyn StateDb) -> Result<Option<Self>, StateError> {
@@ -129,7 +166,12 @@ impl ThinTarget {
         let Some(item) = item else {
             return Ok(None);
         };
-        let target: Self = marks(&item)?;
+        let mut target: Self = marks(&item)?;
+        target.version = item.version;
+        if let Some((holder, writer)) = target.holder.zip(target.snapshot_writer.as_ref()) {
+            target.grants = read_snapshot_grants(db, target.store, holder, writer.first).await?;
+        }
+
         Ok(target.deleted_at_ms.is_none().then_some(target))
     }
 }
@@ -361,6 +403,11 @@ async fn erase_store_records(
         }
     }
     writes.push(Write::delete(keys::store(store), ONE, Cond::Any));
+    writes.push(Write::delete(
+        keys::store(store),
+        keys::SNAPSHOT_GRANTS,
+        Cond::Any,
+    ));
     writes.extend(lease_deletes(Slot::Store(store)));
     writes.push(Write::delete(
         keys::user_stores(user),

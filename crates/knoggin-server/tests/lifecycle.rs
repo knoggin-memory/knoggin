@@ -522,6 +522,7 @@ async fn a_keep_written_during_a_pass_keeps_its_snapshot() {
 struct RecordsDeletes {
     inner: Arc<MemoryStorage>,
     deleted: std::sync::Mutex<Vec<String>>,
+    fail_first: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -552,6 +553,11 @@ impl ObjectStorage for RecordsDeletes {
     }
     async fn delete(&self, keys: &[String]) -> Result<(), knoggin_server::storage::StorageError> {
         self.deleted.lock().unwrap().extend_from_slice(keys);
+        if keys.first() == self.fail_first.as_ref() && self.fail_first.is_some() {
+            // Model an S3 batch that can finish other keys after the first key failed.
+            self.inner.delete(&keys[1..]).await?;
+            return Err(knoggin_server::storage::StorageError::Unavailable);
+        }
         self.inner.delete(keys).await
     }
 }
@@ -570,6 +576,7 @@ async fn thinning_deletes_the_highest_name_first() {
     let storage = Arc::new(RecordsDeletes {
         inner: w.storage.clone(),
         deleted: std::sync::Mutex::new(Vec::new()),
+        fail_first: None,
     });
     let lifecycle = Lifecycle {
         db: w.db.clone(),
@@ -584,5 +591,67 @@ async fn thinning_deletes_the_highest_name_first() {
     let mut highest_first = old;
     highest_first.reverse();
     assert_eq!(*storage.deleted.lock().unwrap(), highest_first);
+    assert_eq!(w.keys_of(store), [newest]);
+}
+
+#[tokio::test]
+async fn an_interrupted_delete_leaves_the_remaining_changes_with_their_parents() {
+    use knoggin_core::snapshot::SnapshotFile;
+
+    let w = world().await;
+    let (_, store) = w.user().await;
+    let now = w.clock.now();
+    let expired = now - 30 * DAY;
+    let base = SnapshotName::new(1, 1).unwrap();
+    let base_key = w.put(store, 1, 1, expired);
+    let mut prev = base;
+    let mut changes = Vec::new();
+    for seq in 2..=4 {
+        let name = SnapshotName::new(1, seq).unwrap();
+        let key = names::file_key(
+            store,
+            SnapshotFile {
+                name,
+                prev: Some(prev),
+            },
+        );
+        w.storage
+            .insert(&key, vec![0], Timestamp::from_millis(expired));
+        changes.push(key);
+        prev = name;
+    }
+    let newest = w.put(store, 2, 1, now);
+    let storage = Arc::new(RecordsDeletes {
+        inner: w.storage.clone(),
+        deleted: std::sync::Mutex::new(Vec::new()),
+        fail_first: changes.last().cloned(),
+    });
+    let lifecycle = Lifecycle {
+        db: w.db.clone(),
+        postgres: None,
+        storage: storage.clone(),
+        retention: w.lifecycle.retention,
+    };
+    assert!(
+        lifecycle
+            .run_once(Timestamp::from_millis(now))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        *storage.deleted.lock().unwrap(),
+        [changes.last().unwrap().clone()]
+    );
+    assert_eq!(
+        w.keys_of(store),
+        [
+            base_key,
+            changes[0].clone(),
+            changes[1].clone(),
+            changes[2].clone(),
+            newest.clone()
+        ]
+    );
+    w.run().await;
     assert_eq!(w.keys_of(store), [newest]);
 }

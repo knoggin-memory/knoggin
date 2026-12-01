@@ -198,6 +198,7 @@ pub fn broker(
     broker_router(BrokerConfig {
         secret: Arc::new(fleet.config().secret.clone()),
         leases: fleet.leases.clone(),
+        meta: fleet.meta.clone(),
         stores: fleet.stores.clone(),
         keys,
         storage: fleet.storage.clone(),
@@ -205,6 +206,7 @@ pub fn broker(
         link_ttl: Duration::from_secs(settings.storage.link_ttl_seconds),
         memory_limit_bytes: settings.containers.memory_limit_bytes(),
         upload_bytes_per_hour: settings.upload_bytes_per_hour(),
+        download_bytes_per_hour: settings.download_bytes_per_hour(),
         retention_days: settings.retention.days,
         stored_bytes_per_user: settings.limits.stored_bytes_per_user,
         stored_bytes_per_shared_app: settings.limits.stored_bytes_per_shared_app,

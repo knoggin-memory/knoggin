@@ -703,10 +703,11 @@ fn the_broker_accepts_one_more_file_than_the_host_writes() {
             None,
             "{chain:?}"
         );
-        // The broker is twice the host's limits, so the file after that one too.
+        // One more file in the same generation still fits the broker limits.
         let after = ChainStats {
             change_bytes: chain.change_bytes + 1,
             change_files: chain.change_files + 1,
+            generations: chain.generations + 1,
             ..chain
         };
         assert_eq!(
@@ -715,6 +716,21 @@ fn the_broker_accepts_one_more_file_than_the_host_writes() {
             "{chain:?}"
         );
     }
+}
+
+#[test]
+fn a_thirty_fourth_generation_would_exceed_the_broker_header_limit() {
+    let chain = ChainStats {
+        base_bytes: 1 << 40,
+        change_bytes: 0,
+        change_files: 32,
+        generations: 33,
+    };
+    assert_eq!(must_rebase(&ChainPolicy::BROKER, &chain, 1, false), None);
+    assert_eq!(
+        must_rebase(&ChainPolicy::BROKER, &chain, 1, true),
+        Some(RebaseReason::Generations)
+    );
 }
 
 #[test]

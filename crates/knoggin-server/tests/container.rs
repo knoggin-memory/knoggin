@@ -548,7 +548,7 @@ async fn a_taken_name_moves_to_the_next_sequence() {
         rig.storage
             .seen()
             .iter()
-            .any(|s| s.method == "PUT" && s.status == 412)
+            .all(|s| s.method != "PUT" || s.key != taken)
     );
 }
 
@@ -2225,4 +2225,84 @@ async fn a_shared_app_fills_without_touching_its_owner() {
         save_big(&mine, a.user, a.store, 0).await.0,
         StatusCode::CREATED
     );
+}
+
+#[tokio::test]
+async fn a_successor_loads_the_full_copy_and_changes_under_different_generation_keys() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let mut first = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &first, g).await;
+    first.claim(a.slot(), g, settings(600, GIB)).await;
+    for i in 0..12 {
+        let body = serde_json::json!({
+            "summary": format!("large memory {i:02}"),
+            "fullText": "a".repeat(60_000),
+        });
+        let request = first.request(
+            a.user,
+            a.store,
+            Method::POST,
+            "/v1/memories",
+            body.to_string(),
+        );
+        assert_eq!(first.send(request).await.0, StatusCode::CREATED);
+    }
+    first.park(ParkReason::Drain).await;
+    assert_eq!(first.end(SECONDS).await.reason, EndReason::Parked);
+
+    rig.clock.advance(5_000);
+    let mut second = rig.container(quick()).await;
+    let g2 = rig.generation();
+    rig.lease(a.slot(), &second, g2).await;
+    second.claim(a.slot(), g2, settings(600, GIB)).await;
+    assert_eq!(
+        second.save(a, "written as changes").await,
+        StatusCode::CREATED
+    );
+    let body = serde_json::json!({"storeId": a.store, "verb": "save"});
+    assert_eq!(
+        second
+            .call(Method::POST, paths::STORE, body.to_string(), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let committed = rig
+        .stores
+        .get(a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .chain
+        .unwrap();
+    assert_eq!(committed.generations, 2);
+    let snapshots = snapshots(&rig, a.store);
+    assert!(
+        snapshots.iter().any(|key| key.ends_with(".kgc")),
+        "{snapshots:?}"
+    );
+
+    rig.clock.advance(5_000);
+    let third = rig.container(quick()).await;
+    let g3 = rig.generation();
+    rig.lease(a.slot(), &third, g3).await;
+    second.stop();
+    second.end(SECONDS).await;
+    third.claim(a.slot(), g3, settings(600, GIB)).await;
+    let (status, _, body) = third
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let mut memories = memories_of(&body);
+    memories.sort();
+    let expected: Vec<_> = (0..12)
+        .map(|i| format!("large memory {i:02}"))
+        .chain(["written as changes".into()])
+        .collect();
+    assert_eq!(memories, expected);
+    let record = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(record.chain.unwrap(), committed);
 }

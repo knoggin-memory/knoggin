@@ -369,12 +369,12 @@ impl ChainPolicy {
         max_change_files: 256,
         max_generations: Some(32),
     };
-    /// The broker: twice the server host's limits, so it always accepts one more change file
-    /// than the host would write.
+    /// The broker doubles the cost and file allowances and allows one extra generation,
+    /// the most that an open can unwrap.
     pub const BROKER: Self = Self {
         change_percent: 100,
         max_change_files: 512,
-        max_generations: Some(64),
+        max_generations: Some(33),
     };
 }
 

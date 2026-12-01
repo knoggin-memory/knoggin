@@ -2509,6 +2509,57 @@ async fn erasing_a_store_removes_members_events_and_snapshot_text(
         )
         .await
         .unwrap();
+    use crate::record::{SnapshotGrant, SnapshotWriter};
+    let holder = crate::record::Holder {
+        slot: Slot::Store(app),
+        generation: 1,
+    };
+    let name = Newest {
+        generation: 1,
+        sequence: 1,
+    };
+    stores
+        .update(owner, app, |r| {
+            r.holder = Some(holder);
+            r.snapshot_writer = Some(SnapshotWriter {
+                first: name,
+                head: None,
+                previous: None,
+                must_full: false,
+                recovered: None,
+                recovered_verified: false,
+                candidates: Vec::new(),
+            });
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let grant = SnapshotGrant { name, prev: None };
+    assert!(
+        stores
+            .register_snapshot_grant(app, holder, name, grant)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !stores
+            .register_snapshot_grant(
+                app,
+                holder,
+                name,
+                SnapshotGrant {
+                    prev: Some(Newest {
+                        generation: 0,
+                        sequence: 1
+                    }),
+                    ..grant
+                }
+            )
+            .await
+            .unwrap()
+    );
+    let opened = stores.get_of(owner, app).await.unwrap().unwrap().value;
+    assert_eq!(stores.snapshot_grants(&opened).await.unwrap(), [grant]);
     stores.mark_deleted(owner, app, now).await.unwrap();
     erase(db.clone(), past_undo(now), 7, |_| async {
         Ok::<(), ()>(())
@@ -2520,6 +2571,7 @@ async fn erasing_a_store_removes_members_events_and_snapshot_text(
         keys::store_members(app),
         keys::store_events(app),
         keys::snapshot_texts(app),
+        keys::store(app),
         keys::user_apps(cy),
     ] {
         assert!(

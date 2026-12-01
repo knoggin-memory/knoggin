@@ -20,7 +20,7 @@ use crate::link::InternalSecret;
 pub const MODEL_RESERVE_BYTES: u64 = 928 * 1024 * 1024;
 
 /// How many store budgets one user's containers may upload in an hour by default.
-pub const UPLOAD_BUDGETS_PER_HOUR: u64 = 720;
+pub const UPLOAD_BUDGETS_PER_HOUR: u64 = 64;
 
 /// The bytes all open stores of a container may hold together:
 /// `(memory_limit_bytes - 928 MiB) * 0.4`, the memory budget.
@@ -82,11 +82,18 @@ fn workos_api_url() -> String {
 }
 
 impl RouterSettings {
-    /// `limits.upload_bytes_per_hour`, or its default: 720 store budgets of one container.
+    /// `limits.upload_bytes_per_hour`, or its default: 64 store budgets of one container.
     pub fn upload_bytes_per_hour(&self) -> u64 {
         self.limits.upload_bytes_per_hour.unwrap_or_else(|| {
             UPLOAD_BUDGETS_PER_HOUR
                 .saturating_mul(store_budget(self.containers.memory_limit_bytes()))
+        })
+    }
+
+    /// `limits.download_bytes_per_hour`, or 720 store budgets on the one-host relay.
+    pub fn download_bytes_per_hour(&self) -> u64 {
+        self.limits.download_bytes_per_hour.unwrap_or_else(|| {
+            720u64.saturating_mul(store_budget(self.containers.memory_limit_bytes()))
         })
     }
 }
@@ -109,8 +116,10 @@ pub struct RouterLimits {
     pub per_address: RateSetting,
     /// `limits.per_user_rps` and `_burst` (100, 200).
     pub per_user: RateSetting,
-    /// `limits.upload_bytes_per_hour`; unset means 720 store budgets.
+    /// `limits.upload_bytes_per_hour`; unset means 64 store budgets.
     pub upload_bytes_per_hour: Option<u64>,
+    /// `limits.download_bytes_per_hour`; unset means 720 store budgets.
+    pub download_bytes_per_hour: Option<u64>,
     /// `limits.stored_bytes_per_user`: the most one user may store over their stores that
     /// are not shared; `None` is no cap.
     pub stored_bytes_per_user: Option<u64>,
@@ -131,6 +140,7 @@ impl Default for RouterLimits {
                 burst: 200.0,
             },
             upload_bytes_per_hour: None,
+            download_bytes_per_hour: None,
             stored_bytes_per_user: None,
             stored_bytes_per_shared_app: None,
         }
@@ -719,7 +729,8 @@ mod tests {
             provider_events: None,
         };
         // About 171 GiB.
-        assert_eq!(settings.upload_bytes_per_hour(), 720 * budget);
+        assert_eq!(settings.upload_bytes_per_hour(), 64 * budget);
+        assert_eq!(settings.download_bytes_per_hour(), 720 * budget);
         assert_eq!(settings.storage.link_ttl_seconds, 300);
         assert_eq!(settings.internal.bind.port(), 8443);
         assert_eq!(settings.internal.key.expose(), "k");

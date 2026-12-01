@@ -185,14 +185,7 @@ impl SnapshotPlace for RouterPlace {
         })?;
         Ok(listed
             .iter()
-            .filter_map(|o| {
-                Some(SnapshotObject {
-                    name: names::name_in(&prefix, &o.key)?,
-                    prev: None,
-                    last_modified: o.last_modified,
-                    size_bytes: o.size,
-                })
-            })
+            .filter_map(|o| names::listed(&prefix, o))
             .collect())
     }
 

@@ -11,8 +11,8 @@ use crate::keys::{self, ONE};
 use crate::leases::Leases;
 use crate::members::Members;
 use crate::record::{
-    Account, AppEvent, Lease, LeaseState, Member, ParkReason, Slot, SnapshotText, StoreKind,
-    StoreRecord, StoreRef, User, UserRef, Versioned, decode,
+    Account, AppEvent, Holder, Lease, LeaseState, Member, Newest, ParkReason, Slot, SnapshotGrant,
+    SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef, Versioned, decode,
 };
 use crate::seal::FieldKeys;
 use crate::typed::{self, RETRIES, after_put, put, read, read_all};
@@ -99,6 +99,97 @@ impl Stores {
             &id.to_string(),
         )
         .await
+    }
+
+    /// The upload receipts belonging to this exact store open.
+    pub async fn snapshot_grants(
+        &self,
+        record: &StoreRecord,
+    ) -> Result<Vec<SnapshotGrant>, StateError> {
+        let Some((holder, writer)) = record.holder.zip(record.snapshot_writer.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        read_snapshot_grants(&*self.db, record.id, holder, writer.first).await
+    }
+
+    /// Registers an exact object before its link is returned. A name already granted
+    /// with a different predecessor returns false. An older open cannot replace a
+    /// newer open's receipts, and the ID-index condition fences erasure and moves.
+    pub async fn register_snapshot_grant(
+        &self,
+        store: StoreId,
+        holder: Holder,
+        first: Newest,
+        grant: SnapshotGrant,
+    ) -> Result<bool, StateError> {
+        let pk = keys::store(store);
+        let sk = keys::SNAPSHOT_GRANTS;
+        for _ in 0..RETRIES {
+            let index = read::<UserRef>(&*self.db, None, &pk, ONE)
+                .await?
+                .ok_or(StateError::NotFound)?;
+            let current = self
+                .get_of(index.value.user_id, store)
+                .await?
+                .ok_or(StateError::NotFound)?;
+            if current.value.deleted_at_ms.is_some()
+                || current.value.holder != Some(holder)
+                || current
+                    .value
+                    .snapshot_writer
+                    .as_ref()
+                    .is_none_or(|w| w.first != first)
+            {
+                return Err(StateError::Conflict);
+            }
+            let before = read::<SnapshotGrants>(&*self.db, None, &pk, sk).await?;
+            if before.as_ref().is_some_and(|r| {
+                r.value.first > first || r.value.first == first && r.value.holder != holder
+            }) {
+                return Err(StateError::Conflict);
+            }
+            let mut next = before
+                .as_ref()
+                .filter(|r| r.value.first == first)
+                .map_or_else(
+                    || SnapshotGrants {
+                        holder,
+                        first,
+                        grants: Vec::new(),
+                    },
+                    |r| r.value.clone(),
+                );
+            if let Some(old) = next.grants.iter().find(|g| g.name == grant.name) {
+                return Ok(*old == grant);
+            }
+            // A host saves one snapshot at a time. Keep a few additional grants while
+            // broker calls are in flight, with a bounded record on disk.
+            const RECENT: usize = 8;
+            if next.grants.len() == RECENT {
+                next.grants.remove(0);
+            }
+            next.grants.push(grant);
+            let cond = before.as_ref().map_or(Cond::Absent, Versioned::cond);
+            let write = put(
+                None,
+                pk.clone(),
+                sk.to_owned(),
+                &next,
+                before.as_ref(),
+                cond,
+                None,
+            )?;
+            match self
+                .db
+                .write(vec![Write::check(&pk, ONE, index.cond()), write])
+                .await
+            {
+                Ok(()) => return Ok(true),
+                Err(StateError::Conflict) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StateError::Conflict)
     }
 
     /// The name and note set on snapshot `name` of `store`, if any.
@@ -574,4 +665,19 @@ pub(crate) fn store_writes(
             None,
         )?,
     ])
+}
+
+/// Receipts a keyless lifecycle read can match against its current writer.
+pub(crate) async fn read_snapshot_grants(
+    db: &dyn StateDb,
+    store: StoreId,
+    holder: Holder,
+    first: Newest,
+) -> Result<Vec<SnapshotGrant>, StateError> {
+    Ok(
+        read::<SnapshotGrants>(db, None, &keys::store(store), keys::SNAPSHOT_GRANTS)
+            .await?
+            .filter(|r| r.value.holder == holder && r.value.first == first)
+            .map_or_else(Vec::new, |r| r.value.grants),
+    )
 }

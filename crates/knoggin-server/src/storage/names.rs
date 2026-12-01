@@ -3,7 +3,9 @@
 //! snapshot name itself comes from `knoggin_core::snapshot::SnapshotName`.
 
 use knoggin_core::StoreId;
-use knoggin_core::snapshot::SnapshotName;
+use knoggin_core::snapshot::{SnapshotFile, SnapshotName, SnapshotObject};
+
+use super::ObjectInfo;
 use uuid::Uuid;
 
 /// The prefix of every store's objects.
@@ -26,27 +28,43 @@ pub fn snapshot_prefix(store: StoreId) -> String {
 
 /// `stores/<store id>/snap/<generation:010>-<sequence:010>.kgs`.
 pub fn snapshot_key(store: StoreId, name: SnapshotName) -> String {
-    format!("{STORES}{store}{SNAP}{}", name.file_name())
+    file_key(store, SnapshotFile { name, prev: None })
+}
+
+/// Object key for either kind of snapshot file.
+pub fn file_key(store: StoreId, file: SnapshotFile) -> String {
+    format!("{STORES}{store}{SNAP}{}", file.file_name())
 }
 
 /// Parses a snapshot key, strictly: `stores/<lower-case hyphenated UUID>/snap/<10
 /// digits>-<10 digits>.kgs` and nothing else, so no encoded or odd character gets through.
 /// The one-host blob route checks the raw path with it before any decoding.
-pub fn parse_snapshot_key(key: &str) -> Option<(StoreId, SnapshotName)> {
+pub fn parse_snapshot_key(key: &str) -> Option<(StoreId, SnapshotFile)> {
     let rest = key.strip_prefix(STORES)?;
     let (id, file) = rest.split_once(SNAP)?;
     let uuid = Uuid::parse_str(id).ok()?;
     if uuid.hyphenated().to_string() != id {
         return None;
     }
-    let name = SnapshotName::from_file_name(file).ok()?;
+    let name = SnapshotFile::from_file_name(file).ok()?;
     Some((StoreId::from_uuid(uuid), name))
 }
 
 /// The snapshot name of a key listed under `prefix` (from [`snapshot_prefix`]); stray
 /// objects are `None`.
-pub fn name_in(prefix: &str, key: &str) -> Option<SnapshotName> {
-    SnapshotName::from_file_name(key.strip_prefix(prefix)?).ok()
+pub fn name_in(prefix: &str, key: &str) -> Option<SnapshotFile> {
+    SnapshotFile::from_file_name(key.strip_prefix(prefix)?).ok()
+}
+
+/// Reads a snapshot file and its metadata from a store listing.
+pub(crate) fn listed(prefix: &str, object: &ObjectInfo) -> Option<SnapshotObject> {
+    let file = name_in(prefix, &object.key)?;
+    Some(SnapshotObject {
+        name: file.name,
+        prev: file.prev,
+        last_modified: object.last_modified,
+        size_bytes: object.size,
+    })
 }
 
 #[cfg(test)]
@@ -63,10 +81,16 @@ mod tests {
             key,
             "stores/0190a5c4-1111-7222-8333-444455556666/snap/1795000000-0000000003.kgs"
         );
-        assert_eq!(parse_snapshot_key(&key), Some((store, name)));
+        assert_eq!(
+            parse_snapshot_key(&key),
+            Some((store, SnapshotFile { name, prev: None }))
+        );
         assert!(key.starts_with(&snapshot_prefix(store)));
         assert!(key.starts_with(&store_prefix(store)));
-        assert_eq!(name_in(&snapshot_prefix(store), &key), Some(name));
+        assert_eq!(
+            name_in(&snapshot_prefix(store), &key),
+            Some(SnapshotFile { name, prev: None })
+        );
         for bad in [
             "stores/0190A5C4-1111-7222-8333-444455556666/snap/1795000000-0000000003.kgs",
             "stores/0190a5c411117222833344445555666/snap/1795000000-0000000003.kgs",

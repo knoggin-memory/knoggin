@@ -50,6 +50,16 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
         after: Option<SnapshotName>,
     ) -> Result<OpenedStore, BackendError>;
 
+    /// Confirms that a recovered point was authenticated before it is served.
+    async fn confirm_open(
+        &self,
+        _store: StoreId,
+        _tip: Option<SnapshotName>,
+        _next_sequence: u64,
+    ) -> Result<(), BackendError> {
+        Ok(())
+    }
+
     /// Writes one sealed snapshot under its name; never overwrites one. Returns only once
     /// the snapshot is saved for good: on the server uploaded and recorded as the newest,
     /// locally linked under its name with the folder synced.

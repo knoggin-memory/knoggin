@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use knoggin_core::snapshot::RetainedBecause;
-use knoggin_core::snapshot::{SnapshotName, SnapshotObject, ThinRules, thin};
+use knoggin_core::snapshot::{SnapshotFile, SnapshotName, SnapshotObject, path};
 use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
@@ -281,17 +281,33 @@ impl Admin {
         retention_days: u32,
     ) -> Result<SnapshotName, AdminError> {
         let record = self.record(store).await?;
-        let points: Vec<SnapshotObject> = labelled(
+        let labelled = labelled(
             &*self.storage,
             &record,
             retention_days,
             Timestamp::from_millis(self.now()),
         )
-        .await?
-        .into_iter()
-        .filter(|(_, label)| label.is_some())
-        .map(|(o, _)| o)
-        .collect();
+        .await?;
+        let files: Vec<_> = labelled
+            .iter()
+            .map(|(o, _)| SnapshotFile {
+                name: o.name,
+                prev: o.prev,
+            })
+            .collect();
+        let floor = record.floor_at(self.now()).and_then(Newest::name);
+        let points: Vec<_> = labelled
+            .into_iter()
+            .filter(|(o, label)| {
+                label.is_some()
+                    && path(&files, o.name)
+                        .is_some_and(|chain| floor.is_none_or(|f| chain[0].name >= f))
+                    && !record.marks.iter().any(|m| {
+                        m.name == o.name.into() && m.delete_due_ms.is_some_and(|t| t <= self.now())
+                    })
+            })
+            .map(|(o, _)| o)
+            .collect();
         if let Some(o) = points
             .iter()
             .filter(|o| o.last_modified <= at)
@@ -322,20 +338,22 @@ impl Admin {
         flags: RestoreFlags,
         wait: Duration,
     ) -> Result<RestoreOutcome, AdminError> {
-        let key = names::snapshot_key(store, snapshot);
         let record = self.record(store).await?;
-        if !self
+        let prefix = names::snapshot_prefix(store);
+        let listing: Vec<_> = self
             .storage
-            .list(&names::snapshot_prefix(store))
+            .list(&prefix)
             .await?
             .iter()
-            .any(|o| o.key == key)
-        {
+            .filter_map(|o| names::name_in(&prefix, &o.key))
+            .collect();
+        let Some(chain) = path(&listing, snapshot) else {
             return Err(AdminError::Refused(format!(
                 "the store {store} has no snapshot {snapshot}"
             )));
-        }
+        };
         let now = self.now();
+        let base = Newest::from(chain[0].name);
         let ask = RestoreAsk {
             id: Uuid::now_v7(),
             target: Newest::from(snapshot),
@@ -362,7 +380,15 @@ impl Admin {
         self.update_noted(
             record.user_id,
             store,
-            |r| restore_checks(r, &ask, now),
+            |r| {
+                restore_checks(r, &ask, now)?;
+                if ask.below_floor && ask.undo_forgets {
+                    r.lower_floor(base, now);
+                } else if r.floor_at(now).is_some_and(|floor| base < floor) {
+                    return Err(AdminError::Refused(RESTORE_BELOW_FLOOR.to_owned()));
+                }
+                Ok(())
+            },
             started,
         )
         .await?;
@@ -714,31 +740,10 @@ async fn labelled(
         .list(&prefix)
         .await?
         .iter()
-        .filter_map(|o| {
-            Some(SnapshotObject {
-                name: names::name_in(&prefix, &o.key)?,
-                prev: None,
-                last_modified: o.last_modified,
-                size_bytes: o.size,
-            })
-        })
+        .filter_map(|o| names::listed(&prefix, o))
         .collect();
     objects.sort_by_key(|o| std::cmp::Reverse(o.name));
-    let now_ms = now.millis();
-    let pending = record.not_due_firsts(now_ms);
-    let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
-    let abandoned = record.abandoned_names(&names, now_ms);
-    let marks = record.thin_marks(now_ms);
-    let rules = ThinRules {
-        newest: record.newest.and_then(Newest::name),
-        restore: record.restore.and_then(|r| r.target.name()),
-        floor: record.floor_at(now_ms).and_then(Newest::name),
-        pending: &pending,
-        marks: &marks,
-        abandoned: &abandoned,
-        retention_days,
-    };
-    let labels = thin(&objects, &rules, now);
+    let labels = record.thin_snapshots(&objects, retention_days, now);
     Ok(objects.into_iter().zip(labels).collect())
 }
 
@@ -754,9 +759,15 @@ pub async fn snapshot_list(
     now: Timestamp,
 ) -> Result<Value, StorageError> {
     let now_ms = now.millis();
-    let items: Vec<Value> = labelled(storage, record, retention_days, now)
-        .await?
-        .into_iter()
+    let labelled = labelled(storage, record, retention_days, now).await?;
+    let files: Vec<_> = labelled
+        .iter()
+        .map(|(o, _)| SnapshotFile {
+            name: o.name,
+            prev: o.prev,
+        })
+        .collect();
+    let items: Vec<Value> = labelled.into_iter()
         .map(|(o, retained)| {
             let name = Newest::from(o.name);
             // Below a due floor it goes at the next lifecycle pass; below a forget that is
@@ -771,7 +782,10 @@ pub async fn snapshot_list(
                 "name": o.name.to_string(),
                 "generation": o.name.generation(),
                 "sequence": o.name.sequence(),
-                "path": names::snapshot_key(record.id, o.name),
+                "path": names::file_key(record.id, SnapshotFile { name: o.name, prev: o.prev }),
+                "chain": path(&files, o.name).map(|files| {
+                    files.into_iter().map(|file| names::file_key(record.id, file)).collect::<Vec<_>>()
+                }),
                 "storage": if o.prev.is_some() { "changes" } else { "full" },
                 "prev": o.prev.map(|p| p.to_string()),
                 "sizeBytes": o.size_bytes,

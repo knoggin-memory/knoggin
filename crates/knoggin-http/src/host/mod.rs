@@ -834,8 +834,12 @@ impl StoreHost {
             }
             match loaded {
                 Ok(decoded) => {
+                    let tip = decoded.chain.map(|chain| chain.tip);
                     self.backend
-                        .open_result(id, Ok(decoded.chain.map(|chain| chain.tip)), restore);
+                        .confirm_open(id, tip, next_sequence)
+                        .await
+                        .map_err(|e| self.backend_error(id, e))?;
+                    self.backend.open_result(id, Ok(tip), restore);
                     drop(open_lock);
                     let open = self.install(
                         id,

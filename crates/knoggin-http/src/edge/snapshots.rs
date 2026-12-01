@@ -22,8 +22,8 @@ use axum::{Extension, Router};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::Sensitive;
 use knoggin_core::snapshot::{
-    HOUR_MS, MarkKind, RetainedBecause, SnapshotFile, SnapshotName, SnapshotObject, ThinRules,
-    UNDO_WINDOW_MS, path, thin,
+    HOUR_MS, MarkKind, RetainedBecause, SnapshotFile, SnapshotName, SnapshotObject, UNDO_WINDOW_MS,
+    path,
 };
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{StoreId, UserId};
@@ -811,20 +811,7 @@ fn labels(
     retention_days: u32,
     now: i64,
 ) -> Vec<Option<RetainedBecause>> {
-    let pending = record.not_due_firsts(now);
-    let marks = record.thin_marks(now);
-    let names: Vec<SnapshotName> = files.iter().map(|o| o.name).collect();
-    let abandoned = record.abandoned_names(&names, now);
-    let rules = ThinRules {
-        newest: record.newest.and_then(Newest::name),
-        restore: record.restore.and_then(|r| r.target.name()),
-        floor: record.floor_at(now).and_then(Newest::name),
-        pending: &pending,
-        marks: &marks,
-        abandoned: &abandoned,
-        retention_days,
-    };
-    thin(files, &rules, Timestamp::from_millis(now))
+    record.thin_snapshots(files, retention_days, Timestamp::from_millis(now))
 }
 
 /// Whose keeps of snapshot `at` go when `by` stops keeping it. A keep is the app's, not one
@@ -956,7 +943,7 @@ fn keep_in(
     r: &mut StoreRecord,
     name: Newest,
     keeper: Keeper,
-    bytes: u64,
+    files: &[SnapshotObject],
     max: u32,
     now: i64,
 ) -> Result<KeepChange, ApiError> {
@@ -968,14 +955,14 @@ fn keep_in(
             "This store already keeps {max} snapshots. Stop keeping one first."
         )));
     }
-    // An operator's keep counts against nobody: it adds no bytes, and is never undone for
-    // the account's allowance.
-    let counted = !keeper.operator && !mark.is_some_and(|m| m.counts_at(now));
+    let before = r.kept_bytes;
     let previous = mark.and_then(|m| m.keep_for_undo(keeper.by));
-    // ponytail: each kept point counts its whole path; points that share files (change
-    // files of one chain) count them twice until keeps are counted from one listing
-    r.keep(name, keeper, bytes, now).map_err(marks_full)?;
-    Ok(KeepChange { previous, counted })
+    r.keep(name, keeper, 0, now).map_err(marks_full)?;
+    if !keeper.operator {
+        r.recount_kept(files, now)
+            .ok_or_else(|| ApiError::unavailable(2))?;
+    }
+    Ok(KeepChange { previous, counted: r.kept_bytes > before })
 }
 
 /// A shared app's entire usage is in the candidate for the conditional write.
@@ -1000,6 +987,7 @@ async fn fits_owner_after_keep(
     name: SnapshotName,
     keeper: Keeper,
     change: KeepChange,
+    place: &dyn SnapshotPlace,
 ) -> Result<(), ApiError> {
     if after.shared || !change.counted {
         return Ok(());
@@ -1016,6 +1004,7 @@ async fn fits_owner_after_keep(
     if used <= limit {
         return Ok(());
     }
+    let files = place.files(after.id).await?;
     let now = edge.now();
     let at = Newest::from(name);
     edge.finish_change(
@@ -1035,9 +1024,10 @@ async fn fits_owner_after_keep(
             if let Some(&current) = current {
                 r.undo_keep(at, current, change.previous, now);
             }
+            r.recount_kept(&files, now).ok_or_else(|| ApiError::unavailable(2))
         },
     )
-    .await?;
+    .await?.transpose()?;
     Err(keep_quota())
 }
 
@@ -1052,14 +1042,18 @@ async fn undo_keep(
     name: SnapshotName,
     keeper: Keeper,
     change: KeepChange,
+    files: &[SnapshotObject],
 ) -> Result<(), ApiError> {
     let now = edge.now();
     edge.finish_change(
         store,
         |old, new| mark_events(edge, None, name, old, new),
-        |r| r.undo_keep(name.into(), keeper, change.previous, now),
+        |r| {
+            r.undo_keep(name.into(), keeper, change.previous, now);
+            r.recount_kept(files, now).ok_or_else(|| ApiError::unavailable(2))
+        },
     )
-    .await?;
+    .await?.transpose()?;
     Ok(())
 }
 
@@ -1341,6 +1335,20 @@ impl<'a> Listing<'a> {
                 .div_euclid(HOUR_MS)
                 .saturating_mul(HOUR_MS)
         };
+        let files = restore_files(self.files);
+        let floor = self.record.floor_at(self.now).and_then(Newest::name);
+        order.retain(|&i| {
+            let name = self.files[i].name;
+            complete_restore_point(&files, name, floor)
+                && !self.record.marks.iter().any(|m| {
+                    m.name == name.into()
+                        && m.delete_due_ms.is_some_and(|due| due <= self.now)
+                        && !matches!(
+                            self.labels[i],
+                            Some(RetainedBecause::Newest | RetainedBecause::Restore)
+                        )
+                })
+        });
         let folded = |i: &usize| self.labels[*i] == Some(RetainedBecause::Chain);
         let items = order
             .iter()
@@ -1706,12 +1714,11 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
                 mark.by_key = by_key;
             }
             let kept = if keep {
-                let bytes = newest.name().map_or(0, |n| restore_bytes(&files, n));
                 Some(keep_in(
                     r,
                     newest,
                     keeper,
-                    bytes,
+                    &files,
                     config.kept_snapshots_per_store,
                     now,
                 )?)
@@ -1724,7 +1731,7 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
         .await?;
     let name = newest.name().ok_or_else(ApiError::internal)?;
     if let Some(kept) = kept {
-        fits_owner_after_keep(edge, &after.value, name, keeper, kept).await?;
+        fits_owner_after_keep(edge, &after.value, name, keeper, kept, &*place).await?;
     }
     if created {
         set_text(edge, id, name, own_name.map(Some), note.map(Some)).await?;
@@ -1838,7 +1845,11 @@ async fn change_marks(
 ) -> Result<StoreRecord, ApiError> {
     let record = &a.store.value;
     let files = place.files(record.id).await?;
-    if !files.iter().any(|o| o.name == name) {
+    if !complete_restore_point(
+        &restore_files(&files),
+        name,
+        record.floor_at(edge.now()).and_then(Newest::name),
+    ) {
         return Err(no_snapshot());
     }
     if kept.is_none() && deleted.is_none() {
@@ -1858,12 +1869,11 @@ async fn change_marks(
                 let mut keep = None;
                 match kept {
                     Some(true) => {
-                        let bytes = restore_bytes(&files, name);
                         keep = Some(keep_in(
                             r,
                             at,
                             keeper,
-                            bytes,
+                            &files,
                             config.kept_snapshots_per_store,
                             now,
                         )?);
@@ -1878,6 +1888,8 @@ async fn change_marks(
                         for by in released_with(r, at, keeper.by) {
                             r.release(at, by, now);
                         }
+                        r.recount_kept(&files, now)
+                            .ok_or_else(|| ApiError::unavailable(2))?;
                         if unheld {
                             let mark = r.mark_of(at, now).map_err(marks_full)?;
                             mark.delete_due_ms = Some(now.saturating_add(UNDO_WINDOW_MS));
@@ -1921,11 +1933,16 @@ async fn change_marks(
     if let Some(keep) = keep {
         // Written first, then the listing: a thinning that raced the keep is seen here, and
         // the keep goes with the file.
-        if !place.files(record.id).await?.iter().any(|o| o.name == name) {
-            undo_keep(edge, record.id, name, keeper, keep).await?;
+        let current_files = place.files(record.id).await?;
+        if !complete_restore_point(
+            &restore_files(&current_files),
+            name,
+            after.value.floor_at(now).and_then(Newest::name),
+        ) {
+            undo_keep(edge, record.id, name, keeper, keep, &current_files).await?;
             return Err(snapshot_gone());
         }
-        fits_owner_after_keep(edge, &after.value, name, keeper, keep).await?;
+        fits_owner_after_keep(edge, &after.value, name, keeper, keep, place).await?;
     }
     Ok(after.value)
 }
@@ -2380,9 +2397,8 @@ impl Drop for Driving {
 /// router may have stopped. The reconcile leader runs it, one router at a time. It gives
 /// each such restore `RESTORE_OPEN_MS` plus `RESTORE_REDRIVE_MS` from when it starts
 /// driving it, so a restore left waiting through a long outage is still opened, and one
-/// whose route's loop runs is ended by that loop first. It knows no restore before the one
-/// it drives, so one it ends leaves the store with no last restore; it ends one whose
-/// save is refused only `RESTORE_REDRIVE_MS` after the refusal, by when the route's own
+/// whose route's loop runs is ended by that loop first. The record carries the earlier
+/// restore if this request is withdrawn. The driver ends one whose save is refused only `RESTORE_REDRIVE_MS` after the refusal, by when the route's own
 /// loop, which knows the restore before, has ended it if it runs. A restore an operator
 /// asked for (`knoggin admin restore`) is left to the store's next open, as that command
 /// says.

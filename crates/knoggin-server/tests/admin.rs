@@ -2795,7 +2795,7 @@ async fn nine_cancelled_restores_keep_eight_copies_apart_and_a_restore_still_wor
         .unwrap();
     let prefix = names::snapshot_prefix(a.store);
     let remove_at = |key: &str| {
-        let name = names::name_in(&prefix, key).unwrap().to_string();
+        let name = names::name_in(&prefix, key).unwrap().name.to_string();
         list["items"]
             .as_array()
             .unwrap()
@@ -2823,7 +2823,7 @@ async fn nine_cancelled_restores_keep_eight_copies_apart_and_a_restore_still_wor
     assert_eq!(record.value.abandoned.len(), 8);
     assert!(record.value.abandoned.iter().all(|r| !r.evicted()));
     // A restore of the newest copy still works: it counts as its target.
-    let newest_copy = names::name_in(&prefix, &copies[8]).unwrap();
+    let newest_copy = names::name_in(&prefix, &copies[8]).unwrap().name;
     let newest_copy = knoggin_state::record::Newest::from(newest_copy);
     let c = restore_through(&rig, &admin, a, &mut c, newest_copy, UNDO).await;
     assert_eq!(
@@ -2844,7 +2844,7 @@ async fn a_copy_pushed_out_by_a_ninth_cancelled_restore_is_never_restored() {
     let a = rig.account().await;
     let (before, copies, _) = nine_cancelled_undo_restores(&rig, &admin, a, false).await;
     let prefix = names::snapshot_prefix(a.store);
-    let oldest = names::name_in(&prefix, &copies[0]).unwrap();
+    let oldest = names::name_in(&prefix, &copies[0]).unwrap().name;
     let short = Duration::from_millis(10);
     let every_flag = [
         NO_FLAGS,
@@ -2932,7 +2932,7 @@ async fn a_late_upload_into_a_pushed_out_range_is_never_loaded() {
     assert_eq!(listed(&c, a).await, ["kept"], "never loaded");
     assert_eq!(ranges().await, (9, 1));
     let prefix = names::snapshot_prefix(a.store);
-    let late = names::name_in(&prefix, &held_back[0].0).unwrap();
+    let late = names::name_in(&prefix, &held_back[0].0).unwrap().name;
     let e = admin
         .restore(a.store, late, UNDO, Duration::from_millis(10))
         .await
@@ -3044,7 +3044,7 @@ async fn an_upload_for_a_restore_of_a_pushed_out_copy_counts_as_the_snapshot_it_
     let (cut_off, g) = successor(&rig, a).await;
     assert_eq!(listed(&cut_off, a).await, ["kept"]);
     let prefix = names::snapshot_prefix(a.store);
-    let oldest = Newest::from(names::name_in(&prefix, &copies[0]).unwrap());
+    let oldest = Newest::from(names::name_in(&prefix, &copies[0]).unwrap().name);
     let upload = newest(g, 1_000);
     let now = rig.clock.now();
     rig.stores
@@ -3396,7 +3396,7 @@ async fn a_restores_undo_point_is_what_the_store_held_even_uncommitted() {
     let prefix = names::snapshot_prefix(a.store);
     let upload = support::snapshots(&rig, a.store)
         .iter()
-        .filter_map(|k| names::name_in(&prefix, k))
+        .filter_map(|k| names::name_in(&prefix, k).map(|f| f.name))
         .max()
         .unwrap();
     assert_eq!(recorded(&rig, a).await, first, "nothing committed");
@@ -3460,7 +3460,7 @@ async fn a_restores_undo_point_is_what_the_store_held_even_uncommitted() {
     // `--at` picks the newest snapshot at or before a time.
     let newest = support::snapshots(&rig, a.store)
         .iter()
-        .filter_map(|k| names::name_in(&prefix, k))
+        .filter_map(|k| names::name_in(&prefix, k).map(|f| f.name))
         .max()
         .unwrap();
     assert_eq!(
@@ -3515,4 +3515,45 @@ async fn an_unreadable_restore_snapshot_fails_and_the_store_opens_from_its_newes
         )
         .await;
     assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn the_admin_snapshot_list_prints_the_restore_path() {
+    use knoggin_core::snapshot::SnapshotFile;
+
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let now = Timestamp::from_millis(rig.clock.now());
+    let base = SnapshotName::new(7, 1).unwrap();
+    let mid = SnapshotName::new(7, 2).unwrap();
+    let tip = SnapshotName::new(8, 1).unwrap();
+    let path = [
+        names::snapshot_key(a.store, base),
+        names::file_key(
+            a.store,
+            SnapshotFile {
+                name: mid,
+                prev: Some(base),
+            },
+        ),
+        names::file_key(
+            a.store,
+            SnapshotFile {
+                name: tip,
+                prev: Some(mid),
+            },
+        ),
+    ];
+    for key in &path {
+        rig.storage.insert(key, vec![1; 9], now);
+    }
+    let list = admin.snapshots(a.store, 7).await.unwrap();
+    let latest = &list["items"][0];
+    assert_eq!(latest["storage"], "changes");
+    assert_eq!(latest["prev"], mid.to_string());
+    assert_eq!(latest["chain"], serde_json::json!(path));
+    rig.storage.remove(&path[0]);
+    let list = admin.snapshots(a.store, 7).await.unwrap();
+    assert_eq!(list["items"][0]["chain"], serde_json::Value::Null);
 }

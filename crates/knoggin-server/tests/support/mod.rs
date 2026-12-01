@@ -55,8 +55,12 @@ use uuid::Uuid;
 pub struct Options {
     /// Links point at the blob route.
     pub one_host: bool,
+    /// Load a master key set that can unwrap old files and wraps with a new key.
+    pub rotated_keys: bool,
     /// `limits.upload_bytes_per_hour`.
     pub upload_bytes_per_hour: u64,
+    /// `limits.download_bytes_per_hour`.
+    pub download_bytes_per_hour: u64,
     /// `containers.memory_mib` in bytes, for the broker's size bound.
     pub memory_limit_bytes: u64,
     /// `limits.stored_bytes_per_user`.
@@ -69,7 +73,9 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             one_host: true,
+            rotated_keys: false,
             upload_bytes_per_hour: u64::MAX,
+            download_bytes_per_hour: u64::MAX,
             memory_limit_bytes: 1 << 30,
             stored_bytes_per_user: None,
             stored_bytes_per_shared_app: None,
@@ -219,8 +225,12 @@ impl Rig {
         let stores = Stores::new(db.clone(), fields);
         let leases = Leases::new(db.clone());
         let keys_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut key_set = knoggin_crypto::testing::test_key_set();
+        if options.rotated_keys {
+            key_set.rotate().unwrap();
+        }
         let keys: Arc<dyn KeyProvider> = Arc::new(DownKeys {
-            inner: knoggin_crypto::testing::test_provider(),
+            inner: knoggin_crypto::LocalKeyProvider::new(key_set),
             down: keys_down.clone(),
         });
         let storage = Arc::new(MemoryStorage::start(clock.clock()).await.unwrap());
@@ -277,6 +287,7 @@ impl Rig {
         let config = BrokerConfig {
             secret: secret.clone(),
             leases: leases.clone(),
+            meta: knoggin_state::Meta::new(db.clone()),
             stores: stores.clone(),
             keys: keys.clone(),
             storage: Arc::new(storage.without_delete()),
@@ -284,6 +295,7 @@ impl Rig {
             link_ttl: Duration::from_secs(300),
             memory_limit_bytes: options.memory_limit_bytes,
             upload_bytes_per_hour: options.upload_bytes_per_hour,
+            download_bytes_per_hour: options.download_bytes_per_hour,
             retention_days: 7,
             stored_bytes_per_user: options.stored_bytes_per_user,
             stored_bytes_per_shared_app: options.stored_bytes_per_shared_app,
