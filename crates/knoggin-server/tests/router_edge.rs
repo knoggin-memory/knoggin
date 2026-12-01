@@ -47,6 +47,8 @@ const HOST: &str = "127.0.0.1:8080";
 
 struct App {
     router: Router,
+    edge: EdgeState,
+    fields: Arc<knoggin_state::FieldKeys>,
     fleet: Arc<Fleet>,
     launcher: Arc<FakeLauncher>,
     storage: Arc<MemoryStorage>,
@@ -148,7 +150,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
         },
     );
     let router = public_router(
-        edge,
+        edge.clone(),
         fleet.clone(),
         modes,
         Duration::from_secs(20),
@@ -157,6 +159,8 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
     );
     App {
         router,
+        edge,
+        fields: fields.clone(),
         fleet,
         launcher,
         storage,
@@ -451,6 +455,56 @@ async fn the_store_status_does_not_wake_a_container_and_the_admin_status_counts(
     )
     .await;
     assert_eq!(json(r).await["pool"]["launchesStopped"], true);
+}
+
+/// The reconcile loop's leader, given the router's edge, opens the store of a restore that
+/// still waits 5 minutes after it was asked for, as the route that took it would: that
+/// router may have stopped. The open claims a container for the store.
+#[tokio::test]
+async fn the_reconcile_leader_opens_the_store_of_a_restore_that_still_waits() {
+    use knoggin_state::record::{Actor, RestoreAsk};
+    let a = app(wide(), wide()).await;
+    let target: knoggin_core::snapshot::SnapshotName = "0000000001-0000000001".parse().unwrap();
+    let now = a.clock.now();
+    knoggin_state::Stores::new(a.db.clone(), a.fields.clone())
+        .update(a.user, a.store, |r| {
+            let ask = RestoreAsk {
+                id: Uuid::now_v7(),
+                target: target.into(),
+                by: Actor::User(a.user),
+                person: true,
+                undo_forgets: false,
+                below_floor: false,
+                undoes: None,
+                scope_restore: None,
+            };
+            r.begin_restore(&ask, now).unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    a.clock.advance(10 * 60_000);
+    assert_eq!(a.launcher.handles().len(), 0);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::spawn(knoggin_server::reconcile::run(
+        a.fleet.clone(),
+        None,
+        Some(a.edge.clone()),
+        async {
+            let _ = stopped.await;
+        },
+    ));
+    let mut opened = false;
+    for _ in 0..200 {
+        if !a.launcher.handles().is_empty() {
+            opened = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = stop.send(());
+    task.await.unwrap();
+    assert!(opened, "the leader opened the store for the restore");
 }
 
 #[tokio::test]

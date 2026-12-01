@@ -2756,6 +2756,26 @@ async fn a_restore_that_ends_takes_back_the_park_its_close_asked_for() {
     still_serves(&w, &f, u, held).await;
 }
 
+/// A close with no answer whose park request cannot be recorded fails `unavailable`
+/// instead of waiting for a park nobody asked for: the restore's open tries again.
+#[tokio::test]
+async fn a_close_with_no_answer_and_no_recorded_park_fails() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let app = w.app(u, false, false).await;
+    warm(&f, u).await;
+    let place = RouterPlace::new(f.clone());
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    *w.flaky.fail.lock().unwrap() = Some("lease#");
+    let e = place.call(app.id, StoreVerb::Close).await.unwrap_err();
+    *w.flaky.fail.lock().unwrap() = None;
+    assert_eq!(e.code, Code::Unavailable);
+    assert_eq!(w.lease(u).await.park_requested(), None);
+}
+
 /// A save that a container refuses for the storage allowance or the upload budget reaches
 /// the store call's caller as that refusal, not as a plain `unavailable`.
 #[tokio::test]

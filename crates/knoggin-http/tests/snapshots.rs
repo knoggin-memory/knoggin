@@ -933,7 +933,7 @@ async fn a_restore_left_waiting_that_never_opens_ends_after_its_own_routers_loop
 
 /// Waits until the store's waiting restore has ended and left it with no last restore.
 async fn ended_with_no_last_restore(env: &EdgeEnv) {
-    for _ in 0..1000 {
+    for _ in 0..3000 {
         let r = env.local(Method::GET, &restore_path(env), None).await;
         if r.status == StatusCode::NOT_FOUND {
             return;
@@ -1005,6 +1005,96 @@ async fn the_leader_ends_a_restore_whose_save_is_refused_only_5_minutes_later() 
     assert_eq!(r.json["state"], "waiting", "{}", r.json);
     env.clock.advance(5 * MINUTE);
     ended_with_no_last_restore(&env).await;
+}
+
+/// A state database whose next `gets` reads and `writes` writes fail, as an outage would.
+#[derive(Debug)]
+struct Outage {
+    inner: std::sync::Arc<dyn knoggin_state::StateDb>,
+    gets: std::sync::atomic::AtomicU32,
+    writes: std::sync::atomic::AtomicU32,
+}
+
+impl Outage {
+    fn hit(n: &std::sync::atomic::AtomicU32) -> Result<(), knoggin_state::StateError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match n.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+            Ok(_) => Err(knoggin_state::StateError::Unavailable("a test's outage".into())),
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl knoggin_state::StateDb for Outage {
+    async fn get(
+        &self,
+        pk: &str,
+        sk: &str,
+    ) -> Result<Option<knoggin_state::Item>, knoggin_state::StateError> {
+        Self::hit(&self.gets)?;
+        self.inner.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        sk_prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.query(pk, sk_prefix, limit, after).await
+    }
+
+    async fn write(
+        &self,
+        writes: Vec<knoggin_state::Write>,
+    ) -> Result<(), knoggin_state::StateError> {
+        Self::hit(&self.writes)?;
+        self.inner.write(writes).await
+    }
+
+    async fn scan(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<knoggin_state::Item>, knoggin_state::StateError> {
+        self.inner.scan(after, limit).await
+    }
+}
+
+/// A restore left waiting by a router that stopped is driven by another router, the
+/// leader. Reads and writes of the record that fail on the way are tried again, and the
+/// restore still ends when its time is up.
+#[tokio::test]
+async fn another_router_ends_a_waiting_restore_through_failed_reads_and_writes() {
+    use knoggin_http::edge::snapshots::drive_waiting_restores;
+    use std::sync::atomic::Ordering::SeqCst;
+    let env = env().await;
+    remember(&env, "first").await;
+    let first: SnapshotName = point(&env).await.parse().unwrap();
+    remember(&env, "second").await;
+    saved(&env).await;
+    left_waiting(&env, first).await;
+    let db = std::sync::Arc::new(Outage {
+        inner: env.db.clone(),
+        gets: 0.into(),
+        writes: 0.into(),
+    });
+    let (leader, leaders) = env.another_edge(db.clone()).await;
+    *leaders.refuse_opens.lock().unwrap() = u32::MAX;
+    env.clock.advance(5 * MINUTE);
+    drive_waiting_restores(&leader).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    db.gets.store(2, SeqCst);
+    db.writes.store(2, SeqCst);
+    env.clock.advance(3 * HOUR + 5 * MINUTE);
+    ended_with_no_last_restore(&env).await;
+    assert_eq!(
+        (db.gets.load(SeqCst), db.writes.load(SeqCst)),
+        (0, 0),
+        "every failure was met"
+    );
 }
 
 /// Two routers drive the same restore: the one that took it, and the leader once it has
