@@ -69,11 +69,10 @@ impl Saved {
                 };
                 (file, content, mark)
             }
-            _ => (
-                SnapshotFile { name, prev: None },
-                store.encode(),
-                store.dirty_mark(),
-            ),
+            _ => {
+                let (content, mark) = store.encode_full();
+                (SnapshotFile { name, prev: None }, content, mark)
+            }
         };
         if stored {
             self.files.push((file, content));

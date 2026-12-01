@@ -65,12 +65,19 @@ fn split_touched<K>(
 }
 
 impl Store {
-    /// The mark a save takes when it encodes a full copy.
-    pub fn dirty_mark(&self) -> DirtyMark {
+    /// What has been touched up to now. Taken with the content it covers, in the same read.
+    fn dirty_mark(&self) -> DirtyMark {
         DirtyMark {
             seq: self.dirty.seq,
             changes: self.changes,
         }
+    }
+
+    /// The full copy's content ([`Store::encode`]) and the mark to clear after a good save,
+    /// taken in the same read so that a write landing between them cannot be cleared
+    /// without being in the file.
+    pub fn encode_full(&self) -> (Vec<u8>, DirtyMark) {
+        (self.encode(), self.dirty_mark())
     }
 
     /// The change content since the last cleared mark, built on `prev` (the last saved
@@ -160,12 +167,18 @@ impl Store {
 
     /// Forgets everything touched at or before `mark`, and takes its counters as those of
     /// the last saved snapshot. Called under the write lock after a good save; a failed save
-    /// changes nothing, so the next one encodes a superset.
+    /// changes nothing, so the next one encodes a superset. A mark older than the last one
+    /// cleared changes nothing, so saves cleared out of order never move the saved counters
+    /// back.
     pub fn clear_dirty(&mut self, mark: DirtyMark) {
         fn keep_after<K: Ord>(touched: &mut BTreeMap<K, u64>, mark: u64) {
             touched.retain(|_, seq| *seq > mark);
         }
         let d = &mut self.dirty;
+        if mark.seq < d.cleared {
+            return;
+        }
+        d.cleared = mark.seq;
         keep_after(&mut d.memories, mark.seq);
         keep_after(&mut d.vectors, mark.seq);
         keep_after(&mut d.edges, mark.seq);

@@ -87,6 +87,8 @@ pub(crate) struct Dirty {
     pub(crate) all: Option<u64>,
     /// The counters of the last saved snapshot: the state the next change file applies to.
     pub(crate) saved: ChangeCounters,
+    /// The touch of the last cleared mark.
+    pub(crate) cleared: u64,
     pub(crate) memories: BTreeMap<MemoryId, u64>,
     pub(crate) vectors: BTreeMap<MemoryId, u64>,
     pub(crate) edges: BTreeMap<EdgeKey, u64>,

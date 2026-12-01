@@ -28,8 +28,8 @@ struct Chain {
 impl Chain {
     /// Saves a full copy of `s` as name 1.
     fn begin(s: &mut Store) -> Self {
-        let base = s.encode();
-        s.clear_dirty(s.dirty_mark());
+        let (base, mark) = s.encode_full();
+        s.clear_dirty(mark);
         Self {
             base,
             files: Vec::new(),
@@ -396,6 +396,44 @@ fn writes_during_a_save_go_into_the_next_change_file() {
     ));
     chain.tip = name(2);
     assert_eq!(touched(&s).memories, [mid(1), mid(3)]);
+    chain.save(&mut s);
+    chain.reopens_as(&s);
+}
+
+#[test]
+fn a_full_copy_carries_the_mark_of_its_own_content() {
+    let mut s = store();
+    save(&mut s, 1, "alpha");
+    // Encoded under one read: memory 2 lands during the upload and is not in the file.
+    let (base, mark) = s.encode_full();
+    save(&mut s, 2, "beta");
+    s.clear_dirty(mark);
+    assert_eq!(touched(&s).memories, [mid(2)]);
+    let mut chain = Chain {
+        base,
+        files: Vec::new(),
+        tip: name(1),
+    };
+    chain.save(&mut s);
+    chain.reopens_as(&s);
+}
+
+#[test]
+fn a_mark_older_than_the_last_cleared_one_changes_nothing() {
+    let mut s = store();
+    save(&mut s, 1, "alpha");
+    let mut chain = Chain::begin(&mut s);
+    save(&mut s, 2, "beta");
+    // A save on the full copy whose answer is late; the next save, on the same file, is
+    // cleared first.
+    let (_, late) = s.encode_changes(chain.tip);
+    save(&mut s, 3, "gamma");
+    chain.save(&mut s);
+    let after = s.dirty.saved;
+    s.clear_dirty(late);
+    assert_eq!(s.dirty.saved, after, "saved counters never move back");
+    save(&mut s, 4, "delta");
+    assert_eq!(touched(&s).memories, [mid(4)]);
     chain.save(&mut s);
     chain.reopens_as(&s);
 }

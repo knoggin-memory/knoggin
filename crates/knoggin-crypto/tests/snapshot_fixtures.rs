@@ -600,8 +600,9 @@ fn chain_store() -> Store {
 fn write_v1_chain_fixtures() {
     let mut files: Vec<(SnapshotFile, Vec<u8>)> = Vec::new();
     let mut s = chain_store();
+    let (_, mark) = s.encode_full();
     files.push((chain_file(0), s.encode_as(WRITTEN_BY)));
-    s.clear_dirty(s.dirty_mark());
+    s.clear_dirty(mark);
 
     // File 2: a vector lands, a reinforcement, a new memory, a policy, an entry.
     let model = FakeProvider::new().identity().clone();
