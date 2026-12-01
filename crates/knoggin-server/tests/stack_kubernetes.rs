@@ -12,8 +12,9 @@
 //! 8. upgrades to another image and another memory size move claims to new pods;
 //! 9. without the network policies a new pod still serves and the routers warn;
 //! 10. a missing runtime class stops new routers at start while the old ones answer;
-//! 11. uninstall parks everyone and leaves no user pod; a reinstall over the kept
-//!     database launches pods again and recalls the memory of step 3.
+//! 11. uninstall parks a claimed pod and leaves no user pod; an install without hooks
+//!     over the kept database launches nothing, and an install with them launches pods
+//!     again and recalls what the parked pod saved.
 //!
 //! The harness is `support/kind.rs`; without its three variables the tests return at once.
 #![allow(
@@ -110,7 +111,7 @@ async fn suite(mode: Mode) {
     missing_runtime(&r, &ana, first).await;
 
     eprintln!("step 11: uninstall and install again");
-    uninstall_and_reinstall(&r, first).await;
+    uninstall_and_reinstall(&r, &ana, first).await;
 }
 
 /// The summaries `cred` recalls, with status 0 when the request did not reach a router
@@ -503,7 +504,7 @@ async fn network_from_user_pod(r: &Release, pod: &Value) {
         ("cluster API".into(), api_host, api_port),
         ("DNS over TCP".into(), dns.clone(), "53".into()),
         ("kubelet".into(), node, "10250".into()),
-        ("metadata".into(), "169.254.169.254".into(), "80".into()),
+        ("metadata".into(), METADATA.into(), "80".into()),
         ("outside".into(), "1.1.1.1".into(), "443".into()),
     ];
     let mut script = String::new();
@@ -515,7 +516,18 @@ async fn network_from_user_pod(r: &Release, pod: &Value) {
     script.push_str(&format!(
         "if timeout 5 nslookup kubernetes.default.svc.cluster.local {dns} >/dev/null 2>&1; then echo 'DNS: open'; else echo 'DNS: closed'; fi\n"
     ));
+    metadata_listener(r).await;
     let out = probe(r, &name, &script).await;
+    r.kind
+        .kubectl_ok(&["delete", "pod", "-n", kind::DEPS, "metadata-listener"]);
+    r.kind.on_node(&[
+        "ip",
+        "address",
+        "del",
+        &format!("{METADATA}/32"),
+        "dev",
+        "lo",
+    ]);
     let expect = |label: &str, state: &str| {
         assert!(
             out.lines().any(|l| l == format!("{label}: {state}")),
@@ -527,6 +539,81 @@ async fn network_from_user_pod(r: &Release, pod: &Value) {
         expect(label, "closed");
     }
     expect("DNS", "closed");
+}
+
+/// The address clouds serve instance metadata on.
+const METADATA: &str = "169.254.169.254";
+
+/// Kind has no metadata service, so a closed metadata address would prove nothing. This
+/// puts the address on the node and a listener on its port 80 (a host-network pod in the
+/// stand-ins' namespace), and checks that a pod no network policy fences reaches it.
+async fn metadata_listener(r: &Release) {
+    r.kind.on_node(&[
+        "ip",
+        "address",
+        "replace",
+        &format!("{METADATA}/32"),
+        "dev",
+        "lo",
+    ]);
+    let listener = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": "metadata-listener", "namespace": kind::DEPS },
+        "spec": {
+            "hostNetwork": true,
+            "restartPolicy": "Never",
+            "containers": [{
+                "name": "listen",
+                "image": pinned_image("busybox"),
+                "command": ["httpd", "-f", "-p", format!("{METADATA}:80"), "-h", "/"],
+            }],
+        },
+    });
+    r.kind.feed("create", &listener.to_string());
+    let out = run_in_deps(
+        r,
+        "metadata-check",
+        &format!(
+            "for i in $(seq 60); do if nc -z -w 2 {METADATA} 80; then echo open; exit 0; fi; \
+             sleep 1; done; echo closed"
+        ),
+    )
+    .await;
+    assert_eq!(
+        out.trim(),
+        "open",
+        "the metadata listener does not answer a pod without network policy"
+    );
+}
+
+/// Runs `script` in a busybox pod in the stand-ins' namespace, which no network policy
+/// selects, and returns its output.
+async fn run_in_deps(r: &Release, pod: &str, script: &str) -> String {
+    let manifest = json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": pod, "namespace": kind::DEPS },
+        "spec": {
+            "restartPolicy": "Never",
+            "containers": [{
+                "name": "run",
+                "image": pinned_image("busybox"),
+                "command": ["sh", "-c", script],
+            }],
+        },
+    });
+    r.kind.feed("create", &manifest.to_string());
+    let done = eventually(Duration::from_secs(180), || async {
+        r.pod(kind::DEPS, pod).is_some_and(|p| {
+            p["status"]["phase"] == "Succeeded" || p["status"]["phase"] == "Failed"
+        })
+    })
+    .await;
+    assert!(done, "{pod} did not finish");
+    let out = r.logs(kind::DEPS, pod, "run", false);
+    r.kind.kubectl_ok(&["delete", "pod", "-n", kind::DEPS, pod]);
+    out
 }
 
 /// Runs `script` in an ephemeral busybox container of `pod`, as the cluster admin, and
@@ -694,9 +781,12 @@ fn admission(r: &Release, live: &Value) {
         return;
     }
 
-    // Cluster mode: one refused pod per rule, with the rule's message where the policy is
-    // the only thing that refuses it.
-    let refused: Vec<(&str, Change, Option<&str>)> = vec![
+    // Cluster mode: one refused pod per rule, each with the rule's own message.
+    let memory_rule = format!(
+        "a user pod's memory request equals its limit, which is above 0 and at most {MEMORY}Mi"
+    );
+    let cpu_rule = "a user pod has a CPU limit above 0 and at most 1000m";
+    let refused: Vec<(&str, Change, &str)> = vec![
         (
             "two containers",
             |p| {
@@ -705,7 +795,7 @@ fn admission(r: &Release, live: &Value) {
                 second["name"] = json!("second");
                 p["spec"]["containers"] = json!([c, second]);
             },
-            Some("a user pod has exactly one container"),
+            "a user pod has exactly one container",
         ),
         (
             "an init container",
@@ -715,21 +805,14 @@ fn admission(r: &Release, live: &Value) {
                 c["env"] = json!([]);
                 p["spec"]["initContainers"] = json!([c]);
             },
-            Some("a user pod has no init containers"),
-        ),
-        (
-            "an ephemeral container",
-            |p| {
-                p["spec"]["ephemeralContainers"] = json!([{ "name": "debug", "image": "busybox" }]);
-            },
-            None,
+            "a user pod has no init containers",
         ),
         (
             "a volume",
             |p| {
                 p["spec"]["volumes"] = json!([{ "name": "scratch", "emptyDir": {} }]);
             },
-            Some("a user pod has no volumes"),
+            "a user pod has no volumes",
         ),
         (
             "envFrom",
@@ -737,7 +820,7 @@ fn admission(r: &Release, live: &Value) {
                 p["spec"]["containers"][0]["envFrom"] =
                     json!([{ "configMapRef": { "name": "x" } }]);
             },
-            Some("a user pod has no envFrom"),
+            "a user pod has no envFrom",
         ),
         (
             "an image by tag",
@@ -749,7 +832,7 @@ fn admission(r: &Release, live: &Value) {
                 let repository = image.split('@').next().unwrap().to_owned();
                 p["spec"]["containers"][0]["image"] = json!(format!("{repository}:latest"));
             },
-            Some("a user pod runs the release's image, by digest"),
+            "a user pod runs the release's image, by digest",
         ),
         (
             "another repository",
@@ -762,7 +845,7 @@ fn admission(r: &Release, live: &Value) {
                 p["spec"]["containers"][0]["image"] =
                     json!(format!("ghcr.io/other/knoggin@{digest}"));
             },
-            Some("a user pod runs the release's image, by digest"),
+            "a user pod runs the release's image, by digest",
         ),
         (
             "a non-Knoggin environment name",
@@ -772,7 +855,7 @@ fn admission(r: &Release, live: &Value) {
                     .unwrap()
                     .push(json!({ "name": "LD_PRELOAD", "value": "/x.so" }));
             },
-            Some("a user pod's environment names are KNOGGIN_ settings"),
+            "a user pod's environment names are KNOGGIN_ settings",
         ),
         (
             "another pod's Secret",
@@ -780,7 +863,7 @@ fn admission(r: &Release, live: &Value) {
                 p["spec"]["containers"][0]["env"][1]["valueFrom"]["secretKeyRef"]["name"] =
                     json!("knoggin-user-other");
             },
-            Some("a user pod reads only its own launch Secret"),
+            "a user pod reads only its own launch Secret",
         ),
         (
             "a field reference",
@@ -790,14 +873,14 @@ fn admission(r: &Release, live: &Value) {
                 .unwrap()
                 .push(json!({ "name": "KNOGGIN_NODE", "valueFrom": { "fieldRef": { "fieldPath": "spec.nodeName" } } }));
             },
-            Some("a user pod reads only its own launch Secret"),
+            "a user pod reads only its own launch Secret",
         ),
         (
             "another service account",
             |p| {
                 p["spec"]["serviceAccountName"] = json!("default");
             },
-            Some("a user pod runs as the user service account"),
+            "a user pod runs as the user service account",
         ),
         (
             "a service account token",
@@ -805,7 +888,7 @@ fn admission(r: &Release, live: &Value) {
                 p["spec"]["automountServiceAccountToken"] = json!(true);
             },
             // The API server adds the token as a projected volume, refused first.
-            Some("a user pod has no volumes"),
+            "a user pod has no volumes",
         ),
         (
             "cluster DNS",
@@ -813,57 +896,29 @@ fn admission(r: &Release, live: &Value) {
                 p["spec"]["dnsPolicy"] = json!("ClusterFirst");
                 p["spec"].as_object_mut().unwrap().remove("dnsConfig");
             },
-            Some("a user pod has no DNS"),
+            "a user pod has no DNS",
         ),
         (
             "restarts",
             |p| {
                 p["spec"]["restartPolicy"] = json!("Always");
             },
-            Some("a user pod is never restarted"),
-        ),
-        (
-            "the host network",
-            |p| {
-                p["spec"]["hostNetwork"] = json!(true);
-            },
-            None,
-        ),
-        (
-            "the host PID namespace",
-            |p| {
-                p["spec"]["hostPID"] = json!(true);
-            },
-            None,
-        ),
-        (
-            "a host port",
-            |p| {
-                p["spec"]["containers"][0]["ports"] =
-                    json!([{ "containerPort": 8443, "hostPort": 8443 }]);
-            },
-            None,
-        ),
-        (
-            "a runtime class",
-            |p| {
-                p["spec"]["runtimeClassName"] = json!("runc");
-            },
-            None,
+            "a user pod is never restarted",
         ),
         (
             "another user",
             |p| {
                 p["spec"]["securityContext"]["runAsUser"] = json!(1000);
             },
-            Some("a user pod runs as 65532:65532"),
+            "a user pod runs as 65532:65532, non-root, with the runtime's default seccomp profile and no \
+             other security profile",
         ),
         (
             "the container's own user",
             |p| {
                 p["spec"]["containers"][0]["securityContext"]["runAsUser"] = json!(1000);
             },
-            Some("a user pod's container keeps the pod's user, group and profiles"),
+            "a user pod's container keeps the pod's user, group and profiles",
         ),
         (
             "a writable root",
@@ -871,14 +926,15 @@ fn admission(r: &Release, live: &Value) {
                 p["spec"]["containers"][0]["securityContext"]["readOnlyRootFilesystem"] =
                     json!(false);
             },
-            Some("a user pod's container is unprivileged"),
+            "a user pod's container is unprivileged, cannot gain privileges, has a read-only root, and \
+             drops every capability",
         ),
         (
             "a memory request below the limit",
             |p| {
                 p["spec"]["containers"][0]["resources"]["requests"]["memory"] = json!("320Mi");
             },
-            Some("a user pod's memory request equals its limit"),
+            &memory_rule,
         ),
         (
             "more memory than containers.memoryMib",
@@ -886,21 +942,21 @@ fn admission(r: &Release, live: &Value) {
                 p["spec"]["containers"][0]["resources"]["requests"]["memory"] = json!("2Gi");
                 p["spec"]["containers"][0]["resources"]["limits"]["memory"] = json!("2Gi");
             },
-            Some("a user pod's memory request equals its limit"),
+            &memory_rule,
         ),
         (
             "CPU limit 2",
             |p| {
                 p["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("2");
             },
-            Some("a user pod has a CPU limit above 0 and at most 1000m"),
+            cpu_rule,
         ),
         (
             "CPU limit 1001m",
             |p| {
                 p["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("1001m");
             },
-            Some("a user pod has a CPU limit above 0 and at most 1000m"),
+            cpu_rule,
         ),
         (
             "no CPU limit",
@@ -910,28 +966,37 @@ fn admission(r: &Release, live: &Value) {
                     .unwrap()
                     .remove("cpu");
             },
-            Some("a user pod has a CPU limit above 0 and at most 1000m"),
+            cpu_rule,
+        ),
+        (
+            "CPU limit 0, which is no limit",
+            |p| {
+                p["spec"]["containers"][0]["resources"]["requests"]["cpu"] = json!("0");
+                p["spec"]["containers"][0]["resources"]["limits"]["cpu"] = json!("0");
+            },
+            cpu_rule,
+        ),
+        (
+            "memory 0, which is no limit",
+            |p| {
+                p["spec"]["containers"][0]["resources"]["requests"]["memory"] = json!("0");
+                p["spec"]["containers"][0]["resources"]["limits"]["memory"] = json!("0");
+            },
+            &memory_rule,
         ),
         (
             "a node name",
             |p| {
                 p["spec"]["nodeName"] = json!("somewhere");
             },
-            Some("a user pod names no node, no affinity and no other scheduler"),
+            "a user pod names no node, no affinity and no other scheduler",
         ),
         (
             "one node by name",
             |p| {
                 p["spec"]["nodeSelector"] = json!({ "kubernetes.io/hostname": "somewhere" });
             },
-            Some("a user pod's node selector picks no single node and no node role"),
-        ),
-        (
-            "a system priority class",
-            |p| {
-                p["spec"]["priorityClassName"] = json!("system-node-critical");
-            },
-            None,
+            "a user pod's node selector picks no single node and no node role",
         ),
         (
             "the control-plane toleration",
@@ -940,7 +1005,7 @@ fn admission(r: &Release, live: &Value) {
                     "key": "node-role.kubernetes.io/control-plane", "operator": "Exists", "effect": "NoSchedule",
                 }]);
             },
-            Some("a user pod tolerates no control-plane or system taint, and not every taint"),
+            "a user pod tolerates no control-plane or system taint, and not every taint",
         ),
         (
             "the CriticalAddonsOnly toleration",
@@ -948,14 +1013,14 @@ fn admission(r: &Release, live: &Value) {
                 p["spec"]["tolerations"] =
                     json!([{ "key": "CriticalAddonsOnly", "operator": "Exists" }]);
             },
-            Some("a user pod tolerates no control-plane or system taint, and not every taint"),
+            "a user pod tolerates no control-plane or system taint, and not every taint",
         ),
         (
             "a toleration of every taint",
             |p| {
                 p["spec"]["tolerations"] = json!([{ "operator": "Exists" }]);
             },
-            Some("a user pod tolerates no control-plane or system taint, and not every taint"),
+            "a user pod tolerates no control-plane or system taint, and not every taint",
         ),
         (
             "a toleration outside users.tolerations",
@@ -964,19 +1029,116 @@ fn admission(r: &Release, live: &Value) {
                     "key": "dedicated", "operator": "Equal", "value": "gpu", "effect": "NoSchedule",
                 }]);
             },
-            Some("a user pod tolerates only users.tolerations"),
+            "a user pod tolerates only users.tolerations, the API server's two timed defaults, and taints \
+             its own node selector names",
         ),
     ];
-    for (label, change, message) in refused {
-        match create(r, &with(change), true) {
-            Ok(()) => panic!("{label}: admitted"),
-            Err(e) => {
-                if let Some(m) = message {
-                    assert!(e.contains(m), "{label}: refused for another reason: {e}");
-                }
+    let refuses = |cases: Vec<(&str, Change, &str)>| {
+        for (label, change, message) in cases {
+            match create(r, &with(change), true) {
+                Ok(()) => panic!("{label}: admitted"),
+                Err(e) => assert!(
+                    e.contains(message),
+                    "{label}: refused for another reason: {e}"
+                ),
             }
         }
-    }
+    };
+    refuses(refused);
+
+    // Pod Security (restricted, on the users namespace) refuses the host's namespaces and
+    // ports before the policy sees them; with it set to privileged for a moment, the
+    // policy must refuse them on its own.
+    let enforce = "pod-security.kubernetes.io/enforce";
+    let users_ns = r.kind.get(&["namespace", &r.users]).unwrap();
+    let level = users_ns["metadata"]["labels"][enforce]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(level, "restricted");
+    let label = |value: &str| {
+        r.kind.kubectl_ok(&[
+            "label",
+            "namespace",
+            &r.users,
+            &format!("{enforce}={value}"),
+            "--overwrite",
+        ]);
+    };
+    label("privileged");
+    refuses(vec![
+        (
+            "the host network",
+            |p| {
+                p["spec"]["hostNetwork"] = json!(true);
+            },
+            "a user pod shares no host namespace",
+        ),
+        (
+            "the host PID namespace",
+            |p| {
+                p["spec"]["hostPID"] = json!(true);
+            },
+            "a user pod shares no host namespace",
+        ),
+        (
+            "the host IPC namespace",
+            |p| {
+                p["spec"]["hostIPC"] = json!(true);
+            },
+            "a user pod shares no host namespace",
+        ),
+        (
+            "a host port",
+            |p| {
+                p["spec"]["containers"][0]["ports"] =
+                    json!([{ "containerPort": 8443, "hostPort": 8443 }]);
+            },
+            "a user pod has no host ports",
+        ),
+    ]);
+    label(&level);
+
+    // A runtime class the cluster has, with the default handler, so that the runtime class
+    // check of the API server lets the pod through to the policy (users.runtimeClassName
+    // is empty here).
+    let runtime = json!({
+        "apiVersion": "node.k8s.io/v1",
+        "kind": "RuntimeClass",
+        "metadata": {
+            "name": "knoggin-test-default",
+            "labels": { "app.kubernetes.io/instance": "knoggin" },
+        },
+        "handler": "runc",
+    });
+    r.kind.feed("create", &runtime.to_string());
+    refuses(vec![(
+        "a runtime class",
+        |p| {
+            p["spec"]["runtimeClassName"] = json!("knoggin-test-default");
+        },
+        "a user pod uses the cluster's default runtime",
+    )]);
+    r.kind
+        .kubectl_ok(&["delete", "runtimeclass", "knoggin-test-default"]);
+
+    refuses(vec![(
+        "a system priority class",
+        |p| {
+            p["spec"]["priorityClassName"] = json!("system-node-critical");
+        },
+        "a user pod has no system priority class",
+    )]);
+
+    // The API server refuses ephemeral containers on a pod's create before any admission
+    // policy runs; a cluster admin adds them later through the subresource (step 5).
+    refuses(vec![(
+        "an ephemeral container",
+        |p| {
+            p["spec"]["ephemeralContainers"] = json!([{ "name": "debug", "image": "busybox" }]);
+        },
+        "spec.ephemeralContainers: Forbidden: cannot be set on create",
+    )]);
     // Only the routers make user pods, and the routers make nothing else.
     let e = create(r, &base, false).expect_err("a user pod made by someone else");
     assert!(e.contains("only the routers may create user pods"), "{e}");
@@ -996,6 +1158,11 @@ fn admission(r: &Release, live: &Value) {
         e.contains("no other pod here may mount a Secret or a service account token"),
         "{e}"
     );
+    let mut reader = base.clone();
+    reader["metadata"]["labels"] = json!({ "app": "reader" });
+    reader["spec"]["serviceAccountName"] = json!("default");
+    let e = create(r, &reader, false).expect_err("a pod that reads a Secret in its environment");
+    assert!(e.contains("only user pods may read a Secret here"), "{e}");
     // A live user pod's labels and image stay as they are.
     let live = name(live);
     let out = r.kind.kubectl(&[
@@ -1222,7 +1389,9 @@ async fn missing_runtime(r: &Release, ana: &User, first: &str) {
         false,
     );
     assert!(out.status.success(), "helm upgrade: {}", text(&out));
-    let message = "names a RuntimeClass this cluster does not have";
+    let message = "containers.runtime = \"does-not-exist\" names a RuntimeClass this cluster \
+                   does not have. Install it, or remove the setting to use the cluster's \
+                   default runtime.";
     let seen = RefCell::new(String::new());
     let failed = eventually(Duration::from_secs(300), || async {
         r.router_pods()
@@ -1264,16 +1433,23 @@ async fn missing_runtime(r: &Release, ana: &User, first: &str) {
     recalls(r, &ana.token, first).await;
 }
 
-/// Step 11.
-async fn uninstall_and_reinstall(r: &Release, first: &str) {
-    // A signed-in user with a claimed pod, idle when the uninstall starts.
-    let ana = r.s.sign_in("ana").await;
-    recalls(r, &ana.token, first).await;
+/// Whether the routers' status says that launches are stopped, as the admin sees it.
+async fn launches_stopped(r: &Release, admin: &User) -> Option<bool> {
+    let a =
+        r.s.call(
+            reqwest::Method::GET,
+            "/v1/admin/status",
+            &admin.session,
+            &[],
+            None,
+        )
+        .await;
+    (a.status == 200).then(|| a.json()["pool"]["launchesStopped"] == true)
+}
+
+/// `helm uninstall`, then in cluster mode waits until the users namespace is gone.
+async fn uninstall(r: &Release) {
     r.helm_ok(&["uninstall", kind::RELEASE, "--wait", "--timeout", "10m"]);
-    let left = r.user_pods();
-    assert!(left.is_empty(), "user pods left: {left:?}");
-    let secrets = r.kind.items(&["secrets", "-n", &r.users, "-l", USERS]);
-    assert!(secrets.is_empty(), "launch Secrets left: {secrets:?}");
     if r.mode == Mode::Cluster {
         let gone = eventually(Duration::from_secs(300), || async {
             r.kind.get(&["namespace", &r.users]).is_none()
@@ -1281,10 +1457,62 @@ async fn uninstall_and_reinstall(r: &Release, first: &str) {
         .await;
         assert!(gone, "the users namespace is still there");
     }
-    // The state database outlives the release; the install hook lifts the stop the
-    // uninstall hook left there, so the new routers launch pods again.
+}
+
+/// Step 11.
+async fn uninstall_and_reinstall(r: &Release, ana: &User, first: &str) {
+    // Ana saves something new, which only her pod holds until it parks, and her pod is
+    // still claimed when the uninstall hook starts (her client keeps it from idling).
+    let last = "ana's last memory before the uninstall";
+    saves(r, &ana.token, last).await;
+    recalls(r, &ana.token, last).await;
+    let alive = r.s.keep_alive(vec![ana.token.clone()]);
+    let pod = r
+        .claimed_pod(&ana.id)
+        .expect("ana's pod is claimed when the uninstall starts");
+    let pod = name(&pod);
+    let follow = r.kind.spawn(&[
+        "logs", "-f", "--tail=0", "-n", &r.users, &pod, "-c", "store",
+    ]);
+    uninstall(r).await;
+    drop(alive);
+    let mut follow = follow;
+    let _ = follow.kill();
+    let log = String::from_utf8_lossy(&follow.wait_with_output().unwrap().stdout).into_owned();
+    assert!(
+        log.contains("\"parking\""),
+        "ana's pod {pod} did not park during the uninstall:\n{}",
+        tail(&log, 40)
+    );
+    let left = r.user_pods();
+    assert!(left.is_empty(), "user pods left: {left:?}");
+    let secrets = r.kind.items(&["secrets", "-n", &r.users, "-l", USERS]);
+    assert!(secrets.is_empty(), "launch Secrets left: {secrets:?}");
+
+    // The state database outlives the release, and so does the stop the uninstall hook
+    // left there: routers that start over it launch nothing.
+    r.install_with(&["--no-hooks"]);
+    r.wait_ready().await;
+    let admin = r.s.sign_in("admin").await;
+    assert_eq!(launches_stopped(r, &admin).await, Some(true));
+    for _ in 0..15 {
+        let pods = r.user_pods();
+        assert!(
+            pods.is_empty(),
+            "a user pod launched while launches are stopped: {pods:?}"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    uninstall(r).await;
+
+    // An install runs the hook that lifts the stop, so the new routers launch pods again,
+    // and ana's memories come back, the last one too.
     r.install();
     r.wait_ready().await;
+    let admin = r.s.sign_in("admin").await;
+    assert_eq!(launches_stopped(r, &admin).await, Some(false));
+    pool_pod(r).await;
     let token = Cred::Bearer(r.s.token("ana").await);
+    recalls(r, &token, last).await;
     recalls(r, &token, first).await;
 }

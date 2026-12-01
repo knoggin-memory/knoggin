@@ -157,6 +157,20 @@ impl Kind {
             .unwrap_or_default()
     }
 
+    /// `kubectl <args>` as the cluster admin, started and left running (`logs -f`), with
+    /// its standard output piped.
+    pub fn spawn(&self, args: &[&str]) -> Child {
+        let mut c = Command::new("kubectl");
+        c.arg("--kubeconfig")
+            .arg(&self.kubeconfig)
+            .args(["--context", &self.context])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        c.spawn().expect("kubectl starts")
+    }
+
     /// `helm` with `config` (the admin's or the namespace admin's kubeconfig).
     pub fn helm(&self, config: &Path, args: &[&str]) -> Output {
         let mut c = Command::new("helm");
@@ -179,7 +193,7 @@ impl Kind {
     pub fn clean(&self, namespaces: &[&str]) {
         let _ = self.kubectl(&[
             "delete",
-            "validatingadmissionpolicy,validatingadmissionpolicybinding,clusterrole,clusterrolebinding",
+            "validatingadmissionpolicy,validatingadmissionpolicybinding,clusterrole,clusterrolebinding,runtimeclass",
             "-l",
             "app.kubernetes.io/instance=knoggin",
             "--ignore-not-found",
@@ -521,9 +535,14 @@ impl Release {
 
     /// `helm install`, waiting for every object.
     pub fn install(&self) {
+        self.install_with(&[]);
+    }
+
+    /// `helm install` with `extra` arguments, waiting for every object.
+    pub fn install_with(&self, extra: &[&str]) {
         let values = self.values_file(&json!({}));
         let chart = self.kind.chart.to_str().unwrap().to_owned();
-        self.helm_ok(&[
+        let mut args = vec![
             "install",
             RELEASE,
             &chart,
@@ -532,7 +551,9 @@ impl Release {
             "--wait",
             "--timeout",
             "10m",
-        ]);
+        ];
+        args.extend(extra);
+        self.helm_ok(&args);
     }
 
     /// `helm upgrade` with `changes`; `wait` waits for every object.
@@ -642,7 +663,7 @@ impl Drop for Release {
         }
         let _ = self.kind.kubectl(&[
             "delete",
-            "validatingadmissionpolicy,validatingadmissionpolicybinding,clusterrole,clusterrolebinding",
+            "validatingadmissionpolicy,validatingadmissionpolicybinding,clusterrole,clusterrolebinding,runtimeclass",
             "-l",
             "app.kubernetes.io/instance=knoggin",
             "--ignore-not-found",
