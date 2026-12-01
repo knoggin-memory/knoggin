@@ -501,19 +501,21 @@ impl From<RestoreRefused> for BeginRefused {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OtherRestore;
 
-/// The store record holds `MAX_MARKS` marks already, or the mark `MAX_KEEPERS` keepers.
+/// The store record holds `MAX_MARKS` marks already, or `MAX_KEEPERS` keepers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarksFull;
 
 /// At most this many marks on one store record.
 pub const MAX_MARKS: usize = 96;
-/// At most this many keepers on one mark. The store record is one item, of at most 400 KB
-/// in DynamoDB, written whole at every commit. As JSON a keeper takes at most about 120
-/// bytes (a UUID and two 13-digit times) and a mark about 250 besides its keepers, so 97
-/// marks (`MAX_MARKS` and a restore's undo point) of 12 keepers take at most
-/// 97 x (250 + 12 x 120) = about 164 KB, and the rest of the record a few KB more: well
-/// under half the item.
-pub const MAX_KEEPERS: usize = 12;
+/// At most this many keepers on one store record, over all its marks. The store record is
+/// one item, of at most 400 KB in DynamoDB, written whole at every commit. As JSON a keeper
+/// takes at most about 120 bytes (a UUID and two 13-digit times) and a mark about 250
+/// besides its keepers, so 97 marks (`MAX_MARKS` and a restore's undo point) and 256
+/// keepers take at most 97 x 250 + 256 x 120 = about 55 KB, and the rest of the record a
+/// few KB more: well under a quarter of the item. The count is for the whole record, not
+/// per mark: an idle store's one newest snapshot can sit in every set of its user and of
+/// the server (10 and 20) and still be kept by people besides.
+pub const MAX_KEEPERS: usize = 256;
 /// The reasons `StoreRecord::fail_restore` stores; any other is stored as
 /// `UNKNOWN_FAILURE`.
 const RESTORE_FAILURES: &[&str] = &[
@@ -1621,7 +1623,7 @@ impl StoreRecord {
     }
 
     /// `keeper` keeps snapshot `name` (replacing an earlier keep by the same one); refused
-    /// when the mark has `MAX_KEEPERS` other keepers, or there is no room for it. When
+    /// when the record holds `MAX_KEEPERS` other keepers, or there is no room for it. When
     /// nobody kept it before (keepers whose time is over are dropped first, with what they
     /// counted), it counts `counted_bytes` (what restoring it needs that no other kept
     /// snapshot holds already) toward `kept_bytes` from now on.
@@ -1632,11 +1634,17 @@ impl StoreRecord {
         counted_bytes: u64,
         now_ms: i64,
     ) -> Result<(), MarksFull> {
-        let mark = self.mark_of(name, now_ms)?;
-        let was_kept = mark.kept_at(now_ms);
-        if mark.keepers.len() >= MAX_KEEPERS && mark.keepers.iter().all(|k| k.by != keeper.by) {
+        self.drop_spent_marks(now_ms);
+        let held: usize = self.marks.iter().map(|m| m.keepers.len()).sum();
+        let again = self
+            .marks
+            .iter()
+            .any(|m| m.name == name && m.keepers.iter().any(|k| k.by == keeper.by));
+        if held >= MAX_KEEPERS && !again {
             return Err(MarksFull);
         }
+        let mark = self.mark_of(name, now_ms)?;
+        let was_kept = mark.kept_at(now_ms);
         mark.keepers.retain(|k| k.by != keeper.by);
         mark.keepers.push(keeper);
         if !was_kept && mark.kept_at(now_ms) {

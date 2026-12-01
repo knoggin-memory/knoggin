@@ -503,24 +503,26 @@ fn the_operators_restore_and_a_commit_keep_both_fields_together() {
 }
 
 #[test]
-fn a_mark_takes_a_bounded_number_of_keepers() {
+fn a_store_record_takes_a_bounded_number_of_keepers() {
     let mut r = record();
     let sets: Vec<KeeperId> = (0..MAX_KEEPERS)
         .map(|_| KeeperId::Set(Uuid::now_v7()))
         .collect();
-    for &set in &sets {
-        r.keep(n(1, 4), keeper(set), 10, T0).unwrap();
+    for (i, &set) in sets.iter().enumerate() {
+        r.keep(n(1, i as u64 % 8 + 1), keeper(set), 10, T0).unwrap();
     }
+    let held = |r: &StoreRecord| r.marks.iter().map(|m| m.keepers.len()).sum::<usize>();
     let before = r.clone();
     let user = KeeperId::User(UserId::from_uuid(Uuid::now_v7()));
     assert_eq!(r.keep(n(1, 4), keeper(user), 10, T0), Err(MarksFull));
+    assert_eq!(r.keep(n(1, 9), keeper(user), 10, T0), Err(MarksFull));
     assert_eq!(r, before, "nothing written when refused");
     // A keeper already there keeps again; once one goes, a new one has room.
-    r.keep(n(1, 4), keeper(sets[0]), 10, T0).unwrap();
-    assert_eq!(r.marks[0].keepers.len(), MAX_KEEPERS);
-    r.release(n(1, 4), sets[0], T0);
-    r.keep(n(1, 4), keeper(user), 10, T0).unwrap();
-    assert_eq!((r.marks[0].keepers.len(), r.kept_bytes), (MAX_KEEPERS, 10));
+    r.keep(n(1, 1), keeper(sets[0]), 10, T0).unwrap();
+    assert_eq!(held(&r), MAX_KEEPERS);
+    r.release(n(1, 1), sets[0], T0);
+    r.keep(n(1, 9), keeper(user), 10, T0).unwrap();
+    assert_eq!((held(&r), r.kept_bytes), (MAX_KEEPERS, 90));
 }
 
 #[test]
@@ -555,13 +557,13 @@ fn a_store_record_at_every_limit_stays_well_under_one_item() {
     let wide = n(u64::MAX, u64::MAX);
     // A restore's undo point may take one place over the limit.
     r.marks = (0..=MAX_MARKS)
-        .map(|_| Mark {
+        .map(|i| Mark {
             name: wide,
             kind: MarkKind::BeforeRestore,
             marked_ms: LATEST,
             keep_until_ms: Some(LATEST),
             delete_due_ms: Some(LATEST),
-            keepers: (0..MAX_KEEPERS)
+            keepers: (0..if i == 0 { MAX_KEEPERS } else { 0 })
                 .map(|_| Keeper {
                     by: KeeperId::User(UserId::from_uuid(Uuid::now_v7())),
                     operator: false,
@@ -699,4 +701,21 @@ fn a_spent_mark_makes_room_before_a_live_manual_one_goes() {
         "the manual mark within its week stays"
     );
     assert_eq!(r.kept_bytes, kept_bytes - 1);
+}
+
+#[test]
+fn one_snapshot_in_every_set_of_a_user_and_the_server_takes_all_their_keepers() {
+    let mut r = record();
+    // An idle store: 10 sets of its user and 20 of the server all hold its newest snapshot.
+    for _ in 0..30 {
+        let set = Keeper {
+            until_ms: Some(T0 + 7 * DAY),
+            ..keeper(KeeperId::Set(Uuid::now_v7()))
+        };
+        r.keep(n(1, 9), set, 10, T0).unwrap();
+    }
+    let user = KeeperId::User(UserId::from_uuid(Uuid::now_v7()));
+    r.keep(n(1, 9), keeper(user), 10, T0).unwrap();
+    r.keep(n(1, 9), keeper(KeeperId::Local), 10, T0).unwrap();
+    assert_eq!((r.marks[0].keepers.len(), r.kept_bytes), (32, 10));
 }
