@@ -270,13 +270,20 @@ async fn store_call(State(s): S, body: Body) -> Response {
             saved(host.save(id).await, state)
         }
         StoreVerb::Close => saved(host.close(id).await, StoreCallState::Closed),
-        StoreVerb::Open | StoreVerb::Compact => match host.open(id).await {
-            Ok(committed) => json(&answer(StoreCallState::Open, committed, None)),
-            Err(e) => match host.lock_of(id) {
-                Some(reason) => json(&answer(StoreCallState::Locked, None, Some(reason))),
-                None => e.into_response(),
-            },
-        },
+        StoreVerb::Open | StoreVerb::Compact => {
+            // A restore opens the store: why it could not be opened before (an unreadable
+            // or too large snapshot) may not hold for the snapshot the restore loads.
+            if call.verb == StoreVerb::Open {
+                host.clear_lock(id);
+            }
+            match host.open(id).await {
+                Ok(committed) => json(&answer(StoreCallState::Open, committed, None)),
+                Err(e) => match host.lock_of(id) {
+                    Some(reason) => json(&answer(StoreCallState::Locked, None, Some(reason))),
+                    None => e.into_response(),
+                },
+            }
+        }
     }
 }
 
