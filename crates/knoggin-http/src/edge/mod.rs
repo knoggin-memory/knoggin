@@ -459,8 +459,18 @@ pub fn edge_layer(edge: EdgeState, store_routes: Router, mode_routes: Router) ->
         .layer(middleware::from_fn_with_state(edge.clone(), check::control))
         .layer(middleware::from_fn(crate::trace::observe));
     let store = store_routes.layer(middleware::from_fn_with_state(edge.clone(), check::store));
+    // The snapshots of the store a credential selects: the store routes' check, served here.
+    let selected = snapshots::selected_routes(edge.clone())
+        .layer(DefaultBodyLimit::max(DEFAULT_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(DEFAULT_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::GATEWAY_TIMEOUT,
+            Duration::from_millis(limits.request_timeout_ms),
+        ))
+        .layer(middleware::from_fn_with_state(edge.clone(), check::store));
     control
         .merge(store)
+        .merge(selected)
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(edge, entry))
 }

@@ -30,8 +30,8 @@ use zeroize::Zeroizing;
 
 use crate::broker::api::{
     BrokerCode, CommitRequest, ErrorBody, ErrorEnvelope, NameParts, OpenAnswer, OpenRequest,
-    RESTORE_CHANGED, RestoreLink, RoomAnswer, RoomRequest, SnapshotsRequest, UPLOAD_BUDGET,
-    UploadLink, paths,
+    RESTORE_CHANGED, RestoreFailedRequest, RestoreLink, RoomAnswer, RoomRequest, SnapshotsRequest,
+    UPLOAD_BUDGET, UploadLink, paths,
 };
 use crate::link::{
     LaunchSecret, MAX_ANSWER_BYTES, RouterClient, TRANSFER_IDLE, write_container_call,
@@ -621,6 +621,29 @@ impl StoreBackend for RouterBackend {
             lock.committed();
         }
         Ok(())
+    }
+
+    async fn restore_failed(
+        &self,
+        store: StoreId,
+        restore: RestoreRef,
+        reason: &'static str,
+    ) -> Result<(), BackendError> {
+        self.may_ask(store)?;
+        let request = RestoreFailedRequest {
+            id: restore.id,
+            reason: reason.to_owned(),
+        };
+        // Not the holder any more: the store is live elsewhere, and opens there.
+        self.link
+            .call(
+                self.slot,
+                &paths::restore_failed(store),
+                to_json(&request)?,
+                BackendError::Unavailable,
+            )
+            .await
+            .map(|_| ())
     }
 
     async fn reserve(&self, store: StoreId, bytes: u64) -> Result<Reserved, BackendError> {

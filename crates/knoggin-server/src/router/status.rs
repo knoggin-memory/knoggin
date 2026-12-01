@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! The router's three mode routes: the
-//! store status (from the lease and the container's `status`, which does not wake it),
-//! the admin status (from the container records, the rollout record and the users), and
-//! the admin snapshot list (from the bucket, labelled by the same `thin` the lifecycle
-//! task uses). Their shapes are the daemon's.
+//! The router's two mode routes: the store status (from the lease and the container's
+//! `status`, which does not wake it, with the store's last restore), and the admin status
+//! (from the container records, the rollout record and the users). Their shapes are the
+//! daemon's.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,9 +15,10 @@ use http::{HeaderValue, StatusCode, header};
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_http::ApiError;
 use knoggin_http::edge::access::StoreRole;
+use knoggin_http::edge::snapshots::last_restore_json;
 use knoggin_http::edge::{Caller, EdgeState};
-use knoggin_state::record::{ContainerState, LeaseState};
-use knoggin_state::{Stores, Users};
+use knoggin_state::Users;
+use knoggin_state::record::{ContainerState, LeaseState, StoreRecord};
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -43,35 +43,24 @@ pub struct StatusInfo {
     pub bucket: String,
     /// `storage.region`.
     pub region: Option<String>,
-    /// `retention.days`, for the snapshot labels.
-    pub retention_days: u32,
 }
 
 #[derive(Clone)]
 struct ModeState {
     edge: EdgeState,
     fleet: Arc<Fleet>,
-    stores: Stores,
     users: Users,
     info: Arc<StatusInfo>,
 }
 
 /// The router's mode routes for `edge_layer`, with the store check of `edge`.
-pub fn mode_routes(
-    edge: EdgeState,
-    fleet: Arc<Fleet>,
-    stores: Stores,
-    users: Users,
-    info: StatusInfo,
-) -> Router {
+pub fn mode_routes(edge: EdgeState, fleet: Arc<Fleet>, users: Users, info: StatusInfo) -> Router {
     Router::new()
         .route("/v1/stores/{id}/status", get(store_status))
         .route("/v1/admin/status", get(admin_status))
-        .route("/v1/admin/stores/{id}/snapshots", get(snapshots))
         .with_state(ModeState {
             edge,
             fleet,
-            stores,
             users,
             info: Arc::new(info),
         })
@@ -102,12 +91,18 @@ async fn store_status(
 ) -> Answer {
     let id = store_id(&id)?;
     let (record, _) = s.edge.store_access(&c, id, StoreRole::Viewer).await?;
-    let lease = s
-        .fleet
-        .leases
-        .get(record.value.slot())
-        .await
-        .map_err(db_error)?;
+    let mut view = status_of(&s, &record.value, id).await?;
+    // The store's last restore, as the daemon's status carries it: the shell shows it on
+    // every screen.
+    if let Some(restore) = last_restore_json(&s.edge, &record.value).await? {
+        view["restore"] = restore;
+    }
+    ok(&view)
+}
+
+async fn status_of(s: &ModeState, record: &StoreRecord, id: StoreId) -> Result<Value, ApiError> {
+    let ok = |v: &Value| Ok::<Value, ApiError>(v.clone());
+    let lease = s.fleet.leases.get(record.slot()).await.map_err(db_error)?;
     let parked = json!({ "state": "parked", "lockedReason": null, "full": false, "model": null, "embedding": null });
     let waking = json!({ "state": "waking", "lockedReason": null, "full": false, "model": null, "embedding": null });
     let Some(lease) = lease else {
@@ -143,7 +138,7 @@ async fn store_status(
     } else {
         json!({ "state": "parked", "lockedReason": null, "full": false, "model": model, "embedding": null })
     };
-    ok(&view)
+    Ok(view)
 }
 
 async fn admin_status(State(s): State<ModeState>) -> Answer {
@@ -202,26 +197,4 @@ async fn admin_status(State(s): State<ModeState>) -> Answer {
         "users": { "total": total, "deleting": deleting },
         "retireBefore": retire,
     }))
-}
-
-async fn snapshots(State(s): State<ModeState>, Path(id): Path<String>) -> Answer {
-    let id = store_id(&id)?;
-    let record = s
-        .stores
-        .get(id)
-        .await
-        .map_err(db_error)?
-        .ok_or_else(|| ApiError::not_found("No such store"))?;
-    let list = crate::admin::snapshot_list(
-        &*s.fleet.storage,
-        &record.value,
-        s.info.retention_days,
-        Timestamp::from_millis(s.fleet.now()),
-    )
-    .await
-    .map_err(|e| {
-        tracing::warn!(kind = "bucket", error = %e, "the snapshot list failed");
-        ApiError::unavailable(2)
-    })?;
-    ok(&list)
 }

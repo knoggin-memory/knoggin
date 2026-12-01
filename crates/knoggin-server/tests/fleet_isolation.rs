@@ -1146,3 +1146,101 @@ async fn a_store_call_for_a_store_of_another_slot_opens_nothing() {
         assert_eq!(open, [own], "{slot}");
     }
 }
+
+/// The snapshot routes on a server: Snapshot now saves the open store through the store
+/// call and marks the newest snapshot, a restore through the route closes the store and
+/// opens it again (the open claims as a system job and loads the snapshot), the store
+/// status carries the restore, and its undo brings the later writes back.
+#[tokio::test]
+async fn a_restore_through_the_route_closes_and_opens_the_store_and_is_undone() {
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (_, personal) = local_user(&d).await;
+    assert_eq!(save(&r, None, "before").await.0, 201);
+    let (status, snap) = json(
+        r.req(reqwest::Method::POST, "/v1/snapshots")
+            .json(&json!({ "name": "Before the change" }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 201, "{snap}");
+    assert_eq!(snap["kind"], "manual");
+    assert_eq!(snap["name"], "Before the change");
+    let target = snap["id"].as_str().unwrap().to_owned();
+    assert_eq!(save(&r, None, "after").await.0, 201);
+    let (status, asked) = json(
+        r.req(
+            reqwest::Method::POST,
+            &format!("/v1/stores/{personal}/restore"),
+        )
+        .json(&json!({ "snapshot": target }))
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 202, "{asked}");
+    let last = || async {
+        json(
+            r.req(reqwest::Method::GET, "/v1/restore")
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await
+        .1
+    };
+    let done = || async { last().await["state"] == "done" };
+    assert!(eventually(LIMIT, done).await, "{}", last().await);
+    assert_eq!(summaries(&r, None).await, (200, vec!["before".to_owned()]));
+    let (_, status) = json(
+        r.req(
+            reqwest::Method::GET,
+            &format!("/v1/stores/{personal}/status"),
+        )
+        .send()
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status["restore"]["id"], asked["id"], "{status}");
+    assert_eq!(status["restore"]["state"], "done");
+    let (status, undo) = json(
+        r.req(reqwest::Method::POST, "/v1/restore/undo")
+            .json(&json!({ "restore": asked["id"] }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 202, "{undo}");
+    let undone = || async {
+        let l = last().await;
+        l["id"] == undo["id"] && l["state"] == "done"
+    };
+    assert!(eventually(LIMIT, undone).await, "{}", last().await);
+    let mut notes = summaries(&r, None).await.1;
+    notes.sort();
+    assert_eq!(notes, ["after", "before"]);
+    // Each restore left its undo point as a before-restore snapshot.
+    let (_, list) = json(
+        r.req(reqwest::Method::GET, "/v1/snapshots")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let kinds: Vec<&str> = list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["kind"].as_str())
+        .collect();
+    assert_eq!(
+        kinds.iter().filter(|k| **k == "before_restore").count(),
+        2,
+        "{list}"
+    );
+}

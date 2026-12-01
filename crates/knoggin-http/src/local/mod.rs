@@ -214,13 +214,12 @@ impl SnapshotPlace for LocalPlace {
     }
 }
 
-/// The daemon's mode routes: the store status, the admin status and the snapshot list
-/// stub, and the local web session routes (`POST /auth/logout` is the edge's own).
+/// The daemon's mode routes: the store status and the admin status, and the local web
+/// session routes (`POST /auth/logout` is the edge's own).
 pub fn mode_routes(state: LocalState) -> Router {
     Router::new()
         .route("/v1/stores/{id}/status", get(store_status))
         .route("/v1/admin/status", get(admin_status))
-        .route("/v1/admin/stores/{id}/snapshots", get(snapshots))
         .route("/v1/local/browser-code", post(browser_code))
         .route("/v1/local/session", post(local_session))
         .with_state(state)
@@ -333,14 +332,6 @@ pub(crate) async fn admin_status(
         },
         retire_before: None,
     })
-}
-
-#[utoipa::path(get, path = "/v1/admin/stores/{id}/snapshots", tag = "admin",
-    responses((status = 404, description = "The snapshot list exists on a server only", body = crate::edge::openapi::ErrorEnvelope)))]
-pub(crate) async fn snapshots() -> Answer {
-    Err(ApiError::not_found(
-        "The snapshot list exists on a server only",
-    ))
 }
 
 /// `POST /v1/local/browser-code`'s answer.

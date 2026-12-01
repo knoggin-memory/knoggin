@@ -1079,3 +1079,262 @@ async fn the_list_labels_each_point_and_refuses_a_bad_hour() {
     );
     assert_eq!(id.generation, 1);
 }
+
+/// Snapshot now with an API key on the route with no store ID: keys and access tokens hold
+/// at most 5 of the manual snapshots, and a sixth replaces the oldest of theirs, which goes
+/// back to thinning. A person's manual snapshot is never replaced.
+#[tokio::test]
+async fn a_keys_sixth_manual_snapshot_replaces_its_oldest() {
+    use support::edge::fixed;
+    let env = env().await;
+    let (key, _) = env
+        .key(env.personal, json!(["memory:read", "memory:write"]), 90)
+        .await;
+    remember(&env, "by a person").await;
+    let person = snapshot_now(&env, json!({})).await;
+    assert_eq!(person.status, StatusCode::CREATED, "{}", person.json);
+    let person = person.json["id"].as_str().unwrap().to_owned();
+    env.clock.advance(MINUTE + 1);
+    let mut made = Vec::new();
+    for i in 0..6 {
+        remember(&env, &format!("memory {i}")).await;
+        let r = env
+            .bearer(
+                fixed(),
+                &key,
+                Method::POST,
+                "/v1/snapshots",
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{i}: {}", r.json);
+        assert_eq!(r.json["createdBy"]["kind"], "key");
+        made.push(r.json["id"].as_str().unwrap().to_owned());
+        env.clock.advance(MINUTE + 1);
+    }
+    let listed = list(&env).await;
+    let mut manual: Vec<String> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "manual")
+        .map(|s| s["id"].as_str().unwrap().to_owned())
+        .collect();
+    manual.sort();
+    let mut want: Vec<String> = made[1..].to_vec();
+    want.push(person);
+    want.sort();
+    assert_eq!(manual, want);
+    assert_eq!(listed["limits"]["manual"], 6);
+    // The replaced one is an ordinary snapshot again.
+    assert!(
+        item(&env, &made[0])
+            .await
+            .is_none_or(|s| s["kind"] == "automatic")
+    );
+}
+
+/// An app's key on every snapshot route with no store ID, walked from the real routes,
+/// naming the owner's personal store by the header or by the parameter: refused, and the
+/// personal store is not touched.
+#[tokio::test]
+async fn an_app_key_naming_another_store_is_refused_on_every_snapshot_route() {
+    use knoggin_http::edge::access::SELECTED_HERE;
+    use knoggin_http::testing::{allowed_methods, route_patterns};
+    use support::edge::fixed;
+
+    let env = env().await;
+    let app = env.app("Work").await;
+    let (key, _) = env
+        .key(
+            app,
+            json!(["memory:read", "memory:write", "snapshots:manage"]),
+            90,
+        )
+        .await;
+    remember(&env, "personal").await;
+    let newest = saved(&env).await;
+    let personal = env.personal.to_string();
+    let auth = format!("Bearer {key}");
+    let patterns = route_patterns(&env.app);
+    let mut walked = 0;
+    for pattern in SELECTED_HERE {
+        assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
+        let path = pattern.replace("{snapshotId}", &newest);
+        let r = env.bearer(fixed(), &key, Method::TRACE, &path, None).await;
+        assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED, "{pattern}");
+        for method in allowed_methods(&r.headers) {
+            let method = Method::from_bytes(method.as_bytes()).unwrap();
+            let body = match method {
+                Method::POST if pattern.ends_with("/undo") => {
+                    Some(json!({ "restore": Uuid::now_v7() }))
+                }
+                Method::POST if *pattern == "/v1/restore" => Some(json!({ "snapshot": newest })),
+                Method::POST => Some(json!({})),
+                Method::PATCH => Some(json!({ "kept": true })),
+                _ => None,
+            };
+            let by_header = env
+                .call(
+                    fixed(),
+                    method.clone(),
+                    &path,
+                    body.clone(),
+                    &[("authorization", &auth), ("knoggin-store", &personal)],
+                )
+                .await;
+            assert_eq!(
+                by_header.error(),
+                Code::InvalidArgument,
+                "{method} {path}: {}",
+                by_header.json
+            );
+            let by_param = env
+                .call(
+                    fixed(),
+                    method.clone(),
+                    &format!("{path}?store={personal}"),
+                    body,
+                    &[("authorization", &auth)],
+                )
+                .await;
+            assert!(
+                by_param.status.is_client_error() && by_param.status != StatusCode::NOT_FOUND,
+                "{method} {path}: {}",
+                by_param.json
+            );
+            walked += 1;
+        }
+    }
+    assert_eq!(walked, 8, "every method of every route");
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert!(record.marks.is_empty(), "{:?}", record.marks);
+    assert_eq!((record.restore, record.last_restore), (None, None));
+}
+
+/// What each key permission may do on the routes with no store ID: any key lists, a key
+/// that writes takes a snapshot, and only `snapshots:manage` keeps, deletes and restores. A
+/// key never brings forgotten memories back, whatever its permissions.
+#[tokio::test]
+async fn each_key_permission_reaches_its_own_snapshot_actions() {
+    use support::edge::fixed;
+    let env = env().await;
+    let p = env.personal;
+    let (read, _) = env.key(p, json!(["memory:read"]), 90).await;
+    let (write, _) = env.key(p, json!(["memory:read", "memory:write"]), 90).await;
+    let (manage, _) = env
+        .key(
+            p,
+            json!(["snapshots:manage", "memory:write", "memory:read"]),
+            90,
+        )
+        .await;
+    // Managing snapshots needs writing.
+    let r = env
+        .local(
+            Method::POST,
+            &format!("/v1/stores/{p}/keys"),
+            Some(json!({ "name": "odd", "permissions": ["memory:read", "snapshots:manage"] })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::InvalidArgument, "{}", r.json);
+    let call = |key: &str, method: Method, path: &str, body: Option<Value>| {
+        let key = key.to_owned();
+        let path = path.to_owned();
+        let env = &env;
+        async move { env.bearer(fixed(), &key, method, &path, body).await }
+    };
+    let first = remember(&env, "first").await;
+    let before = saved(&env).await;
+    for key in [&read, &write, &manage] {
+        let r = call(key, Method::GET, "/v1/snapshots", None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    }
+    let r = call(&read, Method::POST, "/v1/snapshots", Some(json!({}))).await;
+    assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    let r = call(&write, Method::POST, "/v1/snapshots", Some(json!({}))).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    for key in [&read, &write] {
+        for (method, path, body) in [
+            (
+                Method::PATCH,
+                format!("/v1/snapshots/{before}"),
+                Some(json!({ "kept": true })),
+            ),
+            (Method::DELETE, format!("/v1/snapshots/{before}"), None),
+            (
+                Method::POST,
+                "/v1/snapshots".to_owned(),
+                Some(json!({ "keep": true })),
+            ),
+            (
+                Method::POST,
+                "/v1/restore".to_owned(),
+                Some(json!({ "snapshot": before })),
+            ),
+            (Method::DELETE, "/v1/restore".to_owned(), None),
+        ] {
+            let r = call(key, method.clone(), &path, body).await;
+            assert_eq!(r.error(), Code::PermissionDenied, "{method} {path}");
+        }
+    }
+    let r = call(
+        &manage,
+        Method::PATCH,
+        &format!("/v1/snapshots/{before}"),
+        Some(json!({ "kept": true })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["keptBy"]["kind"], "key");
+    // A forget, then a restore to before it: a person may, with the tick; a key never.
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "second").await;
+    let r = env
+        .local(Method::DELETE, &format!("/v1/memories/{first}"), None)
+        .await;
+    assert!(r.status.is_success(), "{}", r.json);
+    saved(&env).await;
+    for key in [&read, &write, &manage] {
+        for (path, body) in [
+            (
+                "/v1/restore",
+                json!({ "snapshot": before, "undoForgets": true }),
+            ),
+            (
+                "/v1/restore/undo",
+                json!({ "restore": Uuid::now_v7(), "undoForgets": true }),
+            ),
+        ] {
+            let r = call(key, Method::POST, path, Some(body)).await;
+            assert_eq!(r.error(), Code::PermissionDenied, "{path}: {}", r.json);
+        }
+    }
+    // Without the tick the manage key is refused as a person would be.
+    let r = call(
+        &manage,
+        Method::POST,
+        "/v1/restore",
+        Some(json!({ "snapshot": before })),
+    )
+    .await;
+    assert_eq!(r.error(), Code::PermissionDenied, "{}", r.json);
+    let record = env.stores.get(p).await.unwrap().unwrap().value;
+    assert_eq!((record.restore, record.last_restore), (None, None));
+    // A restore to a snapshot after the forget is the manage key's to ask.
+    let after = point(&env).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "third").await;
+    saved(&env).await;
+    let r = call(
+        &manage,
+        Method::POST,
+        "/v1/restore",
+        Some(json!({ "snapshot": after })),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["requestedBy"]["kind"], "key");
+    let r = call(&read, Method::GET, "/v1/restore", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+}

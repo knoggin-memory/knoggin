@@ -361,18 +361,26 @@ enum AdminCommand {
         #[arg(long)]
         store: String,
     },
-    /// Restore a store from one of its snapshots, or cancel a restore.
-    #[command(group = clap::ArgGroup::new("what").required(true).args(["snapshot", "cancel"]))]
+    /// Restore a store from one of its snapshots, undo its last restore, or cancel a
+    /// restore. Not held to the store's restore rate.
+    #[command(group = clap::ArgGroup::new("what").required(true).args(["snapshot", "at", "undo", "cancel"]))]
     Restore {
         #[arg(long)]
         store: String,
         /// `<generation>-<sequence>`; shorter numbers are padded.
         #[arg(long)]
         snapshot: Option<String>,
+        /// The newest snapshot at or before this time: RFC 3339, or `YYYY-MM-DD HH:MM` in
+        /// UTC.
+        #[arg(long)]
+        at: Option<String>,
+        /// Undo the store's last restore, named by its ID: restore the snapshot it left.
+        #[arg(long, value_name = "RESTORE_ID")]
+        undo: Option<String>,
         #[arg(long)]
         cancel: bool,
         /// Confirm that memories forgotten after the snapshot come back.
-        #[arg(long, requires = "snapshot")]
+        #[arg(long, conflicts_with = "cancel")]
         undo_forgets: bool,
         /// Restore a snapshot older than the floor, brought back from bucket versions.
         #[arg(long, requires = "undo_forgets")]
@@ -792,9 +800,15 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                             Some(at) => format!("  removed at {at}"),
                             None => String::new(),
                         };
+                        let prev = match i["prev"].as_str() {
+                            Some(p) => format!("  on {p}"),
+                            None => String::new(),
+                        };
                         format!(
-                            "{}  {} bytes  {}  {}{removed}{}",
+                            "{}  {}{prev}  {}  {} bytes  {}  {}{removed}{}",
                             i["name"].as_str().unwrap_or(""),
+                            i["storage"].as_str().unwrap_or(""),
+                            i["path"].as_str().unwrap_or(""),
                             i["sizeBytes"],
                             i["lastModified"].as_str().unwrap_or(""),
                             i["retainedBecause"]
@@ -815,6 +829,8 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         AdminCommand::Restore {
             store,
             snapshot,
+            at,
+            undo,
             cancel,
             undo_forgets,
             below_floor,
@@ -827,16 +843,35 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 });
                 return Ok(0);
             }
-            let name = admin::parse_snapshot(snapshot.as_deref().unwrap_or_default())?;
             let flags = admin::RestoreFlags {
                 undo_forgets,
                 below_floor,
             };
+            let (name, outcome) = match (snapshot, at, undo) {
+                (_, _, Some(id)) => {
+                    let id = uuid::Uuid::parse_str(id.trim())
+                        .map_err(|_| anyhow!("--undo takes a restore ID, not {id:?}"))?;
+                    admin
+                        .undo_restore(store, id, flags, admin::RESTORE_WAIT)
+                        .await?
+                }
+                (snapshot, at, None) => {
+                    let name = match at {
+                        Some(at) => {
+                            admin
+                                .pick_at(store, parse_at(&at, 0)?, config.retention.days)
+                                .await?
+                        }
+                        None => admin::parse_snapshot(snapshot.as_deref().unwrap_or_default())?,
+                    };
+                    let outcome = admin
+                        .restore(store, name, flags, admin::RESTORE_WAIT)
+                        .await?;
+                    (name, outcome)
+                }
+            };
             let caveat = "It will not happen if a purge removes the snapshot first.";
-            match admin
-                .restore(store, name, flags, admin::RESTORE_WAIT)
-                .await?
-            {
+            match outcome {
                 RestoreOutcome::Parked => {
                     ctx.print(
                         &json!({ "snapshot": name.to_string(), "parked": true }),

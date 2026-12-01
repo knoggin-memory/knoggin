@@ -31,6 +31,7 @@ use knoggin_server::lease::{Fleet, FleetConfig};
 use knoggin_server::link::api::{ClaimLimits, ClaimSettings};
 use knoggin_server::link::{InternalSecret, ServerIdentity};
 use knoggin_server::router::forward::Timing;
+use knoggin_server::router::place::RouterPlace;
 use knoggin_server::router::status::{StatusInfo, mode_routes};
 use knoggin_server::router::{guards, public_router};
 use knoggin_server::settings::{ContainerSettings, RouterSettings};
@@ -38,7 +39,7 @@ use knoggin_server::storage::{MemoryStorage, names};
 use knoggin_server::testing::{FakeLauncher, StubControl, stub_runner};
 use knoggin_state::record::{Permission, Slot};
 use knoggin_state::testing::{TestClock, test_field_keys};
-use knoggin_state::{ApiKeys, LocalFileDb, NewApiKey, NewStore, NewUser, StateDb, Stores, Users};
+use knoggin_state::{ApiKeys, LocalFileDb, NewApiKey, NewStore, NewUser, StateDb, Users};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -132,10 +133,10 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
         clock.clock(),
     )
     .unwrap();
+    edge.set_snapshot_place(Arc::new(RouterPlace::new(fleet.clone())));
     let modes = mode_routes(
         edge.clone(),
         fleet.clone(),
-        Stores::new(db.clone(), fields.clone()),
         users,
         StatusInfo {
             image_digest: None,
@@ -144,7 +145,6 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
             launcher: "docker",
             bucket: "knoggin-test".into(),
             region: None,
-            retention_days: 7,
         },
     );
     let router = public_router(
@@ -468,26 +468,34 @@ async fn the_snapshot_list_labels_with_thin() {
     let r = call(
         &a,
         CLIENT,
-        req(
-            Method::GET,
-            &format!("/v1/admin/stores/{}/snapshots", a.store),
-        )
-        .body(Body::empty())
-        .unwrap(),
+        req(Method::GET, &format!("/v1/stores/{}/snapshots", a.store))
+            .body(Body::empty())
+            .unwrap(),
     )
     .await;
     let v = json(r).await;
     let items = v["items"].as_array().unwrap();
-    assert_eq!(items.len(), 3);
-    assert_eq!(items[0]["name"], "0000000005-0000000003");
-    assert_eq!(items[0]["retainedBecause"], "newest");
-    assert_eq!(items[0]["sizeBytes"], 10);
+    // Two points of the same ten minutes: the older goes at the next pass, and is not
+    // listed.
+    assert_eq!(items.len(), 2, "{v}");
+    assert_eq!(items[0]["id"], "0000000005-0000000003");
+    assert_eq!(items[0]["retainedBecause"], serde_json::json!(["newest"]));
+    assert_eq!(items[0]["storage"]["sizeBytes"], 10);
+    assert_eq!(items[1]["id"], "0000000005-0000000001");
+    assert_eq!(items[1]["retainedBecause"], serde_json::json!(["hourly"]));
+    // The bucket's own time is the snapshot's.
+    assert_eq!(
+        items[1]["takenAt"],
+        Timestamp::from_millis(now - 7_200_000)
+            .to_rfc3339()
+            .unwrap()
+    );
     let r = call(
         &a,
         CLIENT,
         req(
             Method::GET,
-            &format!("/v1/admin/stores/{}/snapshots", Uuid::now_v7()),
+            &format!("/v1/stores/{}/snapshots", Uuid::now_v7()),
         )
         .body(Body::empty())
         .unwrap(),
@@ -593,17 +601,16 @@ async fn in_mode_none_the_router_refuses_a_state_database_with_another_user() {
 }
 
 /// The router's real routes, walked: every method of every route that names a store by
-/// its ID, a server admin's too, has a row in the role table (but the one route that has
-/// none, which is served), and every route with no store ID is forwarded.
+/// its ID has a row in the role table, every row is served, every route with no store ID
+/// is forwarded, and the edge serves its own routes with no store ID.
 #[tokio::test]
 async fn every_store_route_states_a_role() {
-    use knoggin_http::edge::access::{NO_ROW, SELECTED, names_a_store, role_of};
+    use knoggin_http::edge::access::{ROLES, SELECTED, SELECTED_HERE, names_a_store, role_of};
     use knoggin_http::testing::{allowed_methods, path_of, route_patterns};
 
     let a = app(wide(), wide()).await;
     let patterns = route_patterns(&a.router);
-    let mut checked = 0;
-    let mut no_row = false;
+    let mut served = Vec::new();
     for pattern in patterns.iter().filter(|p| names_a_store(p)) {
         // Sign-in is off: the request passes the check and the method router answers.
         let r = call(
@@ -616,20 +623,20 @@ async fn every_store_route_states_a_role() {
         .await;
         assert_eq!(r.status(), StatusCode::METHOD_NOT_ALLOWED, "{pattern}");
         for method in allowed_methods(r.headers()) {
-            if (method.as_str(), pattern.as_str()) == NO_ROW {
-                no_row = true;
-            } else {
-                assert!(
-                    role_of(&method, pattern).is_some(),
-                    "{method} {pattern} has no row in the role table"
-                );
-                checked += 1;
-            }
+            assert!(
+                role_of(&method, pattern).is_some(),
+                "{method} {pattern} has no row in the role table"
+            );
+            served.push((method, pattern.clone()));
         }
     }
-    assert!(no_row, "{NO_ROW:?} is not served");
-    assert!(checked >= 9, "{checked} routes checked: {patterns:?}");
-    for pattern in SELECTED {
+    for (method, pattern, _, _) in ROLES {
+        assert!(
+            served.iter().any(|(m, p)| m == method && p == pattern),
+            "{method} {pattern} is in the role table but not served"
+        );
+    }
+    for pattern in SELECTED.iter().chain(SELECTED_HERE) {
         assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
     }
 }

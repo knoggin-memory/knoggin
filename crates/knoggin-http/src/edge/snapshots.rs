@@ -5,6 +5,12 @@
 //! opened) sits behind [`SnapshotPlace`], which the process sets once
 //! ([`EdgeState::set_snapshot_place`]). Until it is set the routes answer as unknown routes,
 //! after the store check.
+//!
+//! Each route comes twice: under `/v1/stores/{id}` for people, and with no store ID for the
+//! store the credential selects (`access::SELECTED_HERE`), the only ones an API key or an
+//! access token reaches. A key lists with any permission, takes a snapshot with
+//! `memory:write`, and does the rest with `snapshots:manage`; an access token lists and
+//! takes snapshots. Neither ever brings forgotten memories back.
 
 use std::sync::{Arc, Mutex};
 
@@ -15,12 +21,12 @@ use axum::routing::{get, patch, post};
 use axum::{Extension, Router};
 use http::{HeaderValue, StatusCode, header};
 use knoggin_core::Sensitive;
-use knoggin_core::StoreId;
 use knoggin_core::snapshot::{
     HOUR_MS, MarkKind, RetainedBecause, SnapshotName, SnapshotObject, ThinRules, UNDO_WINDOW_MS,
     thin,
 };
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
+use knoggin_core::{StoreId, UserId};
 use knoggin_state::record::{
     Actor, AppAction, AppEvent, BeginRefused, Keeper, KeeperId, Mark, MarksFull, Newest,
     PendingPurge, RestoreAsk, RestoreRefused, RestoreState, SnapshotText, StoreRecord,
@@ -36,11 +42,15 @@ use super::access::StoreRole;
 use super::check::{Caller, Credential, state_error};
 use super::members::audit_noted;
 use super::{EdgeState, Role};
+use crate::ctx::RequestContext;
 use crate::error::{ApiError, Code};
 use crate::store_api::extract::{JsonBody, QueryMap};
+use knoggin_state::record::Permission;
 
 /// Manual snapshots one store may hold that nobody keeps.
 pub const MANUAL_PER_STORE: usize = 20;
+/// Of those, made by API keys and access tokens; past it the oldest of theirs is replaced.
+pub const KEY_MANUAL_PER_STORE: usize = 5;
 /// At most one Snapshot now that has to save the store, per store and minute.
 const FORCED_SAVE_GAP_MS: i64 = 60_000;
 /// The longest note.
@@ -71,7 +81,7 @@ pub trait SnapshotPlace: Send + Sync {
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError>;
 }
 
-/// The routes. Each states its least role in the role table.
+/// The routes that name a store. Each states its least role in the role table.
 pub(crate) fn routes(edge: EdgeState) -> Router {
     Router::new()
         .route(
@@ -87,6 +97,28 @@ pub(crate) fn routes(edge: EdgeState) -> Router {
             get(get_restore).post(restore).delete(cancel_restore),
         )
         .route("/v1/stores/{id}/restore/undo", post(undo_restore))
+        .with_state(edge)
+}
+
+/// The same routes for the store the credential selects (`access::SELECTED_HERE`), behind
+/// the store routes' check.
+pub(crate) fn selected_routes(edge: EdgeState) -> Router {
+    Router::new()
+        .route(
+            "/v1/snapshots",
+            get(list_selected).post(snapshot_now_selected),
+        )
+        .route(
+            "/v1/snapshots/{snapshotId}",
+            patch(update_selected).delete(delete_selected),
+        )
+        .route(
+            "/v1/restore",
+            get(get_restore_selected)
+                .post(restore_selected)
+                .delete(cancel_selected),
+        )
+        .route("/v1/restore/undo", post(undo_selected))
         .with_state(edge)
 }
 
@@ -458,6 +490,132 @@ fn owner_only(edge: &EdgeState, c: &Caller) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// What a route does to a store's snapshots, for who may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Act {
+    /// See the list and the last restore: a viewer, any key, an access token.
+    Look,
+    /// Snapshot now: an app admin, a key with `memory:write`, an access token.
+    Take,
+    /// Rename, keep, delete, restore, cancel, undo: an app admin, a key with
+    /// `snapshots:manage`.
+    Manage,
+}
+
+/// Who acts on a store's snapshots, and the store.
+struct Acting {
+    store: Versioned<StoreRecord>,
+    /// Who keeps what this caller keeps.
+    keeper: KeeperId,
+    /// A server admin with no role in the store.
+    operator: bool,
+    /// Who asks for a restore.
+    actor: Actor,
+    /// A person: signed in, or the local owner. Never a key or an access token.
+    person: bool,
+    /// The user the caller acts as.
+    user: UserId,
+}
+
+impl Acting {
+    /// An entry of "Changes to this app" of `action` by this caller, now.
+    fn event(
+        &self,
+        edge: &EdgeState,
+        action: AppAction,
+        detail: Option<serde_json::Value>,
+    ) -> AppEvent {
+        AppEvent {
+            actor: Some(self.user),
+            ..edge.event_by(None, action, None, detail)
+        }
+    }
+
+    fn keeper(&self, now: i64) -> Keeper {
+        Keeper {
+            by: self.keeper,
+            operator: self.operator,
+            at_ms: now,
+            until_ms: None,
+        }
+    }
+
+    /// Only a person may send `undoForgets`.
+    fn may_undo_forgets(&self, asked: Option<bool>) -> Result<(), ApiError> {
+        if asked == Some(true) && !self.person {
+            return Err(ApiError::permission_denied(
+                "Only a person can bring back forgotten memories.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Names and notes are for those who can read the store.
+    fn may_name(&self, asked: bool) -> Result<(), ApiError> {
+        if asked && self.operator {
+            return Err(ApiError::permission_denied(
+                "Names and notes are set by the people of the store.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl EdgeState {
+    /// The store `id` and who acts on it for `act`, after the checks of the route.
+    async fn acting(&self, c: &Caller, id: StoreId, act: Act) -> Result<Acting, ApiError> {
+        let denied = |what: &str| {
+            Err(ApiError::permission_denied(format!(
+                "This credential cannot {what}."
+            )))
+        };
+        let what = match act {
+            Act::Look => "",
+            Act::Take => "take snapshots",
+            Act::Manage => "change snapshots or restore",
+        };
+        match &c.credential {
+            Credential::ApiKey(k, _) => {
+                let has = |p| k.value.permissions.contains(&p);
+                let may = match act {
+                    Act::Look => true,
+                    Act::Take => has(Permission::Write),
+                    Act::Manage => has(Permission::Write) && has(Permission::ManageSnapshots),
+                };
+                if !may {
+                    return denied(what);
+                }
+            }
+            Credential::Oauth(_) if act == Act::Manage => return denied(what),
+            _ => {}
+        }
+        let least = match act {
+            Act::Look => StoreRole::Viewer,
+            Act::Take | Act::Manage => StoreRole::Admin,
+        };
+        let (store, _, operator) = self.access_as(c, id, least).await?;
+        if act != Act::Look {
+            owner_only(self, c)?;
+        }
+        let user = c.user.value.id;
+        let local = self.inner().config.role == Role::Local;
+        let (keeper, actor, person) = match &c.credential {
+            Credential::ApiKey(k, _) => (KeeperId::Key(k.value.id), Actor::Key(k.value.id), false),
+            Credential::Oauth(_) => (KeeperId::User(user), Actor::User(user), false),
+            _ if local => (KeeperId::Local, Actor::Local, true),
+            _ => (KeeperId::User(user), Actor::User(user), true),
+        };
+        Ok(Acting {
+            operator,
+            store,
+            keeper,
+            actor,
+            person,
+            user,
+        })
+    }
+}
+
 fn store_id(text: &str) -> Result<StoreId, ApiError> {
     Uuid::parse_str(text)
         .map(StoreId::from_uuid)
@@ -514,27 +672,6 @@ impl EdgeState {
         let _ = self.inner().snapshots.set(place);
     }
 
-    /// Who keeps a snapshot for `c`.
-    fn keeper(&self, c: &Caller, now: i64) -> Keeper {
-        Keeper {
-            by: match self.inner().config.role {
-                Role::Local => KeeperId::Local,
-                Role::Server => KeeperId::User(c.user.value.id),
-            },
-            operator: false,
-            at_ms: now,
-            until_ms: None,
-        }
-    }
-
-    /// Who asks for a restore.
-    fn actor(&self, c: &Caller) -> Actor {
-        match self.inner().config.role {
-            Role::Local => Actor::Local,
-            Role::Server => Actor::User(c.user.value.id),
-        }
-    }
-
     /// The store's record as it is now: listing the files may have written it.
     async fn reread(&self, record: &StoreRecord) -> Result<StoreRecord, ApiError> {
         self.inner()
@@ -580,7 +717,7 @@ impl EdgeState {
 /// release; a delete and its undo.
 fn mark_events(
     edge: &EdgeState,
-    by: Option<&Caller>,
+    by: Option<&Acting>,
     name: SnapshotName,
     old: &StoreRecord,
     new: &StoreRecord,
@@ -610,7 +747,10 @@ fn mark_events(
     let detail = json!({ "snapshot": name.to_string() });
     actions
         .into_iter()
-        .map(|a| edge.event_by(by, a, None, Some(detail.clone())))
+        .map(|action| match by {
+            Some(a) => a.event(edge, action, Some(detail.clone())),
+            None => edge.event_by(None, action, None, Some(detail.clone())),
+        })
         .collect()
 }
 
@@ -718,12 +858,40 @@ fn kept_count(r: &StoreRecord, now: i64) -> usize {
 }
 
 /// Manual snapshots inside their time that nobody keeps.
-fn manual_count(r: &StoreRecord, now: i64) -> usize {
+fn manual(r: &StoreRecord, now: i64) -> impl Iterator<Item = &Mark> {
     r.marks
         .iter()
-        .filter(|m| m.kind == MarkKind::Manual && m.keep_until_ms.is_some_and(|t| now < t))
+        .filter(move |m| m.kind == MarkKind::Manual && m.keep_until_ms.is_some_and(|t| now < t))
         .filter(|m| !m.keepers.iter().any(keeps))
-        .count()
+}
+
+fn manual_count(r: &StoreRecord, now: i64) -> usize {
+    manual(r, now).count()
+}
+
+/// Makes room for one more manual snapshot by a key or an access token: past
+/// `KEY_MANUAL_PER_STORE` of theirs, the oldest of theirs goes back to an ordinary
+/// snapshot (it thins like an automatic one). A person's manual snapshot is never replaced.
+fn replace_key_made(r: &mut StoreRecord, now: i64) {
+    let theirs: Vec<Newest> = manual(r, now)
+        .filter(|m| m.by_key)
+        .map(|m| m.name)
+        .collect();
+    if theirs.len() < KEY_MANUAL_PER_STORE {
+        return;
+    }
+    let oldest = r
+        .marks
+        .iter()
+        .filter(|m| theirs.contains(&m.name))
+        .min_by_key(|m| (m.marked_ms, m.name))
+        .map(|m| m.name);
+    if let Some(m) = r.marks.iter_mut().find(|m| Some(m.name) == oldest) {
+        m.kind = MarkKind::Auto;
+        m.keep_until_ms = None;
+        m.by_key = false;
+    }
+    r.drop_spent_marks(now);
 }
 
 /// `keeper` keeps `name`, within the store's limit of kept snapshots, which counts only
@@ -742,13 +910,15 @@ fn keep_in(
     let already = r
         .marks
         .iter()
-        .any(|m| m.name == name && m.keepers.iter().any(keeps));
+        .any(|m| m.name == name && m.keepers.iter().any(|k| keeps(k) && !k.operator));
     if !already && !keeper.operator && kept_count(r, now) >= max as usize {
         return Err(snapshot_limit(format!(
             "This store already keeps {max} snapshots. Stop keeping one first."
         )));
     }
-    let counted = !r.marks.iter().any(|m| m.name == name && m.kept_at(now));
+    // An operator's keep counts against nobody: it adds no bytes, and is never undone for
+    // the account's allowance.
+    let counted = !keeper.operator && !r.marks.iter().any(|m| m.name == name && m.counts_at(now));
     // ponytail: each kept point counts its whole path; points that share files (change
     // files of one chain) count them twice until keeps are counted from one listing
     r.keep(name, keeper, bytes, now).map_err(marks_full)?;
@@ -818,8 +988,10 @@ fn who_kept(k: &Keeper) -> WhoView {
     WhoView { kind, name: None }
 }
 
-fn who_asked(a: Actor) -> WhoView {
+fn who_asked(record: &StoreRecord, a: Actor) -> WhoView {
     let kind = match a {
+        // A server admin who restored someone else's store.
+        Actor::User(u) if u != record.user_id => "server_admin",
         Actor::User(_) => "user",
         Actor::Key(_) => "key",
         Actor::Local => "local",
@@ -869,7 +1041,8 @@ fn thinning_stays(
     }
 }
 
-/// What one listing shows of a store at `now`.
+/// What one listing shows of a store at `now`. A server admin with no role in the store
+/// gets no names or notes: no texts.
 struct Listing<'a> {
     edge: &'a EdgeState,
     record: &'a StoreRecord,
@@ -887,7 +1060,7 @@ impl<'a> Listing<'a> {
         record: &'a StoreRecord,
         files: &'a [SnapshotObject],
         texts: &'a [(SnapshotName, Versioned<SnapshotText>)],
-        by: KeeperId,
+        a: &Acting,
     ) -> Self {
         let now = edge.now();
         let labels = labels(record, files, edge.inner().config.retention_days, now);
@@ -896,8 +1069,8 @@ impl<'a> Listing<'a> {
             record,
             files,
             labels,
-            texts,
-            by,
+            texts: if a.operator { &[] } else { texts },
+            by: a.keeper,
             now,
         }
     }
@@ -1142,7 +1315,7 @@ fn restore_view(record: &StoreRecord, r: &StoreRestore, files: &[SnapshotObject]
         dry_run: false,
         state: state_text(r.state),
         reason: r.reason.clone(),
-        requested_by: who_asked(r.by),
+        requested_by: who_asked(record, r.by),
         requested_at: Timestamp::from_millis(r.at_ms),
         finished_at: r.finished_ms.map(Timestamp::from_millis),
         before: r.before.and_then(Newest::name).map(|n| n.to_string()),
@@ -1184,7 +1357,19 @@ pub(crate) async fn last_restore(
     Ok(Some(restore_view(record, last, &files)))
 }
 
-// The routes.
+/// [`last_restore`] as JSON, for a store status built by hand.
+pub async fn last_restore_json(
+    edge: &EdgeState,
+    record: &StoreRecord,
+) -> Result<Option<serde_json::Value>, ApiError> {
+    last_restore(edge, record)
+        .await?
+        .map(|v| serde_json::to_value(v).map_err(|_| ApiError::internal()))
+        .transpose()
+}
+
+// The routes. Each handler of `/v1/stores/{id}/...` has a twin with no store ID that acts
+// on the store the credential selects; both run the same function.
 
 #[utoipa::path(get, path = "/v1/stores/{id}/snapshots", tag = "snapshots",
     params(("hour" = Option<String>, Query, description = "An RFC 3339 hour: list the points folded into it")),
@@ -1193,11 +1378,25 @@ pub(crate) async fn list_snapshots(
     State(edge): Edge,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
-    mut q: QueryMap,
+    q: QueryMap,
 ) -> Answer {
-    let (store, _) = edge
-        .store_access(&c, store_id(&id)?, StoreRole::Viewer)
-        .await?;
+    list(&edge, &c, store_id(&id)?, q).await
+}
+
+#[utoipa::path(get, path = "/v1/snapshots", tag = "snapshots",
+    params(("hour" = Option<String>, Query, description = "An RFC 3339 hour: list the points folded into it")),
+    responses((status = 200, body = SnapshotList), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn list_selected(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Extension(ctx): Extension<RequestContext>,
+    q: QueryMap,
+) -> Answer {
+    list(&edge, &c, ctx.store_id, q).await
+}
+
+async fn list(edge: &EdgeState, c: &Caller, id: StoreId, mut q: QueryMap) -> Answer {
+    let a = edge.acting(c, id, Act::Look).await?;
     let hour = q
         .text("hour")?
         .map(|h| {
@@ -1208,8 +1407,8 @@ pub(crate) async fn list_snapshots(
         .transpose()?;
     q.finish()?;
     let place = edge.place()?;
-    let files = place.files(store.value.id).await?;
-    let record = &edge.reread(&store.value).await?;
+    let files = place.files(id).await?;
+    let record = &edge.reread(&a.store.value).await?;
     let stores = &edge.inner().stores;
     let mut texts = stores
         .snapshot_texts(record.id)
@@ -1236,7 +1435,7 @@ pub(crate) async fn list_snapshots(
     texts.retain(|(n, _)| !gone.contains(n));
     json(
         StatusCode::OK,
-        &Listing::new(&edge, record, &files, &texts, edge.keeper(&c, 0).by).list(hour),
+        &Listing::new(edge, record, &files, &texts, &a).list(hour),
     )
 }
 
@@ -1278,7 +1477,7 @@ async fn set_text(
 /// The view of snapshot `name` after a change, from a fresh listing.
 async fn view_after(
     edge: &EdgeState,
-    c: &Caller,
+    a: &Acting,
     place: &dyn SnapshotPlace,
     record: &StoreRecord,
     name: SnapshotName,
@@ -1290,7 +1489,7 @@ async fn view_after(
         .snapshot_texts(record.id)
         .await
         .map_err(state_error)?;
-    Listing::new(edge, record, &files, &texts, edge.keeper(c, 0).by).view_of(name)
+    Listing::new(edge, record, &files, &texts, a).view_of(name)
 }
 
 #[utoipa::path(post, path = "/v1/stores/{id}/snapshots", tag = "snapshots", request_body = SnapshotNow,
@@ -1303,12 +1502,33 @@ pub(crate) async fn snapshot_now(
     q: QueryMap,
     JsonBody(body): JsonBody<SnapshotNow>,
 ) -> Answer {
+    take(&edge, &c, store_id(&id)?, q, body).await
+}
+
+#[utoipa::path(post, path = "/v1/snapshots", tag = "snapshots", request_body = SnapshotNow,
+    responses((status = 201, body = SnapshotView), (status = 200, description = "Nothing changed since the newest snapshot", body = SnapshotView),
+        (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn snapshot_now_selected(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Extension(ctx): Extension<RequestContext>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<SnapshotNow>,
+) -> Answer {
+    take(&edge, &c, ctx.store_id, q, body).await
+}
+
+/// Snapshot now.
+async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: SnapshotNow) -> Answer {
     q.finish()?;
-    let (store, _) = edge
-        .store_access(&c, store_id(&id)?, StoreRole::Admin)
-        .await?;
-    owner_only(&edge, &c)?;
-    if store.value.deleted_at_ms.is_some() {
+    let a = edge.acting(c, id, Act::Take).await?;
+    let keep = body.keep == Some(true);
+    if keep {
+        // Keeping is managing.
+        edge.acting(c, id, Act::Manage).await?;
+    }
+    a.may_name(body.name.is_some() || body.note.is_some())?;
+    if a.store.value.deleted_at_ms.is_some() {
         return Err(conflict("Undo the deletion first."));
     }
     let own_name = body
@@ -1321,9 +1541,7 @@ pub(crate) async fn snapshot_now(
         .as_deref()
         .map(|n| checked_text("note", n))
         .transpose()?;
-    let keep = body.keep == Some(true);
     let place = edge.place()?;
-    let id = store.value.id;
     // A save is forced at most once a minute per store; with nothing unsaved the newest
     // snapshot already is the store.
     let forced = place.unsaved(id).await?;
@@ -1354,23 +1572,28 @@ pub(crate) async fn snapshot_now(
     }
     let now = edge.now();
     let until = now.saturating_add(edge.retention_ms());
-    let keeper = edge.keeper(&c, now);
+    let keeper = a.keeper(now);
+    // Keys and access tokens hold a few of the manual snapshots, and replace their own.
+    let by_key = !a.person;
     let kept_max = edge.inner().config.kept_snapshots_per_store;
     let files = place.files(id).await?;
     // A keep made with the snapshot is in the app's changes; making one is not.
     let kept = |old: &StoreRecord, new: &StoreRecord| {
         new.newest
             .and_then(Newest::name)
-            .map(|n| mark_events(&edge, Some(&c), n, old, new))
+            .map(|n| mark_events(edge, Some(&a), n, old, new))
             .unwrap_or_default()
     };
     let ((created, newest, counted), after) = edge
-        .change_noted(&store.value, kept, |r| {
+        .change_noted(&a.store.value, kept, |r| {
             let newest = r
                 .newest
                 .ok_or_else(|| conflict("This store has no snapshot yet."))?;
             let created = r.mark_of(newest, now).map_err(marks_full)?.kind != MarkKind::Manual;
             if created {
+                if by_key {
+                    replace_key_made(r, now);
+                }
                 if manual_count(r, now) >= MANUAL_PER_STORE {
                     return Err(snapshot_limit(format!(
                         "This store already has {MANUAL_PER_STORE} manual snapshots. Delete one, \
@@ -1382,7 +1605,7 @@ pub(crate) async fn snapshot_now(
                 mark.kind = MarkKind::Manual;
                 mark.marked_ms = now;
                 mark.keep_until_ms = Some(mark.keep_until_ms.unwrap_or(until).max(until));
-                mark.by_key = false;
+                mark.by_key = by_key;
             }
             let mut counted = false;
             if keep {
@@ -1394,12 +1617,12 @@ pub(crate) async fn snapshot_now(
         .await?;
     let name = newest.name().ok_or_else(ApiError::internal)?;
     if counted {
-        fits_after_keep(&edge, &after.value, name, keeper.by).await?;
+        fits_after_keep(edge, &after.value, name, keeper.by).await?;
     }
     if created {
-        set_text(&edge, id, name, own_name.map(Some), note.map(Some)).await?;
+        set_text(edge, id, name, own_name.map(Some), note.map(Some)).await?;
     }
-    let mut view = view_after(&edge, &c, &*place, &after.value, name).await?;
+    let mut view = view_after(edge, &a, &*place, &after.value, name).await?;
     view.created = Some(created);
     let status = if created {
         StatusCode::CREATED
@@ -1419,12 +1642,35 @@ pub(crate) async fn update_snapshot(
     q: QueryMap,
     JsonBody(body): JsonBody<UpdateSnapshot>,
 ) -> Answer {
+    update(&edge, &c, store_id(&id)?, &snapshot, q, body).await
+}
+
+#[utoipa::path(patch, path = "/v1/snapshots/{snapshotId}", tag = "snapshots",
+    request_body = UpdateSnapshot,
+    responses((status = 200, body = SnapshotView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn update_selected(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Extension(ctx): Extension<RequestContext>,
+    Path(snapshot): Path<String>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<UpdateSnapshot>,
+) -> Answer {
+    update(&edge, &c, ctx.store_id, &snapshot, q, body).await
+}
+
+async fn update(
+    edge: &EdgeState,
+    c: &Caller,
+    id: StoreId,
+    snapshot: &str,
+    q: QueryMap,
+    body: UpdateSnapshot,
+) -> Answer {
     q.finish()?;
-    let (store, _) = edge
-        .store_access(&c, store_id(&id)?, StoreRole::Admin)
-        .await?;
-    owner_only(&edge, &c)?;
-    let name = snapshot_name(&snapshot)?;
+    let a = edge.acting(c, id, Act::Manage).await?;
+    a.may_name(body.name.is_some() || body.note.is_some())?;
+    let name = snapshot_name(snapshot)?;
     let own_name = body
         .name
         .map(|n| n.as_deref().map(|n| checked_text("name", n)).transpose())
@@ -1434,20 +1680,11 @@ pub(crate) async fn update_snapshot(
         .map(|n| n.as_deref().map(|n| checked_text("note", n)).transpose())
         .transpose()?;
     let place = edge.place()?;
-    let after = change_marks(
-        &edge,
-        &c,
-        &*place,
-        &store.value,
-        name,
-        body.kept,
-        body.deleted,
-    )
-    .await?;
-    set_text(&edge, store.value.id, name, own_name, note).await?;
+    let after = change_marks(edge, &a, &*place, name, body.kept, body.deleted).await?;
+    set_text(edge, id, name, own_name, note).await?;
     json(
         StatusCode::OK,
-        &view_after(&edge, &c, &*place, &after, name).await?,
+        &view_after(edge, &a, &*place, &after, name).await?,
     )
 }
 
@@ -1459,27 +1696,40 @@ pub(crate) async fn delete_snapshot(
     Path((id, snapshot)): Path<(String, String)>,
     q: QueryMap,
 ) -> Answer {
+    delete(&edge, &c, store_id(&id)?, &snapshot, q).await
+}
+
+#[utoipa::path(delete, path = "/v1/snapshots/{snapshotId}", tag = "snapshots",
+    responses((status = 204, description = "Removed in 24 hours unless undone"), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn delete_selected(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Extension(ctx): Extension<RequestContext>,
+    Path(snapshot): Path<String>,
+    q: QueryMap,
+) -> Answer {
+    delete(&edge, &c, ctx.store_id, &snapshot, q).await
+}
+
+async fn delete(edge: &EdgeState, c: &Caller, id: StoreId, snapshot: &str, q: QueryMap) -> Answer {
     q.finish()?;
-    let (store, _) = edge
-        .store_access(&c, store_id(&id)?, StoreRole::Admin)
-        .await?;
-    owner_only(&edge, &c)?;
-    let name = snapshot_name(&snapshot)?;
+    let a = edge.acting(c, id, Act::Manage).await?;
+    let name = snapshot_name(snapshot)?;
     let place = edge.place()?;
-    change_marks(&edge, &c, &*place, &store.value, name, None, Some(true)).await?;
+    change_marks(edge, &a, &*place, name, None, Some(true)).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// Keep, stop keeping, delete and undo delete of a listed snapshot, in one record update.
 async fn change_marks(
     edge: &EdgeState,
-    c: &Caller,
+    a: &Acting,
     place: &dyn SnapshotPlace,
-    record: &StoreRecord,
     name: SnapshotName,
     kept: Option<bool>,
     deleted: Option<bool>,
 ) -> Result<StoreRecord, ApiError> {
+    let record = &a.store.value;
     let files = place.files(record.id).await?;
     if !files.iter().any(|o| o.name == name) {
         return Err(no_snapshot());
@@ -1488,7 +1738,7 @@ async fn change_marks(
         return Ok(record.clone());
     }
     let now = edge.now();
-    let keeper = edge.keeper(c, now);
+    let keeper = a.keeper(now);
     let kept_max = edge.inner().config.kept_snapshots_per_store;
     let days = edge.inner().config.retention_days;
     let highest = files.iter().map(|o| o.name).max();
@@ -1496,7 +1746,7 @@ async fn change_marks(
     let (counted, after) = edge
         .change_noted(
             record,
-            |old, new| mark_events(edge, Some(c), name, old, new),
+            |old, new| mark_events(edge, Some(a), name, old, new),
             |r| {
                 let mut counted = false;
                 match kept {
@@ -1584,12 +1834,25 @@ pub(crate) async fn get_restore(
     Path(id): Path<String>,
     q: QueryMap,
 ) -> Answer {
+    last(&edge, &c, store_id(&id)?, q).await
+}
+
+#[utoipa::path(get, path = "/v1/restore", tag = "snapshots",
+    responses((status = 200, body = RestoreView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn get_restore_selected(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Extension(ctx): Extension<RequestContext>,
+    q: QueryMap,
+) -> Answer {
+    last(&edge, &c, ctx.store_id, q).await
+}
+
+async fn last(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap) -> Answer {
     q.finish()?;
-    let (store, _) = edge
-        .store_access(&c, store_id(&id)?, StoreRole::Viewer)
-        .await?;
+    let a = edge.acting(c, id, Act::Look).await?;
     let place = edge.place()?;
-    let record = &store.value;
+    let record = &a.store.value;
     let last = record
         .last_restore
         .as_ref()
@@ -1608,14 +1871,35 @@ pub(crate) async fn restore(
     q: QueryMap,
     JsonBody(body): JsonBody<RestoreRequest>,
 ) -> Answer {
+    restore_to(&edge, &c, store_id(&id)?, q, body).await
+}
+
+#[utoipa::path(post, path = "/v1/restore", tag = "snapshots", request_body = RestoreRequest,
+    responses((status = 202, body = RestoreView), (status = 200, description = "A dry run: the pick", body = RestoreView),
+        (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn restore_selected(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Extension(ctx): Extension<RequestContext>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<RestoreRequest>,
+) -> Answer {
+    restore_to(&edge, &c, ctx.store_id, q, body).await
+}
+
+async fn restore_to(
+    edge: &EdgeState,
+    c: &Caller,
+    id: StoreId,
+    q: QueryMap,
+    body: RestoreRequest,
+) -> Answer {
     q.finish()?;
-    let (store, _) = edge
-        .store_access(&c, store_id(&id)?, StoreRole::Admin)
-        .await?;
-    owner_only(&edge, &c)?;
+    let a = edge.acting(c, id, Act::Manage).await?;
+    a.may_undo_forgets(body.undo_forgets)?;
     let place = edge.place()?;
-    let files = place.files(store.value.id).await?;
-    let record = &edge.reread(&store.value).await?;
+    let files = place.files(id).await?;
+    let record = &edge.reread(&a.store.value).await?;
     let target = match (&body.snapshot, body.at) {
         (Some(s), None) => {
             let name: SnapshotName = s
@@ -1627,7 +1911,7 @@ pub(crate) async fn restore(
                 .then_some(name)
                 .ok_or_else(no_snapshot)?
         }
-        (None, Some(at)) => pick_at(&edge, record, &files, at)?,
+        (None, Some(at)) => pick_at(edge, record, &files, at)?,
         _ => {
             return Err(ApiError::invalid_argument(
                 "snapshot",
@@ -1636,12 +1920,12 @@ pub(crate) async fn restore(
         }
     };
     if body.dry_run == Some(true) {
-        let mut view = dry_run(&edge, &c, record, target, &files);
+        let mut view = dry_run(edge, &a, record, target, &files);
         view.brings_back_forgotten = record.holds_forgotten(target.into());
         return json(StatusCode::OK, &view);
     }
     let undo_forgets = body.undo_forgets == Some(true);
-    begin(&edge, &c, &*place, record, target, undo_forgets, None).await
+    begin(edge, &a, &*place, record, target, undo_forgets, None).await
 }
 
 /// The newest point at or before `at`.
@@ -1681,7 +1965,7 @@ fn pick_at(
 
 fn dry_run(
     edge: &EdgeState,
-    c: &Caller,
+    a: &Acting,
     record: &StoreRecord,
     target: SnapshotName,
     files: &[SnapshotObject],
@@ -1690,7 +1974,7 @@ fn dry_run(
         id: Uuid::nil(),
         target: target.into(),
         before: None,
-        by: edge.actor(c),
+        by: a.actor,
         at_ms: edge.now(),
         state: RestoreState::Waiting,
         reason: None,
@@ -1712,7 +1996,7 @@ fn dry_run(
 /// target.
 async fn begin(
     edge: &EdgeState,
-    c: &Caller,
+    a: &Acting,
     place: &dyn SnapshotPlace,
     record: &StoreRecord,
     target: SnapshotName,
@@ -1723,9 +2007,8 @@ async fn begin(
     let ask = RestoreAsk {
         id: Uuid::now_v7(),
         target: target.into(),
-        by: edge.actor(c),
-        // The control routes reach people only: no key or access token gets here.
-        person: true,
+        by: a.actor,
+        person: a.person,
         undo_forgets,
         below_floor: false,
         undoes,
@@ -1739,9 +2022,9 @@ async fn begin(
         } else {
             AppAction::RestoreStarted
         };
-        let mut events = vec![edge.app_event(c, action, None, Some(detail.clone()))];
+        let mut events = vec![a.event(edge, action, Some(detail.clone()))];
         if undo_forgets && new.holds_forgotten(target.into()) {
-            events.push(edge.app_event(c, AppAction::ForgetUndone, None, Some(detail.clone())));
+            events.push(a.event(edge, AppAction::ForgetUndone, Some(detail.clone())));
         }
         events
     };
@@ -1752,8 +2035,9 @@ async fn begin(
                 .map_err(|why| Refused(begin_refused(why)))
         })
         .await?;
-    // Ended before the store was closed for it: it never started, and leaves the store's
-    // last restore and the restore rate as they were. The system ends it.
+    // Ended before the store was closed for it. One that still waits never started, and
+    // leaves the store's last restore and the restore rate as they were; one an open began
+    // loading meanwhile is cancelled, so its commit is refused. The system ends it.
     let detail = &detail;
     let end = |reason: ApiError| async move {
         let now = edge.now();
@@ -1769,7 +2053,11 @@ async fn begin(
             )]
         };
         edge.change_noted(record, ended, |r| {
-            r.withdraw_restore(ask.id, earlier.clone(), now);
+            if !r.withdraw_restore(ask.id, earlier.clone(), now)
+                && r.waiting_restore().is_some_and(|(id, _)| id == ask.id)
+            {
+                r.cancel_restore(Some(now));
+            }
             Ok(())
         })
         .await?;
@@ -1831,23 +2119,34 @@ pub(crate) async fn cancel_restore(
     Path(id): Path<String>,
     q: QueryMap,
 ) -> Answer {
+    cancel(&edge, &c, store_id(&id)?, q).await
+}
+
+#[utoipa::path(delete, path = "/v1/restore", tag = "snapshots",
+    responses((status = 204, description = "Cancelled"), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn cancel_selected(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Extension(ctx): Extension<RequestContext>,
+    q: QueryMap,
+) -> Answer {
+    cancel(&edge, &c, ctx.store_id, q).await
+}
+
+async fn cancel(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap) -> Answer {
     q.finish()?;
-    let (store, _) = edge
-        .store_access(&c, store_id(&id)?, StoreRole::Admin)
-        .await?;
-    owner_only(&edge, &c)?;
+    let a = edge.acting(c, id, Act::Manage).await?;
     let place = edge.place()?;
     let now = edge.now();
     let cancelled = |old: &StoreRecord, _: &StoreRecord| {
         let restore = old.last_restore.as_ref().map(|l| l.id);
-        vec![edge.app_event(
-            &c,
+        vec![a.event(
+            edge,
             AppAction::RestoreCancelled,
-            None,
             Some(json!({ "restore": restore })),
         )]
     };
-    edge.change_noted(&store.value, cancelled, |r| {
+    edge.change_noted(&a.store.value, cancelled, |r| {
         if r.restore.is_none() {
             return Err(conflict("No restore of this store is waiting or running.").into());
         }
@@ -1855,11 +2154,26 @@ pub(crate) async fn cancel_restore(
         Ok(())
     })
     .await?;
+    counted_restore("cancelled");
     // A load that already began has its save refused, and the store opens from its newest.
-    if let Err(e) = place.call(store.value.id, StoreVerb::Close).await {
-        tracing::warn!(store_id = %store.value.id, kind = ?e.code, "closing a store after a cancelled restore failed");
+    if let Err(e) = place.call(id, StoreVerb::Close).await {
+        tracing::warn!(store_id = %id, kind = ?e.code, "closing a store after a cancelled restore failed");
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Counts a restore that ended, by how: `done`, `failed`, `expired` or `cancelled`
+/// (`knoggin_restores_total`).
+pub fn counted_restore(result: &'static str) {
+    metrics::counter!("knoggin_restores_total", "result" => result).increment(1);
+}
+
+/// Counts a restore an open or a commit ended without loading or committing it.
+pub fn counted_drop(why: knoggin_state::record::RestoreDrop) {
+    counted_restore(match why {
+        knoggin_state::record::RestoreDrop::Expired => "expired",
+        _ => "failed",
+    });
 }
 
 #[utoipa::path(post, path = "/v1/stores/{id}/restore/undo", tag = "snapshots", request_body = UndoRestore,
@@ -1871,13 +2185,27 @@ pub(crate) async fn undo_restore(
     q: QueryMap,
     JsonBody(body): JsonBody<UndoRestore>,
 ) -> Answer {
+    undo(&edge, &c, store_id(&id)?, q, body).await
+}
+
+#[utoipa::path(post, path = "/v1/restore/undo", tag = "snapshots", request_body = UndoRestore,
+    responses((status = 202, body = RestoreView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn undo_selected(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Extension(ctx): Extension<RequestContext>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<UndoRestore>,
+) -> Answer {
+    undo(&edge, &c, ctx.store_id, q, body).await
+}
+
+async fn undo(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: UndoRestore) -> Answer {
     q.finish()?;
-    let (store, _) = edge
-        .store_access(&c, store_id(&id)?, StoreRole::Admin)
-        .await?;
-    owner_only(&edge, &c)?;
+    let a = edge.acting(c, id, Act::Manage).await?;
+    a.may_undo_forgets(body.undo_forgets)?;
     let place = edge.place()?;
-    let record = &store.value;
+    let record = &a.store.value;
     let before = record
         .last_restore
         .as_ref()
@@ -1894,8 +2222,8 @@ pub(crate) async fn undo_restore(
         return Err(snapshot_gone());
     }
     begin(
-        &edge,
-        &c,
+        edge,
+        &a,
         &*place,
         record,
         before,

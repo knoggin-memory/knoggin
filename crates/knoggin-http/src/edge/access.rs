@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Who may act on a store. A route that names a store by its ID checks the caller with
 //! [`EdgeState::store_access`] and has a row in [`ROLES`]; a route with no store ID acts on
-//! the store the credential selects and is listed in [`SELECTED`]. A test walks the
-//! routers' real routes against both lists.
+//! the store the credential selects and is listed in [`SELECTED`] (the store layer's) or
+//! [`SELECTED_HERE`] (the edge's own). A test walks the routers' real routes against these
+//! lists.
 
 use knoggin_core::StoreId;
 use knoggin_state::Versioned;
@@ -40,57 +41,79 @@ impl From<MemberRole> for StoreRole {
 }
 
 /// The role table: every route that names a store by `{id}`, by method and path pattern,
-/// with the least role it needs there. API keys and access tokens reach none of them.
-/// A server admin's routes on a store need a row too; [`NO_ROW`] is the one route without.
-pub const ROLES: &[(&str, &str, StoreRole)] = &[
-    ("GET", "/v1/stores/{id}", StoreRole::Viewer),
-    ("PATCH", "/v1/stores/{id}", StoreRole::Admin),
-    ("DELETE", "/v1/stores/{id}", StoreRole::Owner),
-    ("POST", "/v1/stores/{id}/undelete", StoreRole::Owner),
-    ("GET", "/v1/stores/{id}/status", StoreRole::Viewer),
-    ("GET", "/v1/stores/{id}/keys", StoreRole::Viewer),
-    ("POST", "/v1/stores/{id}/keys", StoreRole::Admin),
+/// with the least role it needs there, and whether a server admin who has no role in the
+/// store gets through as well (as an operator: they see default names and no notes). API
+/// keys and access tokens reach none of them.
+pub const ROLES: &[(&str, &str, StoreRole, bool)] = &[
+    ("GET", "/v1/stores/{id}", StoreRole::Viewer, false),
+    ("PATCH", "/v1/stores/{id}", StoreRole::Admin, false),
+    ("DELETE", "/v1/stores/{id}", StoreRole::Owner, false),
+    ("POST", "/v1/stores/{id}/undelete", StoreRole::Owner, false),
+    ("GET", "/v1/stores/{id}/status", StoreRole::Viewer, false),
+    ("GET", "/v1/stores/{id}/keys", StoreRole::Viewer, false),
+    ("POST", "/v1/stores/{id}/keys", StoreRole::Admin, false),
     (
         "POST",
         "/v1/stores/{id}/keys/{keyId}/rotate",
         StoreRole::Admin,
+        false,
     ),
-    ("DELETE", "/v1/stores/{id}/keys/{keyId}", StoreRole::Admin),
-    ("GET", "/v1/stores/{id}/snapshots", StoreRole::Viewer),
-    ("POST", "/v1/stores/{id}/snapshots", StoreRole::Admin),
+    (
+        "DELETE",
+        "/v1/stores/{id}/keys/{keyId}",
+        StoreRole::Admin,
+        false,
+    ),
+    ("GET", "/v1/stores/{id}/snapshots", StoreRole::Viewer, true),
+    ("POST", "/v1/stores/{id}/snapshots", StoreRole::Admin, true),
     (
         "PATCH",
         "/v1/stores/{id}/snapshots/{snapshotId}",
         StoreRole::Admin,
+        true,
     ),
     (
         "DELETE",
         "/v1/stores/{id}/snapshots/{snapshotId}",
         StoreRole::Admin,
+        true,
     ),
-    ("GET", "/v1/stores/{id}/restore", StoreRole::Viewer),
-    ("POST", "/v1/stores/{id}/restore", StoreRole::Admin),
-    ("DELETE", "/v1/stores/{id}/restore", StoreRole::Admin),
-    ("POST", "/v1/stores/{id}/restore/undo", StoreRole::Admin),
-    ("GET", "/v1/stores/{id}/members", StoreRole::Viewer),
-    ("POST", "/v1/stores/{id}/members", StoreRole::Admin),
+    ("GET", "/v1/stores/{id}/restore", StoreRole::Viewer, true),
+    ("POST", "/v1/stores/{id}/restore", StoreRole::Admin, true),
+    ("DELETE", "/v1/stores/{id}/restore", StoreRole::Admin, true),
+    (
+        "POST",
+        "/v1/stores/{id}/restore/undo",
+        StoreRole::Admin,
+        true,
+    ),
+    ("GET", "/v1/stores/{id}/members", StoreRole::Viewer, false),
+    ("POST", "/v1/stores/{id}/members", StoreRole::Admin, false),
     (
         "PATCH",
         "/v1/stores/{id}/members/{userId}",
         StoreRole::Admin,
+        false,
     ),
     // Anyone may leave; taking someone else out needs an app admin, which the route checks.
     (
         "DELETE",
         "/v1/stores/{id}/members/{userId}",
         StoreRole::Viewer,
+        false,
     ),
-    ("GET", "/v1/stores/{id}/changes", StoreRole::Admin),
+    ("GET", "/v1/stores/{id}/changes", StoreRole::Admin, false),
 ];
 
-/// The one route that names a store and has no row in [`ROLES`]: a server admin reads any
-/// store's snapshots there, with no store check.
-pub const NO_ROW: (&str, &str) = ("GET", "/v1/admin/stores/{id}/snapshots");
+/// The routes with no store ID that the edge serves itself rather than the store layer:
+/// the snapshots of the store the credential selects, as for [`SELECTED`]. API keys and
+/// access tokens reach them, each action by its own permission. Every method of each.
+pub const SELECTED_HERE: &[&str] = &[
+    "/v1/snapshots",
+    "/v1/snapshots/{snapshotId}",
+    "/v1/restore",
+    "/v1/restore/undo",
+];
 
 /// The routes with no store ID: they act on the store the credential selects, which is an
 /// API key's own store, an access token's personal store, or a session's `Knoggin-Store`
@@ -138,11 +161,22 @@ pub fn names_a_store(pattern: &str) -> bool {
 
 /// The least role the role table gives `method` on `pattern`; `HEAD` is `GET`'s.
 pub fn role_of(method: &str, pattern: &str) -> Option<StoreRole> {
+    row(method, pattern).map(|(_, _, role, _)| *role)
+}
+
+/// Whether the role table lets a server admin act on any store on `method` `pattern`.
+pub fn server_admin_may(method: &str, pattern: &str) -> bool {
+    row(method, pattern).is_some_and(|(_, _, _, admin)| *admin)
+}
+
+fn row(
+    method: &str,
+    pattern: &str,
+) -> Option<&'static (&'static str, &'static str, StoreRole, bool)> {
     let method = if method == "HEAD" { "GET" } else { method };
     ROLES
         .iter()
-        .find(|(m, p, _)| *m == method && *p == pattern)
-        .map(|(_, _, role)| *role)
+        .find(|(m, p, _, _)| *m == method && *p == pattern)
 }
 
 impl EdgeState {
@@ -150,35 +184,63 @@ impl EdgeState {
     /// under is its owner (one read); anyone else has the role of their member record, which
     /// counts only while the store is shared. Someone with no role in the store gets
     /// `not_found`, the answer for a store that does not exist; a role below `least` is
-    /// `permission_denied`. Read on every request, with no cache. A store marked deleted is
-    /// returned too: the route decides what that means.
+    /// `permission_denied`. On a route whose row lets server admins through
+    /// (`Caller::server_admin_route`), a server admin acts as an app admin there, and with
+    /// no role in the store as an operator ([`EdgeState::access_as`]). Read on every
+    /// request, with no cache. A store marked deleted is returned too: the route decides
+    /// what that means.
     pub async fn store_access(
         &self,
         caller: &Caller,
         id: StoreId,
         least: StoreRole,
     ) -> Result<(Versioned<StoreRecord>, StoreRole), ApiError> {
+        self.access_as(caller, id, least)
+            .await
+            .map(|(store, role, _)| (store, role))
+    }
+
+    /// [`EdgeState::store_access`], and whether `caller` is a server admin with no role in
+    /// the store: an operator, who sees default names and no notes, cannot rename, and
+    /// keeps as an operator.
+    pub(crate) async fn access_as(
+        &self,
+        caller: &Caller,
+        id: StoreId,
+        least: StoreRole,
+    ) -> Result<(Versioned<StoreRecord>, StoreRole, bool), ApiError> {
         let inner = self.inner();
         let user = caller.user.value.id;
         let no_store = || ApiError::not_found("No such store");
-        let (store, role) = match inner.stores.get_of(user, id).await.map_err(state_error)? {
-            Some(store) => (store, StoreRole::Owner),
-            None => {
-                let member = inner
-                    .members
-                    .get(id, user)
-                    .await
-                    .map_err(state_error)?
-                    .ok_or_else(no_store)?;
-                let store = inner
+        let found = match inner.stores.get_of(user, id).await.map_err(state_error)? {
+            Some(store) => Some((store, StoreRole::Owner)),
+            None => match inner.members.get(id, user).await.map_err(state_error)? {
+                Some(member) => inner
                     .stores
                     .get(id)
                     .await
                     .map_err(state_error)?
                     .filter(|s| s.value.shared)
-                    .ok_or_else(no_store)?;
-                (store, member.value.role.into())
-            }
+                    .map(|store| (store, member.value.role.into())),
+                None => None,
+            },
+        };
+        let admin = caller.server_admin_route;
+        let (store, role, operator) = match found {
+            // A server admin in the store with a lower role acts as an app admin here.
+            Some((store, role)) if admin && role < least => (store, StoreRole::Admin, false),
+            Some((store, role)) => (store, role, false),
+            None if admin => (
+                inner
+                    .stores
+                    .get(id)
+                    .await
+                    .map_err(state_error)?
+                    .ok_or_else(no_store)?,
+                StoreRole::Admin,
+                true,
+            ),
+            None => return Err(no_store()),
         };
         if role < least {
             return Err(ApiError::permission_denied(match least {
@@ -187,7 +249,7 @@ impl EdgeState {
                 StoreRole::Owner => "This needs the owner",
             }));
         }
-        Ok((store, role))
+        Ok((store, role, operator))
     }
 }
 
@@ -199,27 +261,29 @@ mod tests {
     fn a_store_id_is_a_parameter_right_after_stores() {
         assert!(names_a_store("/v1/stores/{id}"));
         assert!(names_a_store("/v1/stores/{id}/keys/{keyId}/rotate"));
-        assert!(names_a_store("/v1/admin/stores/{id}/snapshots"));
         assert!(!names_a_store("/v1/stores"));
         assert!(!names_a_store("/v1/users/{id}/stores"));
         assert!(!names_a_store("/v1/memories/{id}"));
-        for (_, pattern, _) in ROLES {
+        for (_, pattern, _, _) in ROLES {
             assert!(names_a_store(pattern), "{pattern}");
         }
-        for pattern in SELECTED {
+        for pattern in SELECTED.iter().chain(SELECTED_HERE) {
             assert!(!names_a_store(pattern), "{pattern}");
         }
     }
 
     #[test]
     fn the_role_table_has_one_row_per_route() {
-        for (i, (m, p, role)) in ROLES.iter().enumerate() {
+        for (i, (m, p, role, admin)) in ROLES.iter().enumerate() {
             assert_eq!(role_of(m, p), Some(*role));
+            assert_eq!(server_admin_may(m, p), *admin);
             assert!(
-                !ROLES[..i].iter().any(|(m2, p2, _)| m2 == m && p2 == p),
+                !ROLES[..i].iter().any(|(m2, p2, _, _)| m2 == m && p2 == p),
                 "{m} {p} twice"
             );
         }
+        assert!(server_admin_may("HEAD", "/v1/stores/{id}/snapshots"));
+        assert!(!server_admin_may("GET", "/v1/stores/{id}"));
         assert_eq!(
             role_of("HEAD", "/v1/stores/{id}"),
             role_of("GET", "/v1/stores/{id}")

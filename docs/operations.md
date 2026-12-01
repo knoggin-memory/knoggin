@@ -28,6 +28,7 @@ Alert when the lifecycle task has not logged `a lifecycle pass ended` for an hou
 | `knoggin_container_snapshot_failures_total`, `knoggin_upload_budget_refused_total` | Snapshots that could not be saved |
 | `knoggin_container_embed_queue_depth`, `knoggin_container_open_stores` | Load on the containers |
 | `knoggin_reconcile_seconds`, `knoggin_hosts_draining` | The router's own loop |
+| `knoggin_restores_total` | Restores that ended, by `result`: `done`, `failed`, `expired`, `cancelled` |
 | `knoggin_state_items_refused_total` | Records in the state database that do not open with the state key. Any at all means a record was changed outside Knoggin |
 | `knoggin_provider_events_lag_seconds` | With the WorkOS event sync on: how old the last event the router handled was, set at every pass. It grows while nobody is deleted at WorkOS, and when the router cannot read the events; the logs then say `provider_events_failed` |
 
@@ -75,8 +76,8 @@ Admin commands run where the router runs, with its config, and act on the state 
 | Command | What it does |
 | --- | --- |
 | `admin selftest` | Checks the database, the key and the bucket |
-| `admin snapshots --store <id>` | Lists a store's snapshots, with why each is retained (`retainedBecause`), when it is removed (`removeAt`, `removeBecause`) and whether it is from before a forget (`holdsForgotten`) |
-| `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot. `--undo-forgets` confirms that forgotten memories come back. `--cancel` takes a restore back |
+| `admin snapshots --store <id>` | Lists a store's snapshots with the path of each in the bucket, how it is stored (`storage`, `prev`), why it is retained (`retainedBecause`), when it is removed (`removeAt`, `removeBecause`) and whether it is from before a forget (`holdsForgotten`) |
+| `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot; `--at <time>` picks the newest at or before a time (RFC 3339, or `YYYY-MM-DD HH:MM` in UTC). `--undo <restore id>` undoes the store's last restore. `--undo-forgets` confirms that forgotten memories come back. `--cancel` takes a restore back |
 | `admin retire-before now` | Parks the containers started before now, a few at a time. Also an RFC 3339 time, or `clear` |
 | `admin retire-before clear` | Removes the time, and lets the routers launch user containers again after `--stop-all` (for example after a failed uninstall). Before any router has started against the state database it has nothing to clear: it says so, writes nothing and exits 0 |
 | `admin retire-before now --wait 300` | Then waits up to 300 seconds (at most 3600) until none of those containers runs; exits 1 if some still do |
@@ -130,6 +131,8 @@ Keep the clocks of the routers and the lifecycle task in sync, for example with 
 
 ## Restoring a store
 
+People restore their own stores from the web UI and the API (`POST /v1/stores/<id>/restore`, or `POST /v1/restore` with a key made with `snapshots:manage`), and a server admin may do so on any store: the router saves and closes that one store in its container, then opens it again, and the open loads the snapshot. Nothing else in the container pauses; when the container does not answer in 10 seconds it is asked to park, and the open waits for that. A store is restored at most once in 5 minutes and 6 times an hour; an undo of its last restore skips the 5 minutes. The operator's command below is not held to that rate and works while the routers are down.
+
 1. Find the store's ID, and pick a snapshot from `admin snapshots --store <id>` or the Server status page. Names look like `0000000003-0000000007`. The list shows every snapshot object in the bucket, also uploads that were never committed: a container uploads a snapshot, then commits it, and the store records only its newest committed name. When two snapshots are marked `newest`, the higher one was never committed: its container stopped before the commit, or was broken into and uploaded it. An older snapshot can also be such an upload. Restore one only when you know where it came from. The store's next open loads the higher of the two, and it then becomes the store's newest; if you do not trust it, restore the lower one before the store is opened again.
 2. `admin restore --store <id> --snapshot <name>`. The container that serves the store is asked to park; the command waits up to 150 seconds. If it times out, the restore happens at the container's next park.
 3. At the next open the store loads that snapshot and saves it again as the newest. Until then, writes to it answer `unavailable`.
@@ -138,7 +141,7 @@ A restore takes effect when the store is next opened. Only one waits at a time; 
 
 **Undoing a forget.** A snapshot from before a forget (`holdsForgotten`) brings the forgotten memories back, so the command refuses it without `--undo-forgets`. Within the day that is the undo: the removal of the snapshots that forget scheduled is called off. An undo covers the forgets accepted before it was asked for. If a forget is accepted after that, the undo is dropped before it takes effect and nothing comes back; ask for it again, and the new restore undoes that forget too. After the day the snapshot is gone, and the command refuses it either way. Going back and forth cannot keep a forgotten memory: a later restore to a snapshot from the time the memory was forgotten counts as a new forget, and every snapshot made while the memory was back is removed a day later, kept ones included. Only a person can undo a forget: an API key or an access token never can.
 
-A restore itself deletes nothing, so you can undo it by restoring the snapshot that was newest before, unless that brings a forget back into force. That snapshot is kept for `retention.days` after the restore (`retainedBecause` `before_restore`), for the three most recent restores of a store. If the chosen snapshot cannot be read, the store is locked; run `admin restore --store <id> --cancel` and pick another.
+A restore itself deletes nothing, so you can undo it: `admin restore --store <id> --undo <restore id>` (the ID of the store's last restore) restores what the store held before it, unless that brings a forget back into force. That is the snapshot the store was opened from or last saved, also an upload a stopped container never committed and the next open loaded. It is kept for `retention.days` after the restore (`retainedBecause` `before_restore`), for the three most recent restores of a store. If the chosen snapshot cannot be read (`snapshot_unreadable`), is too large for the container (`out_of_memory`), is from a newer build (`format_too_new`) or its master key is gone (`key_unavailable`), the restore fails with that reason and the store opens from its newest snapshot; pick another.
 
 ## Bring a deleted snapshot back from bucket versions
 

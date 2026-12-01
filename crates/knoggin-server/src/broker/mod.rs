@@ -69,8 +69,8 @@ pub use limits::{PeerGuard, PeerLimits};
 
 use self::api::{
     BrokerCode, CommitRequest, KeyText, MAX_ROOM_BYTES, OpenAnswer, OpenRequest, RESTORE_CHANGED,
-    RestoreLink, RoomAnswer, RoomRequest, SnapshotLink, SnapshotsRequest, UPLOAD_BUDGET,
-    UploadLink, paths,
+    RestoreFailedRequest, RestoreLink, RoomAnswer, RoomRequest, SnapshotLink, SnapshotsRequest,
+    UPLOAD_BUDGET, UploadLink, paths,
 };
 use self::limits::{CallLimits, CallSlot, HourlyBytes};
 use crate::json;
@@ -80,6 +80,7 @@ use crate::link::{
 };
 use crate::settings::store_budget;
 use crate::storage::{ObjectStorage, SignedRequest, StorageError, names};
+use knoggin_http::edge::snapshots::{counted_drop, counted_restore};
 
 /// Counts in a commit must not pass this.
 const MAX_COUNT: u64 = 1_000_000_000;
@@ -359,6 +360,7 @@ pub fn broker_router(config: BrokerConfig) -> Result<Router, LinkError> {
         .route(paths::SNAPSHOTS, post(snapshots))
         .route(paths::COMMIT, post(commit))
         .route(paths::ROOM, post(room))
+        .route(paths::RESTORE_FAILED, post(restore_failed))
         .route(paths::PARKED, post(parked));
     if broker.config.one_host {
         router = router.route(&format!("{}{{*key}}", paths::BLOB_PREFIX), any(blob::blob));
@@ -556,6 +558,7 @@ async fn open(
                     reason = why.as_str(),
                     "a waiting restore was dropped; the store opens from its newest"
                 );
+                counted_drop(why);
                 (None, Some(why))
             }
         };
@@ -640,9 +643,20 @@ async fn open(
     let hard = limit.filter(|_| {
         restore_target.is_none() && next.counted_bytes() > record.value.counted_bytes()
     });
-    // The key that reads the chosen snapshot comes from its own header.
+    // The key that reads the chosen snapshot comes from its own header. A restore's target
+    // whose master key is gone fails the restore: the store opens from its newest at the
+    // next try, and is never locked by a restore.
     let read_key = match chosen {
-        Some((name, _)) => header_read_key(&broker, store_id, name).await?,
+        Some((name, _)) => match header_read_key(&broker, store_id, name).await {
+            Err(e)
+                if e == BrokerError::locked(LockReason::MasterKeyMissing)
+                    && let Some((id, _)) = restore =>
+            {
+                fail_restore(&broker, &record.value, id, "key_unavailable").await?;
+                return Err(BrokerError::unavailable());
+            }
+            read => read?,
+        },
         None => None,
     };
     // A new data key for what this open writes: a key taken from one container opens
@@ -949,6 +963,25 @@ async fn commit(
     let restored_name = restored.map(|(_, from)| from);
     // Rule 4 counts the object as the bucket lists it, never the size the body claims.
     let real = listed_size(&broker, record.value.id, name).await?;
+    // A restore's undo point is what the store held until now: the recorded newest, or an
+    // upload above it that a crash left uncommitted and the open before the restore loaded
+    // (the highest name below the restore's own uploads that is not abandoned). One listing,
+    // for a restore's commit only.
+    let earlier: Vec<SnapshotName> = match restored {
+        Some(_) => {
+            let prefix = names::snapshot_prefix(record.value.id);
+            broker
+                .config
+                .storage
+                .list(&prefix)
+                .await
+                .map_err(storage_failed)?
+                .iter()
+                .filter_map(|o| names::name_in(&prefix, &o.key))
+                .collect()
+        }
+        None => Vec::new(),
+    };
     let limit = broker.limit_of(record.value.account());
     // A restore's own commit is spared the hard line up to the larger of what the store
     // counts and its target's size, plus one chunk of room: an honest restore saves its
@@ -1022,8 +1055,19 @@ async fn commit(
                     if limit.is_some() && real > spared {
                         return Err(CommitError::Grew);
                     }
-                    // What was newest until now: a restore's undo point.
-                    let before = r.newest;
+                    // What the store held until now: a restore's undo point.
+                    let below = r.restore.and_then(|x| x.opened_after);
+                    let before = earlier
+                        .iter()
+                        .map(|n| Newest::from(*n))
+                        .filter(|n| {
+                            Some(*n) > r.newest
+                                && below.is_some_and(|b| *n <= b)
+                                && *n < Newest::from(name)
+                                && !r.abandoned(*n)
+                        })
+                        .max()
+                        .or(r.newest);
                     r.newest = Some(Newest::from(name));
                     // Rule 4: the store counts at the object's size and keeps reserved at most
                     // the room it held beyond it. Without a cap nothing stays reserved.
@@ -1076,8 +1120,18 @@ async fn commit(
         }
     };
     let undid = match outcome {
-        Committed::Done(undid) => undid,
+        Committed::Done(undid) => {
+            if restored.is_some() {
+                counted_restore("done");
+            }
+            undid
+        }
         Committed::Dropped(reason) => {
+            counted_restore(if reason == "expired" {
+                "expired"
+            } else {
+                "failed"
+            });
             tracing::warn!(
                 store_id = %record.value.id,
                 kind = "restore_dropped",
@@ -1233,6 +1287,59 @@ async fn room(
         used_bytes: used - back,
         limit_bytes: limit,
     }))
+}
+
+/// Ends the unfinished restore `id` of `record`'s store as failed for `reason`; a restore
+/// that has ended or been replaced since is left alone.
+async fn fail_restore(
+    broker: &Broker,
+    record: &StoreRecord,
+    id: Uuid,
+    reason: &str,
+) -> Result<(), BrokerError> {
+    let now_ms = (broker.config.clock)();
+    let (failed, _) = broker
+        .config
+        .stores
+        .update(record.user_id, record.id, |r| {
+            let ours = r.waiting_restore().is_some_and(|(w, _)| w == id);
+            if ours {
+                r.fail_restore(reason, Some(now_ms));
+            }
+            Ok::<_, StateError>(ours)
+        })
+        .await
+        .map_err(state_failed)?;
+    if failed {
+        counted_restore("failed");
+        tracing::warn!(
+            store_id = %record.id,
+            kind = "restore_failed",
+            reason,
+            "a restore's snapshot could not be used; the store opens from its newest"
+        );
+    }
+    Ok(())
+}
+
+/// A container reports that the snapshot a restore handed it cannot be used: the restore
+/// ends as failed, and the next open hands out the store's newest. Only the store's holder
+/// may.
+async fn restore_failed(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path(store): Path<String>,
+    req: Request,
+) -> Result<Response, BrokerError> {
+    let (parts, request_body) = req.into_parts();
+    let checked = check(&broker, peer, &parts.headers).await?;
+    let record = held_store(&broker, &checked, &store).await?;
+    let request: RestoreFailedRequest = body(request_body).await?;
+    if request.reason.len() > 32 {
+        return Err(BrokerError::invalid());
+    }
+    fail_restore(&broker, &record.value, request.id, &request.reason).await?;
+    Ok(StatusCode::OK.into_response())
 }
 
 async fn parked(

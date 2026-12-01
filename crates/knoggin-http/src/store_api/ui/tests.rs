@@ -75,7 +75,6 @@ fn export(dir: &Path) {
         AccountDeleted,
         Page<UserView>,
         AdminStatus,
-        Items<SnapshotView>,
         SnapshotList,
         SnapshotNow,
         UpdateSnapshot,

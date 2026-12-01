@@ -674,7 +674,7 @@ fn print_phases(title: &str, rows: &[PhaseRow]) {
 }
 
 async fn snapshot_count(s: &Stack, store: &str) -> usize {
-    get(s, &format!("/v1/admin/stores/{store}/snapshots"))
+    get(s, &format!("/v1/stores/{store}/snapshots"))
         .await
         .json()["items"]
         .as_array()
@@ -986,7 +986,7 @@ async fn server() {
             println!("  {k} {} -> {v}", metric(&m0, k));
         }
     }
-    let newest = get(&s, &format!("/v1/admin/stores/{}/snapshots", personal))
+    let newest = get(&s, &format!("/v1/stores/{}/snapshots", personal))
         .await
         .json();
     println!(
@@ -994,7 +994,10 @@ async fn server() {
         e.size,
         d("knoggin_container_snapshot_millis_total") / n.max(1.0),
         d("knoggin_container_snapshot_bytes_total") / n.max(1.0) / MIB,
-        newest["items"][0]["sizeBytes"].as_f64().unwrap_or(0.0) / MIB,
+        newest["items"][0]["storage"]["sizeBytes"]
+            .as_f64()
+            .unwrap_or(0.0)
+            / MIB,
         lat.len(),
         median(&lat),
         lat.iter().copied().fold(0.0, f64::max)

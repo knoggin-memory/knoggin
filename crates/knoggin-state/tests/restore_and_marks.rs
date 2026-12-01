@@ -127,13 +127,14 @@ fn one_restore_in_five_minutes_and_six_an_hour() {
 
 /// A restore withdrawn before its store was closed never started: the restore it replaced
 /// is the store's last again, so a retry right away is not held back and an undo can be
-/// asked again. One an open already loaded is cancelled and still counts.
+/// asked again. One an open already began loading is not withdrawn: it is cancelled and
+/// still counts.
 #[test]
 fn a_withdrawn_restore_leaves_no_trace() {
     let mut r = record();
     let first = ask(n(1, 3));
     r.begin_restore(&first, T0).unwrap();
-    r.withdraw_restore(first.id, None, T0 + MIN);
+    assert!(r.withdraw_restore(first.id, None, T0 + MIN));
     assert_eq!((&r.last_restore, r.restore), (&None, None));
     r.begin_restore(&first, T0 + MIN).unwrap();
     r.note_open(n(2, 1), true);
@@ -146,16 +147,23 @@ fn a_withdrawn_restore_leaves_no_trace() {
     };
     r.begin_restore(&undo, T0 + 2 * MIN).unwrap();
     // Another restore's ID is left alone.
-    r.withdraw_restore(first.id, done.clone(), T0 + 2 * MIN);
+    assert!(!r.withdraw_restore(first.id, done.clone(), T0 + 2 * MIN));
     assert_eq!(r.last_restore.as_ref().unwrap().id, undo.id);
-    r.withdraw_restore(undo.id, done.clone(), T0 + 2 * MIN);
+    assert!(r.withdraw_restore(undo.id, done.clone(), T0 + 2 * MIN));
     assert_eq!((&r.last_restore, r.restore), (&done, None));
     assert_eq!(r.last_restore.as_ref().unwrap().recent_ms, vec![T0 + MIN]);
-    // The undo is asked again, opened, and then withdrawn: it started, so it ends
-    // cancelled and counts.
+    // The undo is asked again and opened: it began loading, so it is not withdrawn and
+    // still runs; cancelled, it counts.
     r.begin_restore(&undo, T0 + 3 * MIN).unwrap();
     r.note_open(n(3, 1), true);
-    r.withdraw_restore(undo.id, done.clone(), T0 + 3 * MIN);
+    let running = r.clone();
+    assert!(!r.withdraw_restore(undo.id, done.clone(), T0 + 3 * MIN));
+    assert_eq!(r, running);
+    assert_eq!(
+        r.last_restore.as_ref().map(|l| l.state),
+        Some(RestoreState::Running)
+    );
+    r.cancel_restore(Some(T0 + 3 * MIN));
     let last = r.last_restore.clone().unwrap();
     assert_eq!(
         (
@@ -174,7 +182,7 @@ fn a_withdrawn_restore_leaves_no_trace() {
         )
     );
     // One that has ended is left alone.
-    r.withdraw_restore(undo.id, done, T0 + 4 * MIN);
+    assert!(!r.withdraw_restore(undo.id, done, T0 + 4 * MIN));
     assert_eq!(r.last_restore.unwrap().id, undo.id);
 }
 
@@ -589,6 +597,48 @@ fn the_operators_restore_and_a_commit_keep_both_fields_together() {
     assert_eq!(r.last_restore.unwrap().state, RestoreState::Done);
 }
 
+/// A server operator's restore is not held to the store's restore rate, and still counts
+/// toward it for everyone else.
+#[test]
+fn an_operators_restore_skips_the_rate_and_counts() {
+    let mut r = record();
+    let operator = |target| RestoreAsk {
+        by: Actor::Operator,
+        ..ask(target)
+    };
+    for i in 0..8 {
+        r.begin_restore(&operator(n(1, 3)), T0 + i * MIN).unwrap();
+        r.cancel_restore(Some(T0 + i * MIN));
+    }
+    assert_eq!(r.last_restore.as_ref().unwrap().recent_ms.len(), 6);
+    assert!(matches!(
+        r.begin_restore(&ask(n(1, 3)), T0 + 9 * MIN),
+        Err(BeginRefused::RateLimited { .. })
+    ));
+    r.begin_restore(&operator(n(1, 3)), T0 + 9 * MIN).unwrap();
+}
+
+/// A server operator's keep counts against nobody: it adds no kept bytes, a person's keep
+/// of the same snapshot does, and once only the operator keeps it again, its bytes are
+/// freed while it stays kept.
+#[test]
+fn an_operators_keep_counts_against_nobody() {
+    let mut r = record();
+    let person = keeper(KeeperId::User(UserId::from_uuid(Uuid::now_v7())));
+    let operator = Keeper {
+        operator: true,
+        ..keeper(KeeperId::User(UserId::from_uuid(Uuid::now_v7())))
+    };
+    r.keep(n(1, 3), operator, 100, T0).unwrap();
+    assert_eq!(r.kept_bytes, 0);
+    assert!(r.marks[0].kept_at(T0) && !r.marks[0].counts_at(T0));
+    r.keep(n(1, 3), person, 100, T0).unwrap();
+    assert_eq!(r.kept_bytes, 100);
+    r.release(n(1, 3), person.by, T0 + MIN);
+    assert_eq!(r.kept_bytes, 0);
+    assert!(r.marks[0].kept_at(T0 + MIN));
+}
+
 #[test]
 fn a_store_record_takes_a_bounded_number_of_keepers() {
     let mut r = record();
@@ -704,10 +754,7 @@ fn full_record(unkept: &[u64]) -> StoreRecord {
             m.kind = MarkKind::Manual;
             m.keep_until_ms = Some(T0 + 7 * DAY);
         } else {
-            let k = Keeper {
-                operator: true,
-                ..keeper(KeeperId::User(UserId::from_uuid(Uuid::now_v7())))
-            };
+            let k = keeper(KeeperId::User(UserId::from_uuid(Uuid::now_v7())));
             r.keep(n(1, s), k, 1, T0).unwrap();
         }
     }

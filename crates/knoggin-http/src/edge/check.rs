@@ -152,6 +152,9 @@ pub struct Caller {
     /// An API key's listing copy, when this request was the key's first use of the UTC day
     /// and so compared the two copies.
     pub key_twin: Option<Versioned<StoreKey>>,
+    /// A server admin on a route whose row in the role table lets server admins act on any
+    /// store (`access::server_admin_may`).
+    pub server_admin_route: bool,
 }
 
 /// Whether a request carries a credential that this mode reads: an `Authorization` header,
@@ -541,6 +544,7 @@ impl EdgeState {
             credential,
             is_admin,
             key_twin,
+            server_admin_route: false,
         }))
     }
 
@@ -935,11 +939,13 @@ async fn control_steps(
         request.extensions_mut().insert(seen);
         return next.run(request).await;
     }
-    let caller = match resolved {
+    let mut caller = match resolved {
         Ok(Some(c)) => c,
         Ok(None) => return edge.refused(&p, unauthenticated()).into_response(),
         Err(e) => return edge.refused(&p, e).into_response(),
     };
+    caller.server_admin_route = caller.is_admin
+        && super::access::server_admin_may(request.method().as_str(), &route(&request));
     // Step 12, by credential and by user.
     if let Err(e) = edge.rate_limit(&caller) {
         return e.into_response();
@@ -1103,6 +1109,8 @@ async fn prepare(
     };
     edge.bookkeeping(&caller).await;
     request.extensions_mut().insert(ctx);
+    // The edge's own routes with no store ID (`access::SELECTED_HERE`) read who asks.
+    request.extensions_mut().insert(caller);
     request.extensions_mut().insert(crate::ctx::Serving {
         slot: store.value.slot(),
         owner: store.value.user_id,

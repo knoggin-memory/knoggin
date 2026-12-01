@@ -95,7 +95,9 @@ of the request types: set them before calling (`req.id = ...`).
 `LocalBackend::new(data_dir, key_provider, Stores, retention_days, clock)`. Snapshot files live
 in `<data_dir>/stores/<store id>/`. Call `flush_records()` once a minute and at shutdown: it
 writes each store's last save (newest name, counts, last write, forget counter) into its
-record; a save that holds a new forget writes it at once. Call `thin_all(now_ms)` at start
+record; a save that holds a new forget writes it at once. Every such write (`flush_records`,
+`flush_store(id)`, the save that writes at once) ends with `StoreRecord::drop_spent_marks`,
+as a server commit does. Call `thin_all(now_ms)` at start
 and with every erase step: it thins every store folder by its record's forget rules, so a
 purge that fell due while nobody opened the store still happens. `OpenedStore::forget_epoch`
 is the record's forget counter; the host raises the loaded store's counter to it at every open
@@ -113,7 +115,17 @@ for is refused as `BackendError::Deleted`, and the host drops the store.
 
 The store call's verbs on one store: `StoreHost::save(id)` and `close(id)` (the newest
 snapshot that open committed; both wait for a load in flight first), `open(id)` (`store_locked` when it cannot be opened;
-`lock_of(id)` says why). Nothing else in the host pauses.
+`lock_of(id)` says why; `clear_lock(id)` first, for a restore). Nothing else in the host
+pauses. `StoreHost::save_error(id, error)` turns a failed `save`/`close` into the answer the
+caller gives: the storage allowance (507 `quota` with the account's figures), the upload
+budget (429 `rate_limited`), a lock or a deleted store as such, anything else `unavailable`.
+`has_unsaved(id)` says whether an open store has changes no snapshot holds.
+
+Snapshot routes (`edge::snapshots`): each process sets its `SnapshotPlace` once with
+`EdgeState::set_snapshot_place` (the daemon `local::LocalPlace`, the router
+`router::place::RouterPlace`); until then the routes answer `not_found` after the store check.
+A restore's end is counted in `knoggin_restores_total{result}` (`edge::snapshots::counted_restore`
+and `counted_drop`), by the local backend here and by the broker on a server.
 
 `LocalBackend::set_quota(limit)` sets `limits.stored_bytes_per_user` (`None`, the default, is no
 cap). With a limit, `open` answers `quota_limit`, `reserve` grants up to the limit over every
@@ -181,10 +193,14 @@ the MCP client names an open store has seen (at most 32, with when), for `/v1/ui
   `RequestContext`. A route that names a store by `{id}` gets it with
   `EdgeState::store_access(caller, id, least)`, which answers the record and the caller's
   `edge::access::StoreRole`, `not_found` without one, `permission_denied` below `least`; it
-  has a row in `edge::access::ROLES` (one server admin's route, `edge::access::NO_ROW`, has
-  none). A route with no store ID acts on the store the
-  credential selects and is listed in `edge::access::SELECTED` (the router forwards exactly
-  these). Tests walk the real routes with `testing::{route_patterns, path_of,
+  has a row in `edge::access::ROLES`, whose last column lets a server admin with no role
+  (or a lower one) in the store through as an app admin on that route (the snapshot routes;
+  `Caller::server_admin_route`, set by the control check from the matched route;
+  `EdgeState::access_as` also says whether the caller has no role there: an operator). A
+  route with no store ID acts on the
+  store the credential selects and is listed in `edge::access::SELECTED` (the store layer's;
+  the router forwards exactly these) or `edge::access::SELECTED_HERE` (the edge's own snapshot
+  routes, behind the store routes' check, which also puts the `Caller` in the request). Tests walk the real routes with `testing::{route_patterns, path_of,
   allowed_methods}`. `Credential` has `Oauth` (an access token) and `Cookie` (a browser
   session from web sign-in) beside the local ones.
 - Sign-in: set `EdgeConfig::auth_mode = Oauth`, `public_url`, `test_mode` and

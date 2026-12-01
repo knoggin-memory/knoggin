@@ -1982,6 +1982,13 @@ async fn marks_restores_and_chain_figures_round_trip(
         at_ms: now,
         until_ms: None,
     };
+    // A key's keep counts the bytes; the operator's beside it counts against nobody.
+    let by_key = Keeper {
+        by: KeeperId::Key(Uuid::now_v7()),
+        operator: false,
+        ..keeper
+    };
+    expected.keep(at(4), by_key, 1234, now).unwrap();
     expected.keep(at(4), keeper, 1234, now).unwrap();
     let manual = expected.mark_of(at(5), now).unwrap();
     manual.kind = MarkKind::Manual;

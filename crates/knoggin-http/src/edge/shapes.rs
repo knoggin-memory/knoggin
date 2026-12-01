@@ -5,7 +5,7 @@
 use knoggin_core::ops::{EmbeddingProgress, ModelState};
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{StoreId, UserId};
-use knoggin_state::record::{ApiKey, Permission, StoreKind, StoreRecord};
+use knoggin_state::record::{ApiKey, StoreKind, StoreRecord};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -183,14 +183,7 @@ impl KeyView {
             id: k.id,
             name: k.name.expose().clone(),
             prefix: k.prefix.clone(),
-            permissions: k
-                .permissions
-                .iter()
-                .map(|p| match p {
-                    Permission::Read => "memory:read",
-                    Permission::Write => "memory:write",
-                })
-                .collect(),
+            permissions: k.permissions.iter().map(|p| p.as_str()).collect(),
             created_at: Timestamp::from_millis(k.created_ms),
             created_by: k.created_by,
             expires_at: Timestamp::from_millis(k.key_expires_ms),
@@ -311,7 +304,8 @@ pub(crate) struct ChangeView {
 #[ts(rename = "CreateApiKey")]
 pub(crate) struct CreateKey {
     pub(crate) name: String,
-    /// `["memory:read"]` or both (the default).
+    /// `["memory:read"]`, both memory permissions (the default), or both and
+    /// `snapshots:manage` (rename, keep, delete and restore the store's snapshots).
     pub(crate) permissions: Option<Vec<String>>,
     /// 1 up to `keyMaxDays` of the session; 90 by default, or `keyMaxDays` when lower.
     pub(crate) expires_in_days: Option<u32>,
@@ -541,29 +535,4 @@ pub(crate) struct UserView {
     /// `self`, `admin` or `null`.
     pub(crate) deleted_by: Option<&'static str>,
     pub(crate) delete_after: Option<Timestamp>,
-}
-
-/// One snapshot of `GET /v1/admin/stores/{id}/snapshots`, which only a server serves; its
-/// shape is here for the web UI's types.
-#[derive(Serialize, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(rename = "AdminSnapshot")]
-#[allow(dead_code, reason = "only the web UI's type export uses it")]
-pub(crate) struct SnapshotView {
-    /// `<generation>-<sequence>`, what `knoggin admin restore` takes.
-    pub(crate) name: String,
-    pub(crate) generation: u64,
-    pub(crate) sequence: u64,
-    pub(crate) size_bytes: u64,
-    pub(crate) last_modified: Timestamp,
-    /// Why it is retained: `newest`, `restore`, `pinned`, `manual`, `before_restore`,
-    /// `deleted`, `undo`, `chain`, `waiting`, `last_hour`, `hourly`, `daily`; `null` when
-    /// the next lifecycle pass removes it.
-    pub(crate) retained_because: Option<String>,
-    /// When it will be removed, or `null`.
-    pub(crate) remove_at: Option<Timestamp>,
-    /// `forget` when `removeAt` is set.
-    pub(crate) remove_because: Option<String>,
-    /// It is from before the newest forget, so it holds memories that were forgotten.
-    pub(crate) holds_forgotten: bool,
 }
