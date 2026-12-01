@@ -4344,7 +4344,7 @@
               "string",
               "null"
             ],
-            "description": "A fixed word, where the code has one (`store_locked`, `permission_denied`, `unavailable`, `resource_exhausted`)."
+            "description": "A fixed word, where the code has one: the lock reason on `store_locked`;\n`account_removed` or `not_allowed` on `permission_denied`; `wrong_address` on\n`unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`\non `unavailable`; `quota` on `resource_exhausted`; `containers_per_user` on\n`rate_limited`."
           },
           "requestId": {
             "type": "string",
