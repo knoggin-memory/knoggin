@@ -9,7 +9,7 @@
 //! too. These need the Docker daemon that runs the local stack, and are skipped:
 //!
 //! - the Compose file checks and the Caddyfile test: they check files of this
-//!   repository, not a stack (the AWS module has `tofu test` for its own);
+//!   repository, not a stack (the AWS module has its own tests);
 //! - the probes from inside a container's network namespace, the description of a user
 //!   container, the probes from the services and the second stack: ECS cannot join a
 //!   task's namespace, so on AWS a one-off probe task in the user network replaces them,

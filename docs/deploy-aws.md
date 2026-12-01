@@ -1,105 +1,31 @@
 # Deploy on AWS
 
-The OpenTofu module in `deploy/aws/` builds the Knoggin server in one AWS region. It is the target for people who must not see each other's memories. This guide copies the image, fills the secrets, applies the module, and covers sizing, upgrades and restores. The module's own `README.md` lists every part it makes.
+The Terraform and OpenTofu module `knoggin-memory/knoggin/aws` builds the Knoggin server in one AWS region. Its source is [knoggin-memory/terraform-aws-knoggin](https://github.com/knoggin-memory/terraform-aws-knoggin). It is the target for people who must not see each other's memories. The module's README lists every part it makes, the variables, the first apply step by step (copying and verifying the image, filling the secrets, checking your provider's hosts) and how to remove a deployment. This guide covers what you need from Knoggin's side: choosing hosts or Fargate, sizing, upgrades, admin commands, restores and the isolation check.
 
 **What it protects, and what not.** Each user's container runs alone on its own network interface, with no task role and no way to other containers. By default the containers share EC2 hosts; with `user_compute = "fargate"` each one is its own Fargate task, in its own microVM (below). Routers run on separate machines. Whoever operates the AWS account can still read every store; see [Security](security.md).
 
-## What it makes
+## Use the module
 
-- Its own VPC, with two private subnets, two public subnets for the load balancer, one NAT gateway, S3 and DynamoDB endpoints, and a DNS firewall.
-- Two routers on Fargate behind an Application Load Balancer.
-- The user containers, one ECS task each: on an ECS cluster of Graviton4 hosts (`m8g.xlarge` by default), or on Fargate.
-- A DynamoDB table (the state database), a KMS key (the master key) and an S3 bucket (encrypted snapshots).
-- A lifecycle task every 10 minutes, and one CloudWatch log group per role, kept 30 days.
+Pin the module to a version from the version table in its README, which says which Knoggin version and image digest each module version is made for:
 
-## Before you start
+```hcl
+module "knoggin" {
+  source  = "knoggin-memory/knoggin/aws"
+  version = "~> 0.1.0"
 
-- OpenTofu 1.13, the AWS CLI, and `crane` (to copy the image).
-- An ACM certificate for your host name, in the same region.
-- An OpenID Connect identity provider, with a web application whose redirect address is `https://<your name>/auth/callback` ([Sign-in](sign-in.md)).
-- The `knoggin` program on your machine, for one command ([Getting started](getting-started.md)).
-
-## 1. Copy the image into your account
-
-The hosts pull only from an ECR repository in the deployment's own account. Verify the release image, then copy it by digest:
-
-```sh
-cosign verify ghcr.io/knoggin-memory/knoggin@sha256:<digest> \
-  --certificate-identity https://github.com/knoggin-memory/knoggin/.github/workflows/release.yml@refs/heads/main \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-
-aws ecr create-repository --repository-name knoggin --image-tag-mutability IMMUTABLE
-aws ecr get-login-password | crane auth login <account>.dkr.ecr.<region>.amazonaws.com -u AWS --password-stdin
-crane copy ghcr.io/knoggin-memory/knoggin@sha256:<digest> <account>.dkr.ecr.<region>.amazonaws.com/knoggin:<version>
+  # ...the variables listed in the module's README
+}
 ```
 
-`crane copy` keeps the digest, so the image is `<account>.dkr.ecr.<region>.amazonaws.com/knoggin@sha256:<digest>`.
+You need an ACM certificate for your host name in the deployment's region, an OpenID Connect identity provider whose web application has the redirect address `https://<your name>/auth/callback` ([Sign-in](sign-in.md)), and the `knoggin` program or the image for one command ([Getting started](getting-started.md)). The module's `image` variable is required: it takes the image by digest from your own ECR repository, from the module version's row of the version table. The image is signed; the module's README shows how to verify it.
 
-## 2. Fill the secrets
+Who may use Knoggin is set with `allowed_emails` or `allowed_email_domains`, or `open_sign_up = true`. A domain list is only as strict as the domain; a public mail domain is open sign-up by another name.
 
-Four Secrets Manager entries are filled by hand, so that no secret value ever sits in the OpenTofu state. Each value goes through a file of mode 0600, never a command argument, and the file is deleted afterwards:
-
-```sh
-umask 077
-mkdir knoggin-secrets && cd knoggin-secrets
-
-openssl rand -base64 32 > internal_secret
-knoggin admin internal-cert --out-dir .          # writes internal_cert.pem and internal_key.pem
-printf 'Web client secret: '; read -rs s; printf '%s' "$s" > web_client_secret; unset s; echo
-
-aws secretsmanager create-secret --name knoggin/internal-secret --secret-string file://internal_secret
-aws secretsmanager create-secret --name knoggin/internal-cert --secret-string file://internal_cert.pem
-aws secretsmanager create-secret --name knoggin/internal-key --secret-string file://internal_key.pem
-aws secretsmanager create-secret --name knoggin/web-client-secret --secret-string file://web_client_secret
-
-cd .. && rm -r knoggin-secrets
-```
-
-Note the four ARNs. Leave the entries on the account's default key (`aws/secretsmanager`): the router's execution role has no permission for another.
-
-## 3. Check your provider's hosts
-
-The DNS firewall answers only names under `amazonaws.com`, the internal zone, the host of `auth_issuer`, and the names in `dns_allow`. If your provider serves its keys or tokens from another host, list it:
-
-```sh
-curl -s <issuer>/.well-known/openid-configuration | jq -r '.jwks_uri, .token_endpoint'
-```
-
-Put each host that differs from the issuer's in `dns_allow`. The firewall covers the whole VPC, so anything else you run there falls under the same list.
-
-## 4. Apply
-
-```sh
-cd deploy/aws/examples/complete
-cp terraform.tfvars.example terraform.tfvars    # fill it in
-tofu init
-tofu apply
-```
-
-Required variables:
-
-| Variable | What |
-| --- | --- |
-| `region`, `name` | The region; a short name (default `knoggin`) that prefixes every resource |
-| `public_url` | `https://<your name>`, no path |
-| `certificate_arn` | The ACM certificate |
-| `image` | The ECR image by digest, from step 1 |
-| `auth_issuer`, `auth_web_client_id` | Your identity provider |
-| `auth_web_client_secret_arn`, `internal_secret_arn`, `internal_cert_arn`, `internal_key_arn` | The four ARNs from step 2 |
-| `admin_subjects` or `admin_emails` | At least one. Subjects are recommended |
-| `allowed_emails` or `allowed_email_domains`, or `open_sign_up = true` | Who may use Knoggin. Plan fails until you set a list or `open_sign_up`, and fails if you set both: the router would refuse to start. A domain list is only as strict as the domain; a public mail domain is open sign-up by another name |
-
-Optional, with defaults: `user_compute` (`ec2`; see [Hosts or Fargate](#hosts-or-fargate)), `instance_type` (`m8g.xlarge`), `min_hosts` (1), `max_hosts` (4), `container_memory_mib` (1536), `pool_target` (2), `retention_days` (7), `workos_api_key_secret_arn` (none; see below), `stored_bytes_per_user` and `stored_bytes_per_shared_app` (268435456 each; 0 turns a cap off), `key_max_days` (365), `max_containers_per_user` (6; 0 turns the bound off, 1 is refused), `dns_allow` (empty), `undelete_days` (0; see [Restore](#restore)), and `containers_per_host` (needed only for an instance type outside the module's table). On Fargate, also `user_task_cpu` (512) and `max_containers` (required). On EC2 hosts the account setting `awsvpcTrunking` is turned on for the region.
-
-With AuthKit, a WorkOS API key lets Knoggin remove a person within a minute of their deletion in WorkOS ([Sign-in](sign-in.md)). Make a Secrets Manager entry for it like the four above, and pass its ARN as `workos_api_key_secret_arn`. The router then gets it as `auth.workos_api_key`, and the DNS firewall allows `api.workos.com`. Without the variable, neither happens.
-
-The module passes these settings to the router as environment values (`KNOGGIN_AUTH__ALLOWED_EMAILS`, `KNOGGIN_AUTH__OPEN_SIGN_UP`, `KNOGGIN_LIMITS__STORED_BYTES_PER_USER`, `KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP`, `KNOGGIN_LIMITS__KEY_MAX_DAYS`, `KNOGGIN_CONTAINERS__MAX_PER_USER`).
+With AuthKit, a WorkOS API key lets Knoggin remove a person within a minute of their deletion in WorkOS ([Sign-in](sign-in.md)). Make a Secrets Manager entry for it and pass its ARN as `workos_api_key_secret_arn`.
 
 When it is done, point your host name at the output `load_balancer_dns_name`, open `https://<your name>` and sign in. Agents connect to `https://<your name>/mcp` ([Connecting agents](connect-agents.md)).
 
 **Nothing in front of Knoggin may log request addresses.** A request line can carry a search text, a tag or a one-time code. The module leaves the load balancer's access logs off. A proxy, CDN or tunnel of your own in front of it must not log them either.
-
-**Check the module without an account:** `tofu fmt -check -recursive`, then `tofu init -backend=false -lockfile=readonly && tofu validate && tofu test` in `deploy/aws`. The tests use a mock provider and send nothing to AWS.
 
 ## Hosts or Fargate
 
@@ -112,10 +38,10 @@ A combination that does not fit, such as `max_containers` on `ec2`, fails at pla
 
 **Choose at the first apply.** Switching a running deployment is a planned outage:
 
-1. Set `pool_target = 0` and run `tofu apply`. The new routers keep no ready containers and stop those left in the pool.
+1. Set `pool_target = 0` and apply the module. The new routers keep no ready containers and stop those left in the pool.
 2. In a quiet hour, run `admin retire-before now` ([Admin commands](#admin-commands)). It sets the retire time and prints how many leases are still active; the routers then park those containers a few at a time. Run it again until it prints 0 and `knoggin_containers` is 0 for `claimed`, `ready` and `starting`. A user who sends a request meanwhile gets a new container, which the next run parks.
 3. Stop the routers: `aws ecs update-service --cluster <name> --service router --desired-count 0`. Check that `aws ecs list-tasks --cluster <name> --family <name>-user` lists no task; if one is listed, set the count back to 2 and repeat step 2.
-4. Change `user_compute` and its variables, set `pool_target` back, and run `tofu apply`. The module sets the router service's count to 2, so this apply also brings the routers back. If the apply times out while it deletes the hosts, run it again.
+4. Change `user_compute` and its variables, set `pool_target` back, and apply the module. The module sets the router service's count to 2, so this apply also brings the routers back. If the apply times out while it deletes the hosts, run it again.
 
 ## Sizing
 
@@ -135,8 +61,8 @@ A user's open stores must fit in the container's memory. Raise `container_memory
 
 ## Upgrade
 
-1. Copy the new release image into ECR (step 1).
-2. Set `image` to the new digest and run `tofu apply`.
+1. Pick the module version whose row in the version table names the new Knoggin version, and copy that row's image into ECR as the module's README describes.
+2. Raise the module's `version`, set `image` to the new digest and apply.
 
 The routers roll over one at a time. Running containers keep their build until they park; new claims use the new build once one of its containers is ready. Watch `knoggin_claims_total` by `outcome` and `knoggin_rollout_stalled` during a rollout ([Operations](operations.md)). To move everyone sooner, run `admin retire-before now` (below). Do not skip a release whose notes say it changes the internal protocol.
 
@@ -169,7 +95,7 @@ For a second safety net, set `undelete_days` (1 to 30). The bucket then keeps a 
 
 ## The source offer
 
-Knoggin is licensed under the AGPL, which gives the users of a network service the right to its source. Every deployment links to it: the setting `source_url` (default `https://github.com/knoggin-memory/knoggin`) appears in the web UI, in the session route and at the end of the MCP server instructions. **If you deploy a changed version, set `source_url` to where your changed source is.** The module has no variable for it: add `KNOGGIN_SOURCE_URL` to `router_env` in `deploy/aws/router.tf`.
+Knoggin is licensed under the AGPL, which gives the users of a network service the right to its source. Every deployment links to it: the setting `source_url` (default `https://github.com/knoggin-memory/knoggin`) appears in the web UI, in the session route and at the end of the MCP server instructions. **If you deploy a changed version, set `source_url` to where your changed source is.** Set it with the module's `router_env` variable: `router_env = { KNOGGIN_SOURCE_URL = "https://..." }`.
 
 ## Checking isolation on a live stack
 
@@ -222,7 +148,7 @@ Set all three key variables. The repository's `.cargo/config.toml` turns off the
 
 **What it skips, and why.** These steps need the Docker daemon of the one-host stack:
 
-- the checks of the Compose file and the Caddyfile: they check files of the repository, not a stack (the module has `tofu test` for its own);
+- the checks of the Compose file and the Caddyfile: they check files of the repository, not a stack (the module has its own tests);
 - the probes from inside a container's network namespace and from the other services, the description of a user container, and the second stack beside the first: the probe task above takes their place;
 - the park of an idle container: it is seen in Docker's list of containers, and on AWS a container parks only after 10 idle minutes;
 - the checks that nothing is stored or logged in plain text: they read the database dump, the stand-in bucket's files and the Compose logs. On AWS the data is in DynamoDB, S3 and CloudWatch, which the test does not read.
