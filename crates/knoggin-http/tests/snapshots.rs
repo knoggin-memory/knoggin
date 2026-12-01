@@ -312,6 +312,48 @@ async fn a_released_old_snapshot_goes_after_24_hours() {
 }
 
 #[tokio::test]
+async fn the_list_says_when_stopping_a_keep_removes_the_snapshot() {
+    let env = env().await;
+    remember(&env, "outranked").await;
+    let outranked = saved(&env).await;
+    remember(&env, "held").await;
+    let held = point(&env).await;
+    for id in [&outranked, &held] {
+        let r = patch(&env, id, json!({ "kept": true })).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    }
+    remember(&env, "newer").await;
+    saved(&env).await;
+    // A minute old, but a later point of its ten minutes outranks it: nothing else holds it.
+    let o = item(&env, &outranked).await.unwrap();
+    assert_eq!(
+        (&o["kept"], &o["releaseRemoves"]),
+        (&json!(true), &json!(true)),
+        "{o}"
+    );
+    // A manual point stays for its own days.
+    let h = item(&env, &held).await.unwrap();
+    assert_eq!(
+        (&h["kept"], &h["releaseRemoves"]),
+        (&json!(true), &json!(false)),
+        "{h}"
+    );
+    let r = patch(&env, &outranked, json!({ "kept": false })).await;
+    assert_eq!(
+        (
+            &r.json["stays"],
+            &r.json["removeBecause"],
+            &r.json["releaseRemoves"]
+        ),
+        (&json!("removing"), &json!("released"), &json!(false)),
+        "{}",
+        r.json
+    );
+    let r = patch(&env, &held, json!({ "kept": false })).await;
+    assert_eq!(r.json["stays"], "until", "{}", r.json);
+}
+
+#[tokio::test]
 async fn a_snapshot_kept_again_after_its_release_survives_the_day() {
     let env = env().await;
     remember(&env, "old").await;
