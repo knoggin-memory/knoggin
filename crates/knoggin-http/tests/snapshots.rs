@@ -1018,7 +1018,7 @@ struct Outage {
 impl Outage {
     fn hit(n: &std::sync::atomic::AtomicU32) -> Result<(), knoggin_state::StateError> {
         use std::sync::atomic::Ordering::SeqCst;
-        match n.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
+        match n.try_update(SeqCst, SeqCst, |n| n.checked_sub(1)) {
             Ok(_) => Err(knoggin_state::StateError::Unavailable(
                 "a test's outage".into(),
             )),
