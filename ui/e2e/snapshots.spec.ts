@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Snapshots of one store: snapshot now, the row appears, rename, keep and stop keeping, restore
-// with its banner and undo, delete and undo delete, and the banner and tick box of a forget.
-// It works on an app of its own, so the other files' store stays as it was.
+// with its banner and undo, delete and undo delete, the banner and tick box of a forget, and
+// the kept snapshots line of the delete-app dialog. It works on an app of its own, so the
+// other files' store stays as it was. A second test answers the snapshot routes itself.
 import { expect, test } from '@playwright/test';
 import { api } from './support/daemon';
 import { daemon, noScriptRan, open } from './support/ui';
@@ -114,5 +115,94 @@ test('snapshot now, rename, keep, restore and undo, delete and undo delete, and 
   await tick.check();
   await expect(over.getByRole('button', { name: 'Restore' })).toBeEnabled();
   await over.getByRole('button', { name: 'Cancel' }).click();
+
+  // A kept snapshot goes with the app: the delete dialog says so.
+  await row.getByRole('button', { name: 'Keep' }).click();
+  await expect(row.getByText('Kept', { exact: true })).toBeVisible();
+  await page.goto(page.url().replace(/\/snapshots.*$/, `/apps/${app}`));
+  await page.getByRole('button', { name: 'More actions' }).click();
+  await page.getByRole('menuitem', { name: 'Delete app…' }).click();
+  const gone = page.getByRole('alertdialog', { name: `Delete ${appName}?` });
+  await expect(gone.getByText(/^This also removes 1 kept snapshot when (the day is|the \d+ days are) over\.$/)).toBeVisible();
+  await gone.getByRole('button', { name: 'Keep app' }).click();
   await noScriptRan(page);
+});
+
+const A = '0b5a7c1e-3f2d-4e6a-9b8c-1d2e3f4a5b6c';
+const B = '7d1f2e3a-4b5c-4d6e-8f70-8192a3b4c5d6';
+const HOUR = '2026-11-30T14:00:00.000Z';
+const snap = (store: string, id: string, name: string, over: Record<string, unknown> = {}) => ({
+  id,
+  storeId: store,
+  name,
+  nameIsDefault: false,
+  note: null,
+  kind: 'automatic',
+  takenAt: '2026-11-30T14:30:00Z',
+  markedAt: null,
+  restoreBytes: 2048,
+  kept: false,
+  keptBy: null,
+  keptAt: null,
+  releaseRemoves: false,
+  createdBy: null,
+  setIds: [],
+  stays: 'thinning',
+  staysUntil: null,
+  removeBecause: null,
+  holdsForgotten: false,
+  retainedBecause: ['last_hour'],
+  storage: { kind: 'full', sizeBytes: 2048, basedOn: null },
+  ...over,
+});
+const listOf = (store: string) => ({
+  items: [
+    snap(store, '0000000001-0000000050', `Latest of ${store}`, { stays: 'latest', retainedBecause: ['newest'] }),
+    snap(store, '0000000001-0000000040', `Kept of ${store}`, { kept: true, keptBy: { kind: 'local', name: null }, keptAt: '2026-11-30T14:31:00Z', stays: 'kept', releaseRemoves: true }),
+  ],
+  folded: [{ hour: HOUR, count: 1 }],
+  pendingForget: null,
+  restore: null,
+  limits: { manual: 0, manualMax: 20, kept: 1, keptMax: 10 },
+});
+
+test('a crafted store link builds no request, folds belong to their store, and stopping a keep asks when it removes', async ({ page }) => {
+  const asked: string[] = [];
+  page.on('request', (r) => asked.push(new URL(r.url()).pathname));
+  await page.route(/\/v1\/stores\/[^/]+\/snapshots(\?.*)?$/, (r) => {
+    const url = new URL(r.request().url());
+    const store = url.pathname.split('/')[3];
+    if (url.searchParams.get('hour'))
+      return r.fulfill({ json: { ...listOf(store), items: [snap(store, '0000000001-0000000042', `Folded of ${store}`, { takenAt: '2026-11-30T14:10:00Z', retainedBecause: ['chain'] })], folded: [] } });
+    return r.fulfill({ json: listOf(store) });
+  });
+
+  await open(page, '/snapshots?store=..%2Fadmin');
+  await expect(page.getByText('No store with this ID.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Snapshot now' })).toHaveCount(0);
+  expect(asked.filter((p) => p.startsWith('/v1/') && /\/snapshots|\/restore/.test(p))).toEqual([]);
+
+  await page.goto(page.url().replace(/\/snapshots.*$/, `/snapshots?store=${A}`));
+  const fold = page.getByRole('button', { name: '1 more point this hour' });
+  await fold.click();
+  await expect(page.getByRole('row', { name: `Folded of ${A}` })).toBeVisible();
+
+  // Another store, without leaving the page: its fold is closed and A's points are gone.
+  await page.evaluate((b) => {
+    const a = document.createElement('a');
+    a.href = `/snapshots?store=${b}`;
+    a.textContent = 'to B';
+    document.body.append(a);
+  }, B);
+  await page.getByRole('link', { name: 'to B' }).click();
+  await expect(page.getByRole('row', { name: `Latest of ${B}` })).toBeVisible();
+  await expect(page.getByRole('row', { name: `Folded of ${A}` })).toHaveCount(0);
+  await expect(fold).toHaveAttribute('aria-expanded', 'false');
+
+  // Nothing else holds the kept one once it is released: the question comes first.
+  await page.getByRole('row', { name: `Kept of ${B}` }).getByRole('button', { name: 'Stop keeping' }).click();
+  const ask = page.getByRole('alertdialog', { name: 'Stop keeping it?' });
+  await expect(ask.getByText(/^Nothing else holds this snapshot\. It will be removed on /)).toBeVisible();
+  await ask.getByRole('button', { name: 'Cancel' }).click();
+  expect(asked.filter((p) => p.includes('/v1/stores/') && !p.startsWith(`/v1/stores/${A}`) && !p.startsWith(`/v1/stores/${B}`) && /\/snapshots|\/restore/.test(p))).toEqual([]);
 });
