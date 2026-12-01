@@ -71,6 +71,8 @@ Admin commands run where the router runs, with its config, and act on the state 
 | `admin users remove --subject <subject>` | Removes a person, as the Users page does: their sessions end and the keys of their own stores stop, for good. `--email <address>` removes every account whose verified email that is, ignoring letter case. Exits 0 when the person is removed or was already, 1 when nobody matches |
 | `admin snapshot inspect <file>`, `admin snapshot export <file> --out <file>` | Reads a downloaded snapshot (below) |
 
+After an uninstall the stop stays in the kept state database. The chart clears it when it installs again; without the chart, run `knoggin admin retire-before clear` before or after reinstalling.
+
 Store IDs are in the web UI's Users and Server status pages. `--json` prints any command's output as JSON.
 
 ## Sizing

@@ -1522,6 +1522,40 @@ async fn while_launches_are_stopped_a_request_that_needs_a_new_container_is_refu
     warm(&f, u).await;
 }
 
+/// After an uninstall the stop stays in the kept state database. A fleet started over that
+/// state on a reinstall launches nothing, for the pool or for a claim, until
+/// `retire-before clear` runs; then the same fleet fills its pool and serves a claim.
+#[tokio::test]
+async fn a_new_fleet_over_a_kept_stop_launches_nothing_until_clear() {
+    let w = World::new().await;
+    let admin = admin_with_rollout(&w).await;
+    admin.stop_launches().await.unwrap();
+
+    let f = w.fleet(BUILD, false, |c| c.containers.pool_target = 2);
+    let mut r = Reconciler::default();
+    assert!(f.take_leadership().await.unwrap());
+    for _ in 0..3 {
+        f.pass(&mut r).await.unwrap();
+        assert!(w.launcher.list().await.unwrap().is_empty());
+        assert_eq!(w.count(ContainerState::Starting).await, 0);
+    }
+    let who = user();
+    let e = f
+        .acquire(Slot::User(who), who, Duration::from_secs(8))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (e.code, e.reason, e.retry_after),
+        (Code::Unavailable, None, Some(30))
+    );
+    assert!(w.launcher.list().await.unwrap().is_empty());
+
+    admin.retire_before(RetireBefore::Clear).await.unwrap();
+    f.pass(&mut r).await.unwrap();
+    wait_ready(&w, 2).await;
+    warm(&f, who).await;
+}
+
 // ---- Forwarding -----------------------------------------------------------------------
 
 fn ctx(user: UserId) -> RequestContext {
