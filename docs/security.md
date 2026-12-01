@@ -44,13 +44,13 @@ A data key taken from a container opens only the snapshots that container wrote:
 
 ### A compromised router
 
-A compromised router reads everything: it holds the keys. It cannot delete snapshots: its bucket key cannot, which it proves at every start, and on one host the router reaches the bundled bucket only through a gate that refuses deletes. On AWS every unwrap of a store's key is a KMS `Decrypt` call with the store's ID in its encryption context, recorded in CloudTrail, so the stores it opened can be listed afterwards ([After a router compromise](operations.md#after-a-router-compromise)).
+A compromised router reads everything: it holds the keys, and every request and answer passes through it. Its bucket key cannot delete, which it proves at every start (unless `storage.router_may_delete` is set), and on one host the router reaches the bundled bucket only through a gate that refuses deletes. It still holds the state key: by writing removal times, or a newest snapshot of its own, into the state database, it can have a store's snapshots removed by the lifecycle task at its next pass, within about 10 minutes. On AWS, `undelete_days` keeps deleted snapshots as old versions out of its reach. On AWS every open of a store is a KMS call with the store's ID in its encryption context, recorded in CloudTrail; together with the stores used through it and those whose containers were running, that lists what it read ([After a router compromise](operations.md#after-a-router-compromise)).
 
 ### Forgotten memories
 
 A forgotten memory can be brought back for a day by a person who may restore the store, never by an API key or an access token. After 24 to 25 hours, plus the lifecycle task's next pass, it is gone from the snapshots Knoggin keeps. On a local install the daemon removes them 24 to 26 hours after the forget.
 
-The day to undo a forget does not hold against someone who has taken over the router: they can have older snapshots removed at once. On AWS, `undelete_days` keeps deleted snapshots as old versions out of every Knoggin role's reach for that many days, for operators who rank that higher, at the price of a longer forget bound: a forgotten memory then stays that many days more in the bucket ([Deploy on AWS](deploy-aws.md#restore)).
+The day to undo a forget does not hold against someone who has taken over the router: they can have older snapshots removed at the lifecycle task's next pass. On AWS, `undelete_days` keeps deleted snapshots as old versions out of every Knoggin role's reach for that many days, for operators who rank that higher, at the price of a longer forget bound: a forgotten memory then stays that many days more in the bucket ([Deploy on AWS](deploy-aws.md#restore)).
 
 The day is measured by the routers' clocks and carried out by the lifecycle task's. Keep them in sync ([Operations](operations.md#forgets)).
 

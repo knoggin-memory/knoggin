@@ -101,8 +101,8 @@ Count containers, not users: one for each active user, one more for each active 
 | `containers.max` | `max_hosts` times the containers per host | `max_containers` |
 | Memory for a container's open stores, `(memory - 928 MiB) × 0.4` | 243 MiB | 448 MiB at 2,048 MiB |
 | Containers per heavy user | Up to 6: 9 GiB of container memory | Up to 6: 12 GiB at 2,048 MiB |
-| Storage per user | 256 MiB of their own plus up to 5 shared apps of 256 MiB each: at most 1.5 GiB | The same |
-| Bucket per store | Up to 38 full snapshots of a store that is written all the time (the newest, one per 10 minutes for an hour, one per hour for a day, one per day for `retention.days`), plus each forget's undo point for a day; a store that is not written keeps only its newest | The same, plus deleted snapshots for `undelete_days` when it is set |
+| Storage per user | 256 MiB (`limits.stored_bytes_per_user`) for the personal store and every app they own that is not shared; a shared app has 256 MiB of its own (`limits.stored_bytes_per_shared_app`) | The same |
+| Bucket per store | About 38 full snapshots of a store that is written all the time (the newest, one per 10 minutes for an hour, one per hour for a day, one per day for `retention.days`), plus each forget's undo point for a day, a waiting restore's target, and up to eight restore copies set apart; a store that is not written keeps only its newest. With `undelete_days` set, deleted snapshots stay that many days more as old versions | The same |
 
 One host has no compute rows of its own: its user containers take `containers.memory_mib` (1,536 MiB by default) each, and `containers.max` bounds how many run.
 
@@ -130,7 +130,7 @@ Keep the clocks of the routers and the lifecycle task in sync, for example with 
 
 ## Restoring a store
 
-1. Find the store's ID, and pick a snapshot from `admin snapshots --store <id>` or the Server status page. Names look like `0000000003-0000000007`. The list shows every snapshot object in the bucket, also uploads that were never committed: a container uploads a snapshot, then commits it, and the store records only its newest committed name. When two snapshots are marked `newest`, the higher one was never committed: its container stopped before the commit, or was broken into and uploaded it. An older snapshot can also be such an upload. Restore one only when you know where it came from; the snapshot marked `newest` with the lower name is the one the store would open.
+1. Find the store's ID, and pick a snapshot from `admin snapshots --store <id>` or the Server status page. Names look like `0000000003-0000000007`. The list shows every snapshot object in the bucket, also uploads that were never committed: a container uploads a snapshot, then commits it, and the store records only its newest committed name. When two snapshots are marked `newest`, the higher one was never committed: its container stopped before the commit, or was broken into and uploaded it. An older snapshot can also be such an upload. Restore one only when you know where it came from. The store's next open loads the higher of the two, and it then becomes the store's newest; if you do not trust it, restore the lower one before the store is opened again.
 2. `admin restore --store <id> --snapshot <name>`. The container that serves the store is asked to park; the command waits up to 150 seconds. If it times out, the restore happens at the container's next park.
 3. At the next open the store loads that snapshot and saves it again as the newest. Until then, writes to it answer `unavailable`.
 
@@ -187,7 +187,12 @@ Until step 3, the state key file holds the old state keys beside the new one; th
 
 ## After a router compromise
 
-A compromised router reads every store it opens. Rotate every key ([Rotating keys](#rotating-keys)), replace the router's image and credentials, and find out what it read. On AWS every unwrap of a store's data key is a KMS `Decrypt` call by the router's task role (`<name>-router-…`), with the store's ID in its encryption context (`knoggin:store`), recorded in CloudTrail. List the `Decrypt` events of that role in the window of the compromise, for example in CloudTrail's event history or with CloudTrail Lake; each event's `requestParameters.encryptionContext` names a store it opened. On one host and on Kubernetes with a key file, nothing records an unwrap: treat every store as read.
+A compromised router reads every store it opens, and every request and answer that passes through it. Rotate every key ([Rotating keys](#rotating-keys)), replace the router's image and credentials, and find out what it read. Count as read:
+
+- every store used through the router in the window of the compromise, and every store whose container ran during it: the router can send any request, an export too, to a container that is already running, without a new key. Containers run up to `containers.max_lifetime_hours` (24), so take every store opened in that many hours before the window as well;
+- on AWS, every store named in the router's KMS calls in the window. Each open of a store makes its new data key with a `GenerateDataKey` call, and reads its newest snapshot's key with a `Decrypt` call, both by the router's task role (`<name>-router-` followed by a generated suffix; the role `<name>-router-exec-…` only starts the task) and both with the store's ID in their encryption context (`knoggin:store`), recorded in CloudTrail. List both kinds of event for that role, for example in CloudTrail's event history or with CloudTrail Lake; each event's `requestParameters.encryptionContext` names a store.
+
+On one host and on Kubernetes with a key file, nothing records an unwrap: treat every store as read.
 
 ## Recovering a store from the bucket
 
