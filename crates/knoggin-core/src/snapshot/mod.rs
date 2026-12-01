@@ -412,7 +412,8 @@ impl Store {
     /// every section, rebuilds every in-memory index, and changes nothing else, so that
     /// encoding the result gives the same bytes. The host calls [`Store::on_open`] next.
     pub fn decode(content_format: u32, content: &[u8]) -> Result<Store, SnapshotError> {
-        Self::decode_chain((content_format, content), std::iter::empty())
+        check_content_format(content_format)?;
+        Records::full(content)?.into_store()
     }
 }
 

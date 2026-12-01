@@ -509,8 +509,8 @@ fn open_chain(point: SnapshotName) -> Store {
         assert_eq!(header.created_ms, SEALED_MS);
         (f, header.content_format, content)
     });
-    let (_, format, base) = opened.next().unwrap();
-    let s = Store::decode_chain((format, &base), opened).unwrap();
+    let (first, format, base) = opened.next().unwrap();
+    let s = Store::decode_chain((first.name, format, &base), opened).unwrap();
     assert_eq!(s.id(), store);
     assert!(s.invariant_violations_for_test().is_empty());
     s
@@ -635,8 +635,13 @@ fn write_v1_chain_fixtures() {
 
     // Two writers build on file 2: a stale one of generation 1 saves memory 9, the next
     // open (generation 2) forgets memory 3, which takes its edges and its entry.
-    let reopen =
-        || Store::decode_chain((1, &files[0].1), [(files[1].0, 1, files[1].1.clone())]).unwrap();
+    let reopen = || {
+        Store::decode_chain(
+            (files[0].0.name, 1, &files[0].1),
+            [(files[1].0, 1, files[1].1.clone())],
+        )
+        .unwrap()
+    };
     let mut stale = reopen();
     save(
         &mut stale,

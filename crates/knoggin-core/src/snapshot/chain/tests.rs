@@ -51,7 +51,7 @@ impl Chain {
     }
 
     fn open(&self) -> Result<Store, SnapshotError> {
-        Store::decode_chain((1, &self.base), self.files.clone())
+        Store::decode_chain((name(1), 1, &self.base), self.files.clone())
     }
 
     /// Opens the chain and requires the same bytes as `live`.
@@ -411,12 +411,14 @@ fn a_change_file_applies_only_in_its_place() {
     chain.save(&mut s);
     chain.reopens_as(&s);
     let [c1, c2] = [chain.files[0].clone(), chain.files[1].clone()];
-    let base = (1, chain.base.as_slice());
+    let base = (name(1), 1, chain.base.as_slice());
     let follow = "change file does not follow the state it applies to";
+    let link = "change file not built on the file before it";
     assert_eq!(
         corrupt(Store::decode_chain(base, [c2.clone(), c1.clone()])),
-        follow
+        link
     );
+    assert_eq!(corrupt(Store::decode_chain(base, [c2.clone()])), link);
     let renamed = |c: &(SnapshotFile, u32, Vec<u8>)| {
         (
             SnapshotFile {
@@ -453,7 +455,12 @@ fn a_change_file_applies_only_in_its_place() {
     );
     assert_eq!(
         corrupt(Store::decode_chain(base, [c1.clone(), c1.clone()])),
-        follow
+        link
+    );
+    // Built on another full copy of the same state.
+    assert_eq!(
+        corrupt(Store::decode_chain((name(9), 1, &chain.base), [c1.clone()])),
+        link
     );
     // A full copy given as a change file, and the reverse.
     assert_eq!(
@@ -479,6 +486,38 @@ fn a_change_file_applies_only_in_its_place() {
         Store::decode_chain(base, [(c1.0, 2, c1.2.clone())]).unwrap_err(),
         SnapshotError::FormatTooNew(2)
     );
+}
+
+#[test]
+fn a_file_of_another_line_with_the_same_counters_is_refused() {
+    let mut s = store();
+    save(&mut s, 1, "alpha");
+    let mut chain = Chain::begin(&mut s);
+    // A stale writer saves one memory on the full copy; the next open saves another.
+    let mut stale = chain.open().unwrap();
+    save(&mut stale, 9, "late");
+    let (content, _) = stale.encode_changes(name(1));
+    let side = SnapshotFile {
+        name: name(9),
+        prev: Some(name(1)),
+    };
+    save(&mut s, 2, "beta");
+    chain.save(&mut s);
+    save(&mut s, 3, "gamma");
+    chain.save(&mut s);
+    chain.reopens_as(&s);
+    // Its counters match those the next file names, but it is not that file's prev.
+    let next = chain.files[1].clone();
+    assert_eq!(
+        corrupt(Store::decode_chain(
+            (name(1), 1, &chain.base),
+            [(side, 1, content.clone()), next]
+        )),
+        "change file not built on the file before it"
+    );
+    // On its own it is a valid point of its line.
+    let opened = Store::decode_chain((name(1), 1, &chain.base), [(side, 1, content)]).unwrap();
+    assert_eq!(opened.encode(), stale.encode());
 }
 
 #[test]

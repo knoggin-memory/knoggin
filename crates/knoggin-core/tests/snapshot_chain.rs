@@ -88,7 +88,7 @@ impl Saved {
         let content = |f: &SnapshotFile| &self.files.iter().find(|(g, _)| g == f).unwrap().1;
         let (base, changes) = path.split_first().unwrap();
         Store::decode_chain(
-            (1, content(base)),
+            (base.name, 1, content(base)),
             changes.iter().map(|f| (*f, 1, content(f).clone())),
         )
         .unwrap()

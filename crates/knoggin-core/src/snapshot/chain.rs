@@ -182,23 +182,29 @@ impl Store {
         self.dirty.all.is_some()
     }
 
-    /// Opens a full copy's content and the change files of a path, in path order: each with
-    /// its file (whose `prev` the content must name) and its content format. Every check of
-    /// [`Store::decode`] runs once, on the final state.
+    /// Opens a full copy (its name, content format and content) and the change files of a
+    /// path, in path order: each with its file (whose `prev` the content must name) and its
+    /// content format. Every check of [`Store::decode`] runs once, on the final state.
     ///
-    /// A change file applies only to the state it was built on: the store's three counters
-    /// must equal those it names. A wrong order, a missing or extra file, a file from
-    /// another line, a file renamed to another `prev`, or a full copy given as a change file
-    /// or the reverse fails as `Corrupt`.
+    /// Each change file must be built on the file before it, the first on the full copy,
+    /// and the store's three counters must equal those it names. A wrong order, a missing
+    /// or extra file, a file from another line, a file renamed to another `prev`, or a full
+    /// copy given as a change file or the reverse fails as `Corrupt`.
     pub fn decode_chain(
-        base: (u32, &[u8]),
+        base: (SnapshotName, u32, &[u8]),
         changes: impl IntoIterator<Item = (SnapshotFile, u32, Vec<u8>)>,
     ) -> Result<Store, SnapshotError> {
-        check_content_format(base.0)?;
-        let mut records = Records::full(base.1)?;
+        let (mut at, format, content) = base;
+        check_content_format(format)?;
+        let mut records = Records::full(content)?;
         for (file, format, content) in changes {
             check_content_format(format)?;
+            require(
+                file.prev == Some(at),
+                "change file not built on the file before it",
+            )?;
             records.apply(file, &content)?;
+            at = file.name;
         }
         records.into_store()
     }
