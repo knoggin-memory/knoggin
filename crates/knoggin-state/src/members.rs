@@ -171,8 +171,9 @@ impl Members {
     }
 
     /// Takes `user` out of `store`, with `event`, and revokes the keys `revoke` of the store.
-    /// Up to 8 keys are revoked in the same write; more in writes of their own right after
-    /// it. Someone not in the app is `NotFound`.
+    /// Up to 8 keys are revoked in the same write; more in writes of their own right before
+    /// it, so that a failure leaves the person in and the removal can be asked for again.
+    /// Someone not in the app is `NotFound`.
     pub async fn remove(
         &self,
         store: StoreId,
@@ -183,6 +184,15 @@ impl Members {
     ) -> Result<Member, StateError> {
         let api_keys = ApiKeys::new(self.db.clone(), self.keys.clone());
         let together = revoke.len() <= REVOKED_IN_ONE_WRITE;
+        if !together {
+            self.get(store, user).await?.ok_or(StateError::NotFound)?;
+            for key in revoke {
+                match api_keys.revoke(store, *key, now).await {
+                    Ok(_) | Err(StateError::NotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         for _ in 0..RETRIES {
             let current = self.get(store, user).await?.ok_or(StateError::NotFound)?;
             let mut writes = vec![
@@ -196,17 +206,7 @@ impl Members {
                 }
             }
             match self.db.write(writes).await {
-                Ok(()) => {
-                    if !together {
-                        for key in revoke {
-                            match api_keys.revoke(store, *key, now).await {
-                                Ok(_) | Err(StateError::NotFound) => {}
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-                    return Ok(current.value);
-                }
+                Ok(()) => return Ok(current.value),
                 Err(StateError::Conflict) => {}
                 Err(e) => return Err(e),
             }

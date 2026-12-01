@@ -2299,7 +2299,8 @@ async fn member_copies_are_written_and_removed_together(
         Err(StateError::NotFound)
     ));
 
-    // More than 8 keys: all of them are revoked, in writes of their own after the removal.
+    // More than 8 keys: all of them are revoked, in writes of their own before the removal,
+    // so that a removal that stops part-way leaves the person in and can be asked again.
     members
         .add(
             &added,
@@ -2330,6 +2331,21 @@ async fn member_copies_are_written_and_removed_together(
         made.push((k.id, hash));
     }
     let ids: Vec<Uuid> = made.iter().map(|(id, _)| *id).collect();
+    let stopping = Members::new(StopsAfter::new(db.clone(), 3), keys.clone());
+    let stopped = stopping
+        .remove(
+            app,
+            ana,
+            &app_event(AppAction::MemberRemoved, owner, ana, later),
+            &ids,
+            later,
+        )
+        .await;
+    assert!(
+        matches!(stopped, Err(StateError::Unavailable(_))),
+        "{stopped:?}"
+    );
+    assert!(members.get(app, ana).await.unwrap().is_some(), "still in");
     members
         .remove(
             app,
@@ -2340,6 +2356,7 @@ async fn member_copies_are_written_and_removed_together(
         )
         .await
         .unwrap();
+    assert!(members.get(app, ana).await.unwrap().is_none());
     for (_, hash) in &made {
         assert!(
             api.get(hash)
