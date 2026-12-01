@@ -19,6 +19,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md): report privately t
 - **Narrow credentials.** An API key reaches one store, read-only or read-write, and always expires. An agent's sign-in token reaches only memories, never keys, apps, the account or admin pages.
 - **The local socket.** Your own programs reach the local daemon through a Unix socket that only your account can open. There is no token file for another program to steal.
 - **The browser.** The web UI shows every stored string as text, never as HTML, under a strict content security policy. The server refuses cross-site requests.
+- **The network fence on Kubernetes.** A user pod may talk only to the routers, on one port: no DNS, no cluster API, no cloud metadata address, no other pod. NetworkPolicy enforces this, so it holds only on a cluster whose network plugin enforces it. A pod that finds the fence open reports it, and the router counts it and logs `isolation_not_enforced`, but keeps running; `helm test` is the full check. The cluster install adds an admission policy that pins the shape of every user pod, in a namespace of its own. The one-namespace install has no admission policy and shares the namespace with the routers' Secrets, so it is fenced less ([Deploy on Kubernetes](deploy-kubernetes.md#two-ways-to-install)). Whoever can read Secrets or run `exec` in those namespaces can read keys (see [Who can read what](deploy-kubernetes.md#who-can-read-what)).
 - **Logs.** Logs and metrics never hold memory text, keys, tokens, emails or names.
 
 ## What you can do
