@@ -16,7 +16,7 @@ use knoggin_core::{StoreId, Timestamp};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_state::record::{
-    ContainerState, LeaseState, Newest, ParkReason, RestoreRefused, Slot, StoreRecord,
+    ContainerState, LeaseState, Newest, ParkReason, RestoreRefused, Rollout, Slot, StoreRecord,
 };
 use knoggin_state::{
     Clock, Containers, FieldKeys, Leases, Meta, StateDb, StateError, Stores, reseal,
@@ -283,17 +283,23 @@ impl Admin {
 
     /// `admin retire-before`: sets or clears the rollout record's `retire_before_ms`
     /// (the leader then parks the older containers in batches) and returns how many
-    /// leases are still active.
+    /// leases are still active. `clear` also lets the routers launch again after
+    /// [`Self::stop_launches`].
     pub async fn retire_before(&self, at: RetireBefore) -> Result<usize, AdminError> {
         let value = match at {
             RetireBefore::Now => Some(self.now()),
             RetireBefore::At(t) => Some(t.millis()),
             RetireBefore::Clear => None,
         };
-        if !set_retire_before(&Meta::new(self.db.clone()), value).await? {
-            return Err(AdminError::Refused(
-                "no router has started against this database yet".into(),
-            ));
+        let set = set_rollout(&Meta::new(self.db.clone()), |r| {
+            r.retire_before_ms = value;
+            if value.is_none() {
+                r.launches_stopped = false;
+            }
+        })
+        .await?;
+        if !set {
+            return Err(no_router());
         }
         let leases = Leases::new(self.db.clone());
         let mut count = 0;
@@ -306,6 +312,17 @@ impl Admin {
                 _ => return Ok(count),
             }
         }
+    }
+
+    /// `admin retire-before --stop-all`, before its wait: sets the rollout record's
+    /// `launches_stopped`, so that no router launches a user container (the pool fills
+    /// nothing, and a request that needs a new container is refused) until
+    /// `retire-before clear`. Running containers still park and stop.
+    pub async fn stop_launches(&self) -> Result<(), AdminError> {
+        if !set_rollout(&Meta::new(self.db.clone()), |r| r.launches_stopped = true).await? {
+            return Err(no_router());
+        }
+        Ok(())
     }
 
     /// `admin retire-before --wait`: looks every 2 s, for up to `wait`, until no container
@@ -342,6 +359,37 @@ impl Admin {
         }
     }
 
+    /// `admin retire-before <at> [--wait] [--stop-all]`, in its order. With `pods`
+    /// (`--stop-all`) it first stops router launches ([`Self::stop_launches`]), before the
+    /// time and the wait, so that no router launches a container the stop would miss while
+    /// users still park. Then it sets the time ([`Self::retire_before`]), waits for the
+    /// older containers when `wait` is given and `at` is a time, and, whatever the wait
+    /// found, stops every user container `pods` lists ([`stop_all`]).
+    pub async fn retire_and_stop(
+        &self,
+        at: RetireBefore,
+        wait: Option<Duration>,
+        pods: Option<&dyn Launcher>,
+    ) -> Result<Retired, AdminError> {
+        if pods.is_some() {
+            self.stop_launches().await?;
+        }
+        let active = self.retire_before(at).await?;
+        let running = match (wait, at) {
+            (Some(wait), RetireBefore::At(t)) => Some(self.wait_retired(t, wait).await),
+            _ => None,
+        };
+        let stopped = match pods {
+            Some(pods) => Some(stop_all(pods, STOP_ALL_WAIT).await),
+            None => None,
+        };
+        Ok(Retired {
+            active,
+            running,
+            stopped,
+        })
+    }
+
     /// `admin snapshots --store <id>`: the shape of `GET /v1/admin/stores/{id}/snapshots`.
     pub async fn snapshots(
         &self,
@@ -357,6 +405,17 @@ impl Admin {
         )
         .await?)
     }
+}
+
+/// What [`Admin::retire_and_stop`] did.
+#[derive(Debug)]
+pub struct Retired {
+    /// The leases still active.
+    pub active: usize,
+    /// `--wait`: the older containers still running at the end, or the last look's error.
+    pub running: Option<Result<usize, AdminError>>,
+    /// `--stop-all`.
+    pub stopped: Option<StopAll>,
 }
 
 /// What `retire-before --stop-all` did.
@@ -408,15 +467,20 @@ pub async fn stop_all(launcher: &dyn Launcher, wait: Duration) -> StopAll {
     }
 }
 
-/// Sets the rollout record's `retire_before_ms`; `false` when no router has written the
+/// The refusal of a rollout record change before any router has written the record.
+fn no_router() -> AdminError {
+    AdminError::Refused("no router has started against this database yet".into())
+}
+
+/// Changes the rollout record with `change`; `false` when no router has written the
 /// record yet.
-async fn set_retire_before(meta: &Meta, value: Option<i64>) -> Result<bool, AdminError> {
+async fn set_rollout(meta: &Meta, change: impl Fn(&mut Rollout)) -> Result<bool, AdminError> {
     for _ in 0..5 {
         let Some(read) = meta.rollout().await? else {
             return Ok(false);
         };
         let mut next = read.value.clone();
-        next.retire_before_ms = value;
+        change(&mut next);
         match meta.put_rollout(&next, read.cond()).await {
             Ok(()) => return Ok(true),
             Err(StateError::Conflict) => {}
@@ -714,7 +778,7 @@ pub async fn rotate_master_key(
     let removable_state_keys = item_key.finish(&*keys).await?;
     meta.end_field_key_rotation().await?;
     let now = clock();
-    set_retire_before(&meta, Some(now)).await?;
+    set_rollout(&meta, |r| r.retire_before_ms = Some(now)).await?;
     let days = i64::from(retention_days).saturating_mul(MILLIS_PER_DAY);
     Ok(Rotated {
         kek_id: field.kek_id,

@@ -339,20 +339,21 @@ impl Fleet {
         tasks.shutdown().await;
     }
 
-    /// The build claims use, and `retire_before_ms`: on one host the router's own build;
-    /// elsewhere the rollout record's `claim`.
-    pub(crate) async fn claim_build(&self) -> Result<(BuildSpec, Option<i64>), StateError> {
+    /// The build claims use, `retire_before_ms` and `launches_stopped`: on one host the
+    /// router's own build; elsewhere the rollout record's `claim`.
+    pub(crate) async fn claim_build(&self) -> Result<(BuildSpec, Option<i64>, bool), StateError> {
         let own = BuildSpec {
             build: self.config.build.version.clone(),
             spec: self.config.spec.clone(),
         };
         let record = self.meta.rollout().await?;
         let retire = record.as_ref().and_then(|r| r.value.retire_before_ms);
+        let stopped = record.as_ref().is_some_and(|r| r.value.launches_stopped);
         let claim = match record {
             Some(r) if !self.config.one_host => r.value.claim,
             _ => own,
         };
-        Ok((claim, retire))
+        Ok((claim, retire, stopped))
     }
 
     /// How many times one lease may become warm in 10 minutes.
@@ -426,7 +427,8 @@ impl Fleet {
             metrics::counter!("knoggin_claims_total", "outcome" => "capped").increment(1);
             return Err(ApiError::unavailable(60).with_reason("crashed"));
         }
-        let (build, retire_before) = self.claim_build().await.map_err(db_error)?;
+        let (build, retire_before, launches_stopped) =
+            self.claim_build().await.map_err(db_error)?;
         let records = self.claim_records().await.map_err(db_error)?;
         if let Slot::Store(_) = slot {
             self.user_bounds(owner, &records, now)?;
@@ -448,7 +450,8 @@ impl Fleet {
             if starting {
                 return Ok(Step::Wait);
             }
-            if self.at_max(&records) {
+            // No room, or an uninstall stops every user container: no launch.
+            if launches_stopped || self.at_max(&records) {
                 return Err(ApiError::unavailable(30));
             }
             // While the launcher's containers report another build than this router's,

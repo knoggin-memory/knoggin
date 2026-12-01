@@ -194,7 +194,10 @@ async fn admin_status(State(s): State<ModeState>) -> Answer {
             "ready": count(ContainerState::Ready),
             "starting": count(ContainerState::Starting),
         },
-        "pool": { "target": config.containers.pool_target },
+        "pool": {
+            "target": config.containers.pool_target,
+            "launchesStopped": rollout.as_ref().is_some_and(|r| r.value.launches_stopped),
+        },
         "rollout": rollout_view,
         "users": { "total": total, "deleting": deleting },
         "retireBefore": retire,

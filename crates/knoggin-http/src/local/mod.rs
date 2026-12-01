@@ -236,7 +236,9 @@ pub(crate) struct AdminStatus {
     /// `{ claimed, ready, starting }` on a server.
     #[schema(value_type = Option<Object>)]
     containers: Option<serde_json::Value>,
-    /// `{ target }` on a server.
+    /// `{ target, launchesStopped }` on a server. `launchesStopped` is true from
+    /// `admin retire-before --stop-all` until `admin retire-before clear`: no router
+    /// launches a user container meanwhile.
     #[schema(value_type = Option<Object>)]
     pool: Option<serde_json::Value>,
     /// `{ claimBuild, desiredBuild }` on a server.

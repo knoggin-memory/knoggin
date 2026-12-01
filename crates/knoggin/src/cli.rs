@@ -771,24 +771,25 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 }
                 at => at,
             };
-            let active = admin.retire_before(at).await?;
-            let waited = match (wait, at) {
-                (Some(seconds), admin::RetireBefore::At(t)) => {
-                    let running = admin
-                        .wait_retired(t, Duration::from_secs(seconds))
-                        .await
-                        // `--stop-all` still runs.
+            let done = admin
+                .retire_and_stop(
+                    at,
+                    wait.map(Duration::from_secs),
+                    pods.as_ref()
+                        .map(|p| p as &dyn knoggin_server::launcher::Launcher),
+                )
+                .await?;
+            let waited = match (wait, at, done.running) {
+                (Some(seconds), admin::RetireBefore::At(t), Some(running)) => {
+                    // `--stop-all` still ran.
+                    let running = running
                         .inspect_err(|e| eprintln!("knoggin: waiting for the containers: {e}"))
                         .ok();
                     Some((t, seconds, running))
                 }
                 _ => None,
             };
-            let stopped = match pods {
-                Some(pods) => Some(admin::stop_all(&pods, admin::STOP_ALL_WAIT).await),
-                None => None,
-            };
-            let (value, text, code) = retire_report(active, waited, stopped);
+            let (value, text, code) = retire_report(done.active, waited, done.stopped);
             ctx.print(&value, || text);
             Ok(code)
         }
@@ -827,6 +828,7 @@ fn retire_report(
     if let Some(done) = stopped {
         value["stoppedPods"] = json!(done.stopped);
         value["podsLeft"] = json!(done.left);
+        lines.push("no router launches a user container until `admin retire-before clear`".into());
         lines.push(format!("stopped {} user pods", done.stopped));
         let wait = knoggin_server::admin::STOP_ALL_WAIT.as_secs();
         match done.left {
@@ -1927,7 +1929,9 @@ mod tests {
             (
                 json!({ "activeLeases": 0, "running": 0, "stoppedPods": 2, "podsLeft": 0 }),
                 format!(
-                    "0 leases are still active.\nno container started before {at} is running\nstopped 2 user pods"
+                    "0 leases are still active.\nno container started before {at} is running\n\
+                     no router launches a user container until `admin retire-before clear`\n\
+                     stopped 2 user pods"
                 ),
                 0
             )

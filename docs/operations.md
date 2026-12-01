@@ -63,12 +63,15 @@ Admin commands run where the router runs, with its config, and act on the state 
 | `admin snapshots --store <id>` | Lists a store's snapshots, with why each is retained (`retainedBecause`), when it is removed (`removeAt`, `removeBecause`) and whether it is from before a forget (`holdsForgotten`) |
 | `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot. `--undo-forgets` confirms that forgotten memories come back. `--cancel` takes a restore back |
 | `admin retire-before now` | Parks the containers started before now, a few at a time. Also an RFC 3339 time, or `clear` |
+| `admin retire-before clear` | Removes the time, and lets the routers launch user containers again after `--stop-all` (for example after a failed uninstall) |
 | `admin retire-before now --wait 300` | Then waits up to 300 seconds (at most 3600) until none of those containers runs; exits 1 if some still do |
-| `admin retire-before now --wait 300 --stop-all` | Kubernetes only: after the wait, stops every user pod (each parks and saves first) and waits up to 150 seconds until none is left; exits 1 if the wait failed or pods remain |
+| `admin retire-before now --wait 300 --stop-all` | Kubernetes only: the chart's uninstall step. Before the wait it stops launches: no router starts a user container, so the pool stays empty and a request that needs a new container gets `unavailable` (`Retry-After: 30`), while running containers still park and save. After the wait it stops every user pod (each parks and saves first) and waits up to 150 seconds until none is left; exits 1 if the wait failed or pods remain. Launches stay stopped until `admin retire-before clear`; `GET /v1/admin/status` shows `pool.launchesStopped: true` meanwhile |
 | `admin rotate-master-key` | Replaces the master key, the state key and the field key, and seals every record again; everyone signs in again (below). `--prepare` and `--prepared` split it in two where the key files are read-only |
 | `admin internal-cert --out-dir <dir>` | Makes the routers' shared internal certificate and key |
 | `admin users remove --subject <subject>` | Removes a person, as the Users page does: their sessions end and the keys of their own stores stop, for good. `--email <address>` removes every account whose verified email that is, ignoring letter case. Exits 0 when the person is removed or was already, 1 when nobody matches |
 | `admin snapshot inspect <file>`, `admin snapshot export <file> --out <file>` | Reads a downloaded snapshot (below) |
+
+After an uninstall the stop stays in the kept state database. The chart clears it when it installs again; without the chart, run `knoggin admin retire-before clear` before or after reinstalling.
 
 Store IDs are in the web UI's Users and Server status pages. `--json` prints any command's output as JSON.
 

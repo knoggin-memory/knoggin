@@ -1473,6 +1473,10 @@ pub struct Rollout {
     pub desired: BuildSpec,
     /// Containers started before this are retired.
     pub retire_before_ms: Option<i64>,
+    /// Set by `admin retire-before --stop-all` while an uninstall stops every user
+    /// container: no router launches one until `admin retire-before clear`.
+    #[serde(default)]
+    pub launches_stopped: bool,
 }
 
 impl Record for Rollout {}
