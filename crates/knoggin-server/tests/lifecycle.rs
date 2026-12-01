@@ -489,6 +489,7 @@ async fn a_keep_written_during_a_pass_keeps_its_snapshot() {
         operator: false,
         at_ms: now,
         until_ms: None,
+        request_id: None,
     };
     let lifecycle = Lifecycle {
         db: w.db.clone(),

@@ -1997,6 +1997,7 @@ async fn marks_restores_and_chain_figures_round_trip(
         operator: true,
         at_ms: now,
         until_ms: None,
+        request_id: None,
     };
     // A key's keep counts the bytes; the operator's beside it counts against nobody.
     let by_key = Keeper {
@@ -4070,6 +4071,7 @@ async fn a_hand_over_carries_every_field_of_the_store_record(
         operator: false,
         at_ms: now,
         until_ms: Some(now + MILLIS_PER_DAY),
+        request_id: None,
     };
     full.keep(at(4), keeper, 1234, now).unwrap();
     full.chain = Some(ChainFigures {

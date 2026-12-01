@@ -1324,6 +1324,7 @@ mod tests {
                         operator: false,
                         at_ms: 1,
                         until_ms: Some(2),
+                        request_id: None,
                     }],
                     counted_bytes: MIB,
                     by_key: false,

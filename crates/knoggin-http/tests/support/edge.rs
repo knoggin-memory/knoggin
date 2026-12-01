@@ -188,16 +188,28 @@ impl EdgeEnv {
 
     /// With the settings changed by `f`.
     pub async fn with(f: impl FnOnce(&mut EdgeConfig)) -> Self {
-        Self::build(f, false).await
+        Self::build(f, false, |db| db).await
     }
 
     /// The daemon's defaults, with the store backend on the test's clock too, so that
     /// moving it moves the snapshot rules.
     pub async fn clocked(f: impl FnOnce(&mut EdgeConfig)) -> Self {
-        Self::build(f, true).await
+        Self::clocked_over(f, |db| db).await
     }
 
-    async fn build(f: impl FnOnce(&mut EdgeConfig), backend_on_clock: bool) -> Self {
+    /// As in `clocked`, with the edge's database calls passing through `wrap`.
+    pub async fn clocked_over(
+        f: impl FnOnce(&mut EdgeConfig),
+        wrap: impl FnOnce(Arc<dyn StateDb>) -> Arc<dyn StateDb>,
+    ) -> Self {
+        Self::build(f, true, wrap).await
+    }
+
+    async fn build(
+        f: impl FnOnce(&mut EdgeConfig),
+        backend_on_clock: bool,
+        wrap: impl FnOnce(Arc<dyn StateDb>) -> Arc<dyn StateDb>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let clock = TestClock::new();
         let keys = Arc::new(CountingKeys {
@@ -241,7 +253,7 @@ impl EdgeEnv {
             EdgeConfig::local(Some(format!("http://127.0.0.1:{PORT}")), "0.1.0".into());
         f(&mut config);
         let parts = EdgeParts {
-            db: db.clone(),
+            db: wrap(db.clone()),
             field_keys: fields.clone(),
             clock: clock.clock(),
             host: Some(host.clone()),

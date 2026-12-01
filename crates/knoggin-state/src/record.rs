@@ -616,6 +616,9 @@ pub struct Keeper {
     pub at_ms: i64,
     /// `None`: until released. Set for a snapshot set that is not kept.
     pub until_ms: Option<i64>,
+    /// The request that wrote this keep, so its cleanup can distinguish a replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
 }
 
 impl Keeper {
@@ -1824,6 +1827,37 @@ impl StoreRecord {
     pub fn release(&mut self, name: Newest, by: KeeperId, now_ms: i64) {
         if let Some(m) = self.marks.iter_mut().find(|m| m.name == name) {
             m.keepers.retain(|k| k.by != by);
+        }
+        self.drop_spent_marks(now_ms);
+    }
+
+    /// Unwinds the exact keep written by a request. If it replaced a live keeper, put
+    /// that keeper and the bytes it previously held back. A newer keep is left alone.
+    pub fn undo_keep(
+        &mut self,
+        name: Newest,
+        written: Keeper,
+        previous: Option<(Keeper, u64)>,
+        now_ms: i64,
+    ) {
+        let Some(mark) = self.marks.iter_mut().find(|m| m.name == name) else {
+            return;
+        };
+        let Some(index) = mark.keepers.iter().position(|k| *k == written) else {
+            return;
+        };
+        if let Some((keeper, bytes)) = previous.filter(|(k, _)| k.live_at(now_ms)) {
+            let counted = mark.counts_at(now_ms);
+            mark.keepers[index] = keeper;
+            if !counted && mark.counts_at(now_ms) {
+                self.kept_bytes = self
+                    .kept_bytes
+                    .saturating_sub(mark.counted_bytes)
+                    .saturating_add(bytes);
+                mark.counted_bytes = bytes;
+            }
+        } else {
+            mark.keepers.remove(index);
         }
         self.drop_spent_marks(now_ms);
     }

@@ -550,6 +550,7 @@ impl Acting {
             operator: self.operator,
             at_ms: now,
             until_ms: None,
+            request_id: Some(Uuid::now_v7()),
         }
     }
 
@@ -700,16 +701,6 @@ impl EdgeState {
         i64::from(self.inner().config.retention_days).saturating_mul(MILLIS_PER_DAY)
     }
 
-    /// Writes `decide` into the store's record: a change of the system that makes no entry
-    /// of "Changes to this app".
-    async fn change<R>(
-        &self,
-        record: &StoreRecord,
-        decide: impl FnMut(&mut StoreRecord) -> Result<R, Refused>,
-    ) -> Result<(R, Versioned<StoreRecord>), ApiError> {
-        self.change_noted(record, |_, _| Vec::new(), decide).await
-    }
-
     /// Writes `decide` into the store's record, with the entries of "Changes to this app"
     /// that `events` finds between the record as read and as decided in the same write.
     async fn change_noted<R>(
@@ -732,6 +723,42 @@ impl EdgeState {
             .map_err(|r: Refused| r.0)?;
         audit_noted(record.id, noted);
         Ok(done)
+    }
+
+    /// Finishes an already-authorized operation, even if the app moved after it began.
+    /// Each write still checks the resolved owner and both record and ownership versions.
+    async fn finish_change<R>(
+        &self,
+        id: StoreId,
+        events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent>,
+        mut decide: impl FnMut(&mut StoreRecord) -> R,
+    ) -> Result<Option<R>, ApiError> {
+        let stores = &self.inner().stores;
+        let noted = Mutex::new(Vec::new());
+        for _ in 0..5 {
+            let Some(store) = stores.get(id).await.map_err(state_error)? else {
+                return Ok(None);
+            };
+            match stores
+                .update_with(
+                    store.value.user_id,
+                    id,
+                    |r| Ok(decide(r)),
+                    self.noting_with(&noted, &events),
+                )
+                .await
+            {
+                Ok((result, _)) => {
+                    audit_noted(id, noted);
+                    return Ok(Some(result));
+                }
+                // A move can remove this partition item or invalidate the ownership
+                // version even if the app has since returned to this same owner.
+                Err(StateError::NotFound | StateError::Unavailable(_)) => {}
+                Err(e) => return Err(state_error(e)),
+            }
+        }
+        Err(ApiError::unavailable(1))
     }
 }
 
@@ -917,10 +944,15 @@ fn replace_key_made(r: &mut StoreRecord, now: i64) {
     r.drop_spent_marks(now);
 }
 
+/// The previous keep by this actor, if the request replaced one, and whether it added
+/// bytes that still need an allowance check.
+struct KeepChange {
+    previous: Option<(Keeper, u64)>,
+    counted: bool,
+}
+
 /// `keeper` keeps `name`, within the store's limit of kept snapshots, which counts only
-/// marks that still protect something. A delete marker on it is taken back. Returns whether
-/// the keep counts new bytes: nobody kept it before, so the account's allowance is checked
-/// (`fits_after_keep`).
+/// marks that still protect something. A delete marker on it is taken back.
 fn keep_in(
     r: &mut StoreRecord,
     name: Newest,
@@ -928,12 +960,10 @@ fn keep_in(
     bytes: u64,
     max: u32,
     now: i64,
-) -> Result<bool, ApiError> {
+) -> Result<KeepChange, ApiError> {
     r.drop_spent_marks(now);
-    let already = r
-        .marks
-        .iter()
-        .any(|m| m.name == name && m.keepers.iter().any(|k| keeps(k) && !k.operator));
+    let mark = r.marks.iter().find(|m| m.name == name);
+    let already = mark.is_some_and(|m| m.keepers.iter().any(|k| keeps(k) && !k.operator));
     if !already && !keeper.operator && kept_count(r, now) >= max as usize {
         return Err(snapshot_limit(format!(
             "This store already keeps {max} snapshots. Stop keeping one first."
@@ -941,22 +971,31 @@ fn keep_in(
     }
     // An operator's keep counts against nobody: it adds no bytes, and is never undone for
     // the account's allowance.
-    let counted = !keeper.operator && !r.marks.iter().any(|m| m.name == name && m.counts_at(now));
+    let counted = !keeper.operator && !mark.is_some_and(|m| m.counts_at(now));
+    let previous = mark.and_then(|m| {
+        m.keepers
+            .iter()
+            .find(|k| k.by == keeper.by)
+            .map(|k| (*k, m.counted_bytes))
+    });
     // ponytail: each kept point counts its whole path; points that share files (change
     // files of one chain) count them twice until keeps are counted from one listing
     r.keep(name, keeper, bytes, now).map_err(marks_full)?;
-    Ok(counted)
+    Ok(KeepChange { previous, counted })
 }
 
 /// After a keep that counted new bytes: the account must still fit its allowance, else
-/// the keep is undone. Nobody kept the snapshot before it, so undoing it drops nothing
-/// that was there before the request.
+/// the request's keep is undone.
 async fn fits_after_keep(
     edge: &EdgeState,
     after: &StoreRecord,
     name: SnapshotName,
-    keeper: KeeperId,
+    keeper: Keeper,
+    change: KeepChange,
 ) -> Result<(), ApiError> {
+    if !change.counted {
+        return Ok(());
+    }
     let config = &edge.inner().config;
     let limit = match after.account() {
         knoggin_state::record::Account::Owner(_) => config.stored_bytes_per_user,
@@ -974,20 +1013,28 @@ async fn fits_after_keep(
     if used <= limit {
         return Ok(());
     }
-    let now = edge.now();
-    edge.change_noted(
-        after,
-        |old, new| mark_events(edge, None, name, old, new),
-        |r| {
-            r.release(name.into(), keeper, now);
-            Ok(())
-        },
-    )
-    .await?;
+    undo_keep(edge, after.id, name, keeper, change).await?;
     Err(
         ApiError::new(Code::ResourceExhausted, "No room to keep this snapshot.")
             .with_reason(crate::error::QUOTA),
     )
+}
+
+async fn undo_keep(
+    edge: &EdgeState,
+    store: StoreId,
+    name: SnapshotName,
+    keeper: Keeper,
+    change: KeepChange,
+) -> Result<(), ApiError> {
+    let now = edge.now();
+    edge.finish_change(
+        store,
+        |old, new| mark_events(edge, None, name, old, new),
+        |r| r.undo_keep(name.into(), keeper, change.previous, now),
+    )
+    .await?;
+    Ok(())
 }
 
 // The views.
@@ -1609,7 +1656,7 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
             .map(|n| mark_events(edge, Some(&a), n, old, new))
             .unwrap_or_default()
     };
-    let ((created, newest, counted), after) = edge
+    let ((created, newest, kept), after) = edge
         .change_noted(&a.store.value, kept, |r| {
             let newest = r
                 .newest
@@ -1632,17 +1679,18 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
                 mark.keep_until_ms = Some(mark.keep_until_ms.unwrap_or(until).max(until));
                 mark.by_key = by_key;
             }
-            let mut counted = false;
-            if keep {
+            let kept = if keep {
                 let bytes = newest.name().map_or(0, |n| restore_bytes(&files, n));
-                counted = keep_in(r, newest, keeper, bytes, kept_max, now)?;
-            }
-            Ok((created, newest, counted))
+                Some(keep_in(r, newest, keeper, bytes, kept_max, now)?)
+            } else {
+                None
+            };
+            Ok((created, newest, kept))
         })
         .await?;
     let name = newest.name().ok_or_else(ApiError::internal)?;
-    if counted {
-        fits_after_keep(edge, &after.value, name, keeper.by).await?;
+    if let Some(kept) = kept {
+        fits_after_keep(edge, &after.value, name, keeper, kept).await?;
     }
     if created {
         set_text(edge, id, name, own_name.map(Some), note.map(Some)).await?;
@@ -1768,16 +1816,16 @@ async fn change_marks(
     let days = edge.inner().config.retention_days;
     let highest = files.iter().map(|o| o.name).max();
     let at = Newest::from(name);
-    let (counted, after) = edge
+    let (keep, after) = edge
         .change_noted(
             record,
             |old, new| mark_events(edge, Some(a), name, old, new),
             |r| {
-                let mut counted = false;
+                let mut keep = None;
                 match kept {
                     Some(true) => {
                         let bytes = restore_bytes(&files, name);
-                        counted = keep_in(r, at, keeper, bytes, kept_max, now)?;
+                        keep = Some(keep_in(r, at, keeper, bytes, kept_max, now)?);
                     }
                     Some(false) => {
                         // Nothing else retains it: it goes 24 hours from now, and can be kept
@@ -1824,29 +1872,18 @@ async fn change_marks(
                     }
                     None => {}
                 }
-                Ok(counted)
+                Ok(keep)
             },
         )
         .await?;
-    if kept == Some(true) {
+    if let Some(keep) = keep {
         // Written first, then the listing: a thinning that raced the keep is seen here, and
         // the keep goes with the file.
         if !place.files(record.id).await?.iter().any(|o| o.name == name) {
-            let now = edge.now();
-            edge.change_noted(
-                &after.value,
-                |old, new| mark_events(edge, None, name, old, new),
-                |r| {
-                    r.release(at, keeper.by, now);
-                    Ok(())
-                },
-            )
-            .await?;
+            undo_keep(edge, record.id, name, keeper, keep).await?;
             return Err(snapshot_gone());
         }
-        if counted {
-            fits_after_keep(edge, &after.value, name, keeper.by).await?;
-        }
+        fits_after_keep(edge, &after.value, name, keeper, keep).await?;
     }
     Ok(after.value)
 }
@@ -2060,7 +2097,6 @@ async fn begin(
         undoes,
         scope_restore: None,
     };
-    let mut earlier = None;
     let detail = json!({ "restore": ask.id, "snapshot": target.to_string() });
     let started = |_: &StoreRecord, new: &StoreRecord| {
         let action = if undoes.is_some() {
@@ -2074,11 +2110,12 @@ async fn begin(
         }
         events
     };
-    let (_, after) = edge
+    let (earlier, after) = edge
         .change_noted(record, started, |r| {
-            earlier.clone_from(&r.last_restore);
+            let earlier = r.last_restore.clone();
             r.begin_restore(&ask, now)
-                .map_err(|why| Refused(begin_refused(why)))
+                .map_err(|why| Refused(begin_refused(why)))?;
+            Ok(earlier)
         })
         .await?;
     // Ended before the store was closed for it. One that still waits never started, and
@@ -2099,17 +2136,17 @@ async fn begin(
                 Some(detail.clone()),
             )]
         };
-        let (cancelled, _) = edge
-            .change_noted(record, ended, |r| {
+        let cancelled = edge
+            .finish_change(record.id, ended, |r| {
                 let ours = !r.withdraw_restore(ask.id, before.clone(), now)
                     && r.waiting_restore().is_some_and(|(id, _)| id == ask.id);
                 if ours {
                     r.cancel_restore(Some(now));
                 }
-                Ok(ours)
+                ours
             })
             .await?;
-        if cancelled {
+        if cancelled == Some(true) {
             counted_restore("cancelled");
         }
         Err::<Response, _>(reason)
@@ -2140,7 +2177,7 @@ async fn begin(
     }
     tokio::spawn(open_for_restore(
         edge.clone(),
-        record.clone(),
+        record.id,
         ask.id,
         earlier,
         now + RESTORE_OPEN_MS,
@@ -2186,7 +2223,7 @@ pub const RESTORE_REDRIVE_MS: i64 = 5 * 60 * 1000;
 /// (`SnapshotPlace::restore_ended`). One task of a process drives a restore.
 async fn open_for_restore(
     edge: EdgeState,
-    record: StoreRecord,
+    store: StoreId,
     id: Uuid,
     earlier: Option<StoreRestore>,
     ends_at_ms: i64,
@@ -2206,12 +2243,12 @@ async fn open_for_restore(
     // The refusal of the save before the open, and when it came.
     let mut refused: Option<(i64, ApiError)> = None;
     loop {
-        match edge.reread(&record).await {
-            Ok(r) if waits(&r) => {}
+        match edge.inner().stores.get(store).await {
+            Ok(Some(r)) if waits(&r.value) => {}
             Ok(_) => break,
-            Err(e) if e.code == Code::NotFound => break,
             Err(e) => {
-                tracing::debug!(store_id = %record.id, kind = ?e.code, "a waiting restore's record could not be read; it is read again");
+                let e = state_error(e);
+                tracing::debug!(store_id = %store, kind = ?e.code, "a waiting restore's record could not be read; it is read again");
                 tokio::time::sleep(RESTORE_OPEN_RETRY).await;
                 continue;
             }
@@ -2222,46 +2259,48 @@ async fn open_for_restore(
             None => (now >= ends_at_ms).then_some((Code::Unavailable, Some("not_opened"))),
         };
         if let Some((kind, reason)) = end {
-            if settle(&edge, &record, |r| {
+            if settle(&edge, store, |r| {
                 r.withdraw_restore(id, earlier.clone(), now)
             })
             .await
             {
                 counted_restore("failed");
-                tracing::warn!(store_id = %record.id, kind = ?kind, reason, "a restore was dropped: its store could not be saved or opened for it");
+                tracing::warn!(store_id = %store, kind = ?kind, reason, "a restore was dropped: its store could not be saved or opened for it");
             }
             break;
         }
         if refused.is_none() {
-            match place.call(record.id, StoreVerb::Open).await {
+            match place.call(store, StoreVerb::Open).await {
                 Ok(()) => break,
                 Err(e) if save_refused(&e) => {
                     refused = Some((now, e));
                     continue;
                 }
                 Err(e) => {
-                    tracing::debug!(store_id = %record.id, kind = ?e.code, "a restore's open failed; it is tried again");
+                    tracing::debug!(store_id = %store, kind = ?e.code, "a restore's open failed; it is tried again");
                 }
             }
         }
         tokio::time::sleep(RESTORE_OPEN_RETRY).await;
     }
-    place.restore_ended(record.id).await;
+    place.restore_ended(store).await;
 }
 
 /// Writes `decide` into the store's record, again after a failed write, until it is
 /// written or the store is gone; whether `decide` said it changed the record.
 async fn settle(
     edge: &EdgeState,
-    record: &StoreRecord,
+    store: StoreId,
     mut decide: impl FnMut(&mut StoreRecord) -> bool,
 ) -> bool {
     loop {
-        match edge.change(record, |r| Ok(decide(r))).await {
-            Ok((changed, _)) => return changed,
-            Err(e) if e.code == Code::NotFound => return false,
+        match edge
+            .finish_change(store, |_, _| Vec::new(), &mut decide)
+            .await
+        {
+            Ok(changed) => return changed.unwrap_or(false),
             Err(e) => {
-                tracing::debug!(store_id = %record.id, kind = ?e.code, "a restore's end could not be written; it is written again");
+                tracing::debug!(store_id = %store, kind = ?e.code, "a restore's end could not be written; it is written again");
                 tokio::time::sleep(RESTORE_OPEN_RETRY).await;
             }
         }
@@ -2316,7 +2355,7 @@ pub async fn drive_waiting_restores(edge: &EdgeState) {
     };
     let now = edge.now();
     for t in targets.into_iter().filter(|t| t.restore.is_some()) {
-        let Ok(Some(read)) = edge.inner().stores.get_of(t.user, t.store).await else {
+        let Ok(Some(read)) = edge.inner().stores.get(t.store).await else {
             continue;
         };
         let record = read.value;
@@ -2341,7 +2380,7 @@ pub async fn drive_waiting_restores(edge: &EdgeState) {
         if !driven {
             tokio::spawn(open_for_restore(
                 edge.clone(),
-                record,
+                t.store,
                 id,
                 None,
                 now + RESTORE_OPEN_MS + RESTORE_REDRIVE_MS,
