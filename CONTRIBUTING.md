@@ -18,6 +18,12 @@ No fast test needs the network, an account or the real embedding model. Some tie
 ```sh
 # Stack tests (need Docker)
 cargo nextest run --workspace --locked --run-ignored only -E 'kind(test) & binary(#stack_*)'
+# The Kubernetes suite (needs Docker, kind, kubectl and helm, and a checkout of
+# knoggin-memory/helm-charts at the commit in tests/chart.ref)
+eval "$(scripts/kind-up.sh | sed 's/^/export /')"
+KNOGGIN_CHART_DIR=<helm-charts>/charts/knoggin \
+  cargo nextest run -p knoggin-server --locked --run-ignored only -E 'binary(stack_kubernetes)'
+scripts/kind-down.sh
 # Latency budgets (meant for a quiet 4-core arm64 machine)
 cargo nextest run -p knoggin-core --release --locked --run-ignored only -E 'binary(budgets)'
 ```
