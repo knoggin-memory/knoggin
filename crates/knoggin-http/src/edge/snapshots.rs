@@ -199,10 +199,11 @@ pub(crate) struct SnapshotView {
     set_ids: Vec<Uuid>,
     /// `latest`, `kept`, `until`, `thinning` or `removing`.
     stays: &'static str,
-    /// For `until`, `thinning` (the latest it stays) and `removing`.
+    /// For `until`, `thinning` (the latest it stays) and `removing`; `null` for a point that
+    /// may thin out at any time, and one removed at the next clean-up.
     stays_until: Option<Timestamp>,
-    /// For `removing`: `forget`, `deleted`, or `released` (nothing held it once it was
-    /// released).
+    /// For `removing`: `forget`, `deleted`, `released` (nothing held it once it was
+    /// released), or `expired` (nothing holds it).
     remove_because: Option<&'static str>,
     /// It is from before a forget, so it holds forgotten memories.
     holds_forgotten: bool,
@@ -735,6 +736,34 @@ fn state_text(s: RestoreState) -> &'static str {
     }
 }
 
+/// `stays`, `staysUntil` and `removeBecause` of a snapshot that neither the forget rules, a
+/// delete marker, a keep nor its own keep-until time holds, from the label `thin` gave it.
+/// A window point stays at most until the last window it is in ends (a point counts at
+/// `now` at the latest); a point held only by a later point, a restore, or while its full
+/// copy is missing has no time of its own; an undo point goes with its forget's clean-up;
+/// a file no rule holds goes at the next pass.
+fn thinning_stays(
+    label: Option<RetainedBecause>,
+    taken_ms: i64,
+    now: i64,
+    retention_ms: i64,
+) -> (&'static str, Option<i64>, Option<&'static str>) {
+    match label {
+        Some(RetainedBecause::LastHour | RetainedBecause::Hourly | RetainedBecause::Daily) => {
+            let t = taken_ms.min(now);
+            let days_end = t
+                .div_euclid(MILLIS_PER_DAY)
+                .saturating_mul(MILLIS_PER_DAY)
+                .saturating_add(retention_ms);
+            let hours_end = t.saturating_add(24 * HOUR_MS);
+            ("thinning", Some(days_end.max(hours_end)), None)
+        }
+        Some(RetainedBecause::Undo) => ("removing", None, Some("forget")),
+        Some(_) => ("thinning", None, None),
+        None => ("removing", None, Some("expired")),
+    }
+}
+
 /// What one listing shows of a store at `now`.
 struct Listing<'a> {
     edge: &'a EdgeState,
@@ -821,12 +850,12 @@ impl<'a> Listing<'a> {
         }) {
             ("until", Some(t), None)
         } else {
-            // The daily window it is in ends `retention.days` after its day began.
-            let day = o.last_modified.millis().div_euclid(MILLIS_PER_DAY);
-            let end = day
-                .saturating_mul(MILLIS_PER_DAY)
-                .saturating_add(self.edge.retention_ms());
-            ("thinning", Some(end), None)
+            thinning_stays(
+                label,
+                o.last_modified.millis(),
+                now,
+                self.edge.retention_ms(),
+            )
         };
         let created_by = mark.filter(|m| m.kind == MarkKind::Manual).map(|m| {
             let kind = match (m.by_key, self.edge.inner().config.role) {
@@ -1687,4 +1716,71 @@ pub(crate) async fn undo_restore(
         Some(body.restore),
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: i64 = MILLIS_PER_DAY;
+
+    #[test]
+    fn a_window_point_stays_at_most_until_its_last_window_ends() {
+        let (week, one_day) = (7 * DAY, DAY);
+        let day = 20_000 * DAY;
+        // A daily point stays until its day's window ends.
+        assert_eq!(
+            thinning_stays(
+                Some(RetainedBecause::Daily),
+                day + 10 * HOUR_MS,
+                day + 11 * HOUR_MS,
+                week
+            ),
+            ("thinning", Some(day + week), None)
+        );
+        // With one day of retention, yesterday's last hour is still held by the hourly
+        // window after its daily window ended.
+        let late = day + 23 * HOUR_MS + 30 * 60_000;
+        for label in [RetainedBecause::Hourly, RetainedBecause::LastHour] {
+            assert_eq!(
+                thinning_stays(Some(label), late, day + DAY + 8 * HOUR_MS, one_day),
+                ("thinning", Some(late + 24 * HOUR_MS), None)
+            );
+        }
+        // A clock ahead counts the point at now.
+        let now = day + HOUR_MS;
+        assert_eq!(
+            thinning_stays(
+                Some(RetainedBecause::Hourly),
+                now + 5 * HOUR_MS,
+                now,
+                one_day
+            ),
+            ("thinning", Some(now + 24 * HOUR_MS), None)
+        );
+    }
+
+    #[test]
+    fn a_point_held_by_no_window_promises_no_time() {
+        let (now, week) = (20_000 * DAY, 7 * DAY);
+        for label in [
+            RetainedBecause::Chain,
+            RetainedBecause::Waiting,
+            RetainedBecause::Restore,
+        ] {
+            assert_eq!(
+                thinning_stays(Some(label), now - DAY, now, week),
+                ("thinning", None, None),
+                "{label:?}"
+            );
+        }
+        assert_eq!(
+            thinning_stays(Some(RetainedBecause::Undo), now - DAY, now, week),
+            ("removing", None, Some("forget"))
+        );
+        assert_eq!(
+            thinning_stays(None, now - 9 * DAY, now, week),
+            ("removing", None, Some("expired"))
+        );
+    }
 }
