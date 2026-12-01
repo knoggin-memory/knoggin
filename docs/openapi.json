@@ -7703,7 +7703,7 @@
               "string",
               "null"
             ],
-            "description": "For `removing`: `forget` or `deleted`."
+            "description": "For `removing`: `forget`, `deleted`, or `released` (nothing held it once it was\nreleased)."
           },
           "restoreBytes": {
             "type": "integer",
@@ -8480,6 +8480,17 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ModelState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restore": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Restore",
+                "description": "The store's last restore, where this mode serves snapshots and the store has one."
               },
               {
                 "type": "null"

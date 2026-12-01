@@ -45,7 +45,8 @@ stays: string,
  */
 staysUntil: string | null, 
 /**
- * For `removing`: `forget` or `deleted`.
+ * For `removing`: `forget`, `deleted`, or `released` (nothing held it once it was
+ * released).
  */
 removeBecause: string | null, 
 /**
