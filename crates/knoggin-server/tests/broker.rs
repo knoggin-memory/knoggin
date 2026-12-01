@@ -575,16 +575,47 @@ async fn a_header_from_another_store_gives_no_read_key() {
     // Not a snapshot at all.
     put_bytes(&rig, a.store, g - 1, 5, Vec::new());
     assert!(no_read_key().await, "an empty object");
-    // The bucket down: an outage, never an unreadable snapshot.
-    rig.storage
-        .set_fault(knoggin_server::storage::Fault::Answer(500))
-        .await
-        .unwrap();
+    // The bucket down, or refusing the header read: an outage, never an unreadable
+    // snapshot.
+    for answer in [500, 403, 404] {
+        rig.storage
+            .set_fault(knoggin_server::storage::Fault::Answer(answer))
+            .await
+            .unwrap();
+        let (status, body) = open(&rig, id, a, "").await;
+        assert_eq!(
+            (status, code(&body).0.as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+            "{answer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_open_while_the_key_service_is_down_is_an_outage() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let unavailable = || async {
+        rig.keys_down.store(true, SeqCst);
+        let (status, body) = open(&rig, id, a, "").await;
+        rig.keys_down.store(false, SeqCst);
+        assert_eq!(
+            (status, code(&body).0.as_str()),
+            (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+        );
+    };
+    // No snapshot yet: making the write key fails.
+    unavailable().await;
+    // A snapshot: reading its key from its header fails first.
+    put_sealed(&rig, a.store, g - 1, 1, b"a's".to_vec()).await;
+    unavailable().await;
+    // Nothing was written meanwhile, and the store opens once the service is back.
     let (status, body) = open(&rig, id, a, "").await;
-    assert_eq!(
-        (status, code(&body).0.as_str()),
-        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
-    );
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened(&body).read_key.is_some());
 }
 
 async fn upload_link(
@@ -2434,7 +2465,8 @@ async fn a_restore_is_never_refused_for_the_quota() {
     assert_eq!(status, StatusCode::OK);
     assert!(opened(&body).restore);
     assert_eq!(record(&rig, a.store).await.snapshot_bytes, 3 * MIB);
-    // Its first save may be larger still, past the hard line.
+    // The link for its first save is granted past the hard line too; its commit counts
+    // only up to the larger of the counted size and the target, plus one room chunk.
     let app = rig.app(a.user, "big").await;
     sizes(&rig, app, 500 * MIB, 0).await;
     let (status, _) = link_as(&rig, id, a.slot(), a.store, 1, 70 * MIB).await;

@@ -23,7 +23,7 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::{BodyExt, Empty};
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_crypto::KeyProvider;
+use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, WrappedKey};
 use knoggin_http::ctx::{CredentialKind, CredentialRef, Permissions, RequestContext};
 use knoggin_server::broker::{AskPark, BrokerConfig, OnParked, PeerLimits, broker_router};
 use knoggin_server::container::{
@@ -92,6 +92,8 @@ pub struct Rig {
     pub parked: Arc<Mutex<Vec<Uuid>>>,
     /// Every park the broker asked for, in order.
     pub asked: Arc<Mutex<Vec<(Slot, ParkReason)>>>,
+    /// While set, the key provider answers that the key service cannot be reached.
+    pub keys_down: Arc<std::sync::atomic::AtomicBool>,
     /// While above zero, each commit is answered 503 and counts it down.
     pub fail_commits: Arc<std::sync::atomic::AtomicUsize>,
     /// The body of every commit that reached the broker, in order.
@@ -99,6 +101,35 @@ pub struct Rig {
     /// One pooled client to the broker, as a container has.
     client: RouterClient<Body>,
     _stop: oneshot::Sender<()>,
+}
+
+/// The test key provider, which can be told the key service is down.
+#[derive(Debug)]
+struct DownKeys {
+    inner: knoggin_crypto::LocalKeyProvider,
+    down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DownKeys {
+    fn up(&self) -> Result<(), KeyError> {
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(KeyError::Unavailable("down".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl KeyProvider for DownKeys {
+    async fn generate(&self, scope: KeyScope) -> Result<(DataKey, WrappedKey), KeyError> {
+        self.up()?;
+        self.inner.generate(scope).await
+    }
+
+    async fn unwrap(&self, scope: KeyScope, wrapped: &WrappedKey) -> Result<DataKey, KeyError> {
+        self.up()?;
+        self.inner.unwrap(scope, wrapped).await
+    }
 }
 
 /// One user with a personal store.
@@ -123,7 +154,11 @@ impl Rig {
         let users = Users::new(db.clone(), fields.clone());
         let stores = Stores::new(db.clone(), fields);
         let leases = Leases::new(db.clone());
-        let keys: Arc<dyn KeyProvider> = Arc::new(knoggin_crypto::testing::test_provider());
+        let keys_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let keys: Arc<dyn KeyProvider> = Arc::new(DownKeys {
+            inner: knoggin_crypto::testing::test_provider(),
+            down: keys_down.clone(),
+        });
         let storage = Arc::new(MemoryStorage::start(clock.clock()).await.unwrap());
         let secret = Arc::new(InternalSecret::from_bytes([7u8; 32]));
         let (cert, key) =
@@ -258,6 +293,7 @@ impl Rig {
             broker_calls,
             parked,
             asked,
+            keys_down,
             fail_commits,
             commits,
             client: router_client(identity.pin(), None).unwrap(),
