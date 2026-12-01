@@ -2351,3 +2351,197 @@ async fn a_stopping_router_claims_nothing_for_a_request_in_flight() {
     }
     assert_eq!(w.count(ContainerState::Claimed).await, 0);
 }
+
+// The store call: one verb on one store, sent to the container whose lease is warm.
+
+/// The store call's answer, or why it has none.
+type StoreCalled =
+    Result<knoggin_server::link::api::StoreCallAnswer, knoggin_server::lease::StoreCallFailed>;
+
+fn refused(called: StoreCalled) -> Code {
+    match called {
+        Err(knoggin_server::lease::StoreCallFailed::Refused(e)) => e.code,
+        other => panic!("not refused: {other:?}"),
+    }
+}
+
+fn parking(called: &StoreCalled) -> bool {
+    matches!(called, Err(knoggin_server::lease::StoreCallFailed::Parking))
+}
+
+/// With no warm container, `save` and `close` are done already and claim nothing. `open`
+/// claims one as a system job: not refused by the owner's bound on app containers, but
+/// charged to the owner, so what that container serves afterwards counts toward it.
+#[tokio::test]
+async fn a_store_call_claims_only_to_open_and_its_container_counts_toward_the_owner_after() {
+    use knoggin_server::link::api::{StoreCallState, StoreVerb};
+    let w = World::new().await;
+    // One app container at a time for this owner.
+    let f = w.fleet(BUILD, true, |c| c.containers.max_per_user = 2);
+    let owner = user();
+    let apps = [
+        w.app(owner, true, false).await,
+        w.app(owner, true, false).await,
+        w.app(owner, true, false).await,
+    ];
+    for verb in [StoreVerb::Save, StoreVerb::Close] {
+        let answer = f
+            .store_call(apps[0].slot(), owner, apps[0].id, verb)
+            .await
+            .unwrap();
+        assert_eq!(answer.state, StoreCallState::Closed);
+    }
+    assert_eq!(w.lease_of(apps[0].slot()).await.state, LeaseState::Parked);
+    assert_eq!(w.count(ContainerState::Claimed).await, 0, "nothing claimed");
+    // The owner's one app container goes to a request; a request for another is refused,
+    // the store call's `open` of it is not.
+    let first = f
+        .acquire(apps[1].slot(), owner, Duration::from_secs(8))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let e = f
+        .acquire(apps[2].slot(), owner, Duration::from_secs(8))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason, Some("containers_per_user"));
+    let opened = f
+        .store_call(apps[2].slot(), owner, apps[2].id, StoreVerb::Open)
+        .await
+        .unwrap();
+    assert_eq!(opened.state, StoreCallState::Open);
+    let lease = w.lease_of(apps[2].slot()).await;
+    assert_eq!(lease.state, LeaseState::Warm);
+    let record = w
+        .containers()
+        .get(lease.container_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(
+        (record.slot, record.charged_to),
+        (Some(apps[2].slot()), Some(owner))
+    );
+    // With the request's container gone, the system job's container alone still fills
+    // the owner's bound.
+    let gone = first.value.container_id.unwrap();
+    assert_eq!(
+        f.mark_gone(gone, Some(StopReason::Lifetime), Caller::Request)
+            .await
+            .unwrap(),
+        Marked::Gone
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let e = f
+        .acquire(apps[0].slot(), owner, Duration::from_secs(8))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason, Some("containers_per_user"));
+}
+
+/// A `close` with no answer in 10 seconds asks the container to park, as a restore does
+/// when one store cannot be closed alone.
+#[tokio::test]
+async fn a_close_with_no_answer_asks_the_container_to_park() {
+    use knoggin_server::link::api::StoreVerb;
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    warm(&f, u).await;
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    let store = StoreId::from_uuid(Uuid::now_v7());
+    let started = std::time::Instant::now();
+    let called = f
+        .store_call(Slot::User(u), u, store, StoreVerb::Close)
+        .await;
+    assert!(parking(&called), "{called:?}");
+    assert!(started.elapsed() >= StoreVerb::Close.limit());
+    assert_eq!(w.lease(u).await.park_requested(), Some(ParkReason::Restore));
+}
+
+/// A container that parks already answers `save` and `close` with the park, which saves
+/// and closes the store anyway: nothing more is asked of it. A failed save is refused.
+#[tokio::test]
+async fn a_store_call_tells_a_parking_container_from_a_failed_save() {
+    use knoggin_server::link::api::{StoreCallState, StoreVerb};
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    warm(&f, u).await;
+    let slot = Slot::User(u);
+    let store = StoreId::from_uuid(Uuid::now_v7());
+    *w.control.behaviour.lock().unwrap() = Behaviour::Parking;
+    for verb in [StoreVerb::Save, StoreVerb::Close] {
+        let called = f.store_call(slot, u, store, verb).await;
+        assert!(parking(&called), "{verb:?}: {called:?}");
+    }
+    // An `open` of a parking container is tried again later.
+    assert_eq!(
+        refused(f.store_call(slot, u, store, StoreVerb::Open).await),
+        Code::Unavailable
+    );
+    assert_eq!(w.lease(u).await.park_requested(), None);
+    assert_eq!(w.control.parks.load(Ordering::SeqCst), 0);
+    *w.control.behaviour.lock().unwrap() = Behaviour::NotSaved;
+    for verb in [StoreVerb::Save, StoreVerb::Close] {
+        assert_eq!(
+            refused(f.store_call(slot, u, store, verb).await),
+            Code::Unavailable
+        );
+    }
+    *w.control.behaviour.lock().unwrap() = Behaviour::Echo;
+    let answer = f
+        .store_call(slot, u, store, StoreVerb::Close)
+        .await
+        .unwrap();
+    assert_eq!(answer.state, StoreCallState::Closed);
+}
+
+/// At most `SYSTEM_JOBS` of the store call's `open` and `compact` run at once on a
+/// router: the next claims nothing until one ends.
+#[tokio::test]
+async fn system_jobs_run_four_at_a_time() {
+    use knoggin_server::lease::SYSTEM_JOBS;
+    use knoggin_server::link::api::StoreVerb;
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |_| {});
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    let owner = user();
+    let mut apps = Vec::new();
+    for _ in 0..=SYSTEM_JOBS {
+        apps.push(w.app(owner, true, false).await);
+    }
+    let mut calls = tokio::task::JoinSet::new();
+    for (i, app) in apps.iter().enumerate() {
+        let (f, slot, id) = (f.clone(), app.slot(), app.id);
+        let verb = if i % 2 == 0 {
+            StoreVerb::Open
+        } else {
+            StoreVerb::Compact
+        };
+        calls.spawn(async move { f.store_call(slot, owner, id, verb).await });
+    }
+    let warm = || async {
+        let mut n = 0;
+        for app in &apps {
+            if w.lease_of(app.slot()).await.state == LeaseState::Warm {
+                n += 1;
+            }
+        }
+        n
+    };
+    for _ in 0..100 {
+        if warm().await >= SYSTEM_JOBS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Room for a fifth claim to show up.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(warm().await, SYSTEM_JOBS);
+    assert_eq!(w.count(ContainerState::Claimed).await, SYSTEM_JOBS);
+    calls.abort_all();
+}

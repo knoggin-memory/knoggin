@@ -236,10 +236,13 @@ pub(crate) enum CallFailed {
 /// Why a store call has no answer.
 #[derive(Debug)]
 pub enum StoreCallFailed {
-    /// A `close` got no answer in time: the container was asked to park, and the store is
-    /// closed once it has.
+    /// The container parks, which saves and closes every store it holds: a `close` got no
+    /// answer in time (the container was asked to park), or a `save` or `close` found it
+    /// parking already. The store is closed once it has parked.
     Parking,
-    /// Refused, or no container could be reached or claimed.
+    /// Refused, or no container could be reached or claimed. For `save` and `close` this
+    /// includes a save that failed and a container that lost its lease (it ends without
+    /// saving): nothing was saved by the call.
     Refused(ApiError),
 }
 
@@ -403,8 +406,9 @@ impl Fleet {
         self.acquire_as(slot, owner, wait, false).await
     }
 
-    /// `acquire`; a `system` job's claim (the store call's `open` and `compact`) is neither
-    /// refused by `owner`'s bounds on app containers nor charged to `owner`.
+    /// `acquire`; a `system` job's claim (the store call's `open` and `compact`) is not
+    /// refused by `owner`'s bounds on app containers. The container is still charged to
+    /// `owner`: once the job is done it serves their requests, and counts toward them.
     async fn acquire_as(
         self: &Arc<Self>,
         slot: Slot,
@@ -524,7 +528,9 @@ impl Fleet {
         let mut container = found.value.clone();
         container.state = ContainerState::Claimed;
         container.slot = Some(slot);
-        container.charged_to = (!system).then_some(owner);
+        // A system job's container is charged like any other: the job is not refused by the
+        // bounds, but what the container serves after it counts toward them.
+        container.charged_to = Some(owner);
         container.claimed_ms = Some(now);
         let mut writes = Leases::writes(slot, &next, cond_of(read)).map_err(db_error)?;
         writes.push(Containers::write(&container, found.cond()).map_err(db_error)?);
@@ -655,7 +661,7 @@ impl Fleet {
                     false
                 )
                 .await,
-                Ok((StatusCode::OK, _))
+                Ok((StatusCode::OK, _, _))
             ),
             None => false,
         };
@@ -977,7 +983,7 @@ impl Fleet {
         body: Option<&T>,
         limit: Duration,
         fresh: bool,
-    ) -> Result<(StatusCode, Bytes), CallFailed> {
+    ) -> Result<(StatusCode, HeaderMap, Bytes), CallFailed> {
         self.peers.set(id, peer);
         let uri = format!("https://{id}:{}{path}", peer.address.port());
         let mut builder = Request::builder().method(method).uri(uri);
@@ -1007,12 +1013,13 @@ impl Fleet {
                 .await
                 .map_err(|_| CallFailed::Link)?;
             let status = response.status();
+            let headers = response.headers().clone();
             let bytes = Limited::new(response.into_body(), MAX_ANSWER_BYTES)
                 .collect()
                 .await
                 .map_err(|_| CallFailed::Link)?
                 .to_bytes();
-            Ok((status, bytes))
+            Ok((status, headers, bytes))
         };
         tokio::time::timeout(limit, call)
             .await
@@ -1036,7 +1043,7 @@ impl Fleet {
             .call::<()>(id, peer, Method::GET, &path, None, limit, true)
             .await
         {
-            Ok((StatusCode::OK, body)) => serde_json::from_slice(&body).ok(),
+            Ok((StatusCode::OK, _, body)) => serde_json::from_slice(&body).ok(),
             _ => None,
         }
     }
@@ -1045,9 +1052,11 @@ impl Fleet {
     /// within `StoreVerb::limit`. With no such container, `save` and `close` are done
     /// already. `open` and `compact` claim one first as a system job: through the slot's own
     /// routing like a request of `owner`'s, at most `SYSTEM_JOBS` at once per router, and
-    /// neither refused by nor counted toward `owner`'s app containers. A `close` that gets
-    /// no answer in time asks the container to park (`ask_park(slot, Restore)`), which saves
-    /// and closes every store it holds: `StoreCallFailed::Parking`.
+    /// not refused by `owner`'s bounds on app containers (the container is charged to
+    /// `owner`, so what it serves afterwards counts toward them). A `close` that gets no
+    /// answer in time asks the container to park (`ask_park(slot, Restore)`), which saves
+    /// and closes every store it holds: `StoreCallFailed::Parking`, as is a `save` or
+    /// `close` answered by a container that parks already.
     pub async fn store_call(
         self: &Arc<Self>,
         slot: Slot,
@@ -1103,9 +1112,18 @@ impl Fleet {
             )
             .await;
         match answered {
-            Ok((StatusCode::OK, body)) => serde_json::from_slice(&body)
+            Ok((StatusCode::OK, _, body)) => serde_json::from_slice(&body)
                 .map_err(|_| StoreCallFailed::Refused(ApiError::unavailable(2))),
-            Ok((status, _)) => {
+            // A parking container saves and closes every store it holds: what `save` and
+            // `close` ask for happens anyway.
+            Ok((StatusCode::SERVICE_UNAVAILABLE, h, _))
+                if matches!(verb, StoreVerb::Save | StoreVerb::Close)
+                    && h.get(knoggin_http::ctx::headers::INTERNAL_STATUS)
+                        .is_some_and(|v| v == api::paths::PARKING) =>
+            {
+                Err(StoreCallFailed::Parking)
+            }
+            Ok((status, _, _)) => {
                 tracing::warn!(
                     kind = "store_call",
                     status = status.as_u16(),
@@ -1134,7 +1152,7 @@ impl Fleet {
                 false
             )
             .await,
-            Ok((StatusCode::ACCEPTED | StatusCode::OK, _))
+            Ok((StatusCode::ACCEPTED | StatusCode::OK, _, _))
         )
     }
 }

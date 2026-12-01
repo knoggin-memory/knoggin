@@ -1091,3 +1091,47 @@ async fn restoring_one_app_never_pauses_the_users_personal_store() {
         .collect();
     assert_eq!(claimed.len(), 1, "one container all along");
 }
+
+/// The store call names one store, and a container takes it only for its own slot: an
+/// isolated app's container refuses a call for the owner's personal store, and the
+/// broker refuses to open the isolated app in the owner's own container. Neither
+/// container opens the other's store.
+#[tokio::test]
+async fn a_store_call_for_a_store_of_another_slot_opens_nothing() {
+    use knoggin_server::lease::StoreCallFailed;
+    use knoggin_server::link::api::StoreVerb;
+    let d = Deployment::new(false).await;
+    let r = d.router("0.1.0").await;
+    let (user, personal) = local_user(&d).await;
+    let (x, x_key) = app_with_key(&r, json!({ "name": "own", "isolated": true })).await;
+    let x_id = StoreId::from_uuid(x["id"].as_str().unwrap().parse().unwrap());
+    assert_eq!(save(&r, Some(&x_key), "in x").await.0, 201);
+    assert_eq!(save(&r, None, "personal note").await.0, 201);
+    let router_url = format!("https://127.0.0.1:{}", r.internal.port());
+    let fleet = d.fleet("0.1.0", true, &router_url).await;
+    for (slot, store) in [(Slot::Store(x_id), personal), (Slot::User(user), x_id)] {
+        for verb in [StoreVerb::Open, StoreVerb::Compact] {
+            let called = fleet.store_call(slot, user, store, verb).await;
+            assert!(
+                matches!(called, Err(StoreCallFailed::Refused(_))),
+                "{slot} {verb:?}: {called:?}"
+            );
+        }
+    }
+    for (slot, own) in [(Slot::Store(x_id), x_id), (Slot::User(user), personal)] {
+        let lease = d.lease_of(slot).await;
+        assert_eq!(lease.state, LeaseState::Warm);
+        let container = d
+            .records()
+            .await
+            .into_iter()
+            .find(|c| Some(c.id) == lease.container_id)
+            .unwrap();
+        let status = fleet
+            .status(container.id, peer(&container), None, LIMIT)
+            .await
+            .unwrap();
+        let open: Vec<StoreId> = status.stores.iter().map(|s| s.store_id).collect();
+        assert_eq!(open, [own], "{slot}");
+    }
+}
