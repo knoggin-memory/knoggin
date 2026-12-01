@@ -520,9 +520,17 @@ impl super::backend::StoreBackend for LocalBackend {
         // The key that reads the snapshot comes from its own header.
         let read_key = match (snapshot.as_ref().map(|s| s.name), header) {
             (Some(name), Some(header)) => {
-                let key = header_key(&*self.keys, store, name, &header)
-                    .await
-                    .map_err(key_failed)?;
+                let key = header_key(&*self.keys, store, name, &header).await;
+                // A restore's snapshot whose master key is gone ends the restore, and the
+                // store opens from its newest: it is never left locked by a restore.
+                if let (Err(KeyError::UnknownMasterKey { .. }), Some((id, from))) = (&key, restore)
+                {
+                    let restore = RestoreRef { id, from };
+                    self.restore_failed(store, restore, "key_unavailable")
+                        .await?;
+                    return self.open(store, None).await;
+                }
+                let key = key.map_err(key_failed)?;
                 if key.is_none() {
                     // The host counts the failed snapshot when it falls back.
                     tracing::warn!(

@@ -41,7 +41,7 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
     async fn reserve(&self, store: StoreId, bytes: u64) -> Result<Reserved, BackendError>;
 
     /// The snapshot that `restore` loads cannot be used, for `reason` (`snapshot_unreadable`,
-    /// `out_of_memory` or `format_too_new`): the restore ends as failed,
+    /// `out_of_memory`, `format_too_new` or `key_unavailable`): the restore ends as failed,
     /// so that the next `open` hands out the store's newest. An error leaves the store
     /// locked, as a backend that does not end restores this way does.
     async fn restore_failed(

@@ -256,9 +256,11 @@ pub(crate) async fn store_status(
     let id = Uuid::parse_str(&id)
         .map(StoreId::from_uuid)
         .map_err(|_| ApiError::invalid_argument("id", "the ID must be a UUID"))?;
-    s.edge.store_access(&c, id, StoreRole::Viewer).await?;
+    let (record, _) = s.edge.store_access(&c, id, StoreRole::Viewer).await?;
     let status = s.host.store_status(id);
-    ok(&StoreStatusView::new(&status, Some(s.host.model_state())))
+    let mut view = StoreStatusView::new(&status, Some(s.host.model_state()));
+    view.restore = crate::edge::snapshots::last_restore(&s.edge, &record.value).await?;
+    ok(&view)
 }
 
 /// The backends of this process.

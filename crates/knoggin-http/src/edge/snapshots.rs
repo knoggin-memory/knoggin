@@ -201,7 +201,8 @@ pub(crate) struct SnapshotView {
     stays: &'static str,
     /// For `until`, `thinning` (the latest it stays) and `removing`.
     stays_until: Option<Timestamp>,
-    /// For `removing`: `forget` or `deleted`.
+    /// For `removing`: `forget`, `deleted`, or `released` (nothing held it once it was
+    /// released).
     remove_because: Option<&'static str>,
     /// It is from before a forget, so it holds forgotten memories.
     holds_forgotten: bool,
@@ -624,7 +625,9 @@ fn manual_count(r: &StoreRecord, now: i64) -> usize {
         .count()
 }
 
-/// `keeper` keeps `name`, within the store's limit of kept snapshots.
+/// `keeper` keeps `name`, within the store's limit of kept snapshots. A delete marker on it
+/// is taken back. Returns whether the keep counts new bytes: nobody kept it before, so the
+/// account's allowance is checked (`fits_after_keep`).
 fn keep_in(
     r: &mut StoreRecord,
     name: Newest,
@@ -632,7 +635,7 @@ fn keep_in(
     bytes: u64,
     max: u32,
     now: i64,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let already = r
         .marks
         .iter()
@@ -642,12 +645,16 @@ fn keep_in(
             "This store already keeps {max} snapshots. Stop keeping one first."
         )));
     }
+    let counted = !r.marks.iter().any(|m| m.name == name && m.kept_at(now));
     // ponytail: each kept point counts its whole path; points that share files (change
     // files of one chain) count them twice until keeps are counted from one listing
-    r.keep(name, keeper, bytes, now).map_err(marks_full)
+    r.keep(name, keeper, bytes, now).map_err(marks_full)?;
+    Ok(counted)
 }
 
-/// After a keep: the account must still fit its allowance, else the keep is undone.
+/// After a keep that counted new bytes: the account must still fit its allowance, else
+/// the keep is undone. Nobody kept the snapshot before it, so undoing it drops nothing
+/// that was there before the request.
 async fn fits_after_keep(
     edge: &EdgeState,
     after: &StoreRecord,
@@ -794,8 +801,9 @@ impl<'a> Listing<'a> {
             ("latest", None, None)
         } else if let Some(t) = remove_at {
             ("removing", Some(t), Some("forget"))
-        } else if let Some(t) = mark.and_then(|m| m.delete_due_ms) {
-            ("removing", Some(t), Some("deleted"))
+        } else if let Some(m) = mark.filter(|m| m.delete_due_ms.is_some()) {
+            let why = if m.released { "released" } else { "deleted" };
+            ("removing", m.delete_due_ms, Some(why))
         } else if keeper.is_some() {
             ("kept", None, None)
         } else if let Some(t) = mark
@@ -973,7 +981,7 @@ fn restore_view(record: &StoreRecord, r: &StoreRestore, files: &[SnapshotObject]
         reason: r.reason.clone(),
         requested_by: who_asked(r.by),
         requested_at: Timestamp::from_millis(r.at_ms),
-        finished_at: None,
+        finished_at: r.finished_ms.map(Timestamp::from_millis),
         before: r.before.and_then(Newest::name).map(|n| n.to_string()),
         undoes: r.undoes,
         brings_back_forgotten: r.undo_forgets,
@@ -996,6 +1004,21 @@ fn restore_view(record: &StoreRecord, r: &StoreRestore, files: &[SnapshotObject]
             reason: r.reason.clone(),
         }],
     }
+}
+
+/// The store's last restore, for the store status: the shell shows it on every screen.
+pub(crate) async fn last_restore(
+    edge: &EdgeState,
+    record: &StoreRecord,
+) -> Result<Option<RestoreView>, ApiError> {
+    let Some(last) = record.last_restore.as_ref() else {
+        return Ok(None);
+    };
+    let files = match edge.place() {
+        Ok(place) => place.files(record.id).await?,
+        Err(_) => Vec::new(),
+    };
+    Ok(Some(restore_view(record, last, &files)))
 }
 
 // The routes.
@@ -1029,11 +1052,13 @@ pub(crate) async fn list_snapshots(
         .snapshot_texts(record.id)
         .await
         .map_err(state_error)?;
-    // Names and notes of snapshots that are gone go too.
+    // Names and notes of snapshots that are gone go too. A name above every listed file
+    // may be a snapshot saved since the listing: it stays.
+    let highest = files.iter().map(|o| o.name).max();
     let gone: Vec<SnapshotName> = texts
         .iter()
         .map(|(n, _)| *n)
-        .filter(|n| !files.iter().any(|o| o.name == *n))
+        .filter(|n| highest.is_some_and(|h| *n < h) && !files.iter().any(|o| o.name == *n))
         .collect();
     for name in &gone {
         let empty = SnapshotText {
@@ -1168,7 +1193,7 @@ pub(crate) async fn snapshot_now(
     let keeper = edge.keeper(&c, now);
     let kept_max = edge.inner().config.kept_snapshots_per_store;
     let files = place.files(id).await?;
-    let ((created, newest), after) = edge
+    let ((created, newest, counted), after) = edge
         .change(&store.value, |r| {
             let newest = r
                 .newest
@@ -1188,14 +1213,15 @@ pub(crate) async fn snapshot_now(
                 mark.keep_until_ms = Some(mark.keep_until_ms.unwrap_or(until).max(until));
                 mark.by_key = false;
             }
+            let mut counted = false;
             if keep {
                 let bytes = newest.name().map_or(0, |n| restore_bytes(&files, n));
-                keep_in(r, newest, keeper, bytes, kept_max, now)?;
+                counted = keep_in(r, newest, keeper, bytes, kept_max, now)?;
             }
-            Ok((created, newest))
+            Ok((created, newest, counted))
         })
         .await?;
-    if keep {
+    if counted {
         fits_after_keep(&edge, &after.value, newest, keeper.by).await?;
     }
     let name = newest.name().ok_or_else(ApiError::internal)?;
@@ -1296,12 +1322,13 @@ async fn change_marks(
     let days = edge.inner().config.retention_days;
     let highest = files.iter().map(|o| o.name).max();
     let at = Newest::from(name);
-    let (_, after) = edge
+    let (counted, after) = edge
         .change(record, |r| {
+            let mut counted = false;
             match kept {
                 Some(true) => {
                     let bytes = restore_bytes(&files, name);
-                    keep_in(r, at, keeper, bytes, kept_max, now)?;
+                    counted = keep_in(r, at, keeper, bytes, kept_max, now)?;
                 }
                 Some(false) => {
                     r.release(at, keeper.by, now);
@@ -1309,8 +1336,9 @@ async fn change_marks(
                     // again until then.
                     let i = files.iter().position(|o| o.name == name);
                     if i.is_some_and(|i| labels(r, &files, days, now)[i].is_none()) {
-                        r.mark_of(at, now).map_err(marks_full)?.delete_due_ms =
-                            Some(now.saturating_add(UNDO_WINDOW_MS));
+                        let mark = r.mark_of(at, now).map_err(marks_full)?;
+                        mark.delete_due_ms = Some(now.saturating_add(UNDO_WINDOW_MS));
+                        mark.released = true;
                     }
                 }
                 None => {}
@@ -1330,20 +1358,36 @@ async fn change_marks(
                     if mark.delete_due_ms.is_none() {
                         mark.delete_due_ms = Some(now.saturating_add(UNDO_WINDOW_MS));
                     }
+                    mark.released = false;
                 }
                 Some(false) => {
                     if r.marks.iter().any(|m| m.name == at) {
-                        r.mark_of(at, now).map_err(marks_full)?.delete_due_ms = None;
+                        let mark = r.mark_of(at, now).map_err(marks_full)?;
+                        mark.delete_due_ms = None;
+                        mark.released = false;
                     }
                     r.drop_spent_marks(now);
                 }
                 None => {}
             }
-            Ok(())
+            Ok(counted)
         })
         .await?;
     if kept == Some(true) {
-        fits_after_keep(edge, &after.value, at, keeper.by).await?;
+        // Written first, then the listing: a thinning that raced the keep is seen here, and
+        // the keep goes with the file.
+        if !place.files(record.id).await?.iter().any(|o| o.name == name) {
+            let now = edge.now();
+            edge.change(&after.value, |r| {
+                r.release(at, keeper.by, now);
+                Ok(())
+            })
+            .await?;
+            return Err(snapshot_gone());
+        }
+        if counted {
+            fits_after_keep(edge, &after.value, at, keeper.by).await?;
+        }
     }
     Ok(after.value)
 }
@@ -1444,7 +1488,7 @@ fn pick_at(
     }
     let oldest = points.iter().map(|o| o.last_modified).min();
     Err(ApiError::not_found(
-        match oldest.and_then(Timestamp::utc_minute) {
+        match oldest.and_then(Timestamp::utc_day_minute) {
             Some(t) => format!("The oldest snapshot is from {t} UTC."),
             None => "This store has no snapshot yet.".to_owned(),
         },
@@ -1471,6 +1515,7 @@ fn dry_run(
         undoes: None,
         scope_restore: None,
         recent_ms: Vec::new(),
+        finished_ms: None,
     };
     let mut view = restore_view(record, &r, files);
     view.id = None;

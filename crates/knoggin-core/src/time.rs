@@ -83,6 +83,14 @@ impl Timestamp {
         self.format(format_description!("[year]-[month]-[day] [hour]:[minute]"))
     }
 
+    /// The UTC day, month and time to the minute, for example `5 Nov 14:05`, as messages
+    /// about snapshots give a time.
+    pub fn utc_day_minute(self) -> Option<String> {
+        self.format(format_description!(
+            "[day padding:none] [month repr:short] [hour]:[minute]"
+        ))
+    }
+
     /// The UTC date with its weekday, for example `Fri 2023-01-20`, as a compact recall shows it.
     pub fn utc_weekday_date(self) -> Option<String> {
         self.format(format_description!(
@@ -229,6 +237,10 @@ mod tests {
         );
         let leap = Timestamp::parse_rfc3339("2024-02-29T12:00:00Z").unwrap();
         assert_eq!(leap.utc_weekday_date().unwrap(), "Thu 2024-02-29");
+        assert_eq!(t.utc_day_minute().unwrap(), "20 Jan 23:59");
+        assert_eq!(leap.utc_day_minute().unwrap(), "29 Feb 12:00");
+        let early = Timestamp::parse_rfc3339("2026-11-05T09:02:00Z").unwrap();
+        assert_eq!(early.utc_day_minute().unwrap(), "5 Nov 09:02");
     }
 
     // Ported from recalld `manual_clock_and_elapsed_time_are_monotone_and_saturating`,
