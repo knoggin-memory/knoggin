@@ -41,12 +41,13 @@ setIds: Array<string>,
  */
 stays: string, 
 /**
- * For `until`, `thinning` (the latest it stays) and `removing`.
+ * For `until`, `thinning` (the latest it stays) and `removing`; `null` for a point that
+ * may thin out at any time, and one removed at the next clean-up.
  */
 staysUntil: string | null, 
 /**
- * For `removing`: `forget`, `deleted`, or `released` (nothing held it once it was
- * released).
+ * For `removing`: `forget`, `deleted`, `released` (nothing held it once it was
+ * released), or `expired` (nothing holds it).
  */
 removeBecause: string | null, 
 /**
