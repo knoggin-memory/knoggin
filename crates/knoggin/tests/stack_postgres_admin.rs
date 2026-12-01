@@ -143,20 +143,7 @@ impl Server {
     /// The database as a router's first start leaves it: migrated, with the schema record,
     /// the field key and the rollout record, and nobody in it.
     async fn start(&self) -> Arc<dyn StateDb> {
-        let deadline = Instant::now() + Duration::from_secs(60);
-        // The server restarts once after its init scripts; wait until it takes connections.
-        let db = loop {
-            match PostgresDb::connect(&self.url, &self.state_set(), knoggin_state::system_clock())
-                .await
-            {
-                Ok(db) => break db,
-                Err(e) if Instant::now() < deadline => {
-                    eprintln!("waiting for postgres: {e}");
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                Err(e) => panic!("postgres did not start: {e}"),
-            }
-        };
+        let db = self.connect().await;
         db.migrate().await.unwrap();
         let db: Arc<dyn StateDb> = Arc::new(db);
         let meta = Meta::new(db.clone());
@@ -172,6 +159,24 @@ impl Server {
             .await
             .unwrap();
         db
+    }
+
+    /// The database as it is, once it takes connections.
+    async fn connect(&self) -> PostgresDb {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // The server restarts once after its init scripts; wait until it takes connections.
+        loop {
+            match PostgresDb::connect(&self.url, &self.state_set(), knoggin_state::system_clock())
+                .await
+            {
+                Ok(db) => break db,
+                Err(e) if Instant::now() < deadline => {
+                    eprintln!("waiting for postgres: {e}");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => panic!("postgres did not start: {e}"),
+            }
+        }
     }
 
     /// The database as a router opens it with the state key file, with the schema record,
@@ -709,5 +714,38 @@ async fn admin_retire_before_wait_exits_1_while_an_older_container_runs() {
         o.json(),
         serde_json::json!({ "activeLeases": 0, "running": 0 })
     );
+    container.rm().await.unwrap();
+}
+
+/// `admin retire-before clear` before any router has started, as the chart runs it on every
+/// install: nothing to clear, exit 0, and the database is left as it was. It is not
+/// migrated, and once migrated by a router that has not written its records yet, no field
+/// key or schema record is made. A time still needs a router.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs docker"]
+async fn retire_before_clear_before_any_router_has_nothing_to_clear() {
+    let (container, url) = postgres().await;
+    let s = Server::new(&url);
+    let db = s.connect().await;
+    let nothing = |o: &Out| {
+        assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+        assert_eq!(o.json(), serde_json::json!({ "nothingToClear": true }));
+    };
+    nothing(&s.admin(&["retire-before", "clear"]));
+    assert!(!db.migrated().await.unwrap());
+
+    db.migrate().await.unwrap();
+    nothing(&s.admin(&["retire-before", "clear"]));
+    for sk in ["rollout", "schema", "field-key"] {
+        assert!(db.get("meta", sk).await.unwrap().is_none(), "{sk}");
+    }
+    let o = s.admin(&["retire-before", "now"]);
+    assert_refused(&o, "no router has started against this database yet");
+
+    let db = s.start().await;
+    let o = s.admin(&["retire-before", "clear"]);
+    assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
+    assert_eq!(o.json(), serde_json::json!({ "activeLeases": 0 }));
+    drop(db);
     container.rm().await.unwrap();
 }

@@ -194,9 +194,11 @@ pub(crate) async fn connect_state(
                 anyhow!("state.backend = \"dynamodb\" needs keys.provider and its key")
             })?;
             let conf = aws_sdk_dynamodb::config::Builder::from(&aws_config().await);
+            // Kept as the error it is, so that `retire-before clear` can tell a table no
+            // router has opened yet.
             let db = DynamoDb::open(conf, table.clone(), clock, keys, router)
                 .await
-                .map_err(|e| anyhow!("the state database: {e}"))?;
+                .map_err(|e| anyhow::Error::new(e).context("the state database"))?;
             State {
                 db: Arc::new(db),
                 postgres: None,

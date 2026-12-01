@@ -611,13 +611,15 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     }
     // `retire-before`'s refusals and its launcher come before the connections.
     let mut pods = None;
+    let mut clear = false;
     if let AdminCommand::RetireBefore {
         when,
         wait,
         stop_all,
     } = &c
     {
-        if wait.is_some() && when.parse::<admin::RetireBefore>()? == admin::RetireBefore::Clear {
+        clear = when.parse::<admin::RetireBefore>()? == admin::RetireBefore::Clear;
+        if wait.is_some() && clear {
             bail!("--wait is not for clear: it waits for containers started before a time");
         }
         if *stop_all {
@@ -633,10 +635,15 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     let state = server::state_setting(config, Role::Admin)?;
     let storage_settings = server::storage_settings(config)?;
     let provider = server::key_provider(&keys).await?;
-    let db: Arc<dyn knoggin_state::StateDb> =
-        server::connect_state(&state, clock.clone(), false, Some(&*provider))
-            .await?
-            .db;
+    let connected = server::connect_state(&state, clock.clone(), false, Some(&*provider)).await;
+    // The chart runs `clear` on every install, maybe before any router has started.
+    if clear && nothing_to_clear(&connected).await? {
+        ctx.print(&json!({ "nothingToClear": true }), || {
+            "Nothing to clear: no router has started against this state database yet.".into()
+        });
+        return Ok(0);
+    }
+    let db: Arc<dyn knoggin_state::StateDb> = connected?.db;
     let storage = server::storage(&storage_settings).await;
     if let AdminCommand::Selftest = c {
         let http = reqwest::Client::builder()
@@ -799,6 +806,30 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         | AdminCommand::InternalCert { .. }
         | AdminCommand::Users(_) => Ok(0),
     }
+}
+
+/// `admin retire-before clear` before any router has started against the state database:
+/// a DynamoDB table without its state key, a Postgres database without its table, or no
+/// rollout record. It only reads: the key, the table and the records are a router's to make.
+/// A connection that failed for another reason is not this question; the caller reports it.
+async fn nothing_to_clear(
+    connected: &anyhow::Result<crate::server::State>,
+) -> anyhow::Result<bool> {
+    let state = match connected {
+        Ok(state) => state,
+        Err(e) => {
+            return Ok(matches!(
+                e.downcast_ref(),
+                Some(knoggin_state::StateError::StateKeyMissing)
+            ));
+        }
+    };
+    if let Some(postgres) = &state.postgres
+        && !postgres.migrated().await?
+    {
+        return Ok(true);
+    }
+    Ok(knoggin_server::admin::nothing_to_clear(state.db.clone()).await?)
 }
 
 /// `admin retire-before`'s one JSON document, its text and its exit code, from the leases
