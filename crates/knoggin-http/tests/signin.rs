@@ -2803,6 +2803,28 @@ async fn a_personal_store_cannot_be_shared() {
     assert_eq!(r.error(), Code::InvalidArgument, "{}", r.json);
     let r = s.add(&bob, &personal, "alice", "viewer").await;
     assert_eq!(reason(&r), Some("not_shared"), "{}", r.json);
+    // Nor does it have people or changes to list, or a member to change or take out.
+    let alice_id = id_of(&s, &s.sign_in("alice").await.unwrap()).await;
+    let member = format!("/v1/stores/{personal}/members/{alice_id}");
+    for (method, path, body) in [
+        (Method::GET, format!("/v1/stores/{personal}/members"), None),
+        (Method::GET, format!("/v1/stores/{personal}/changes"), None),
+        (
+            Method::PATCH,
+            member.clone(),
+            Some(json!({ "role": "editor" })),
+        ),
+        (Method::DELETE, member, None),
+    ] {
+        let r = s.cookie(&bob, method.clone(), &path, body).await;
+        assert_eq!(r.error(), Code::Conflict, "{method} {path}: {}", r.json);
+        assert_eq!(
+            reason(&r),
+            Some("not_shared"),
+            "{method} {path}: {}",
+            r.json
+        );
+    }
 }
 
 #[tokio::test]

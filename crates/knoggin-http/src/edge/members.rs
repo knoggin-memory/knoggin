@@ -14,7 +14,9 @@ use http::StatusCode;
 use knoggin_core::ops::{Items, Page};
 use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
-use knoggin_state::record::{AppAction, AppEvent, Member, MemberRole, StoreRecord, User};
+use knoggin_state::record::{
+    AppAction, AppEvent, Member, MemberRole, StoreKind, StoreRecord, User,
+};
 use knoggin_state::{StateError, Versioned, Write};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -71,6 +73,15 @@ fn member_role(text: &str) -> Result<MemberRole, ApiError> {
 
 fn not_shared() -> ApiError {
     ApiError::new(Code::Conflict, "The owner must share this app first.").with_reason("not_shared")
+}
+
+/// A personal store never has people: every route of them answers as for an app that is
+/// not shared.
+fn app_only(store: &StoreRecord) -> Result<(), ApiError> {
+    if store.kind == StoreKind::Personal {
+        return Err(not_shared());
+    }
+    Ok(())
 }
 
 /// The times of each person's attempts to add someone, over the last hour.
@@ -301,6 +312,7 @@ pub(crate) async fn list_members(
         .store_access(&c, store_id(&id)?, StoreRole::Viewer)
         .await?;
     let store = &store.value;
+    app_only(store)?;
     // Every person's record is read; one that cannot be read fails the whole list.
     let owner = edge
         .user(store.user_id)
@@ -436,6 +448,7 @@ pub(crate) async fn change_member(
         .store_access(&c, store_id(&id)?, StoreRole::Admin)
         .await?;
     let store = store.value;
+    app_only(&store)?;
     let target = UserId::from_uuid(path_id(&user)?);
     let role = member_role(&body.role)?;
     if target == store.user_id {
@@ -487,6 +500,7 @@ pub(crate) async fn remove_member(
     };
     let (store, _) = edge.store_access(&c, store_id(&id)?, least).await?;
     let store = store.value;
+    app_only(&store)?;
     if target == store.user_id {
         return Err(if leaving {
             ApiError::new(Code::Conflict, "Hand the app to someone else first.")
@@ -568,6 +582,7 @@ pub(crate) async fn list_changes(
     let (store, _) = edge
         .store_access(&c, store_id(&id)?, StoreRole::Admin)
         .await?;
+    app_only(&store.value)?;
     let events = edge
         .inner()
         .members
