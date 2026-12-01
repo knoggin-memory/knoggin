@@ -164,7 +164,8 @@ impl LocalBackend {
             .map_err(io::Error::other)?
     }
 
-    /// One save into the record: `note_forget` and `newest` in one update. `newest` only
+    /// One save into the record: `note_forget` and `newest` in one update, then the marks
+    /// that protect nothing any more are dropped, as every commit does. `newest` only
     /// rises, so a flush that races a later save never lowers it.
     async fn write_record(
         &self,
@@ -177,16 +178,16 @@ impl LocalBackend {
         self.records
             .update(user, id, |r| {
                 r.note_forget(name, save.forget_epoch, now);
-                if r.newest.is_some_and(|n| n >= name) {
-                    return Ok::<(), StateError>(());
+                if r.newest.is_none_or(|n| n < name) {
+                    r.newest = Some(name);
+                    r.snapshot_bytes = save.len;
+                    r.memory_count = save.memory_count;
+                    r.namespace_count = save.namespace_count;
+                    r.last_write_ms = save.last_write_ms;
+                    r.last_write_client = save.last_write_client.clone().map(Sensitive::new);
                 }
-                r.newest = Some(name);
-                r.snapshot_bytes = save.len;
-                r.memory_count = save.memory_count;
-                r.namespace_count = save.namespace_count;
-                r.last_write_ms = save.last_write_ms;
-                r.last_write_client = save.last_write_client.clone().map(Sensitive::new);
-                Ok(())
+                r.drop_spent_marks(now);
+                Ok::<(), StateError>(())
             })
             .await?;
         if let Some(t) = self.saves().get_mut(&id) {
@@ -999,6 +1000,49 @@ mod tests {
         assert_eq!(record(&t).await.snapshot_bytes, 0, "not written before");
         t.backend.flush_records().await.unwrap();
         assert_eq!(record(&t).await.snapshot_bytes, file);
+    }
+
+    /// An ordinary save drops the marks that protect nothing, as the server's commit does:
+    /// a mark whose only keeper's time is over stops counting toward the kept bytes.
+    #[tokio::test]
+    async fn an_ordinary_save_drops_marks_that_protect_nothing() {
+        use knoggin_state::record::{Keeper, KeeperId, Mark, MarkKind};
+        let (_dir, t) = local(None).await;
+        let ctx = t.ctx(crate::Permissions::READ_WRITE);
+        let memory = serde_json::from_value(serde_json::json!({ "summary": "one" })).unwrap();
+        t.host.store_memory(&ctx, memory, None).await.unwrap();
+        assert!(t.host.save_all().await.is_empty());
+        t.stores
+            .update(t.user, t.store, |r| {
+                r.marks.push(Mark {
+                    name: Newest {
+                        generation: 0,
+                        sequence: 1,
+                    },
+                    kind: MarkKind::Auto,
+                    marked_ms: 1,
+                    keep_until_ms: None,
+                    delete_due_ms: None,
+                    released: false,
+                    keepers: vec![Keeper {
+                        by: KeeperId::Set(uuid::Uuid::now_v7()),
+                        operator: false,
+                        at_ms: 1,
+                        until_ms: Some(2),
+                    }],
+                    counted_bytes: MIB,
+                    by_key: false,
+                });
+                r.kept_bytes = MIB;
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+        t.backend.flush_records().await.unwrap();
+        let record = t.stores.get(t.store).await.unwrap().unwrap().value;
+        assert!(record.newest.is_some());
+        assert!(record.marks.is_empty(), "{:?}", record.marks);
+        assert_eq!(record.kept_bytes, 0);
     }
 
     fn touch(dir: &Path, g: u64, s: u64) -> SnapshotName {
