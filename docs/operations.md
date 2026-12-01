@@ -70,7 +70,7 @@ Admin commands run where the router runs, with its config, and act on the state 
 
 - **One host:** `docker compose exec router knoggin admin <command>`.
 - **AWS:** a one-off task with the router's task definition ([Deploy on AWS](deploy-aws.md#admin-commands)).
-- **Kubernetes:** `kubectl -n <namespace> exec deploy/<release>-router -- knoggin admin <command>` ([Deploy on Kubernetes](deploy-kubernetes.md#upgrades-admin-commands-uninstall)).
+- **Kubernetes:** `kubectl -n <namespace> exec deploy/<name>-router -- knoggin admin <command>` (`<name>` is the release name, or `<release>-knoggin`; [Deploy on Kubernetes](deploy-kubernetes.md#upgrades-admin-commands-uninstall)).
 
 | Command | What it does |
 | --- | --- |

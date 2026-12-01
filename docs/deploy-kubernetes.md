@@ -1,6 +1,6 @@
 # Deploy on Kubernetes
 
-Knoggin runs on a Kubernetes cluster from a Helm chart. This page says what the chart makes, what the cluster must give, and what the settings and admin commands do. The chart, its values and its install steps are in its own repository: [knoggin-memory/helm-charts](https://github.com/knoggin-memory/helm-charts). Follow its README to install, then run `helm test`.
+Knoggin runs on a Kubernetes cluster from a Helm chart. This page says what the chart makes, what the cluster must give, and what the settings and admin commands do. The chart, its values and its install steps are in its own repository: [knoggin-memory/helm-charts](https://github.com/knoggin-memory/helm-charts). Follow its README to install, then run `helm test`. Before you install, verify the signed chart and its build attestation with the commands in the [chart's Verify section](https://github.com/knoggin-memory/helm-charts/blob/main/charts/knoggin/README.md#verify). The image the chart names is signed by the Knoggin repository, and the same README gives that command.
 
 ## What you get
 
@@ -69,7 +69,7 @@ Give these rights to the operators who may read every memory, and to nobody else
 
 ## Settings
 
-The chart sets these for you from its values. Set one by hand in `knoggin.toml`, or as `KNOGGIN_<SECTION>__<KEY>` (for example `KNOGGIN_LAUNCHER__KUBERNETES__NAMESPACE`). A setting the chart has no value for goes in `router.extraEnv` and `lifecycle.extraEnv`.
+The chart sets these for you from its values. Set one by hand in the router's config file (`/etc/knoggin/config.toml`, or the path in `KNOGGIN_CONFIG`; the chart mounts its ConfigMap there), or as `KNOGGIN_<SECTION>__<KEY>` (for example `KNOGGIN_LAUNCHER__KUBERNETES__NAMESPACE`). A setting the chart has no value for goes in `router.extraEnv` and `lifecycle.extraEnv`.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
@@ -99,11 +99,14 @@ The chart sets these for you from its values. Set one by hand in `knoggin.toml`,
 - `launcher.kubernetes.cpu_limit_millis must be at least cpu_request_millis`
 - `launcher.kubernetes.tolerations: "<item>" is not key=value:Effect or key:Effect`
 - `launcher.kubernetes.node_selector: "<item>" is not key=value`
+- `launcher.kubernetes.cpu_request_millis must be between 10 and 16000`
+- `launcher.kubernetes.cpu_limit_millis must be between 10 and 16000`
+- `containers.runtime: "<x>" is not a RuntimeClass name (a DNS label: up to 63 of a-z, 0-9 and '-', starting and ending with a letter or digit)`
 - `internal.router_url must be set with launcher.kind = "kubernetes"`
 
-**Refused when a router starts.** The router resolves the host of `internal.router_url` once and gives user pods that IPv4 address, because they have no DNS. It then asks the cluster to check one trial user pod without storing it, so every rule that would apply to a real pod applies.
+**Refused when a router starts.** The router must run in a pod: outside a cluster it stops with `launcher.kind = "kubernetes" needs to run inside a cluster (KUBERNETES_SERVICE_HOST is not set)` (or `KUBERNETES_SERVICE_PORT`). The router resolves the host of `internal.router_url` once and gives user pods that IPv4 address, because they have no DNS. It then asks the cluster to check one trial user pod without storing it, so every rule that would apply to a real pod applies.
 
-- The name must resolve to exactly one IPv4 address. Use a ClusterIP Service, not a headless one.
+- The host resolves to anything but one IPv4 address: `internal.router_url: <host> must resolve to exactly one IPv4 address (found <n>). Use a ClusterIP Service, not a headless one.`
 - The cluster refuses the trial pod: `the cluster refused a trial user pod in namespace <ns>: <message>`. This catches a missing namespace or RuntimeClass, a Pod Security level the pod does not meet, and an admission policy that says no. For a missing RuntimeClass the message adds that `containers.runtime` names one the cluster does not have. A full pod quota only logs a warning, so a router can restart while the namespace is full.
 - The cluster changes the trial pod: `the cluster changed the trial user pod in namespace <ns> (<field>). Something rewrites pods there, for example a sidecar injector. Exclude that namespace from it.` This catches mesh and secret injectors.
 
@@ -114,8 +117,10 @@ The chart sets these for you from its values. Set one by hand in `knoggin.toml`,
 **Admin commands** run in a router pod. The image has no shell, so `exec` runs the program itself:
 
 ```sh
-kubectl -n <namespace> exec deploy/<release>-router -- knoggin admin <command>
+kubectl -n <namespace> exec deploy/<name>-router -- knoggin admin <command>
 ```
+
+`<name>` is the release name, or `<release>-knoggin` when the release name does not contain `knoggin`. The chart names the lifecycle CronJob `<name>-lifecycle` the same way.
 
 [Operations](operations.md#admin-commands) lists them. Two matter for Kubernetes:
 
@@ -124,14 +129,15 @@ kubectl -n <namespace> exec deploy/<release>-router -- knoggin admin <command>
 
 **Uninstall.** The chart runs `admin retire-before now --wait 300 --stop-all` before Helm deletes the routers, so every user parks and saves and every user pod is gone first. Stop client traffic first (remove the Ingress or route): a request that arrives during the uninstall can lose what it writes after that step has run. Do not pass `--no-hooks`. The stop stays in the kept state database, so a later install would launch nothing. The chart clears it on install. Without the chart, run `admin retire-before clear`.
 
-**Commands that need the routers stopped,** such as key rotation:
+**Commands that need the routers stopped,** such as key rotation. Some also need the lifecycle CronJob stopped, and key rotation is one of them ([Operations](operations.md#rotating-keys)):
 
-1. Run `kubectl exec ... -- knoggin admin retire-before now --wait 300`.
-2. Run `helm upgrade --reuse-values --set router.replicas=0 --set-json 'admin.args=["admin","<command>"]'`. The chart then runs `knoggin <args>` as a Job with the routers' config and Secret.
-3. Wait for the Job and read its log.
-4. Run `helm upgrade --reuse-values --set router.replicas=2 --set-json 'admin.args=[]'`.
+1. Park everyone: `kubectl -n <namespace> exec deploy/<name>-router -- knoggin admin retire-before now --wait 300`.
+2. Suspend the lifecycle CronJob with `kubectl -n <namespace> patch cronjob <name>-lifecycle -p '{"spec":{"suspend":true}}'`, and wait for a lifecycle pass that is already running to end. The chart has no value for this.
+3. Run `helm upgrade <release> <chart> --reuse-values --set router.replicas=0 --set-json 'admin.args=["admin","<command>"]'`. The chart then runs `knoggin <args>` as a Job with the routers' config and Secret.
+4. Wait for the Job and read its log.
+5. Run `helm upgrade <release> <chart> --reuse-values --set router.replicas=2 --set-json 'admin.args=[]'`, then resume the CronJob with `"suspend":false`.
 
-Under Argo CD or Flux, commit the change, sync, then revert it. The Secret is read-only in that Job, so key rotation uses its two steps, `--prepare` and `--prepared` ([Operations](operations.md#rotating-keys)).
+Under Argo CD or Flux, commit the change, sync, then revert it. The Secret is read-only in that Job, so key rotation uses its two steps, `--prepare` and `--prepared`. Two Secrets hold keys: the router's Secret (the master key and the state key) and the lifecycle Secret (`state_key`). Put the new master key file into the router's Secret and the new state key into both Secrets before `--prepared` runs. After it has finished, remove the replaced state keys it lists from both ([Operations](operations.md#rotating-keys)). A lifecycle job that keeps the old state key cannot open the state database.
 
 ## Sizing
 
