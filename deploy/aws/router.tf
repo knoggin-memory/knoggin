@@ -8,32 +8,38 @@ locals {
   # The router's config, as the environment variables the config loader reads. Lists are
   # comma-separated.
   router_env = {
-    AWS_REGION                               = var.region
-    KNOGGIN_SERVER__PUBLIC_URL               = var.public_url
-    KNOGGIN_SERVER__TRUSTED_PROXIES          = join(",", aws_subnet.public[*].cidr_block)
-    KNOGGIN_SERVER__IMAGE_DIGEST             = local.image_digest
-    KNOGGIN_AUTH__ISSUER                     = var.auth_issuer
-    KNOGGIN_AUTH__WEB_CLIENT_ID              = var.auth_web_client_id
-    KNOGGIN_AUTH__ADMIN_SUBJECTS             = join(",", var.admin_subjects)
-    KNOGGIN_AUTH__ADMIN_EMAILS               = join(",", var.admin_emails)
-    KNOGGIN_AUTH__ALLOWED_EMAIL_DOMAINS      = join(",", var.allowed_email_domains)
-    KNOGGIN_STATE__BACKEND                   = "dynamodb"
-    KNOGGIN_STATE__DYNAMODB_TABLE            = aws_dynamodb_table.state.name
-    KNOGGIN_STORAGE__BUCKET                  = aws_s3_bucket.snapshots.bucket
-    KNOGGIN_STORAGE__REGION                  = var.region
-    KNOGGIN_RETENTION__DAYS                  = tostring(var.retention_days)
-    KNOGGIN_KEYS__PROVIDER                   = "kms"
-    KNOGGIN_KEYS__KMS_KEY_ID                 = aws_kms_key.master.arn
-    KNOGGIN_LAUNCHER__KIND                   = "ecs"
-    KNOGGIN_LAUNCHER__ECS__CLUSTER           = aws_ecs_cluster.this.arn
-    KNOGGIN_LAUNCHER__ECS__TASK_DEFINITION   = aws_ecs_task_definition.user.arn
-    KNOGGIN_LAUNCHER__ECS__SUBNETS           = join(",", aws_subnet.private[*].id)
-    KNOGGIN_LAUNCHER__ECS__SECURITY_GROUPS   = aws_security_group.user.id
-    KNOGGIN_LAUNCHER__ECS__CAPACITY_PROVIDER = local.capacity_provider
-    KNOGGIN_CONTAINERS__MEMORY_MIB           = tostring(var.container_memory_mib)
-    KNOGGIN_CONTAINERS__POOL_TARGET          = tostring(var.pool_target)
-    KNOGGIN_CONTAINERS__MAX                  = tostring(local.containers_max)
-    KNOGGIN_INTERNAL__ROUTER_URL             = local.router_url
+    AWS_REGION                                  = var.region
+    KNOGGIN_SERVER__PUBLIC_URL                  = var.public_url
+    KNOGGIN_SERVER__TRUSTED_PROXIES             = join(",", aws_subnet.public[*].cidr_block)
+    KNOGGIN_SERVER__IMAGE_DIGEST                = local.image_digest
+    KNOGGIN_AUTH__ISSUER                        = var.auth_issuer
+    KNOGGIN_AUTH__WEB_CLIENT_ID                 = var.auth_web_client_id
+    KNOGGIN_AUTH__ADMIN_SUBJECTS                = join(",", var.admin_subjects)
+    KNOGGIN_AUTH__ADMIN_EMAILS                  = join(",", var.admin_emails)
+    KNOGGIN_AUTH__ALLOWED_EMAILS                = join(",", var.allowed_emails)
+    KNOGGIN_AUTH__ALLOWED_EMAIL_DOMAINS         = join(",", var.allowed_email_domains)
+    KNOGGIN_AUTH__OPEN_SIGN_UP                  = tostring(var.open_sign_up)
+    KNOGGIN_LIMITS__STORED_BYTES_PER_USER       = tostring(var.stored_bytes_per_user)
+    KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP = tostring(var.stored_bytes_per_shared_app)
+    KNOGGIN_LIMITS__KEY_MAX_DAYS                = tostring(var.key_max_days)
+    KNOGGIN_STATE__BACKEND                      = "dynamodb"
+    KNOGGIN_STATE__DYNAMODB_TABLE               = aws_dynamodb_table.state.name
+    KNOGGIN_STORAGE__BUCKET                     = aws_s3_bucket.snapshots.bucket
+    KNOGGIN_STORAGE__REGION                     = var.region
+    KNOGGIN_RETENTION__DAYS                     = tostring(var.retention_days)
+    KNOGGIN_KEYS__PROVIDER                      = "kms"
+    KNOGGIN_KEYS__KMS_KEY_ID                    = aws_kms_key.master.arn
+    KNOGGIN_LAUNCHER__KIND                      = "ecs"
+    KNOGGIN_LAUNCHER__ECS__CLUSTER              = aws_ecs_cluster.this.arn
+    KNOGGIN_LAUNCHER__ECS__TASK_DEFINITION      = aws_ecs_task_definition.user.arn
+    KNOGGIN_LAUNCHER__ECS__SUBNETS              = join(",", aws_subnet.private[*].id)
+    KNOGGIN_LAUNCHER__ECS__SECURITY_GROUPS      = aws_security_group.user.id
+    KNOGGIN_LAUNCHER__ECS__CAPACITY_PROVIDER    = local.capacity_provider
+    KNOGGIN_CONTAINERS__MEMORY_MIB              = tostring(var.container_memory_mib)
+    KNOGGIN_CONTAINERS__POOL_TARGET             = tostring(var.pool_target)
+    KNOGGIN_CONTAINERS__MAX                     = tostring(local.containers_max)
+    KNOGGIN_CONTAINERS__MAX_PER_USER            = tostring(var.max_containers_per_user)
+    KNOGGIN_INTERNAL__ROUTER_URL                = local.router_url
   }
 }
 
@@ -80,6 +86,11 @@ resource "aws_ecs_task_definition" "router" {
     precondition {
       condition     = length(var.admin_subjects) + length(var.admin_emails) > 0
       error_message = "Set admin_subjects (recommended) or admin_emails."
+    }
+    precondition {
+      # The router's own start-up rule: exactly one of an allow-list and open sign-up.
+      condition     = (length(var.allowed_emails) + length(var.allowed_email_domains) > 0) != var.open_sign_up
+      error_message = "Set allowed_emails or allowed_email_domains, or open_sign_up = true, but not both: the router refuses to start with neither, or with both."
     }
     precondition {
       condition     = !local.ec2 || local.containers_per_host > 0

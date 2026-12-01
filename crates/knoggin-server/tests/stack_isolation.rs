@@ -664,6 +664,9 @@ fn compose_file_checks(s: &Stack) {
                 "internal_key.pem",
                 "launcher_token",
                 "web_client_secret",
+                // Empty here (checked below): the router reads it only when
+                // `auth.workos_api_key_file` names it.
+                "workos_api_key",
             ][..],
         ),
         ("launcher", &["launcher_token"][..]),
@@ -718,6 +721,10 @@ fn compose_file_checks(s: &Stack) {
             "{name}'s secret files"
         );
     }
+    assert_eq!(
+        v["secrets"]["workos_api_key"]["file"], "/dev/null",
+        "without KNOGGIN_WORKOS_API_KEY_FILE the router's WorkOS key file is empty"
+    );
     let networks = |n: &str| -> BTreeSet<String> {
         services[n]["networks"]
             .as_object()

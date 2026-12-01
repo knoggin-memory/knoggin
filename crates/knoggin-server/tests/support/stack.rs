@@ -348,6 +348,20 @@ impl Stack {
         Self::start(stack).await
     }
 
+    /// Brings up a stack with the optional WorkOS API key secret on: its file written
+    /// beside the other secrets and named by `KNOGGIN_WORKOS_API_KEY_FILE`.
+    pub async fn up_with_workos_key(key: &str) -> Self {
+        let mut stack = Self::create(&[]);
+        let file = stack.secrets_dir().join("workos_api_key");
+        std::fs::write(&file, format!("{key}\n")).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        stack.env = vec![(
+            "KNOGGIN_WORKOS_API_KEY_FILE".to_owned(),
+            file.display().to_string(),
+        )];
+        Self::start(stack).await
+    }
+
     async fn start(stack: Self) -> Self {
         let out = stack.compose(&["up", "-d", "--quiet-pull"]);
         assert!(out.status.success(), "compose up: {}", text(&out));

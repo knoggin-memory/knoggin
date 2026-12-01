@@ -23,8 +23,8 @@ allowed_emails = []
 allowed_email_domains = []
 open_sign_up = false
 # With AuthKit: a WorkOS API key lets Knoggin remove a person within a minute of their
-# deletion in WorkOS (docs/sign-in.md). make-secrets.sh writes it when
-# KNOGGIN_WORKOS_API_KEY is set.
+# deletion in WorkOS (docs/sign-in.md). `./make-secrets.sh --workos-key` writes
+# it; also set KNOGGIN_WORKOS_API_KEY_FILE in .env, or the router stops at start.
 # workos_api_key_file = "/run/secrets/workos_api_key"
 
 [limits]
@@ -77,6 +77,9 @@ token_file = "/run/secrets/launcher_token"
 user_net_cidr = "10.201.0.0/16"
 memory_mib = 1536
 pool_target = 2
+# The most containers one person may have at once: their own and all five shared apps is 6.
+# 0 turns the bound off; 1 is refused.
+# max_per_user = 6
 # Required on one host. Rule of thumb: the host's memory less 2 GiB, divided by
 # memory_mib. The reserve is large because this host also runs the router, the
 # database and the proxy. 4 fits a host with 8 GiB.

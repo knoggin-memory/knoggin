@@ -10,6 +10,16 @@ internal_cert_arn          = "arn:aws:secretsmanager:us-east-1:111122223333:secr
 internal_key_arn           = "arn:aws:secretsmanager:us-east-1:111122223333:secret:knoggin/internal-key-AbCdEf"
 admin_subjects             = ["user_0000"]
 
+# Who may use Knoggin. The router refuses to start until you set allowed_emails or
+# allowed_email_domains, or open_sign_up = true (everyone your identity provider admits;
+# not together with a list). A domain list is only as strict as the domain.
+allowed_emails = ["you@example.com"]
+# open_sign_up = true
+
+# With AuthKit: the Secrets Manager entry that holds the WorkOS API key, made and filled by
+# hand like the four above. Adds api.workos.com to the DNS firewall's allow list.
+# workos_api_key_secret_arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:knoggin/workos-api-key-AbCdEf"
+
 # User containers run on shared EC2 hosts by default. For one Fargate task per container
 # instead, choose at the first apply:
 # user_compute         = "fargate"

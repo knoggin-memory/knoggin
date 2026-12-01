@@ -162,6 +162,7 @@ variables {
   internal_cert_arn          = "arn:aws:secretsmanager:eu-west-1:111122223333:secret:cert"
   internal_key_arn           = "arn:aws:secretsmanager:eu-west-1:111122223333:secret:key"
   admin_subjects             = ["user_admin"]
+  allowed_emails             = ["admin@example.com"]
 }
 
 run "user_task_definition" {
@@ -1185,4 +1186,169 @@ run "undelete_days_is_a_whole_number" {
     undelete_days = 1.5
   }
   expect_failures = [var.undelete_days]
+}
+
+run "sign_up_needs_a_list_or_open_sign_up" {
+  command = plan
+  variables {
+    allowed_emails = []
+  }
+  expect_failures = [aws_ecs_task_definition.router]
+}
+
+run "sign_up_refuses_a_list_with_open_sign_up" {
+  command = plan
+  variables {
+    open_sign_up = true
+  }
+  expect_failures = [aws_ecs_task_definition.router]
+}
+
+run "sign_up_refuses_a_domain_list_with_open_sign_up" {
+  command = plan
+  variables {
+    allowed_emails        = []
+    allowed_email_domains = ["example.com"]
+    open_sign_up          = true
+  }
+  expect_failures = [aws_ecs_task_definition.router]
+}
+
+run "open_sign_up_alone_is_enough" {
+  variables {
+    allowed_emails = []
+    open_sign_up   = true
+  }
+  assert {
+    condition = { for e in jsondecode(aws_ecs_task_definition.router.container_definitions)[0].environment : e.name => e.value if startswith(e.name, "KNOGGIN_AUTH__") && contains(["ALLOWED_EMAILS", "OPEN_SIGN_UP"], trimprefix(e.name, "KNOGGIN_AUTH__")) } == {
+      KNOGGIN_AUTH__ALLOWED_EMAILS = ""
+      KNOGGIN_AUTH__OPEN_SIGN_UP   = "true"
+    }
+    error_message = "Open sign-up reaches the router with an empty list."
+  }
+}
+
+run "quota_and_sign_up_settings_reach_the_router" {
+  variables {
+    allowed_emails              = ["a@example.com", "b@example.com"]
+    stored_bytes_per_user       = 1048576
+    stored_bytes_per_shared_app = 0
+    key_max_days                = 30
+    max_containers_per_user     = 4
+  }
+  assert {
+    condition = { for e in jsondecode(aws_ecs_task_definition.router.container_definitions)[0].environment : e.name => e.value if contains([
+      "KNOGGIN_AUTH__ALLOWED_EMAILS", "KNOGGIN_AUTH__OPEN_SIGN_UP", "KNOGGIN_LIMITS__STORED_BYTES_PER_USER",
+      "KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP", "KNOGGIN_LIMITS__KEY_MAX_DAYS", "KNOGGIN_CONTAINERS__MAX_PER_USER",
+      ], e.name) } == {
+      KNOGGIN_AUTH__ALLOWED_EMAILS                = "a@example.com,b@example.com"
+      KNOGGIN_AUTH__OPEN_SIGN_UP                  = "false"
+      KNOGGIN_LIMITS__STORED_BYTES_PER_USER       = "1048576"
+      KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP = "0"
+      KNOGGIN_LIMITS__KEY_MAX_DAYS                = "30"
+      KNOGGIN_CONTAINERS__MAX_PER_USER            = "4"
+    }
+    error_message = "The sign-up list and the quota variables are the router's environment."
+  }
+}
+
+run "quota_defaults" {
+  assert {
+    condition = { for e in jsondecode(aws_ecs_task_definition.router.container_definitions)[0].environment : e.name => e.value if contains([
+      "KNOGGIN_LIMITS__STORED_BYTES_PER_USER", "KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP",
+      "KNOGGIN_LIMITS__KEY_MAX_DAYS", "KNOGGIN_CONTAINERS__MAX_PER_USER",
+      ], e.name) } == {
+      KNOGGIN_LIMITS__STORED_BYTES_PER_USER       = "268435456"
+      KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP = "268435456"
+      KNOGGIN_LIMITS__KEY_MAX_DAYS                = "365"
+      KNOGGIN_CONTAINERS__MAX_PER_USER            = "6"
+    }
+    error_message = "Defaults: 256 MiB each, 365 days, 6 containers per user."
+  }
+}
+
+run "max_containers_per_user_refuses_1" {
+  command = plan
+  variables {
+    max_containers_per_user = 1
+  }
+  expect_failures = [var.max_containers_per_user]
+}
+
+run "max_containers_per_user_allows_0" {
+  command = plan
+  variables {
+    max_containers_per_user = 0
+  }
+}
+
+run "max_containers_per_user_allows_2" {
+  command = plan
+  variables {
+    max_containers_per_user = 2
+  }
+}
+
+run "max_containers_per_user_is_a_whole_number" {
+  command = plan
+  variables {
+    max_containers_per_user = 2.5
+  }
+  expect_failures = [var.max_containers_per_user]
+}
+
+run "stored_bytes_refuse_less_than_1_mib" {
+  command = plan
+  variables {
+    stored_bytes_per_user       = 1000
+    stored_bytes_per_shared_app = 1
+  }
+  expect_failures = [var.stored_bytes_per_user, var.stored_bytes_per_shared_app]
+}
+
+run "key_max_days_is_1_to_3650" {
+  command = plan
+  variables {
+    key_max_days = 3651
+  }
+  expect_failures = [var.key_max_days]
+}
+
+run "key_max_days_is_not_0" {
+  command = plan
+  variables {
+    key_max_days = 0
+  }
+  expect_failures = [var.key_max_days]
+}
+
+run "workos_secret_on" {
+  variables {
+    workos_api_key_secret_arn = "arn:aws:secretsmanager:eu-west-1:111122223333:secret:workos"
+  }
+  assert {
+    condition     = contains(aws_route53_resolver_firewall_domain_list.allow.domains, "api.workos.com")
+    error_message = "With the WorkOS key on, the allow list holds api.workos.com."
+  }
+  assert {
+    condition     = { for e in jsondecode(aws_ecs_task_definition.router.container_definitions)[0].secrets : e.name => e.valueFrom }["KNOGGIN_AUTH__WORKOS_API_KEY"] == "arn:aws:secretsmanager:eu-west-1:111122223333:secret:workos"
+    error_message = "With the WorkOS key on, the router task gets it from Secrets Manager."
+  }
+  assert {
+    condition = contains(flatten([
+      for s in jsondecode(aws_iam_role_policy.router_execution.policy).Statement : s.Resource if s.Sid == "Secrets"
+    ]), "arn:aws:secretsmanager:eu-west-1:111122223333:secret:workos")
+    error_message = "The router's execution role may read the WorkOS key."
+  }
+}
+
+run "workos_secret_off" {
+  assert {
+    condition     = !contains(aws_route53_resolver_firewall_domain_list.allow.domains, "api.workos.com")
+    error_message = "With the WorkOS key off, api.workos.com is not allowed."
+  }
+  assert {
+    condition     = !contains([for e in jsondecode(aws_ecs_task_definition.router.container_definitions)[0].secrets : e.name], "KNOGGIN_AUTH__WORKOS_API_KEY")
+    error_message = "With the WorkOS key off, the router task has no such secret."
+  }
 }

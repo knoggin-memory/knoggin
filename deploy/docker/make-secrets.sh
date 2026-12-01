@@ -8,7 +8,7 @@
 #
 # The web client secret comes from your identity provider: set KNOGGIN_WEB_CLIENT_SECRET,
 # or type it when asked. A WorkOS API key, for removing people deleted in WorkOS, is
-# written only when KNOGGIN_WORKOS_API_KEY is set.
+# typed (hidden) and written only when you run `./make-secrets.sh --workos-key`.
 set -eu
 cd "$(dirname "$0")"
 
@@ -80,8 +80,13 @@ if [ ! -e "$dir/web_client_secret" ]; then
     printf '%s\n' "$secret" | write web_client_secret
 fi
 
-if [ -n "${KNOGGIN_WORKOS_API_KEY:-}" ]; then
-    printf '%s\n' "$KNOGGIN_WORKOS_API_KEY" | write workos_api_key
+if [ "${1:-}" = "--workos-key" ] && [ ! -e "$dir/workos_api_key" ]; then
+    printf 'WorkOS API key: ' >&2
+    stty -echo 2>/dev/null || true
+    read -r workos_key
+    stty echo 2>/dev/null || true
+    echo >&2
+    printf '%s\n' "$workos_key" | write workos_api_key
 fi
 
 # The folder keeps other accounts out; the files must be readable by every service's

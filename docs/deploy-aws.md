@@ -87,8 +87,13 @@ Required variables:
 | `auth_issuer`, `auth_web_client_id` | Your identity provider |
 | `auth_web_client_secret_arn`, `internal_secret_arn`, `internal_cert_arn`, `internal_key_arn` | The four ARNs from step 2 |
 | `admin_subjects` or `admin_emails` | At least one. Subjects are recommended |
+| `allowed_emails` or `allowed_email_domains`, or `open_sign_up = true` | Who may use Knoggin. Plan fails until you set a list or `open_sign_up`, and fails if you set both: the router would refuse to start. A domain list is only as strict as the domain; a public mail domain is open sign-up by another name |
 
-Optional, with defaults: `user_compute` (`ec2`; see [Hosts or Fargate](#hosts-or-fargate)), `instance_type` (`m8g.xlarge`), `min_hosts` (1), `max_hosts` (4), `container_memory_mib` (1536), `pool_target` (2), `retention_days` (7), `allowed_email_domains` (empty), `dns_allow` (empty), `undelete_days` (0; see [Restore](#restore)), and `containers_per_host` (needed only for an instance type outside the module's table). On Fargate, also `user_task_cpu` (512) and `max_containers` (required). On EC2 hosts the account setting `awsvpcTrunking` is turned on for the region.
+Optional, with defaults: `user_compute` (`ec2`; see [Hosts or Fargate](#hosts-or-fargate)), `instance_type` (`m8g.xlarge`), `min_hosts` (1), `max_hosts` (4), `container_memory_mib` (1536), `pool_target` (2), `retention_days` (7), `allowed_email_domains` (empty), `workos_api_key_secret_arn` (none; see below), `stored_bytes_per_user` and `stored_bytes_per_shared_app` (268435456 each; 0 turns a cap off), `key_max_days` (365), `max_containers_per_user` (6; 0 turns the bound off, 1 is refused), `dns_allow` (empty), `undelete_days` (0; see [Restore](#restore)), and `containers_per_host` (needed only for an instance type outside the module's table). On Fargate, also `user_task_cpu` (512) and `max_containers` (required). On EC2 hosts the account setting `awsvpcTrunking` is turned on for the region.
+
+With AuthKit, a WorkOS API key lets Knoggin remove a person within a minute of their deletion in WorkOS ([Sign-in](sign-in.md)). Make a Secrets Manager entry for it like the four above, and pass its ARN as `workos_api_key_secret_arn`. The router then gets it as `auth.workos_api_key`, and the DNS firewall allows `api.workos.com`. Without the variable, neither happens.
+
+The module passes these settings to the router as environment values (`KNOGGIN_AUTH__ALLOWED_EMAILS`, `KNOGGIN_AUTH__OPEN_SIGN_UP`, `KNOGGIN_LIMITS__STORED_BYTES_PER_USER`, `KNOGGIN_LIMITS__STORED_BYTES_PER_SHARED_APP`, `KNOGGIN_LIMITS__KEY_MAX_DAYS`, `KNOGGIN_CONTAINERS__MAX_PER_USER`).
 
 When it is done, point your host name at the output `load_balancer_dns_name`, open `https://<your name>` and sign in. Agents connect to `https://<your name>/mcp` ([Connecting agents](connect-agents.md)).
 
