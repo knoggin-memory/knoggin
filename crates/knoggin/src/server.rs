@@ -1094,4 +1094,36 @@ mod tests {
             assert!(parse_every(bad).is_err(), "{bad}");
         }
     }
+
+    /// The one-host stack always mounts a WorkOS key file, empty when it is off: the router
+    /// reads it only when `auth.workos_api_key_file` names it, and refuses an empty one.
+    #[test]
+    fn the_workos_key_file_is_read_only_when_named_and_never_empty() {
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("workos_api_key");
+        std::fs::write(&key, "").unwrap();
+        let load = |text: &str| {
+            let file = d.path().join("config.toml");
+            std::fs::write(&file, text).unwrap();
+            let env = Env::from_vars(
+                [("HOME".to_owned(), d.path().display().to_string())].into(),
+                d.path().to_owned(),
+            )
+            .unwrap();
+            Config::load(
+                &env,
+                Role::Router,
+                Some(&file),
+                &crate::config::Flags::default(),
+            )
+            .unwrap()
+        };
+        assert!(provider_events(&load("")).unwrap().is_none());
+        let named = format!("[auth]\nworkos_api_key_file = \"{}\"\n", key.display());
+        let e = provider_events(&load(&named)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("auth.workos_api_key_file is empty"),
+            "{e:#}"
+        );
+    }
 }

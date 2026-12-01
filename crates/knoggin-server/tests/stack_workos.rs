@@ -39,9 +39,16 @@ async fn the_stack_starts_with_the_workos_key_file() {
             .any(|x| x["source"] == "workos_api_key"),
         "the router mounts it"
     );
+    // The image has no shell or `cat`: copy the file out of the running router instead.
+    let out = tempfile::tempdir().unwrap();
+    let copy = out.path().join("workos_api_key");
+    s.compose_ok(&[
+        "cp",
+        "router:/run/secrets/workos_api_key",
+        copy.to_str().unwrap(),
+    ]);
     assert_eq!(
-        s.compose_ok(&["exec", "-T", "router", "cat", "/run/secrets/workos_api_key"])
-            .trim_end(),
+        std::fs::read_to_string(&copy).unwrap().trim_end(),
         key,
         "the running router sees the key at the secret's path"
     );
