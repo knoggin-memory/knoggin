@@ -438,6 +438,33 @@ async fn zero_kept_limit_refuses_new_keeps_and_holds_old_ones() {
     assert_eq!(item(&env, &old).await.unwrap()["stays"], "kept");
 }
 
+/// A kept snapshot that a forget's floor removed no longer counts toward the store's
+/// limit of kept snapshots, even before anything else writes the store's record.
+#[tokio::test]
+async fn a_kept_snapshot_below_a_forgets_floor_frees_its_place() {
+    let env = EdgeEnv::clocked(|c| c.kept_snapshots_per_store = 1).await;
+    let gone = remember(&env, "forgotten").await;
+    let old = saved(&env).await;
+    let r = patch(&env, &old, json!({ "kept": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = env
+        .local(Method::DELETE, &format!("/v1/memories/{gone}"), None)
+        .await;
+    assert!(r.status.is_success(), "{}", r.json);
+    let newest = saved(&env).await;
+    // The forget's day is over: everything below it goes, kept snapshots included.
+    env.clock.advance(26 * HOUR);
+    let r = patch(&env, &newest, json!({ "kept": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    let old = Newest::from(old.parse::<SnapshotName>().unwrap());
+    assert!(
+        record.marks.iter().all(|m| m.name != old),
+        "{:?}",
+        record.marks
+    );
+}
+
 #[tokio::test]
 async fn a_keep_past_the_storage_allowance_is_undone() {
     let env = EdgeEnv::clocked(|c| c.stored_bytes_per_user = Some(1 << 20)).await;

@@ -625,9 +625,10 @@ fn manual_count(r: &StoreRecord, now: i64) -> usize {
         .count()
 }
 
-/// `keeper` keeps `name`, within the store's limit of kept snapshots. A delete marker on it
-/// is taken back. Returns whether the keep counts new bytes: nobody kept it before, so the
-/// account's allowance is checked (`fits_after_keep`).
+/// `keeper` keeps `name`, within the store's limit of kept snapshots, which counts only
+/// marks that still protect something. A delete marker on it is taken back. Returns whether
+/// the keep counts new bytes: nobody kept it before, so the account's allowance is checked
+/// (`fits_after_keep`).
 fn keep_in(
     r: &mut StoreRecord,
     name: Newest,
@@ -636,6 +637,7 @@ fn keep_in(
     max: u32,
     now: i64,
 ) -> Result<bool, ApiError> {
+    r.drop_spent_marks(now);
     let already = r
         .marks
         .iter()
