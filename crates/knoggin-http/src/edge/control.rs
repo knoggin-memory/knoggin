@@ -15,7 +15,8 @@ use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::new_api_key;
 use knoggin_state::record::{
-    ApiKey, DeletedBy, LeaseState, ParkReason, Permission, Slot, StoreKind, StoreRecord, User,
+    Account, ApiKey, DeletedBy, LeaseState, ParkReason, Permission, Slot, StoreKind, StoreRecord,
+    User,
 };
 use knoggin_state::removal::{self, request_deleted_park, serving_slots};
 use knoggin_state::users::LOCAL_IDENTITY;
@@ -27,8 +28,8 @@ use super::access::StoreRole;
 use super::check::{Caller, Credential, SessionSeen, state_error};
 use super::shapes::{
     AccountDeleted, ContainerView, CreateKey, CreateStore, CreatedKey, DeleteAccount, Health,
-    KeyView, Provider, Ready, RotateKey, SessionApp, SessionCredential, SessionUser, SessionView,
-    StoreView, UpdateStore, UserView, delete_after,
+    KeyView, Provider, QuotaView, Ready, RotateKey, SessionApp, SessionCredential, SessionUser,
+    SessionView, StoreView, UpdateStore, UserView, delete_after,
 };
 use super::{Arrival, EdgeState, Role};
 use crate::error::{ApiError, Code};
@@ -143,7 +144,48 @@ impl EdgeState {
 
     fn store_view(&self, r: &StoreRecord) -> StoreView {
         let live = self.live_counts().get(&r.id).copied();
-        StoreView::new(r, self.inner().config.soft_delete_days, live)
+        let c = &self.inner().config;
+        StoreView::new(r, c.soft_delete_days, live, c.stored_bytes_per_shared_app)
+    }
+
+    /// An account's allowance and usage, from the store records; `None` without a cap.
+    async fn quota(&self, account: Account) -> Result<Option<QuotaView>, ApiError> {
+        let c = &self.inner().config;
+        let limit = match account {
+            Account::Owner(_) => c.stored_bytes_per_user,
+            Account::SharedApp(_) => c.stored_bytes_per_shared_app,
+        };
+        let Some(limit) = limit else {
+            return Ok(None);
+        };
+        let used = self
+            .inner()
+            .stores
+            .used(account)
+            .await
+            .map_err(state_error)?;
+        Ok(Some(QuotaView {
+            limit_bytes: limit,
+            used_bytes: used,
+        }))
+    }
+
+    /// The account of the session's caller: an API key's store's, else the user's own.
+    async fn caller_account(&self, seen: &SessionSeen) -> Result<Option<Account>, ApiError> {
+        let SessionSeen::Caller(caller) = seen else {
+            return Ok(None);
+        };
+        let user = caller.user.value.id;
+        if let Credential::ApiKey(k, _) = &caller.credential {
+            let store = self
+                .inner()
+                .stores
+                .get_of(user, k.value.store_id)
+                .await
+                .map_err(state_error)?;
+            return Ok(store.map(|s| s.value.account()));
+        }
+        Ok(Some(Account::Owner(user)))
     }
 
     /// A store marked deleted is dropped from memory at once, without a save.
@@ -307,6 +349,7 @@ impl EdgeState {
             key_max_days: c.key_max_days,
             idle_seconds: c.idle_seconds,
             web_sign_in,
+            quota: None,
         };
         match seen {
             SessionSeen::Nobody => {}
@@ -419,7 +462,11 @@ pub(crate) async fn session(
     headers: HeaderMap,
 ) -> Answer {
     let app = edge.key_app(&seen).await?;
-    ok(&edge.session_view(&seen, edge.web_sign_in(&arrival, &headers), app))
+    let mut view = edge.session_view(&seen, edge.web_sign_in(&arrival, &headers), app);
+    if let Some(account) = edge.caller_account(&seen).await? {
+        view.quota = edge.quota(account).await?;
+    }
+    ok(&view)
 }
 
 #[utoipa::path(get, path = "/v1/openapi.json", tag = "session",
@@ -460,10 +507,17 @@ pub(crate) async fn list_stores(
         )
     });
     let live = edge.live_counts();
-    let days = edge.inner().config.soft_delete_days;
+    let c = &edge.inner().config;
     let items = stores
         .iter()
-        .map(|s| StoreView::new(s, days, live.get(&s.id).copied()))
+        .map(|s| {
+            StoreView::new(
+                s,
+                c.soft_delete_days,
+                live.get(&s.id).copied(),
+                c.stored_bytes_per_shared_app,
+            )
+        })
         .collect();
     ok(&Items { items })
 }

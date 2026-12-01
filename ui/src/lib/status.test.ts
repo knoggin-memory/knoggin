@@ -19,6 +19,11 @@ describe('one waiting indicator at a time, in order', () => {
     expect(pick({ ...base, waking: true, full: true })?.kind).toBe('waking');
     expect(pick({ ...base, full: true, status: { ...ready, embedding: { pending: 4, total: 9 } } })?.kind).toBe('full');
   });
+  it('a store full for the storage allowance shows the refusal’s own sentence', () => {
+    expect(pick({ ...base, full: true })).toEqual({ kind: 'full', message: null });
+    const message = 'Storage is full: 256.0 MiB of 256.0 MiB used. Forget memories to make room.';
+    expect(pick({ ...base, full: true, quota: message })).toEqual({ kind: 'full', message });
+  });
   it('then the model banners and catching up', () => {
     const m = (state: 'downloading' | 'unavailable') => ({ ...ready, model: { state, identity: 'x', name: 'EmbeddingGemma 2 · q4', bytesDone: 10, bytesTotal: 20, reason: 'offline' as const }, embedding: { pending: 4, total: 9 } });
     expect(pick({ ...base, status: m('unavailable') })).toEqual({ kind: 'model-unavailable', reason: 'offline' });

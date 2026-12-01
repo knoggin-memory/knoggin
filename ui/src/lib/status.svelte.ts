@@ -16,7 +16,8 @@ export type Indicator =
   | { kind: 'updating'; retryIn: number | null }
   | { kind: 'unavailable'; reason: string | null; exhausted: boolean }
   | { kind: 'waking' }
-  | { kind: 'full' }
+  /** `message` is the refusal's own sentence when the storage allowance is used up. */
+  | { kind: 'full'; message: string | null }
   | { kind: 'model-unavailable'; reason: string | null }
   | { kind: 'downloading'; done: number; total: number; name: string }
   | { kind: 'catching-up'; pending: number };
@@ -36,6 +37,7 @@ export function pick(s: {
   unavailable: { reason: string | null; attempts: number } | null;
   waking: boolean;
   full: boolean;
+  quota?: string | null;
   status: StoreStatus | null;
 }): Indicator | null {
   if (s.notRunning) return { kind: 'not-running', remote: s.remote };
@@ -46,7 +48,7 @@ export function pick(s: {
     return { kind: 'unavailable', reason: s.unavailable.reason, exhausted: !keeps && s.unavailable.attempts >= MAX_UNAVAILABLE };
   }
   if (s.waking) return { kind: 'waking' };
-  if (s.full) return { kind: 'full' };
+  if (s.full) return { kind: 'full', message: s.quota ?? null };
   const m = s.status?.model;
   if (m?.state === 'unavailable') return { kind: 'model-unavailable', reason: m.reason ?? null };
   if (m?.state === 'downloading') return { kind: 'downloading', done: m.bytesDone ?? 0, total: m.bytesTotal ?? 0, name: m.name };
@@ -74,6 +76,8 @@ class Status {
   upgrading = $state<number | null | undefined>(undefined);
   unavailable = $state<{ reason: string | null; attempts: number } | null>(null);
   fullByWrite = $state(false);
+  /** The sentence of a write refused for the storage allowance ("Storage is full: …"). */
+  quotaMessage = $state<string | null>(null);
   /** The short notice for `rate_limited`: when to try again, as a time. */
   rateLimitedUntil = $state<number | null>(null);
   /** The reason of that `rate_limited`, if it gave one. */
@@ -96,6 +100,7 @@ class Status {
       unavailable: this.unavailable,
       waking: this.status?.state === 'waking' || (this.slow && this.status?.state !== 'ready'),
       full: !!this.status?.full || this.fullByWrite,
+      quota: this.quotaMessage,
       status: this.status,
     });
   }
@@ -161,7 +166,10 @@ class Status {
         break;
       }
       case 'resource_exhausted':
-        if (write) this.fullByWrite = true;
+        if (write) {
+          this.fullByWrite = true;
+          this.quotaMessage = e.reason === 'quota' ? e.message : null;
+        }
         break;
       case 'not_found':
         if (scoped && scope.current !== null) scope.set(null);
@@ -220,6 +228,7 @@ class Status {
       const wasBlocked = this.status?.state === 'locked' || this.status?.state === 'waking' || this.lockedByError;
       this.status = st;
       this.fullByWrite = false;
+      if (!st.full) this.quotaMessage = null;
       if (st.state !== 'locked') this.lockedByError = null;
       if (wasBlocked && st.state === 'ready') void queryClient.refetchQueries({ type: 'active' });
     } catch (e) {

@@ -319,6 +319,8 @@ pub struct Stack {
     /// With [`Stack::create_in`]: the folder that holds the secrets and
     /// `compose.override.yaml`, which takes the place of `compose.test.yaml`.
     own: Option<PathBuf>,
+    /// Added to the environment of every `docker compose` of this stack.
+    env: Vec<(String, String)>,
     http: reqwest::Client,
     /// A deployed stack that this test did not start and must not tear down.
     remote: bool,
@@ -332,7 +334,21 @@ impl Stack {
 
     /// The same, with a network prefix that is none of `avoid`.
     pub async fn up_avoiding(avoid: &[&str]) -> Self {
-        let stack = Self::create(avoid);
+        Self::start(Self::create(avoid)).await
+    }
+
+    /// Brings up a stack whose `docker compose` runs with `env` added: the variables
+    /// that `compose.test.yaml` passes on when they are set.
+    pub async fn up_with_env(env: &[(&str, &str)]) -> Self {
+        let mut stack = Self::create(&[]);
+        stack.env = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        Self::start(stack).await
+    }
+
+    async fn start(stack: Self) -> Self {
         let out = stack.compose(&["up", "-d", "--quiet-pull"]);
         assert!(out.status.success(), "compose up: {}", text(&out));
         stack.wait_ready(Duration::from_secs(240)).await;
@@ -378,6 +394,7 @@ impl Stack {
             image: image.to_owned(),
             dir,
             own,
+            env: Vec::new(),
             http: client(),
             remote: false,
         }
@@ -396,6 +413,7 @@ impl Stack {
             image: String::new(),
             dir: tempfile::tempdir().unwrap(),
             own: None,
+            env: Vec::new(),
             http: client(),
             remote: true,
         }
@@ -432,6 +450,7 @@ impl Stack {
             .env("KNOGGIN_NET_PREFIX", &self.prefix)
             .env("KNOGGIN_SECRETS_DIR", self.secrets_dir())
             .env("KNOGGIN_IMAGE", &self.image)
+            .envs(self.env.iter().map(|(k, v)| (k, v)))
             .env_remove("COMPOSE_PROFILES")
             .env_remove("COMPOSE_FILE")
             .env_remove("COMPOSE_PROJECT_NAME")

@@ -403,6 +403,7 @@ class ImportError(_Model):  # noqa: A001 - the schema's name
     line: int
     code: str
     message: str
+    reason: str | None = None
 
 
 class ImportResult(_Model):

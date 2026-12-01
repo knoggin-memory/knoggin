@@ -7,7 +7,7 @@ and launchers: what exists and how the pieces fit.
 
 | Module | Offers |
 | --- | --- |
-| `settings` | `RouterSettings` (`trusted_proxies`, `image_digest`, `limits: RouterLimits`, `storage`, `retention`, `containers`, `internal`, `rollout`, `log_level`; `upload_bytes_per_hour()`), `StorageSettings`, `RetentionSettings`, `ContainerSettings` (`memory_limit_bytes()`), `InternalSettings` (`secret: InternalSecret`, `cert` PEM, `key: SecretText`), `KeySettings` (`Kms`/`KeyFile`), `LauncherSettings` (`Ecs`/`Docker`/`Kubernetes`), `KubernetesSettings` (`validate()`; items `NodeLabel`, `Toleration` parse from `key=value`, `key=value:Effect`, `key:Effect`), `LauncherServiceSettings`, `RolloutSettings`, `RateSetting`, `SecretText`, `Cidr` (`contains` canonicalizes, `overlaps`), `store_budget(memory_limit_bytes)`, `MODEL_RESERVE_BYTES` |
+| `settings` | `RouterSettings` (`trusted_proxies`, `image_digest`, `limits: RouterLimits` (with `stored_bytes_per_user`, `stored_bytes_per_shared_app`), `storage`, `retention`, `containers`, `internal`, `rollout`, `log_level`; `upload_bytes_per_hour()`), `StorageSettings`, `RetentionSettings`, `ContainerSettings` (`memory_limit_bytes()`), `InternalSettings` (`secret: InternalSecret`, `cert` PEM, `key: SecretText`), `KeySettings` (`Kms`/`KeyFile`), `LauncherSettings` (`Ecs`/`Docker`/`Kubernetes`), `KubernetesSettings` (`validate()`; items `NodeLabel`, `Toleration` parse from `key=value`, `key=value:Effect`, `key:Effect`), `LauncherServiceSettings`, `RolloutSettings`, `RateSetting`, `SecretText`, `Cidr` (`contains` canonicalizes, `overlaps`), `store_budget(memory_limit_bytes)`, `MODEL_RESERVE_BYTES` |
 | `link` | Secrets: `InternalSecret::launch_secret(id)`, `LaunchSecret::{router_token, container_token, hello_proof, check_proof, from_hex, to_hex}`, `Token::{matches, bearer, expose}`, `Nonce`, `CertPin::{of, matches}` (+`FromStr`/`Display`). Certificates: `ServerIdentity::{for_container, from_pem, pin}`, `new_internal_cert(now)` (for `admin internal-cert`). TLS: `server_config`, `pinned_client_config`, `hello_client_config`. Clients: `Peers` (ID to address and pin), `forwarding_client(peers)`, `router_client(pin, local_address)`, `fetch_unpinned(addr, id, request)` (the `hello` call, answer capped at `MAX_ANSWER_BYTES`). Listener: `serve_tls(listener, tls, router, admit, shutdown)` with `PeerAddr` in every request. Calls: `verify_container_call`, `verify_router_call`, `write_container_call`, `write_router_call`. Bodies: `link::api` (`HelloAnswer`, `ClaimRequest`/`ClaimSettings`/`ClaimLimits`, `ParkRequest`, `StatusAnswer`/`StoreReport`/`StoreLock`/`Counters`, `ContainerPhase`, `PROTOCOLS`, `shared_protocol`, `paths`) |
 | `storage` | `ObjectStorage`, `ObjectInfo`, `SignedRequest`, `StorageError`; `names` (`snapshot_prefix`, `store_prefix`, `snapshot_key`, `parse_snapshot_key` (strict, for the blob route's raw path), `name_in`, `SELFTEST`); `S3Storage::{connect, from_sdk_config, from_conf, s3_config}`; `MemoryStorage::{start(clock), without_delete, endpoint, bucket, set_fault, insert, get, remove, keys, seen}` (`without_delete` is a handle on the same bucket whose deletes are refused, as a router's key is) with `Fault::{None, Fail, Stall, Gone, Answer(status)}` |
 | `launcher` | `Launcher` (`launch`, `describe`, `list`, `stop`), `ContainerSpec`, `LaunchHandle`, `ContainerInfo` (`RunState`, `Ended { reason: EndReason, exit_code }`), `ContainerEnv` (`to_vars`, `from_lookup`, `env_names`), `LogLevel`, `LaunchError`, `BuildInfo::{new, compare, is_newer_than}` (semantic versions) |
@@ -157,6 +157,8 @@ let router = broker::broker_router(BrokerConfig {
     memory_limit_bytes: s.containers.memory_limit_bytes(),
     upload_bytes_per_hour: s.upload_bytes_per_hour(),
     retention_days: s.retention.days, // a restore that waited longer is dropped at open
+    stored_bytes_per_user: s.limits.stored_bytes_per_user,             // None: no cap
+    stored_bytes_per_shared_app: s.limits.stored_bytes_per_shared_app, // None: no cap
     one_host,                 // bool, the relay: links are blob-route paths each container sends to its router
     peers: peers.clone(),
     on_parked,                // Arc<dyn Fn(ContainerCaller) -> BoxFuture<Result<(), BrokerError>>>
@@ -199,13 +201,29 @@ serve_tls(listener, tls, router, move |peer| {
   drops it (`StoreRecord::drop_evicted`), after it has set apart the uploads of a restore it
   drops, so they count as that restore's target. An eviction at `--cancel` carries no time
   from the operator's machine: the next open stamps it (`AbandonedRange::evicted_ms`).
+- The storage allowance: each store record's counted size is `snapshot_bytes +
+  reserved_bytes`; an account (`StoreRecord::account`: a shared app its own, else its owner's
+  stores that are not shared) uses the sum with `kept_bytes` (`Stores::used`). `open` sets
+  `snapshot_bytes` to the loaded snapshot's listed size (under a cap, the newest committed
+  snapshot's if that is larger, since a later open may still load it) and `reserved_bytes` to
+  0, and answers `quotaLimitBytes`; an open that raises the counted size (no restore loaded)
+  is checked against `hard_line(limit)` after the record write, and over it the store keeps
+  the counted size it had and the open is refused 507 `resource_exhausted`, reason `quota`; `room` (`{"bytes"}`, at most 64 MiB; holder only) adds, reads the account
+  and gives back what passes the limit; `snapshots` checks a link larger than the counted size
+  (no restore waiting) against `hard_line(limit)` and refuses it 507 `resource_exhausted`,
+  reason `quota`; `commit` reads the object's size from the bucket (a commit whose object is
+  missing is `invalid_argument` under a cap; one larger than the counted size of the record
+  it writes is checked like a link; a waiting restore spares only that restore's own commit,
+  and only up to `max(counted, target's listed size) + ROOM_CHUNK`),
+  sets `snapshot_bytes` to it and keeps `min(keepBytes, counted - size)` reserved (0
+  without a cap). The hourly upload and download budgets are kept per account.
 
 ## Router and container modules
 
 | Module | Holds |
 | --- | --- |
 | `container` | `knoggin serve` role (takes `ContainerEnv`, `BuildInfo`, `test_mode`, listen address, optional local address); the middleware; `hello`/`claim`/`park`/`status` handlers with `link::api`; `RouterBackend` (a `StoreBackend` over the broker); the park sequence |
-| `broker` | the internal listener's routes (`open`, `snapshots`, `commit`, `parked`, the one-host blob route) with their bodies, limits and per-address counts; the blob route checks the raw path with `names::parse_snapshot_key` and rebuilds the query from the signed parameters (`MemoryStorage` uses S3's names, `x-id` included) |
+| `broker` | the internal listener's routes (`open`, `room`, `snapshots`, `commit`, `parked`, the one-host blob route) with their bodies, limits and per-address counts; the blob route checks the raw path with `names::parse_snapshot_key` and rebuilds the query from the signed parameters (`MemoryStorage` uses S3's names, `x-id` included) |
 | `router` | `knoggin router` wiring (edge layer, forwarder, filter, internal listener, start-up order, peer checks with `Cidr`) |
 | `lease` | lease state machine, claim, Mark gone, wait loop |
 | `pool` | launching (`Launcher::launch`, `describe`, `hello`), pool size |

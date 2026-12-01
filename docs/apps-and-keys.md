@@ -27,6 +27,12 @@ On a server, an app can run in a container of its own. Give an agent you do not 
 - The personal store cannot be isolated. A shared app always has a container of its own, whatever the setting says, and its setting cannot be changed.
 - **On a local install** an app cannot be isolated: every store is served by the one daemon. To keep an agent you do not fully trust away from your memories there, run it under another OS account and give it only an app key, which it uses through the key-only socket ([Local install](local-install.md)).
 
+## Storage
+
+Your personal store and your apps share one storage allowance, 256 MiB by default on a server; isolated apps count toward it too. A shared app has an allowance of its own. The Apps page shows how much you use, as "x of y used".
+
+When the allowance is used up, saves and imports answer 507 `resource_exhausted` with reason `quota`: "Storage is full: 256.0 MiB of 256.0 MiB used. Forget memories to make room." Reads and forgets go on, and forgetting makes room. A single store can also fill the memory its container gives it before the allowance is reached; that answer has no reason and says "The store has reached the memory available to it; forget memories to make room." See [Operations](operations.md#storage-per-account) for the settings.
+
 ## API keys
 
 A key looks like `knoggin_live_` followed by 43 characters. It is shown **once**, when it is made. Knoggin keeps only a hash of it and its first 8 characters, so that you can tell keys apart.

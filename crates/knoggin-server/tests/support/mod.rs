@@ -55,6 +55,10 @@ pub struct Options {
     pub upload_bytes_per_hour: u64,
     /// `containers.memory_mib` in bytes, for the broker's size bound.
     pub memory_limit_bytes: u64,
+    /// `limits.stored_bytes_per_user`.
+    pub stored_bytes_per_user: Option<u64>,
+    /// `limits.stored_bytes_per_shared_app`.
+    pub stored_bytes_per_shared_app: Option<u64>,
 }
 
 impl Default for Options {
@@ -63,6 +67,8 @@ impl Default for Options {
             one_host: true,
             upload_bytes_per_hour: u64::MAX,
             memory_limit_bytes: 1 << 30,
+            stored_bytes_per_user: None,
+            stored_bytes_per_shared_app: None,
         }
     }
 }
@@ -180,6 +186,8 @@ impl Rig {
             memory_limit_bytes: options.memory_limit_bytes,
             upload_bytes_per_hour: options.upload_bytes_per_hour,
             retention_days: 7,
+            stored_bytes_per_user: options.stored_bytes_per_user,
+            stored_bytes_per_shared_app: options.stored_bytes_per_shared_app,
             one_host: options.one_host,
             peers: peers.clone(),
             on_parked,

@@ -1471,3 +1471,41 @@ fn sign_in_through_the_key_socket_without_a_tcp_listener() {
     assert_eq!(d.stop(), 0);
     assert!(!socket.exists(), "a clean stop removes the key socket");
 }
+
+/// With a storage cap of 1 MiB: saves are refused for the cap once it is reached, a forget
+/// is still taken, and the room it makes takes the next save.
+#[test]
+fn a_daemon_with_a_storage_cap_refuses_saves_until_a_forget_makes_room() {
+    let home = Home::new().with("KNOGGIN_LIMITS__STORED_BYTES_PER_USER", "1048576");
+    let mut d = home.daemon();
+    let session = home.sock("GET", "/v1/session", &[], None);
+    assert_eq!(session.json()["quota"]["limitBytes"], 1_048_576);
+    let body =
+        |i: usize| json!({ "summary": format!("memory {i}"), "fullText": "x".repeat(60_000) });
+    let mut ids = Vec::new();
+    let refused = loop {
+        assert!(ids.len() < 200, "never refused");
+        let r = home.sock("POST", "/v1/memories", &[], Some(&body(ids.len())));
+        if r.status != 201 {
+            break r;
+        }
+        ids.push(r.json()["id"].as_str().unwrap().to_owned());
+    };
+    assert_eq!(refused.status, 507, "{}", refused.text());
+    assert_eq!(refused.json()["error"]["code"], "resource_exhausted");
+    assert_eq!(refused.json()["error"]["reason"], "quota");
+    assert!(
+        refused.json()["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Storage is full: "),
+        "{}",
+        refused.text()
+    );
+    assert!(ids.len() >= 2, "{} saved", ids.len());
+    let forgotten = home.sock("DELETE", &format!("/v1/memories/{}", ids[0]), &[], None);
+    assert_eq!(forgotten.status, 200, "{}", forgotten.text());
+    let again = home.sock("POST", "/v1/memories", &[], Some(&body(1_000)));
+    assert_eq!(again.status, 201, "{}", again.text());
+    assert_eq!(d.stop(), 0, "{}", d.stderr());
+}

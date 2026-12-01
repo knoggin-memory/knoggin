@@ -2,7 +2,8 @@
 #
 # The stack tests' config (compose.test.yaml mounts it at /etc/knoggin/config.toml).
 # Like config.example.toml, with the stack's test issuer, a short idle time and small
-# caps. server.public_url and server.trusted_proxies come from compose.test.yaml.
+# container caps. server.public_url and server.trusted_proxies come from compose.test.yaml,
+# and so do the storage caps of a test that lowers them (the server's defaults otherwise).
 
 [auth]
 mode = "oauth"

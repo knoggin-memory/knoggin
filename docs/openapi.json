@@ -4344,7 +4344,7 @@
               "string",
               "null"
             ],
-            "description": "A fixed word, where the code has one (`store_locked`, `permission_denied`, `unavailable`)."
+            "description": "A fixed word, where the code has one (`store_locked`, `permission_denied`, `unavailable`, `resource_exhausted`)."
           },
           "requestId": {
             "type": "string",
@@ -4883,6 +4883,13 @@
           },
           "message": {
             "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`quota` on a line refused for the storage allowance."
           }
         }
       },
@@ -6190,6 +6197,28 @@
           }
         }
       },
+      "Quota": {
+        "type": "object",
+        "description": "An account's storage allowance.",
+        "required": [
+          "limitBytes",
+          "usedBytes"
+        ],
+        "properties": {
+          "limitBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The most the account may store, in bytes.",
+            "minimum": 0
+          },
+          "usedBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "What it stores now: the newest snapshot of each of its stores, the room reserved\nfor them while they are written, and kept snapshots.",
+            "minimum": 0
+          }
+        }
+      },
       "Ready": {
         "type": "object",
         "description": "`GET /readyz`.",
@@ -6651,6 +6680,17 @@
             ],
             "description": "`server.public_url`, else the daemon's fixed address; `null` on a daemon whose fixed\nlistener is off, where agents on the machine need no address."
           },
+          "quota": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Quota",
+                "description": "The storage allowance of the caller's own account (an API key's: its store's), and\nits usage; `null` when no cap applies or nobody is signed in."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "retentionDays": {
             "type": "integer",
             "format": "int32",
@@ -7023,7 +7063,8 @@
           "memoryCount",
           "namespaceCount",
           "status",
-          "isolated"
+          "isolated",
+          "snapshotBytes"
         ],
         "properties": {
           "createdAt": {
@@ -7086,6 +7127,23 @@
           "namespaceCount": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          },
+          "quota": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Quota",
+                "description": "A shared app's own storage allowance and its usage; absent for any other store, and\nwhen shared apps have no cap."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "snapshotBytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The size of the store's newest snapshot, in bytes.",
             "minimum": 0
           },
           "status": {
@@ -7162,7 +7220,8 @@
                 "memoryCount",
                 "namespaceCount",
                 "status",
-                "isolated"
+                "isolated",
+                "snapshotBytes"
               ],
               "properties": {
                 "createdAt": {
@@ -7225,6 +7284,23 @@
                 "namespaceCount": {
                   "type": "integer",
                   "format": "int64",
+                  "minimum": 0
+                },
+                "quota": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Quota",
+                      "description": "A shared app's own storage allowance and its usage; absent for any other store, and\nwhen shared apps have no cap."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "snapshotBytes": {
+                  "type": "integer",
+                  "format": "int64",
+                  "description": "The size of the store's newest snapshot, in bytes.",
                   "minimum": 0
                 },
                 "status": {

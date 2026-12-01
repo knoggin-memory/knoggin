@@ -40,6 +40,19 @@ A user's own container serves their personal store and every app of theirs. An i
 
 When an owner's apps would pass it, a request to one more app is refused with 429 `rate_limited`, reason `containers_per_user`, and `Retry-After: 30`. The personal store and normal apps are never refused by it. An app container is counted again each time it is claimed: more than `max(6, 3 × (max_per_user − 1))` claims for one owner's apps in 10 minutes are refused the same way with `Retry-After: 60`. The limit is checked by each router from the container records, so two routers that claim at the same moment can each pass it by one.
 
+## Storage per account
+
+Each person may store at most `limits.stored_bytes_per_user` (256 MiB), and each shared app at most `limits.stored_bytes_per_shared_app` (256 MiB) of its own. `0` turns either off; values from 1 byte to just under 1 MiB are refused at start. A local install has no cap unless `limits.stored_bytes_per_user` is set.
+
+- **What counts.** The newest snapshot of each store, the room a store holds reserved while it is being written, and kept snapshots. A person's account is their personal store and every app of theirs that is not shared, isolated apps included; a shared app is counted alone. A deleted store counts until it is erased.
+- **How much that is.** 256 MiB holds about 50,000 memories of the measured shape. One person stores at most 256 MiB of their own plus up to 5 shared apps of 256 MiB each, so at most 1.5 GiB.
+- **Two ways to be full.** On default settings one store stops near 140 MiB of snapshot, because the container's memory budget (243 MiB of estimate) is reached first. A person who fills one store sees the memory message, "The store has reached the memory available to it; forget memories to make room" (507 `resource_exhausted`, no reason). The cap is reached across several stores, or by one store in containers of 2,048 MiB, and answers "Storage is full: 256.0 MiB of 256.0 MiB used. Forget memories to make room." (507 `resource_exhausted`, reason `quota`). Both refuse writes and imports only: reads, forgets and embeddings go on, and a forget makes room for the next write.
+- **Changing it.** Lowering a cap below an account's usage refuses its writes at once; saves that do not grow a store still go through. A restore is never refused; if it leaves an account over its cap, writes are refused until forgets bring it under.
+- **Container code cannot pass it.** A container must reserve room with the router before it accepts a write, and the router checks every upload against a line a little above the cap (the cap plus a quarter, at least 64 MiB more), so even a container that has been broken into keeps an account's live data under that line.
+- **The bucket holds more than the cap.** The cap counts live data. The bucket also keeps older snapshots for thinning's windows, the undo point of each forget for a day, and whatever a broken-into container uploads within the hourly upload budget. On one host with a small disk, lower `limits.upload_bytes_per_hour`.
+
+The web UI shows "x of y used" on the Apps page and on a shared app's row; `GET /v1/session` carries the caller's `quota`, and each shared app in `GET /v1/stores` its own.
+
 ## Key lifetime
 
 `limits.key_max_days` (365) is the longest lifetime a person may give an API key, from 1 to 3,650 days. New and rotated keys get 90 days by default, or the maximum when it is lower. Lowering it later does not shorten keys that exist.

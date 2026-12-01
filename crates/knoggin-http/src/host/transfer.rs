@@ -223,6 +223,9 @@ pub struct ImportError {
     pub code: Code,
     /// For people.
     pub message: String,
+    /// A fixed word, where the error code's table gives one (`quota`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
 }
 
 /// The answer of an import.
@@ -238,11 +241,16 @@ pub struct ImportResult {
 
 impl ImportResult {
     fn error(&mut self, line: u64, code: Code, message: String) {
+        self.error_for(line, code, message, None);
+    }
+
+    fn error_for(&mut self, line: u64, code: Code, message: String, reason: Option<&'static str>) {
         if self.errors.len() < MAX_IMPORT_ERRORS {
             self.errors.push(ImportError {
                 line,
                 code,
                 message,
+                reason,
             });
         }
     }
@@ -421,7 +429,7 @@ impl StoreHost {
                 && (end || batch.len() >= IMPORT_BATCH_LINES || batch_bytes >= IMPORT_BATCH_BYTES)
             {
                 let parsed = parse(std::mem::take(&mut batch)).await?;
-                self.apply_batch(&open, on_conflict, parsed, &mut result)
+                self.apply_batch(&open, on_conflict, parsed, batch_bytes, &mut result)
                     .await?;
                 batch_bytes = 0;
             }
@@ -438,6 +446,7 @@ impl StoreHost {
         open: &Arc<OpenStore>,
         on_conflict: OnConflict,
         batch: Vec<Parsed>,
+        batch_bytes: usize,
         result: &mut ImportResult,
     ) -> Result<(), ApiError> {
         if open.restoring.load(Ordering::Relaxed) {
@@ -477,23 +486,63 @@ impl StoreHost {
                 budget.saturating_sub(others)
             }
         });
+        // With a cap, room for the whole batch is reserved first, and what the store may grow
+        // to by its account is what was reserved.
+        let quota = match open.room.limit {
+            None => None,
+            Some(_) => {
+                let lines = batch.len() as u64;
+                let need = 3_u64
+                    .saturating_mul(batch_bytes as u64)
+                    .saturating_add(lines.saturating_mul(300 + self.vector_bytes()));
+                let blocked = open.quota_blocked.load(Ordering::Relaxed);
+                if !blocked {
+                    self.ensure_room(open, need).await?;
+                }
+                let bound = {
+                    let state = open.room.state.lock().await;
+                    if blocked {
+                        0
+                    } else {
+                        state.base.saturating_add(state.granted)
+                    }
+                };
+                // The refusal lines get; when the account's figures cannot be read, the
+                // batch fails as a whole, before any line is applied.
+                let refusal = self.quota_error(open).await;
+                if refusal.code != Code::ResourceExhausted {
+                    return Err(refusal);
+                }
+                Some((bound, refusal))
+            }
+        };
         let outcomes = self
             .write_on(open, WriteKind::Bookkeeping, move |s: &mut Store| {
                 let at = now();
                 let mut out = Vec::with_capacity(batch.len());
                 for p in batch {
                     out.push(match p {
-                        Parsed::Error(n, message) => (n, Err((Code::InvalidArgument, message))),
+                        Parsed::Error(n, message) => {
+                            (n, Err((Code::InvalidArgument, message, None)))
+                        }
                         Parsed::Record(n, record) => {
                             let memory = matches!(record, TransferRecord::Memory(_));
-                            if memory && room.is_some_and(|r| s.estimated_bytes() >= r) {
+                            let size = s.estimated_bytes();
+                            if memory && room.is_some_and(|r| size >= r) {
                                 let e = ApiError::resource_exhausted();
-                                (n, Err((e.code, e.message)))
+                                (n, Err((e.code, e.message, None)))
+                            } else if memory
+                                && let Some((bound, e)) = quota.as_ref()
+                                && size >= *bound
+                            {
+                                (n, Err((e.code, e.message.clone(), e.reason)))
                             } else {
                                 let r = s.import_record(record, on_conflict, at);
                                 (
                                     n,
-                                    r.map_err(|e: EngineError| (e.code().into(), e.to_string())),
+                                    r.map_err(|e: EngineError| {
+                                        (e.code().into(), e.to_string(), None)
+                                    }),
                                 )
                             }
                         }
@@ -506,11 +555,11 @@ impl StoreHost {
             match outcome {
                 Ok(ImportOutcome::Imported) => result.imported += 1,
                 Ok(ImportOutcome::Skipped) => result.skipped += 1,
-                Err((code, message)) => {
+                Err((code, message, reason)) => {
                     if code == Code::ResourceExhausted {
                         open.full.store(true, Ordering::Relaxed);
                     }
-                    result.error(number, code, message);
+                    result.error_for(number, code, message, reason);
                 }
             }
         }

@@ -177,6 +177,20 @@ impl LockReason {
 /// The message of every `internal` error.
 pub const INTERNAL_MESSAGE: &str = "Internal error";
 
+/// The reason of a `resource_exhausted` refusal for the storage allowance.
+pub const QUOTA: &str = "quota";
+
+/// A size for people: MiB below 1 GiB, else GiB, with one decimal.
+pub fn size_text(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    let mib = bytes as f64 / MIB;
+    if mib < 1024.0 {
+        format!("{mib:.1} MiB")
+    } else {
+        format!("{:.1} GiB", mib / 1024.0)
+    }
+}
+
 /// One error as a client sees it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiError {
@@ -298,6 +312,20 @@ impl ApiError {
             Code::ResourceExhausted,
             "The store has reached the memory available to it; forget memories to make room",
         )
+    }
+
+    /// `resource_exhausted` with reason `quota`: the account has used its storage
+    /// allowance. `used` and `limit` are in bytes.
+    pub fn quota(used: u64, limit: u64) -> Self {
+        Self::new(
+            Code::ResourceExhausted,
+            format!(
+                "Storage is full: {} of {} used. Forget memories to make room.",
+                size_text(used),
+                size_text(limit)
+            ),
+        )
+        .with_reason(QUOTA)
     }
 
     /// `payload_too_large`.
@@ -478,6 +506,26 @@ pub(crate) fn shape_answer(mut response: Response, id: Option<Uuid>) -> Response
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_quota_refusal_names_both_sizes() {
+        let e = ApiError::quota(300 << 20, 256 << 20);
+        assert_eq!(
+            (e.code, e.status(), e.reason),
+            (
+                Code::ResourceExhausted,
+                StatusCode::INSUFFICIENT_STORAGE,
+                Some("quota")
+            )
+        );
+        assert_eq!(
+            e.message,
+            "Storage is full: 300.0 MiB of 256.0 MiB used. Forget memories to make room."
+        );
+        assert_eq!(size_text(1536 << 20), "1.5 GiB");
+        assert_eq!(size_text((1 << 20) + (1 << 19)), "1.5 MiB");
+        assert_eq!(ApiError::resource_exhausted().reason, None);
+    }
 
     #[test]
     fn codes_and_statuses() {

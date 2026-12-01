@@ -570,6 +570,27 @@ pub struct StoreRecord {
     /// The lease whose container last opened the store; written only by the broker's open.
     #[serde(default)]
     pub holder: Option<Holder>,
+    /// The size of the newest snapshot, as the bucket (or the snapshot file) reports it.
+    /// Under a storage cap it is never below the newest committed snapshot's size, even
+    /// when an open loaded a smaller upload above it.
+    #[serde(default)]
+    pub snapshot_bytes: u64,
+    /// Room the store's holder has reserved and not yet saved; it counts as used. Set to 0
+    /// at every open and when the store is marked deleted.
+    #[serde(default)]
+    pub reserved_bytes: u64,
+    /// The sizes of the store's kept snapshots; they count as used.
+    #[serde(default)]
+    pub kept_bytes: u64,
+}
+
+/// Whose storage allowance a store counts toward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Account {
+    /// The user's own allowance: their personal store and their apps that are not shared.
+    Owner(UserId),
+    /// A shared app's own allowance.
+    SharedApp(StoreId),
 }
 
 impl Record for StoreRecord {
@@ -601,7 +622,30 @@ impl StoreRecord {
             isolated: false,
             shared: false,
             holder: None,
+            snapshot_bytes: 0,
+            reserved_bytes: 0,
+            kept_bytes: 0,
         }
+    }
+
+    /// The account the store counts toward: a shared app its own, any other store its
+    /// owner's.
+    pub fn account(&self) -> Account {
+        if self.shared {
+            Account::SharedApp(self.id)
+        } else {
+            Account::Owner(self.user_id)
+        }
+    }
+
+    /// The store's counted size: its newest snapshot plus the room reserved for it.
+    pub fn counted_bytes(&self) -> u64 {
+        self.snapshot_bytes.saturating_add(self.reserved_bytes)
+    }
+
+    /// What the store adds to its account's usage: its counted size and its kept snapshots.
+    pub fn used_bytes(&self) -> u64 {
+        self.counted_bytes().saturating_add(self.kept_bytes)
     }
 
     /// Where the store is served: a container of its own when it is isolated or shared,

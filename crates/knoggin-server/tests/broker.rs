@@ -25,7 +25,7 @@ use knoggin_crypto::testing::seal_to_vec;
 use knoggin_crypto::{DataKey, KeyScope, WrappedKey};
 use knoggin_server::broker::api::{OpenAnswer, UploadLink, paths};
 use knoggin_server::link::write_container_call;
-use knoggin_server::storage::names;
+use knoggin_server::storage::{ObjectStorage, names};
 use knoggin_state::record::{AbandonedRange, Lease, LeaseState, Newest, ParkReason, Restore, Slot};
 use knoggin_state::{Cond, StateError};
 use support::{Account, Options, Rig};
@@ -2137,4 +2137,1090 @@ async fn a_pushed_out_range_stays_while_an_upload_signed_before_it_may_land() {
     rig.clock.advance(1);
     assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
     assert!(record_of(&rig, a).await.abandoned.is_empty());
+}
+
+// ---- The storage allowance ----
+
+const MIB: u64 = 1 << 20;
+
+/// A rig whose users may store `user` bytes and whose shared apps `shared`.
+async fn capped(user: u64, shared: u64) -> Rig {
+    Rig::start(Options {
+        stored_bytes_per_user: Some(user),
+        stored_bytes_per_shared_app: Some(shared),
+        ..Options::default()
+    })
+    .await
+}
+
+/// A container of `slot` at the rig's generation that has opened `store` (its holder).
+async fn holding(rig: &Rig, slot: Slot, store: StoreId) -> Uuid {
+    let id = warm_lease(rig, slot, rig.generation()).await;
+    let (status, body) = open_as(rig, id, slot, store).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    id
+}
+
+/// `room` for `bytes`: the status and, on success, (granted, used, limit).
+async fn room(rig: &Rig, id: Uuid, slot: Slot, store: StoreId, bytes: u64) -> (u64, u64, u64) {
+    let (status, _, body) = rig
+        .broker_call(
+            id,
+            slot,
+            Method::POST,
+            &paths::room(store),
+            format!(r#"{{"bytes":{bytes}}}"#),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let n = |k: &str| v[k].as_u64().unwrap();
+    (n("grantedBytes"), n("usedBytes"), n("limitBytes"))
+}
+
+/// A link of `len` bytes for `sequence`.
+async fn link_as(
+    rig: &Rig,
+    id: Uuid,
+    slot: Slot,
+    store: StoreId,
+    sequence: u64,
+    len: u64,
+) -> (StatusCode, Bytes) {
+    let body = format!(r#"{{"sequence":{sequence},"sizeBytes":{len}}}"#);
+    let (status, _, bytes) = rig
+        .broker_call(id, slot, Method::POST, &paths::snapshots(store), body)
+        .await;
+    (status, bytes)
+}
+
+/// An object of `len` bytes put at `(g, s)`, then its commit claiming `claimed` bytes and
+/// keeping `keep`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each figure of a commit a test varies"
+)]
+async fn commit_sized(
+    rig: &Rig,
+    id: Uuid,
+    slot: Slot,
+    store: StoreId,
+    name: (u64, u64),
+    len: Option<u64>,
+    claimed: u64,
+    keep: u64,
+) -> (StatusCode, Bytes) {
+    if let Some(len) = len {
+        put_bytes(rig, store, name.0, name.1, vec![0; len as usize]);
+    }
+    let body = format!(
+        r#"{{"memoryCount":1,"namespaceCount":1,"sizeBytes":{claimed},"keepBytes":{keep}}}"#
+    );
+    let (status, _, bytes) = rig
+        .broker_call(id, slot, Method::POST, &paths::commit(store, name.1), body)
+        .await;
+    (status, bytes)
+}
+
+/// Sets a store record's sizes through the state layer.
+async fn sizes(rig: &Rig, store: StoreId, snapshot: u64, reserved: u64) {
+    let record = rig.stores.get(store).await.unwrap().unwrap();
+    rig.stores
+        .update(record.value.user_id, store, |r| {
+            (r.snapshot_bytes, r.reserved_bytes) = (snapshot, reserved);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn record(rig: &Rig, store: StoreId) -> knoggin_state::record::StoreRecord {
+    rig.stores.get(store).await.unwrap().unwrap().value
+}
+
+#[tokio::test]
+async fn room_grants_up_to_the_limit_and_no_further() {
+    let rig = capped(10 * MIB, 10 * MIB).await;
+    let a = rig.account().await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(
+        room(&rig, id, a.slot(), a.store, 6 * MIB).await,
+        (6 * MIB, 6 * MIB, 10 * MIB)
+    );
+    assert_eq!(
+        room(&rig, id, a.slot(), a.store, 6 * MIB).await,
+        (4 * MIB, 10 * MIB, 10 * MIB)
+    );
+    assert_eq!(room(&rig, id, a.slot(), a.store, 1).await.0, 0);
+    assert_eq!(record(&rig, a.store).await.reserved_bytes, 10 * MIB);
+    // At most 64 MiB a call.
+    let (status, _, _) = rig
+        .broker_call(
+            id,
+            a.slot(),
+            Method::POST,
+            &paths::room(a.store),
+            format!(r#"{{"bytes":{}}}"#, 64 * MIB + 1),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn two_stores_reserving_at_once_never_pass_the_limit() {
+    for seed in 1..=8_u64 {
+        let limit = 10 * MIB;
+        let rig = capped(limit, limit).await;
+        let a = rig.account().await;
+        // Two containers of one user: their own and an isolated app's.
+        let app = rig.app(a.user, "isolated").await;
+        rig.set_slot_flags(app, true, false).await;
+        let mine = holding(&rig, a.slot(), a.store).await;
+        let theirs = holding(&rig, Slot::Store(app), app).await;
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            1 + x % (3 * MIB)
+        };
+        // Four at once per container: as many as the broker takes from one.
+        let asks: Vec<(Uuid, Slot, StoreId, u64)> = (0..8)
+            .map(|i| {
+                if i % 2 == 0 {
+                    (mine, a.slot(), a.store, next())
+                } else {
+                    (theirs, Slot::Store(app), app, next())
+                }
+            })
+            .collect();
+        let granted: u64 = futures_util::future::join_all(
+            asks.iter()
+                .map(|(id, slot, store, bytes)| room(&rig, *id, *slot, *store, *bytes)),
+        )
+        .await
+        .iter()
+        .map(|r| r.0)
+        .sum();
+        let reserved =
+            record(&rig, a.store).await.reserved_bytes + record(&rig, app).await.reserved_bytes;
+        assert!(granted <= limit, "seed {seed}: {granted} granted");
+        assert_eq!(
+            reserved, granted,
+            "seed {seed}: what was granted is reserved"
+        );
+    }
+}
+
+#[tokio::test]
+async fn open_sets_the_real_size_and_clears_a_stale_reservation() {
+    let rig = capped(10 * MIB, 10 * MIB).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    put_bytes(&rig, a.store, g - 1, 1, vec![0; 1234]);
+    sizes(&rig, a.store, 99, 5 * MIB).await;
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opened(&body).quota_limit_bytes, Some(10 * MIB));
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.snapshot_bytes, r.reserved_bytes), (1234, 0));
+    // Without a cap the answer names none.
+    let free = Rig::start(Options::default()).await;
+    let b = free.account().await;
+    let id = warm_lease(&free, b.slot(), free.generation()).await;
+    let (_, body) = open_as(&free, id, b.slot(), b.store).await;
+    assert_eq!(opened(&body).quota_limit_bytes, None);
+}
+
+#[tokio::test]
+async fn commit_records_the_object_size_not_the_claimed_size() {
+    let rig = capped(10 * MIB, 10 * MIB).await;
+    let a = rig.account().await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    let g = rig.generation();
+    let (status, _) = commit_sized(&rig, id, a.slot(), a.store, (g, 1), Some(5_000), 1, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record(&rig, a.store).await.snapshot_bytes, 5_000);
+    // Under a cap, a commit whose object is not in the bucket is refused.
+    let (status, _) = commit_sized(&rig, id, a.slot(), a.store, (g, 2), None, 1, 0).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(record(&rig, a.store).await.newest.unwrap().sequence, 1);
+}
+
+#[tokio::test]
+async fn commit_keeps_no_more_than_was_reserved() {
+    let rig = capped(10 * MIB, 10 * MIB).await;
+    let a = rig.account().await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    let g = rig.generation();
+    room(&rig, id, a.slot(), a.store, 1_000).await;
+    // A false keep far above the reservation keeps only what was reserved beyond the object.
+    commit_sized(&rig, id, a.slot(), a.store, (g, 1), Some(600), 600, 1 << 40).await;
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.snapshot_bytes, r.reserved_bytes), (600, 400));
+    // An honest keep below that is kept as sent.
+    room(&rig, id, a.slot(), a.store, 1_000).await;
+    commit_sized(&rig, id, a.slot(), a.store, (g, 2), Some(700), 700, 50).await;
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.snapshot_bytes, r.reserved_bytes), (700, 50));
+}
+
+#[tokio::test]
+async fn a_link_past_the_hard_line_is_refused() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    let (status, body) = link_as(&rig, id, a.slot(), a.store, 1, 65 * MIB + 1).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    assert_eq!(record(&rig, a.store).await.reserved_bytes, 0, "put back");
+    let (status, _) = link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+    // Another store of the account now has 5 MiB to the line.
+    let app = rig.app(a.user, "app").await;
+    let app_id = holding(&rig, a.slot(), app).await;
+    let (status, _) = link_as(&rig, app_id, a.slot(), app, 1, 6 * MIB).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    let (status, _) = link_as(&rig, app_id, a.slot(), app, 1, 5 * MIB).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_link_no_larger_than_the_counted_size_is_granted() {
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    // The account is far past its hard line through another store; this one counts 3 MiB.
+    let app = rig.app(a.user, "big").await;
+    sizes(&rig, app, 500 * MIB, 0).await;
+    sizes(&rig, a.store, 2 * MIB, MIB).await;
+    let (status, _) = link_as(&rig, id, a.slot(), a.store, 1, 3 * MIB).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = link_as(&rig, id, a.slot(), a.store, 2, 3 * MIB + 1).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 3 * MIB);
+}
+
+#[tokio::test]
+async fn a_restore_is_never_refused_for_the_quota() {
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    // The restore's target is far larger than the cap: the open counts it.
+    put_bytes(&rig, a.store, g - 1, 1, vec![0; 3 * MIB as usize]);
+    put_bytes(&rig, a.store, g - 1, 2, vec![0; 10]);
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(Newest {
+                generation: g - 1,
+                sequence: 2,
+            });
+            r.restore = Some(restore_of(g - 1, 1, now));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened(&body).restore);
+    assert_eq!(record(&rig, a.store).await.snapshot_bytes, 3 * MIB);
+    // Its first save may be larger still, past the hard line.
+    let app = rig.app(a.user, "big").await;
+    sizes(&rig, app, 500 * MIB, 0).await;
+    let (status, _) = link_as(&rig, id, a.slot(), a.store, 1, 70 * MIB).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_isolated_app_counts_toward_its_owner() {
+    let rig = capped(10 * MIB, 10 * MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "isolated").await;
+    rig.set_slot_flags(app, true, false).await;
+    sizes(&rig, a.store, 9 * MIB, MIB - 100).await;
+    let id = holding(&rig, Slot::Store(app), app).await;
+    assert_eq!(
+        room(&rig, id, Slot::Store(app), app, 1_000).await,
+        (100, 10 * MIB, 10 * MIB)
+    );
+}
+
+#[tokio::test]
+async fn a_shared_app_is_counted_alone_against_its_own_limit() {
+    let rig = capped(10 * MIB, 4 * MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "team").await;
+    rig.set_slot_flags(app, false, true).await;
+    // The owner is full; the shared app has its own allowance.
+    sizes(&rig, a.store, 10 * MIB, 0).await;
+    let id = holding(&rig, Slot::Store(app), app).await;
+    assert_eq!(
+        room(&rig, id, Slot::Store(app), app, 5 * MIB).await,
+        (4 * MIB, 4 * MIB, 4 * MIB)
+    );
+    // And the owner's usage leaves it out.
+    let mine = holding(&rig, a.slot(), a.store).await;
+    sizes(&rig, a.store, 9 * MIB, 0).await;
+    assert_eq!(
+        room(&rig, mine, a.slot(), a.store, 2 * MIB).await,
+        (MIB, 10 * MIB, 10 * MIB)
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_store_counts_until_it_is_erased() {
+    let rig = capped(10 * MIB, 10 * MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "deleted").await;
+    sizes(&rig, app, 10 * MIB - 100, 0).await;
+    rig.stores
+        .mark_deleted(a.user, app, rig.clock.now())
+        .await
+        .unwrap();
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(room(&rig, id, a.slot(), a.store, 1_000).await.0, 100);
+}
+
+#[tokio::test]
+async fn the_upload_budget_is_counted_per_account() {
+    let rig = Rig::start(Options {
+        upload_bytes_per_hour: 100,
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let isolated = rig.app(a.user, "isolated").await;
+    rig.set_slot_flags(isolated, true, false).await;
+    let shared = rig.app(a.user, "shared").await;
+    rig.set_slot_flags(shared, false, true).await;
+    let mine = holding(&rig, a.slot(), a.store).await;
+    let iso = holding(&rig, Slot::Store(isolated), isolated).await;
+    let team = holding(&rig, Slot::Store(shared), shared).await;
+    assert_eq!(
+        link_as(&rig, mine, a.slot(), a.store, 1, 60).await.0,
+        StatusCode::OK
+    );
+    // An isolated app is on its owner's budget...
+    let (status, body) = link_as(&rig, iso, Slot::Store(isolated), isolated, 1, 60).await;
+    assert_eq!(
+        (status, code(&body).1.as_deref()),
+        (StatusCode::TOO_MANY_REQUESTS, Some("upload_budget"))
+    );
+    // ...a shared app on its own.
+    assert_eq!(
+        link_as(&rig, team, Slot::Store(shared), shared, 1, 60)
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn the_quota_off_reads_no_store_list() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    // Another store of the user whose record cannot be read: a list of the user's stores
+    // would fail.
+    let app = rig.app(a.user, "unreadable").await;
+    let item = rig
+        .db
+        .get(&format!("user-stores#{}", a.user), &app.to_string())
+        .await
+        .unwrap();
+    assert!(item.is_some(), "the store item's key");
+    let mut broken = item.unwrap();
+    broken.doc = serde_json::json!({ "not": "a store" });
+    rig.db
+        .write(vec![knoggin_state::Write::put(broken, Cond::Any)])
+        .await
+        .unwrap();
+    assert!(rig.stores.list(a.user).await.is_err());
+    let g = rig.generation();
+    assert_eq!(
+        room(&rig, id, a.slot(), a.store, 5 * MIB).await,
+        (5 * MIB, 0, 0)
+    );
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 70 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) =
+        commit_sized(&rig, id, a.slot(), a.store, (g, 1), Some(321), 1, 1 << 30).await;
+    assert_eq!(status, StatusCode::OK);
+    let r = record(&rig, a.store).await;
+    assert_eq!(
+        (r.snapshot_bytes, r.reserved_bytes),
+        (321, 0),
+        "the size is still written, nothing kept"
+    );
+}
+
+#[tokio::test]
+async fn room_with_a_thousand_stores() {
+    let rig = capped(10 * MIB, 10 * MIB).await;
+    let a = rig.account().await;
+    for i in 0..1_000 {
+        let app = rig.app(a.user, &format!("app {i}")).await;
+        if i % 100 == 0 {
+            sizes(&rig, app, 1_000, 0).await;
+        }
+    }
+    let id = holding(&rig, a.slot(), a.store).await;
+    let started = std::time::Instant::now();
+    let answer = room(&rig, id, a.slot(), a.store, MIB).await;
+    println!("room over 1,001 stores took {:?}", started.elapsed());
+    assert_eq!(answer, (MIB, MIB + 10_000, 10 * MIB));
+}
+
+/// A link granted while a store counted more, committed after a smaller commit lowered
+/// what it counts: its object is checked against the hard line like a larger link, so it
+/// cannot add to what other stores took in the meantime.
+#[tokio::test]
+async fn a_commit_larger_than_the_counted_size_is_checked_against_the_hard_line() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    // No larger than what the store counts now: granted without a check.
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 3, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 2, 10).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(&rig, id, a.slot(), a.store, (g, 2), Some(10), 10, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 10);
+    // Another store takes the room the commit gave back.
+    assert_eq!(
+        link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, body) = commit_sized(
+        &rig,
+        id,
+        a.slot(),
+        a.store,
+        (g, 3),
+        Some(60 * MIB),
+        60 * MIB,
+        0,
+    )
+    .await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.newest.unwrap().sequence, r.counted_bytes()), (2, 10));
+}
+
+/// The same, with the commit's body held while the store's counted size falls: the
+/// commit is checked against the record it writes, not the one it read when it came in.
+#[tokio::test]
+async fn a_commit_held_while_the_counted_size_falls_is_still_checked() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 3, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    // The commit reads the record (60 MiB counted), then waits on the bucket listing.
+    rig.storage
+        .set_fault(knoggin_server::storage::Fault::Stall)
+        .await
+        .unwrap();
+    let meanwhile = async {
+        while rig.storage.stalled() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // A smaller commit lowers the store to 10 bytes, and another store takes the room.
+        sizes(&rig, a.store, 10, 0).await;
+        sizes(&rig, app, 60 * MIB, 0).await;
+        rig.storage
+            .set_fault(knoggin_server::storage::Fault::None)
+            .await
+            .unwrap();
+    };
+    let ((status, body), ()) = tokio::join!(
+        commit_sized(
+            &rig,
+            id,
+            a.slot(),
+            a.store,
+            (g, 3),
+            Some(60 * MIB),
+            60 * MIB,
+            0
+        ),
+        meanwhile
+    );
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.newest.is_none(), r.counted_bytes()), (true, 10));
+}
+
+/// An upload granted while the store counted more and never committed: opening the store
+/// again would make it the store's data after other stores took the room. Handing it out is
+/// checked against the hard line like a larger link.
+#[tokio::test]
+async fn an_open_checks_an_upload_above_the_newest_against_the_hard_line() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 3, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    put_bytes(&rig, a.store, g, 3, vec![0; 60 * MIB as usize]);
+    // A smaller, lower commit lowers what the store counts; another store takes the room.
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 2, 10).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(&rig, id, a.slot(), a.store, (g, 2), Some(10), 10, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) =
+        commit_sized(&rig, id, a.slot(), app, (g, 1), Some(60 * MIB), 60 * MIB, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 10);
+    // Once the other store is forgotten down, the upload is handed out and counted.
+    sizes(&rig, app, 0, 0).await;
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+}
+
+/// An open that hands out an upload smaller than the newest committed snapshot keeps
+/// counting that snapshot, since a later open may still hand it out.
+#[tokio::test]
+async fn an_open_keeps_counting_the_newest_committed_snapshot() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(
+        &rig,
+        id,
+        a.slot(),
+        a.store,
+        (g, 1),
+        Some(60 * MIB),
+        60 * MIB,
+        0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // A small upload above it, never committed, and the store opened again.
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 2, 10).await.0,
+        StatusCode::OK
+    );
+    put_bytes(&rig, a.store, g, 2, vec![0; 10]);
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 10);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+    // So no other store takes that room, and an open from below the upload hands out what
+    // the store counts.
+    let (status, _) = link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    let after = format!(r#"{{"after":{{"generation":{g},"sequence":2}}}}"#);
+    let (status, body) = open(&rig, id, a, &after).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+}
+
+/// A store that loaded a small upload above a large committed snapshot, deleted and the
+/// delete undone: clearing its reserved room leaves the committed snapshot counted, so no
+/// other store takes that room.
+#[tokio::test]
+async fn a_delete_undone_leaves_the_newest_committed_snapshot_counted() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(
+        &rig,
+        id,
+        a.slot(),
+        a.store,
+        (g, 1),
+        Some(60 * MIB),
+        60 * MIB,
+        0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 2, 10).await.0,
+        StatusCode::OK
+    );
+    put_bytes(&rig, a.store, g, 2, vec![0; 10]);
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 10);
+    rig.stores
+        .mark_deleted(a.user, a.store, rig.clock.now())
+        .await
+        .unwrap();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.deleted_at_ms = None;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+    let (status, _) = link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    let after = format!(r#"{{"after":{{"generation":{g},"sequence":2}}}}"#);
+    let (status, body) = open(&rig, id, a, &after).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+}
+
+/// However a store came to count less than its newest committed snapshot, an open that
+/// hands that snapshot out is checked against the hard line, and a refused open leaves the
+/// store counting what it did, so the next open is checked again.
+#[tokio::test]
+async fn an_open_that_raises_the_counted_size_is_checked_against_the_hard_line() {
+    // The hard line of 1 MiB is 65 MiB.
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "app").await;
+    let id = holding(&rig, a.slot(), a.store).await;
+    assert_eq!(open_as(&rig, id, a.slot(), app).await.0, StatusCode::OK);
+    let g = rig.generation();
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) = commit_sized(
+        &rig,
+        id,
+        a.slot(),
+        a.store,
+        (g, 1),
+        Some(60 * MIB),
+        60 * MIB,
+        0,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    put_bytes(&rig, a.store, g, 2, vec![0; 10]);
+    // The store counts only the small upload above its newest.
+    sizes(&rig, a.store, 10, 0).await;
+    assert_eq!(
+        link_as(&rig, id, a.slot(), app, 1, 60 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _) =
+        commit_sized(&rig, id, a.slot(), app, (g, 1), Some(60 * MIB), 60 * MIB, 0).await;
+    assert_eq!(status, StatusCode::OK);
+    let after = format!(r#"{{"after":{{"generation":{g},"sequence":2}}}}"#);
+    for _ in 0..2 {
+        let (status, body) = open(&rig, id, a, &after).await;
+        assert_eq!(
+            (status, code(&body)),
+            (
+                StatusCode::INSUFFICIENT_STORAGE,
+                ("resource_exhausted".into(), Some("quota".into()))
+            )
+        );
+        assert_eq!(record(&rig, a.store).await.counted_bytes(), 10);
+    }
+    // Once the other store is forgotten down, the committed snapshot is handed out.
+    sizes(&rig, app, 0, 0).await;
+    let (status, body) = open(&rig, id, a, &after).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
+}
+
+/// While a restore waits, only the restore's own commit is spared the hard line.
+#[tokio::test]
+async fn a_restore_waiting_spares_only_its_own_commit() {
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    put_bytes(&rig, a.store, g - 1, 1, vec![0; 10]);
+    put_bytes(&rig, a.store, g - 1, 2, vec![0; 10]);
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(Newest {
+                generation: g - 1,
+                sequence: 2,
+            });
+            r.restore = Some(restore_of(g - 1, 1, now));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened(&body).restore);
+    // The account is far past its hard line through another store.
+    let app = rig.app(a.user, "big").await;
+    sizes(&rig, app, 500 * MIB, 0).await;
+    // Links are granted while the restore waits; a commit that is not the restore's is
+    // checked all the same.
+    assert_eq!(
+        link_as(&rig, id, a.slot(), a.store, 1, 70 * MIB).await.0,
+        StatusCode::OK
+    );
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 1), 70 * MIB, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    let target = (g - 1, 1);
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 2), 2 * MIB, Some(target)).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, 2 * MIB));
+}
+
+/// A commit of `name` whose object is `size` bytes, completing the restore of `restored`
+/// when given.
+async fn restore_commit(
+    rig: &Rig,
+    id: Uuid,
+    a: Account,
+    name: (u64, u64),
+    size: u64,
+    restored: Option<(u64, u64)>,
+) -> (StatusCode, http::HeaderMap, Bytes) {
+    let mut body = serde_json::json!({
+        "memoryCount": 1,
+        "namespaceCount": 1,
+        "sizeBytes": size,
+        "keepBytes": 0,
+    });
+    if let Some((g, s)) = restored {
+        body["restored"] = SnapshotName::new(g, s).unwrap().to_string().into();
+    }
+    put_bytes(rig, a.store, name.0, name.1, vec![0; size as usize]);
+    rig.broker_call(
+        id,
+        a.slot(),
+        Method::POST,
+        &paths::commit(a.store, name.1),
+        body.to_string(),
+    )
+    .await
+}
+
+/// A store whose restore of (g - 1, 1), `target` bytes, waits and is opened, while the
+/// account is far past its hard line (1 MiB cap, 65 MiB line) through another store.
+async fn restore_opened_past_the_line(rig: &Rig, target: u64) -> (Account, Uuid) {
+    let a = rig.account().await;
+    let g = rig.generation();
+    put_bytes(rig, a.store, g - 1, 1, vec![0; target as usize]);
+    put_bytes(rig, a.store, g - 1, 2, vec![0; 10]);
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(Newest {
+                generation: g - 1,
+                sequence: 2,
+            });
+            r.restore = Some(restore_of(g - 1, 1, now));
+            Ok::<(), StateError>(())
+        })
+        .await
+        .unwrap();
+    let id = warm_lease(rig, a.slot(), g).await;
+    let (status, body) = open_as(rig, id, a.slot(), a.store).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(opened(&body).restore);
+    let app = rig.app(a.user, "big").await;
+    sizes(rig, app, 500 * MIB, 0).await;
+    (a, id)
+}
+
+/// A restore's own commit is spared the hard line only up to its target's size (or what
+/// the store counts, if more) plus one chunk of room: hostile code cannot make it any
+/// size once the user asks for a restore.
+#[tokio::test]
+async fn a_restore_commit_is_spared_only_up_to_its_target_and_one_chunk() {
+    let rig = capped(MIB, MIB).await;
+    let (a, id) = restore_opened_past_the_line(&rig, 3 * MIB).await;
+    let g = rig.generation();
+    let target = Some((g - 1, 1));
+    let bound = 3 * MIB + knoggin_http::host::ROOM_CHUNK;
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 1), bound + 1, target).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::INSUFFICIENT_STORAGE,
+            ("resource_exhausted".into(), Some("quota".into()))
+        )
+    );
+    let r = record(&rig, a.store).await;
+    assert_eq!(
+        (
+            r.restore.is_some(),
+            r.newest.unwrap().sequence,
+            r.counted_bytes()
+        ),
+        (true, 2, 3 * MIB),
+        "nothing was written"
+    );
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 2), bound, target).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, bound));
+}
+
+/// An honest restore of a target far past the hard line, saved with a little more than
+/// it loaded, is still accepted.
+#[tokio::test]
+async fn an_honest_restore_of_a_large_target_is_accepted() {
+    let rig = capped(MIB, MIB).await;
+    let (a, id) = restore_opened_past_the_line(&rig, 80 * MIB).await;
+    let g = rig.generation();
+    let (status, _, body) = restore_commit(&rig, id, a, (g, 1), 81 * MIB, Some((g - 1, 1))).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let r = record(&rig, a.store).await;
+    assert_eq!((r.restore.is_none(), r.snapshot_bytes), (true, 81 * MIB));
+}
+
+/// Container code that lies: it calls `room`, `snapshots`, `commit` and `open` directly
+/// across 50 stores, with false sizes and `keepBytes`, uploads it never commits, and opens
+/// from below its newest, while the owner deletes stores and undoes it. The stores' newest
+/// committed objects, and what each holds live (what its last open handed out, or its
+/// newest commit since), never pass the hard line together, and no granted object does.
+#[tokio::test]
+async fn hostile_container_code_never_passes_the_hard_line() {
+    for seed in 1..=8 {
+        hostile_run(seed).await;
+    }
+}
+
+async fn hostile_run(seed: u64) {
+    let limit = 4 * MIB;
+    let hard = knoggin_server::broker::hard_line(limit);
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(limit),
+        memory_limit_bytes: 4 << 30,
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let mut stores = vec![a.store];
+    for i in 0..49 {
+        stores.push(rig.app(a.user, &format!("app {i}")).await);
+    }
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    for store in &stores {
+        assert_eq!(open_as(&rig, id, a.slot(), *store).await.0, StatusCode::OK);
+    }
+    let mut x: u64 = seed;
+    let mut next = move |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x % n
+    };
+    let mut sequence = vec![0_u64; stores.len()];
+    // Links granted and not committed yet, per store: (sequence, size).
+    let mut links: Vec<Vec<(u64, u64)>> = vec![Vec::new(); stores.len()];
+    // What each store holds live.
+    let mut live = vec![0_u64; stores.len()];
+    for round in 0..800 {
+        if round % 100 == 99 {
+            // Past the broker's calls per minute of one container.
+            rig.clock.advance(61_000);
+        }
+        // Mostly a few stores, so that one store's calls follow each other.
+        let i = match next(4) {
+            0 => next(stores.len() as u64),
+            _ => next(3),
+        } as usize;
+        let store = stores[i];
+        match next(6) {
+            0 => {
+                let ask = next(64 * MIB);
+                let (status, _, _) = rig
+                    .broker_call(
+                        id,
+                        a.slot(),
+                        Method::POST,
+                        &paths::room(store),
+                        format!(r#"{{"bytes":{ask}}}"#),
+                    )
+                    .await;
+                assert_eq!(status, StatusCode::OK, "seed {seed} round {round}");
+            }
+            1 => {
+                sequence[i] += 1;
+                let len = match next(2) {
+                    0 => next(limit),
+                    _ => next(hard + MIB),
+                };
+                let (status, _) = link_as(&rig, id, a.slot(), store, sequence[i], len).await;
+                if status == StatusCode::OK {
+                    assert!(len <= hard, "seed {seed} round {round}: a link of {len}");
+                    links[i].push((sequence[i], len));
+                }
+            }
+            // The store opened again, from its newest or from below any object it has.
+            2 => {
+                let prefix = names::snapshot_prefix(store);
+                let listed = rig.storage.list(&prefix).await.unwrap();
+                let body = match next(listed.len() as u64 + 1) as usize {
+                    0 => String::new(),
+                    k => {
+                        let n = names::name_in(&prefix, &listed[k - 1].key).unwrap();
+                        format!(
+                            r#"{{"after":{{"generation":{},"sequence":{}}}}}"#,
+                            n.generation(),
+                            n.sequence()
+                        )
+                    }
+                };
+                let (status, _, answer) = rig
+                    .broker_call(id, a.slot(), Method::POST, &paths::open(store), body)
+                    .await;
+                if status == StatusCode::OK {
+                    live[i] = opened(&answer).snapshot.map_or(0, |s| s.size_bytes);
+                }
+            }
+            // The owner deletes the store and undoes it.
+            5 => {
+                rig.stores
+                    .mark_deleted(a.user, store, rig.clock.now())
+                    .await
+                    .unwrap();
+                rig.stores
+                    .update(a.user, store, |r| {
+                        r.deleted_at_ms = None;
+                        Ok::<_, StateError>(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            // Any link still held is uploaded, and mostly committed, in any order, with a
+            // false claim and a false keep.
+            _ if !links[i].is_empty() => {
+                let pick = next(links[i].len() as u64) as usize;
+                let (s, len) = links[i].swap_remove(pick);
+                if next(3) == 0 {
+                    put_bytes(&rig, store, g, s, vec![0; len as usize]);
+                } else {
+                    let keep = next(u64::MAX / 2);
+                    let claimed = next(len + 1);
+                    let before = record(&rig, store).await.newest;
+                    commit_sized(&rig, id, a.slot(), store, (g, s), Some(len), claimed, keep).await;
+                    if record(&rig, store).await.newest != before {
+                        live[i] = len;
+                    }
+                }
+            }
+            _ => {}
+        }
+        // Thinning's part, so that the test's bucket stays small: nothing below the newest.
+        if let Some(n) = record(&rig, store).await.newest {
+            let newest = SnapshotName::new(n.generation, n.sequence).unwrap();
+            let prefix = names::snapshot_prefix(store);
+            for o in rig.storage.list(&prefix).await.unwrap() {
+                if names::name_in(&prefix, &o.key).is_some_and(|n| n < newest) {
+                    rig.storage.remove(&o.key);
+                }
+            }
+        }
+        // Per store, the larger of its newest committed object and what it holds live.
+        let mut held = 0;
+        for (k, s) in stores.iter().enumerate() {
+            let newest = match record(&rig, *s).await.newest {
+                Some(n) => {
+                    let name = SnapshotName::new(n.generation, n.sequence).unwrap();
+                    let key = names::snapshot_key(*s, name);
+                    rig.storage.get(&key).map_or(0, |b| b.len() as u64)
+                }
+                None => 0,
+            };
+            held += newest.max(live[k]);
+        }
+        assert!(
+            held <= hard,
+            "seed {seed} round {round}: the stores hold {held}"
+        );
+    }
 }

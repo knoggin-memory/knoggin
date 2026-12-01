@@ -42,7 +42,8 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 pub use backend::{
-    BackendError, OpenedStore, SealedSnapshot, SnapshotSource, StoreBackend, header_key,
+    BackendError, OpenedStore, Reserved, Room, RoomCommit, RoomLock, SealedSnapshot,
+    SnapshotSource, StoreBackend, header_key,
 };
 pub use embedder::{EmbedWaits, Embedder, Providers};
 pub use local::LocalBackend;
@@ -90,6 +91,12 @@ const UPLOAD_BLOCKED_RETRY: u32 = 60;
 const RESTORING_RETRY: u32 = 2;
 /// How long a forget waits for the snapshot that holds it before it answers `not_saved`.
 const FORGET_SAVE_WAIT: Duration = Duration::from_secs(20);
+/// Room is reserved at least this much at a time: about 470 memories of the measured shape.
+pub const ROOM_CHUNK: u64 = 4 << 20;
+/// The most one `reserve` asks for.
+const ROOM_CALL_MAX: u64 = 64 << 20;
+/// `Retry-After` of a write whose room could not be reserved.
+const ROOM_RETRY: u32 = 2;
 
 /// What a host is built with.
 #[derive(Debug, Clone)]
@@ -230,7 +237,10 @@ pub(crate) struct OpenStore {
     current: Mutex<ChangeCounters>,
     timers: Mutex<Timers>,
     wake: Notify,
-    estimated: AtomicU64,
+    /// The engine's size estimate; the room reads it too.
+    estimated: Arc<AtomicU64>,
+    /// The storage room reserved with the store's account.
+    room: Arc<Room>,
     memory_count: AtomicU64,
     pending: AtomicU64,
     embeddable: AtomicU64,
@@ -238,6 +248,9 @@ pub(crate) struct OpenStore {
     full: AtomicBool,
     read_only: AtomicBool,
     upload_blocked: AtomicBool,
+    /// A save was refused for the account's storage line: client writes are refused until
+    /// a save goes through; forgets are taken.
+    quota_blocked: AtomicBool,
     /// Opened from a snapshot an admin chose to restore, and no save of it committed yet:
     /// the store is saved at once and takes no client write until then, so that nothing
     /// is saved under a name the next open would pass over.
@@ -305,9 +318,12 @@ impl OpenStore {
         self.restoring.load(Ordering::Relaxed) || *lock(&self.current) != *lock(&self.saved)
     }
 
-    /// Refused a write for the budget, or served for reading only.
+    /// Refused a write for the budget or the storage allowance, served for reading only,
+    /// or blocked until a save goes through for the storage allowance.
     fn is_full(&self) -> bool {
-        self.full.load(Ordering::Relaxed) || self.read_only.load(Ordering::Relaxed)
+        self.full.load(Ordering::Relaxed)
+            || self.read_only.load(Ordering::Relaxed)
+            || self.quota_blocked.load(Ordering::Relaxed)
     }
 
     /// Notes what one operation changed and arms the timers for it.
@@ -479,6 +495,8 @@ struct Decoded {
     estimated: u64,
     /// The size of the snapshot it was read from.
     snapshot_bytes: Option<u64>,
+    /// The account's limit, from the backend's open.
+    quota_limit: Option<u64>,
 }
 
 /// Why loading one snapshot failed.
@@ -689,6 +707,7 @@ impl StoreHost {
                 next_sequence,
                 restore,
                 forget_epoch,
+                quota_limit,
                 snapshot,
             } = opened;
             // The counter never goes back: a restored commit always carries one above the
@@ -732,6 +751,7 @@ impl StoreHost {
                     summary: store.summary(),
                     estimated: store.estimated_bytes(),
                     snapshot_bytes,
+                    quota_limit,
                     store,
                 })
             })
@@ -740,7 +760,7 @@ impl StoreHost {
             match loaded {
                 Ok(decoded) => {
                     let restored = if restore { name } else { None };
-                    return Ok(self.install(
+                    let open = self.install(
                         id,
                         decoded,
                         key,
@@ -748,7 +768,9 @@ impl StoreHost {
                         generation,
                         next_sequence,
                         restored,
-                    ));
+                    );
+                    self.reserve_pending_vectors(&open);
+                    return Ok(open);
                 }
                 Err(LoadError::FormatTooNew) => {
                     return Err(OpenFailure::Locked(LockReason::FormatTooNew));
@@ -795,7 +817,17 @@ impl StoreHost {
             summary,
             estimated,
             snapshot_bytes,
+            quota_limit,
         } = decoded;
+        let estimated_now = Arc::new(AtomicU64::new(estimated));
+        let room = Arc::new(Room {
+            limit: quota_limit,
+            estimated: estimated_now.clone(),
+            state: tokio::sync::Mutex::new(backend::RoomState {
+                base: estimated,
+                ..backend::RoomState::default()
+            }),
+        });
         let concurrency = u32::try_from(self.config.limits.store_concurrency).unwrap_or(u32::MAX);
         let open = Arc::new(OpenStore {
             id,
@@ -816,7 +848,8 @@ impl StoreHost {
             current: Mutex::new(current),
             timers: Mutex::new(Timers::default()),
             wake: Notify::new(),
-            estimated: AtomicU64::new(estimated),
+            estimated: estimated_now,
+            room,
             memory_count: AtomicU64::new(summary.memory_count),
             pending: AtomicU64::new(summary.pending_embeddings),
             embeddable: AtomicU64::new(summary.embeddable),
@@ -824,6 +857,7 @@ impl StoreHost {
             full: AtomicBool::new(false),
             read_only: AtomicBool::new(false),
             upload_blocked: AtomicBool::new(false),
+            quota_blocked: AtomicBool::new(false),
             restoring: AtomicBool::new(restored.is_some()),
             dropped: AtomicBool::new(false),
             last_request: Mutex::new(Instant::now()),
@@ -877,7 +911,7 @@ impl StoreHost {
                 "Too many snapshot uploads; try again later",
             )
             .with_retry_after(UPLOAD_BLOCKED_RETRY),
-            BackendError::NameTaken | BackendError::Unavailable => {
+            BackendError::NameTaken | BackendError::OverQuota | BackendError::Unavailable => {
                 tracing::warn!(store_id = %id, kind = e.kind(), "opening a store failed");
                 ApiError::unavailable(2)
             }
@@ -913,9 +947,96 @@ impl StoreHost {
         list
     }
 
-    /// Refuses a client write over the budget, on a read-only store, or while uploads
-    /// are blocked.
-    fn admit(&self, open: &OpenStore, kind: WriteKind) -> Result<(), ApiError> {
+    /// The bytes one vector of the running model takes in a snapshot: four per value and
+    /// the ID of its memory.
+    fn vector_bytes(&self) -> u64 {
+        u64::from(self.config.model.dimensions)
+            .saturating_mul(4)
+            .saturating_add(16)
+    }
+
+    /// After a load with pending embeddings, under a cap: reserves the room their vectors
+    /// take once they land, as the open cleared every reservation. Not room for client
+    /// writes, and the answer is not used: an account without that room fills a little
+    /// past its limit, within the hard line.
+    fn reserve_pending_vectors(&self, open: &Arc<OpenStore>) {
+        let pending = open.pending.load(Ordering::Relaxed);
+        if open.room.limit.is_none() || pending == 0 {
+            return;
+        }
+        let bytes = pending
+            .saturating_mul(self.vector_bytes())
+            .min(ROOM_CALL_MAX);
+        let (backend, open) = (self.backend.clone(), open.clone());
+        self.own(tokio::spawn(async move {
+            let _state = open.room.state.lock().await;
+            if let Err(e) = backend.reserve(open.id, bytes).await {
+                tracing::warn!(store_id = %open.id, kind = e.kind(), "reserving room for pending vectors failed");
+            }
+        }));
+    }
+
+    /// Makes sure the store has more than `need` bytes of room left, reserving more with
+    /// its account when it has not: the missing room, `need` and one chunk. Answers the
+    /// room left afterwards, which may be `need` or less when the account is full.
+    /// Unlimited without a cap. A backend failure is `unavailable`: a write whose room
+    /// cannot be reserved is not accepted.
+    async fn ensure_room(&self, open: &OpenStore, need: u64) -> Result<u64, ApiError> {
+        if open.room.limit.is_none() {
+            return Ok(u64::MAX);
+        }
+        let mut state = open.room.state.lock().await;
+        let estimated = open.estimated.load(Ordering::Relaxed);
+        let left = state.left(estimated);
+        if left > need {
+            return Ok(left);
+        }
+        let growth = estimated.saturating_sub(state.base);
+        let ask = growth
+            .saturating_add(need)
+            .saturating_add(ROOM_CHUNK)
+            .saturating_sub(state.granted)
+            .min(ROOM_CALL_MAX);
+        match self.backend.reserve(open.id, ask).await {
+            Ok(reserved) => {
+                state.granted = state.granted.saturating_add(reserved.granted.min(ask));
+                state.last = Some(reserved);
+                Ok(state.left(estimated))
+            }
+            Err(e) => {
+                drop(state);
+                tracing::warn!(store_id = %open.id, kind = e.kind(), "reserving room failed");
+                match e {
+                    BackendError::LeaseLost => self.on_lease_lost(),
+                    BackendError::Deleted => return Err(ApiError::store_deleting()),
+                    _ => {}
+                }
+                Err(ApiError::unavailable(ROOM_RETRY))
+            }
+        }
+    }
+
+    /// The refusal for the storage allowance, with the account's figures from the store's
+    /// last reserve. With none since the open (a save refused right after it), the figures
+    /// are asked for with an empty reserve; when that fails the write is `unavailable`.
+    async fn quota_error(&self, open: &OpenStore) -> ApiError {
+        let mut state = open.room.state.lock().await;
+        let r = match state.last {
+            Some(r) => r,
+            None => match self.backend.reserve(open.id, 0).await {
+                Ok(r) => *state.last.insert(r),
+                Err(e) => {
+                    tracing::warn!(store_id = %open.id, kind = e.kind(), "reading the storage figures failed");
+                    return ApiError::unavailable(ROOM_RETRY);
+                }
+            },
+        };
+        ApiError::quota(r.used, r.limit)
+    }
+
+    /// Refuses a client write over the budget, on a read-only store, while uploads are
+    /// blocked, or when the store's account has no storage room left.
+    async fn admit(&self, open: &OpenStore, kind: WriteKind) -> Result<(), ApiError> {
         if kind == WriteKind::Bookkeeping {
             return Ok(());
         }
@@ -935,6 +1056,16 @@ impl StoreHost {
         {
             open.full.store(true, Ordering::Relaxed);
             return Err(ApiError::resource_exhausted());
+        }
+        // ponytail: admit does not know how large the write is, so a write accepted with a
+        // little room left can overdraw by at most one request per store; the hard-line
+        // margin covers it. Pass the request's body length as "need" to remove that.
+        if kind == WriteKind::Client
+            && open.room.limit.is_some()
+            && (open.quota_blocked.load(Ordering::Relaxed) || self.ensure_room(open, 0).await? == 0)
+        {
+            open.full.store(true, Ordering::Relaxed);
+            return Err(self.quota_error(open).await);
         }
         Ok(())
     }
@@ -986,7 +1117,7 @@ impl StoreHost {
         }
         // After the gate, so that writes queued behind one another each see the total
         // the one before them left.
-        self.admit(open, kind)?;
+        self.admit(open, kind).await?;
         let store = open.store.clone();
         let watcher = open.clone();
         let out = tokio::task::spawn_blocking(move || {
@@ -1105,9 +1236,26 @@ impl StoreHost {
             .acquire()
             .await
             .map_err(|_| BackendError::Unavailable)?;
-        schedule::snapshot(self, open).await?;
+        match schedule::snapshot(self, open).await {
+            Ok(()) => {}
+            Err(BackendError::OverQuota) if self.only_bookkeeping_unsaved(open) => {}
+            Err(e) => return Err(e),
+        }
         self.drop_open(open);
         Ok(())
+    }
+
+    /// Whether only bookkeeping (access history, embedding results) is unsaved: a store
+    /// whose save is refused for the storage line may then go without it, so an account
+    /// over its line does not keep every store it reads open. Nothing a client wrote is
+    /// lost.
+    fn only_bookkeeping_unsaved(&self, open: &Arc<OpenStore>) -> bool {
+        let (current, saved) = (*lock(&open.current), *lock(&open.saved));
+        if current.content != saved.content || current.forgets != saved.forgets {
+            return false;
+        }
+        tracing::info!(store_id = %open.id, kind = "over_quota", "a store closed without saving its bookkeeping");
+        true
     }
 
     /// One final snapshot of every open store with unsaved changes of either kind (park,
@@ -1116,8 +1264,12 @@ impl StoreHost {
     pub async fn save_all(&self) -> Vec<(StoreId, BackendError)> {
         let mut failed = Vec::new();
         for open in self.open_list() {
-            if let Err(e) = schedule::snapshot(self, &open).await {
-                failed.push((open.id, e));
+            match schedule::snapshot(self, &open).await {
+                Ok(()) => {}
+                Err(BackendError::OverQuota) if self.only_bookkeeping_unsaved(&open) => {
+                    self.drop_open(&open);
+                }
+                Err(e) => failed.push((open.id, e)),
             }
         }
         failed
@@ -1319,6 +1471,9 @@ fn read_snapshot(
         })?;
     Ok((store, reader.read))
 }
+
+#[cfg(test)]
+mod quota_tests;
 
 #[cfg(test)]
 mod tests {

@@ -4,6 +4,8 @@
 
 use std::fmt;
 use std::io::Read;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use knoggin_core::StoreId;
@@ -31,6 +33,103 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
     /// the snapshot is saved for good: on the server uploaded and recorded as the newest,
     /// locally linked under its name with the folder synced.
     async fn save(&self, store: StoreId, snapshot: SealedSnapshot) -> Result<(), BackendError>;
+
+    /// Reserves up to `bytes` more for `store` with whoever counts its account. Answers what
+    /// was granted, which may be less or nothing. Called only for a store opened with a
+    /// `quota_limit`.
+    async fn reserve(&self, store: StoreId, bytes: u64) -> Result<Reserved, BackendError>;
+}
+
+/// What a `reserve` granted, and the account's figures after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reserved {
+    /// Bytes granted, at most the bytes asked for.
+    pub granted: u64,
+    /// The account's usage, reserved room included.
+    pub used: u64,
+    /// The account's limit.
+    pub limit: u64,
+}
+
+/// The storage room one open store holds with its account, in bytes of the engine's
+/// estimate. A client write is accepted only with room left, and a commit sets what the
+/// store keeps reserved.
+#[derive(Debug)]
+pub struct Room {
+    /// The account's limit; `None` when no cap applies.
+    pub(crate) limit: Option<u64>,
+    /// The store's estimate, as the host keeps it.
+    pub(crate) estimated: Arc<AtomicU64>,
+    /// One reserve or one commit at a time for this store.
+    pub(crate) state: tokio::sync::Mutex<RoomState>,
+}
+
+/// What a store has reserved since its last committed snapshot.
+#[derive(Debug, Default)]
+pub(crate) struct RoomState {
+    /// The estimate when the last committed snapshot was encoded; at open, after the load.
+    pub(crate) base: u64,
+    /// Reserved since `base`.
+    pub(crate) granted: u64,
+    /// The last answer of `reserve`, for the refusal's figures.
+    pub(crate) last: Option<Reserved>,
+}
+
+impl RoomState {
+    /// The room left at estimate `estimated`: what was granted less the growth since `base`.
+    pub(crate) fn left(&self, estimated: u64) -> u64 {
+        self.granted
+            .saturating_sub(estimated.saturating_sub(self.base))
+    }
+}
+
+/// The room figures one snapshot's commit carries.
+#[derive(Debug)]
+pub struct RoomCommit {
+    pub(crate) room: Arc<Room>,
+    /// The estimate when the snapshot was encoded.
+    pub(crate) encoded: u64,
+    /// The vectors of the embeddings that were pending when it was encoded: the estimate
+    /// counts them, the snapshot does not hold them yet.
+    pub(crate) pending_bytes: u64,
+}
+
+impl RoomCommit {
+    /// Takes the store's room lock for the commit: no `reserve` of the store runs until the
+    /// lock is dropped. Take it right before the commit call.
+    pub async fn lock(&self) -> RoomLock<'_> {
+        let state = self.room.state.lock().await;
+        let now = self.room.estimated.load(Ordering::Relaxed);
+        RoomLock {
+            state,
+            encoded: self.encoded,
+            growth: now.saturating_sub(self.encoded),
+            pending_bytes: self.pending_bytes,
+        }
+    }
+}
+
+/// The store's room lock, held across one commit.
+#[derive(Debug)]
+pub struct RoomLock<'a> {
+    state: tokio::sync::MutexGuard<'a, RoomState>,
+    encoded: u64,
+    growth: u64,
+    pending_bytes: u64,
+}
+
+impl RoomLock<'_> {
+    /// What the commit keeps reserved: the growth since the encode, and the pending vectors.
+    pub fn keep(&self) -> u64 {
+        self.growth.saturating_add(self.pending_bytes)
+    }
+
+    /// The commit went through: room now counts from the committed snapshot, with the
+    /// growth since its encode kept.
+    pub fn committed(mut self) {
+        self.state.base = self.encoded;
+        self.state.granted = self.growth;
+    }
 }
 
 /// What `open` hands the host.
@@ -52,6 +151,9 @@ pub struct OpenedStore {
     /// The store record's forget counter. The host raises the loaded store's counter to it
     /// (one more on a restore), so the counter never goes back.
     pub forget_epoch: u64,
+    /// The limit of the store's account. `None`: no cap applies, the host never calls
+    /// `reserve` and every commit keeps nothing reserved.
+    pub quota_limit: Option<u64>,
     /// The snapshot to load, or none for a new store.
     pub snapshot: Option<SnapshotSource>,
 }
@@ -63,6 +165,7 @@ impl fmt::Debug for OpenedStore {
             .field("next_sequence", &self.next_sequence)
             .field("restore", &self.restore)
             .field("forget_epoch", &self.forget_epoch)
+            .field("quota_limit", &self.quota_limit)
             .field("snapshot", &self.snapshot.as_ref().map(|s| s.name))
             .finish_non_exhaustive()
     }
@@ -130,6 +233,8 @@ pub struct SealedSnapshot {
     pub restored: Option<SnapshotName>,
     /// The store's forget counter in this snapshot.
     pub forget_epoch: u64,
+    /// With a cap: the room figures that the commit sends, under the store's room lock.
+    pub room: Option<RoomCommit>,
 }
 
 impl fmt::Debug for SealedSnapshot {
@@ -160,6 +265,10 @@ pub enum BackendError {
     /// upload goes through.
     #[error("the upload budget is used up")]
     OverBudget,
+    /// The upload would put the account past its hard storage line: keep the changes,
+    /// take no client writes until a save goes through.
+    #[error("the storage allowance is used up")]
+    OverQuota,
     /// The store cannot be opened.
     #[error("the store is locked")]
     Locked(LockReason),
@@ -179,6 +288,7 @@ impl BackendError {
             Self::LeaseLost => "lease_lost",
             Self::Deleted => "deleted",
             Self::OverBudget => "over_budget",
+            Self::OverQuota => "over_quota",
             Self::Locked(_) => "locked",
             Self::Unavailable => "unavailable",
             Self::Internal => "internal",

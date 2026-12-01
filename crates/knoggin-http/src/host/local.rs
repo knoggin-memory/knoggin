@@ -7,12 +7,18 @@
 //! `newest` in one update); other saves reach the record within a minute. Thinning runs
 //! after every save, at open and from `thin_all`: the record's forget rules first, so
 //! older files go 24 to 25 hours after a forget, then the 3 newest files and one per day.
+//!
+//! With a storage limit (`set_quota`), the store sizes and reservations live in memory
+//! under one mutex: usage is every store of the user, the open ones by their figures here,
+//! the others by their records. There is no hard line locally: every program running as
+//! the user can write the data folder.
 
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -22,10 +28,12 @@ use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::container::{self, ContainerError, Header};
 use knoggin_crypto::{KeyError, KeyProvider, KeyScope};
-use knoggin_state::record::{Newest, StoreRecord};
+use knoggin_state::record::{Account, Newest, StoreRecord};
 use knoggin_state::{Clock, StateError, Stores};
 
-use super::backend::{BackendError, OpenedStore, SealedSnapshot, SnapshotSource, header_key};
+use super::backend::{
+    BackendError, OpenedStore, Reserved, SealedSnapshot, SnapshotSource, header_key,
+};
 use crate::error::LockReason;
 
 /// How many of a store's newest files are always kept.
@@ -41,6 +49,8 @@ pub struct LocalBackend {
     records: Stores,
     retention_days: u32,
     clock: Clock,
+    /// `limits.stored_bytes_per_user`; 0 is no limit.
+    quota: AtomicU64,
     saves: Mutex<HashMap<StoreId, Tracked>>,
 }
 
@@ -52,14 +62,18 @@ impl std::fmt::Debug for LocalBackend {
     }
 }
 
-/// Per store: its owner, the name and the forget counter its record holds, and the last
-/// save, which a flush writes into the record.
+/// Per store: its owner, the name and the forget counter its record holds, the last
+/// save, which a flush writes into the record, and its size and reserved room.
 #[derive(Clone)]
 struct Tracked {
     user: UserId,
     recorded: Option<SnapshotName>,
     forget_epoch: u64,
     last: Option<LastSave>,
+    /// The size of the newest snapshot file.
+    snapshot_bytes: u64,
+    /// Room reserved since.
+    reserved: u64,
 }
 
 /// The figures of one save.
@@ -71,6 +85,8 @@ struct LastSave {
     last_write_ms: Option<i64>,
     last_write_client: Option<String>,
     forget_epoch: u64,
+    /// The file's size.
+    len: u64,
 }
 
 impl LocalBackend {
@@ -89,8 +105,19 @@ impl LocalBackend {
             records,
             retention_days,
             clock,
+            quota: AtomicU64::new(0),
             saves: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Sets `limits.stored_bytes_per_user`: the most a user may store, over every store of
+    /// theirs. `None` (the default) is no limit. Read at each open.
+    pub fn set_quota(&self, limit: Option<u64>) {
+        self.quota.store(limit.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    fn quota(&self) -> Option<u64> {
+        Some(self.quota.load(Ordering::Relaxed)).filter(|l| *l > 0)
     }
 
     /// The folder of one store's snapshot files.
@@ -134,6 +161,7 @@ impl LocalBackend {
                     return Ok::<(), StateError>(());
                 }
                 r.newest = Some(name);
+                r.snapshot_bytes = save.len;
                 r.memory_count = save.memory_count;
                 r.namespace_count = save.namespace_count;
                 r.last_write_ms = save.last_write_ms;
@@ -152,17 +180,28 @@ impl LocalBackend {
         self.saves.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn remember_open(&self, store: StoreId, record: &StoreRecord, recorded: Option<SnapshotName>) {
+    /// Notes an open, which counts the store at the size of the file it loads with nothing
+    /// reserved.
+    fn remember_open(
+        &self,
+        store: StoreId,
+        record: &StoreRecord,
+        recorded: Option<SnapshotName>,
+        size: u64,
+    ) {
         let mut saves = self.saves();
         let t = saves.entry(store).or_insert(Tracked {
             user: record.user_id,
             recorded,
             forget_epoch: record.forget_epoch,
             last: None,
+            snapshot_bytes: 0,
+            reserved: 0,
         });
         t.user = record.user_id;
         t.recorded = t.recorded.max(recorded);
         t.forget_epoch = t.forget_epoch.max(record.forget_epoch);
+        (t.snapshot_bytes, t.reserved) = (size, 0);
     }
 
     /// Thins one store's files by its record at `now_ms`. Thinning is tidying: a failure is
@@ -240,6 +279,23 @@ impl LocalBackend {
     }
 }
 
+/// The usage of a user's account: each of their stores that is not shared, by its
+/// figures here when this process has opened it, else by its record. Deleted stores
+/// count until they are erased.
+fn used(saves: &HashMap<StoreId, Tracked>, user: UserId, records: &[StoreRecord]) -> u64 {
+    records
+        .iter()
+        .filter(|r| r.account() == Account::Owner(user))
+        .map(|r| match saves.get(&r.id) {
+            Some(t) => t
+                .snapshot_bytes
+                .saturating_add(t.reserved)
+                .saturating_add(r.kept_bytes),
+            None => r.used_bytes(),
+        })
+        .fold(0, u64::saturating_add)
+}
+
 fn state_error(e: &StateError) -> BackendError {
     tracing::warn!(kind = %state_kind(e), "the state database failed");
     BackendError::Unavailable
@@ -276,10 +332,15 @@ impl super::backend::StoreBackend for LocalBackend {
             self.thin_store(&record, (self.clock)()).await;
         }
         let dir = self.store_dir(store);
-        let (generation, snapshot, header) =
-            tokio::task::spawn_blocking(move || pick(&dir, floor, after))
-                .await
-                .map_err(|e| joined(&e))??;
+        let (generation, snapshot, header, size) = tokio::task::spawn_blocking(move || {
+            let (generation, snapshot, header) = pick(&dir, floor, after)?;
+            let size = snapshot.as_ref().map_or(0, |s| {
+                fs::metadata(dir.join(s.name.file_name())).map_or(0, |m| m.len())
+            });
+            Ok::<_, BackendError>((generation, snapshot, header, size))
+        })
+        .await
+        .map_err(|e| joined(&e))??;
         let key_failed = |e: KeyError| match e {
             KeyError::UnknownMasterKey { .. } => BackendError::Locked(LockReason::MasterKeyMissing),
             _ => BackendError::Unavailable,
@@ -294,7 +355,7 @@ impl super::backend::StoreBackend for LocalBackend {
         // A new data key for what this open writes.
         let scope = KeyScope { store, generation };
         let (key, wrapped) = self.keys.generate(scope).await.map_err(key_failed)?;
-        self.remember_open(store, &record, floor);
+        self.remember_open(store, &record, floor, size);
         Ok(OpenedStore {
             key,
             wrapped,
@@ -303,6 +364,7 @@ impl super::backend::StoreBackend for LocalBackend {
             next_sequence: 1,
             restore: false,
             forget_epoch: record.forget_epoch,
+            quota_limit: self.quota(),
             snapshot,
         })
     }
@@ -312,11 +374,13 @@ impl super::backend::StoreBackend for LocalBackend {
         let SealedSnapshot {
             name,
             chunks,
+            len,
             memory_count,
             namespace_count,
             last_write_at,
             last_write_client,
             forget_epoch,
+            room,
             ..
         } = snapshot;
         tokio::task::spawn_blocking(move || write_file(&dir, name, chunks))
@@ -329,11 +393,24 @@ impl super::backend::StoreBackend for LocalBackend {
             last_write_ms: last_write_at.map(|t| t.millis()),
             last_write_client,
             forget_epoch,
+            len,
         };
+        // The commit: the store counts at the file's size, keeping reserved at most the
+        // room it held beyond it.
+        let lock = match &room {
+            Some(room) => Some(room.lock().await),
+            None => None,
+        };
+        let keep = lock.as_ref().map_or(0, |l| l.keep());
         let holds_forget = self.saves().get_mut(&store).map(|t| {
             t.last = Some(save.clone());
+            let counted = t.snapshot_bytes.saturating_add(t.reserved);
+            (t.snapshot_bytes, t.reserved) = (len, keep.min(counted.saturating_sub(len)));
             (t.user, forget_epoch > t.forget_epoch)
         });
+        if let Some(lock) = lock {
+            lock.committed();
+        }
         // A new forget reaches the record now, so an unreadable newest file locks the store
         // instead of falling back to a file that still holds the memory. If the write fails
         // the save still stands; the next flush writes it within a minute.
@@ -346,6 +423,44 @@ impl super::backend::StoreBackend for LocalBackend {
             self.thin_store(&record.value, (self.clock)()).await;
         }
         Ok(())
+    }
+
+    async fn reserve(&self, store: StoreId, bytes: u64) -> Result<Reserved, BackendError> {
+        let Some(limit) = self.quota() else {
+            return Ok(Reserved {
+                granted: bytes,
+                used: 0,
+                limit: 0,
+            });
+        };
+        let user = self
+            .saves()
+            .get(&store)
+            .map(|t| t.user)
+            .ok_or(BackendError::Unavailable)?;
+        let records: Vec<StoreRecord> = self
+            .records
+            .list(user)
+            .await
+            .map_err(|e| state_error(&e))?
+            .into_iter()
+            .map(|r| r.value)
+            .collect();
+        // One process and one mutex: the figures cannot change between the add and the
+        // check.
+        let mut saves = self.saves();
+        let t = saves.get_mut(&store).ok_or(BackendError::Unavailable)?;
+        t.reserved = t.reserved.saturating_add(bytes);
+        let used = used(&saves, user, &records);
+        let back = used.saturating_sub(limit).min(bytes);
+        if let Some(t) = saves.get_mut(&store) {
+            t.reserved = t.reserved.saturating_sub(back);
+        }
+        Ok(Reserved {
+            granted: bytes - back,
+            used: used - back,
+            limit,
+        })
     }
 }
 
@@ -547,6 +662,101 @@ fn thin(dir: &Path, rules: &ThinRules<'_>, now_ms: i64) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::backend::StoreBackend;
+    use crate::testing::{TestHost, fake_config};
+
+    const MIB: u64 = 1 << 20;
+
+    async fn local(quota: Option<u64>) -> (tempfile::TempDir, TestHost) {
+        let dir = tempfile::tempdir().unwrap();
+        let t = TestHost::new(dir.path(), fake_config(), true, Default::default()).await;
+        t.backend.set_quota(quota);
+        (dir, t)
+    }
+
+    /// Sets a store record's figures through the state layer.
+    async fn figures(t: &TestHost, store: StoreId, snapshot: u64, reserved: u64, kept: u64) {
+        t.stores
+            .update(t.user, store, |r| {
+                (r.snapshot_bytes, r.reserved_bytes, r.kept_bytes) = (snapshot, reserved, kept);
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn usage_sums_every_store_of_the_user_with_open_stores_overlaid() {
+        let (_dir, t) = local(Some(100 * MIB)).await;
+        // The record says 50 MiB, but the store has no file: once open it counts what this
+        // process saw, nothing, and its record's kept snapshots.
+        figures(&t, t.store, 50 * MIB, 7 * MIB, MIB).await;
+        let app = t.new_store("app").await;
+        figures(&t, app, 10 * MIB, 2 * MIB, MIB).await;
+        // A shared app is an account of its own.
+        let shared = t.new_store("shared").await;
+        t.stores
+            .update(t.user, shared, |r| {
+                (r.shared, r.snapshot_bytes) = (true, 40 * MIB);
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+        t.backend.open(t.store, None).await.unwrap();
+        let r = t.backend.reserve(t.store, MIB).await.unwrap();
+        assert_eq!((r.granted, r.used, r.limit), (MIB, 15 * MIB, 100 * MIB));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_store_counts_until_it_is_erased() {
+        let (_dir, t) = local(Some(100 * MIB)).await;
+        let app = t.new_store("deleted").await;
+        figures(&t, app, 10 * MIB, 0, 0).await;
+        t.stores
+            .mark_deleted(t.user, app, t.clock.now())
+            .await
+            .unwrap();
+        t.backend.open(t.store, None).await.unwrap();
+        let r = t.backend.reserve(t.store, MIB).await.unwrap();
+        assert_eq!((r.granted, r.used), (MIB, 11 * MIB));
+    }
+
+    #[tokio::test]
+    async fn a_grant_stops_at_the_limit() {
+        let (_dir, t) = local(Some(10 * MIB)).await;
+        let app = t.new_store("app").await;
+        figures(&t, app, 9 * MIB, 0, 0).await;
+        t.backend.open(t.store, None).await.unwrap();
+        let r = t.backend.reserve(t.store, 4 * MIB).await.unwrap();
+        assert_eq!((r.granted, r.used, r.limit), (MIB, 10 * MIB, 10 * MIB));
+        let r = t.backend.reserve(t.store, 1).await.unwrap();
+        assert_eq!((r.granted, r.used), (0, 10 * MIB));
+        // Only the grant stays reserved.
+        assert_eq!(t.backend.saves()[&t.store].reserved, MIB);
+    }
+
+    #[tokio::test]
+    async fn flush_writes_snapshot_bytes() {
+        let (_dir, t) = local(None).await;
+        let ctx = t.ctx(crate::Permissions::READ_WRITE);
+        let memory = serde_json::from_value(serde_json::json!({ "summary": "one" })).unwrap();
+        t.host.store_memory(&ctx, memory, None).await.unwrap();
+        assert!(t.host.save_all().await.is_empty());
+        let file = fs::read_dir(t.backend.store_dir(t.store))
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .next()
+            .unwrap();
+        assert!(file > 0);
+        let record = |t: &TestHost| {
+            let stores = t.stores.clone();
+            let store = t.store;
+            async move { stores.get(store).await.unwrap().unwrap().value }
+        };
+        assert_eq!(record(&t).await.snapshot_bytes, 0, "not written before");
+        t.backend.flush_records().await.unwrap();
+        assert_eq!(record(&t).await.snapshot_bytes, file);
+    }
 
     fn touch(dir: &Path, g: u64, s: u64) -> SnapshotName {
         let name = SnapshotName::new(g, s).unwrap();

@@ -32,6 +32,8 @@ const MEMORY_OVERHEAD_BYTES: u64 = 300;
 const EDGE_BYTES: u64 = 100;
 /// Fixed part of the size estimate of each idempotency entry.
 const IDEMPOTENCY_OVERHEAD_BYTES: u64 = 200;
+/// Fixed part of the size estimate of each namespace.
+const NAMESPACE_OVERHEAD_BYTES: u64 = 200;
 
 /// The size estimate of one memory: three copies of its text, four bytes per vector
 /// value unless it is a ghost (counted before the vector lands), and a fixed overhead.
@@ -46,6 +48,14 @@ fn memory_bytes(memory: &Memory, dimensions: usize) -> u64 {
         .saturating_mul(3)
         .saturating_add(vector)
         .saturating_add(MEMORY_OVERHEAD_BYTES)
+}
+
+/// The size estimate of one namespace: three copies of its name (the namespace and its two
+/// name indexes) and a fixed overhead for its ID, time, policy and counts.
+fn namespace_bytes(namespace: &Namespace) -> u64 {
+    (namespace.name.len() as u64)
+        .saturating_mul(3)
+        .saturating_add(NAMESPACE_OVERHEAD_BYTES)
 }
 
 fn entry_bytes(entry: &IdempotencyEntry) -> u64 {
@@ -423,6 +433,9 @@ impl Store {
         self.names
             .insert(namespace.name.to_ascii_lowercase(), namespace.id);
         self.ordered.insert(namespace.name.clone(), namespace.id);
+        self.estimated_bytes = self
+            .estimated_bytes
+            .saturating_add(namespace_bytes(&namespace));
         self.namespaces.insert(namespace.id, namespace);
         true
     }
@@ -436,6 +449,7 @@ impl Store {
         let gone = self.namespaces.remove(&id)?;
         self.names.remove(&gone.name.to_ascii_lowercase());
         self.ordered.remove(&gone.name);
+        self.estimated_bytes = self.estimated_bytes.saturating_sub(namespace_bytes(&gone));
         Some(gone)
     }
 
@@ -464,9 +478,14 @@ impl Store {
             .idempotency
             .values()
             .fold(0_u64, |acc, e| acc.saturating_add(entry_bytes(e)));
+        let namespaces = self
+            .namespaces
+            .values()
+            .fold(0_u64, |acc, n| acc.saturating_add(namespace_bytes(n)));
         memories
             .saturating_add(EDGE_BYTES.saturating_mul(self.graph.len() as u64))
             .saturating_add(entries)
+            .saturating_add(namespaces)
     }
 
     /// Builds every index again from the memories, edges and vectors alone: the tag,
@@ -775,7 +794,9 @@ mod tests {
         assert_eq!(s.namespace_by_name("DEFAULT").unwrap().id, ns.id);
         assert!(s.namespace_by_name("nope").is_none());
         assert_eq!(s.summary().namespace_count, 1);
-        assert_eq!(s.estimated_bytes(), 0);
+        // The default namespace alone: its name three times and the fixed part.
+        assert_eq!(s.estimated_bytes(), 3 * 7 + NAMESPACE_OVERHEAD_BYTES);
+        assert_eq!(s.estimated_bytes(), s.estimate_from_scratch());
         assert_eq!(s.model().id, "fake-64");
     }
 
@@ -977,6 +998,21 @@ mod tests {
         s.update_memory(mid(1), |m| m.is_permastore = true);
         assert_eq!(s.namespace_counts(ns).permastore, 1);
         assert_matches_rebuild(&mut s);
+    }
+
+    #[test]
+    fn a_namespace_counts_toward_the_estimate_until_it_is_removed() {
+        let mut s = store();
+        let before = s.estimated_bytes();
+        let work = second_namespace(&mut s);
+        let name = s.namespace(work).unwrap().name.len() as u64;
+        assert_eq!(
+            s.estimated_bytes(),
+            before + 3 * name + NAMESPACE_OVERHEAD_BYTES
+        );
+        assert_eq!(s.estimated_bytes(), s.estimate_from_scratch());
+        assert!(s.remove_namespace(work).is_some());
+        assert_eq!(s.estimated_bytes(), before);
     }
 
     #[test]

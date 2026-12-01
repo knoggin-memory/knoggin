@@ -1341,3 +1341,201 @@ async fn a_store_that_just_moved_away_is_unavailable_not_deleting() {
     let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(v["error"]["code"], "store_deleting");
 }
+
+// ---- The storage allowance ----
+
+/// Saves one memory of 60,000 bytes of text in `store`: the status and the body.
+async fn save_big(
+    c: &support::Container,
+    user: knoggin_core::UserId,
+    store: knoggin_core::StoreId,
+    i: usize,
+) -> (StatusCode, Bytes) {
+    let body = serde_json::json!({
+        "summary": format!("memory {i}"),
+        "fullText": "x".repeat(60_000),
+    })
+    .to_string();
+    let (status, _, body) = c
+        .forward(user, store, Method::POST, "/v1/memories", body)
+        .await;
+    (status, body)
+}
+
+/// Saves until a write is refused; the IDs saved and the refusal.
+async fn fill(
+    c: &support::Container,
+    user: knoggin_core::UserId,
+    store: knoggin_core::StoreId,
+) -> (Vec<String>, Bytes) {
+    let mut ids = Vec::new();
+    loop {
+        assert!(ids.len() < 300, "never refused");
+        let (status, body) = save_big(c, user, store, ids.len()).await;
+        if status != StatusCode::CREATED {
+            assert_eq!(
+                status,
+                StatusCode::INSUFFICIENT_STORAGE,
+                "{}",
+                String::from_utf8_lossy(&body)
+            );
+            return (ids, body);
+        }
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        ids.push(v["id"].as_str().unwrap().to_owned());
+    }
+}
+
+fn reason(body: &Bytes) -> (String, String) {
+    let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+    (
+        v["error"]["code"].as_str().unwrap().to_owned(),
+        v["error"]["reason"].as_str().unwrap_or_default().to_owned(),
+    )
+}
+
+/// One MCP tool call forwarded to the container; the tool result's JSON.
+async fn mcp(
+    c: &support::Container,
+    a: support::Account,
+    tool: &str,
+    args: serde_json::Value,
+) -> serde_json::Value {
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": tool, "arguments": args, "_meta": {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { "name": "test", "version": "1" },
+            "io.modelcontextprotocol/clientCapabilities": {} } } });
+    let mut req = c.request(a.user, a.store, Method::POST, "/mcp", body.to_string());
+    for (name, value) in [
+        ("mcp-method", "tools/call"),
+        ("mcp-protocol-version", "2026-07-28"),
+        ("mcp-name", tool),
+    ] {
+        req.headers_mut().insert(name, value.parse().unwrap());
+    }
+    let (status, _, body) = c.send(req).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn a_container_whose_account_is_full_refuses_rest_and_mcp_writes_until_a_forget() {
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(1 << 20),
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    c.claim(a.slot(), g, settings(600, GIB)).await;
+    let (ids, refused) = fill(&c, a.user, a.store).await;
+    assert!(ids.len() >= 2, "{} saved", ids.len());
+    assert_eq!(
+        reason(&refused),
+        ("resource_exhausted".into(), "quota".into())
+    );
+    let v = mcp(
+        &c,
+        a,
+        "store_memory",
+        serde_json::json!({ "summary": "by mcp" }),
+    )
+    .await;
+    assert_eq!(v["result"]["isError"], true, "{v}");
+    let text = v["result"]["content"][0]["text"].as_str().unwrap();
+    let error: serde_json::Value = serde_json::from_str(text).unwrap();
+    assert_eq!(
+        (&error["error"]["code"], &error["error"]["reason"]),
+        (&"resource_exhausted".into(), &"quota".into()),
+        "{v}"
+    );
+    // A forget is taken and saved, and the room it makes takes the next write.
+    let (status, _, body) = c
+        .forward(
+            a.user,
+            a.store,
+            Method::DELETE,
+            &format!("/v1/memories/{}", ids[0]),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        save_big(&c, a.user, a.store, 1_000).await.0,
+        StatusCode::CREATED
+    );
+}
+
+#[tokio::test]
+async fn two_containers_of_one_user_share_one_allowance() {
+    let limit: u64 = 2 << 20;
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(limit),
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "isolated").await;
+    rig.set_slot_flags(app, true, false).await;
+    let g = rig.generation();
+    let mut mine = rig.container(quick()).await;
+    rig.lease(a.slot(), &mine, g).await;
+    mine.claim(a.slot(), g, settings(600, GIB)).await;
+    let mut theirs = rig.container(quick()).await;
+    let app_slot = knoggin_state::record::Slot::Store(app);
+    rig.lease(app_slot, &theirs, g).await;
+    theirs.claim(app_slot, g, settings(600, GIB)).await;
+    // Both write at once until both are refused.
+    let ((saved_mine, _), (saved_theirs, _)) =
+        tokio::join!(fill(&mine, a.user, a.store), fill(&theirs, a.user, app));
+    // Every accepted write is in a committed snapshot once both have parked.
+    assert_eq!(mine.park(ParkReason::Upgrade).await, StatusCode::ACCEPTED);
+    assert_eq!(theirs.park(ParkReason::Upgrade).await, StatusCode::ACCEPTED);
+    assert_eq!(mine.end(SECONDS).await.reason, EndReason::Parked);
+    assert_eq!(theirs.end(SECONDS).await.reason, EndReason::Parked);
+    let mut committed = 0;
+    let mut memories = 0;
+    for store in [a.store, app] {
+        let r = rig.stores.get(store).await.unwrap().unwrap().value;
+        committed += r.snapshot_bytes;
+        memories += r.memory_count;
+    }
+    assert_eq!(memories as usize, saved_mine.len() + saved_theirs.len());
+    // One request of 60,000 bytes of text is the most a store can overdraw.
+    assert!(committed <= limit + 70_000, "{committed} committed");
+}
+
+#[tokio::test]
+async fn a_shared_app_fills_without_touching_its_owner() {
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(4 << 20),
+        stored_bytes_per_shared_app: Some(1 << 20),
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let app = rig.app(a.user, "team").await;
+    rig.set_slot_flags(app, false, true).await;
+    let app_slot = knoggin_state::record::Slot::Store(app);
+    let g = rig.generation();
+    let shared = rig.container(quick()).await;
+    rig.lease(app_slot, &shared, g).await;
+    shared.claim(app_slot, g, settings(600, GIB)).await;
+    let (_, refused) = fill(&shared, a.user, app).await;
+    assert_eq!(
+        reason(&refused),
+        ("resource_exhausted".into(), "quota".into())
+    );
+    let owner = knoggin_state::record::Account::Owner(a.user);
+    assert_eq!(rig.stores.used(owner).await.unwrap(), 0);
+    let mine = rig.container(quick()).await;
+    rig.lease(a.slot(), &mine, g).await;
+    mine.claim(a.slot(), g, settings(600, GIB)).await;
+    assert_eq!(
+        save_big(&mine, a.user, a.store, 0).await.0,
+        StatusCode::CREATED
+    );
+}

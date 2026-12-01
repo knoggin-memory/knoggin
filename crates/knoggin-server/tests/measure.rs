@@ -387,6 +387,11 @@ kind = "docker"
 url = "http://launcher:7070"
 token_file = "/run/secrets/launcher_token"
 
+[limits]
+# No storage cap: a measurement fills stores far past it.
+stored_bytes_per_user = 0
+stored_bytes_per_shared_app = 0
+
 [containers]
 user_net_cidr = "10.201.0.0/16"
 memory_mib = MEMORY_MIB

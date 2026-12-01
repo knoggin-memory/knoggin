@@ -2861,3 +2861,96 @@ async fn the_owner_on_the_socket_reaches_every_store_route() {
         );
     }
 }
+
+/// Sets a store record's size fields through the state layer.
+async fn sized(env: &EdgeEnv, store: StoreId, sizes: (u64, u64, u64), shared: bool) {
+    env.stores
+        .update(env.user, store, |r| {
+            (r.snapshot_bytes, r.reserved_bytes, r.kept_bytes) = sizes;
+            r.shared = shared;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_session_reports_the_callers_own_usage() {
+    let off = EdgeEnv::new().await;
+    let r = off.local(Method::GET, "/v1/session", None).await;
+    assert_eq!(
+        r.json["quota"],
+        Value::Null,
+        "no cap on a daemon by default"
+    );
+
+    let env = EdgeEnv::with(|c| c.stored_bytes_per_user = Some(10 << 20)).await;
+    sized(&env, env.personal, (1_000, 500, 0), false).await;
+    let app = env.app("notes").await;
+    sized(&env, app, (2_000, 0, 7), false).await;
+    // A shared app counts only toward its own allowance.
+    let shared = env.app("team").await;
+    sized(&env, shared, (4_000, 0, 0), true).await;
+    let r = env.local(Method::GET, "/v1/session", None).await;
+    assert_eq!(
+        r.json["quota"],
+        json!({ "limitBytes": 10 << 20, "usedBytes": 3_507 }),
+        "reserved room and kept snapshots count"
+    );
+}
+
+#[tokio::test]
+async fn a_shared_apps_row_reports_its_own_usage() {
+    let env = EdgeEnv::with(|c| {
+        c.stored_bytes_per_user = Some(10 << 20);
+        c.stored_bytes_per_shared_app = Some(5 << 20);
+    })
+    .await;
+    let app = env.app("notes").await;
+    sized(&env, app, (2_000, 0, 0), false).await;
+    let shared = env.app("team").await;
+    sized(&env, shared, (4_000, 100, 10), true).await;
+    let r = env.local(Method::GET, "/v1/stores", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let row = |id: StoreId| {
+        r.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id.to_string())
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(row(app)["snapshotBytes"], 2_000);
+    assert!(row(app).get("quota").is_none(), "{}", row(app));
+    assert_eq!(row(shared)["snapshotBytes"], 4_000);
+    assert_eq!(
+        row(shared)["quota"],
+        json!({ "limitBytes": 5 << 20, "usedBytes": 4_110 })
+    );
+    assert_eq!(row(env.personal)["snapshotBytes"], 0);
+}
+
+#[tokio::test]
+async fn deleting_a_store_clears_its_reservation() {
+    let env = EdgeEnv::with(|c| c.stored_bytes_per_user = Some(10 << 20)).await;
+    let app = env.app("notes").await;
+    sized(&env, app, (100, 700, 0), false).await;
+    let r = env
+        .local(Method::DELETE, &format!("/v1/stores/{app}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let record = env
+        .stores
+        .get_of(env.user, app)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!((record.snapshot_bytes, record.reserved_bytes), (100, 0));
+    let session = env.local(Method::GET, "/v1/session", None).await;
+    assert_eq!(
+        session.json["quota"]["usedBytes"], 100,
+        "counted until erased"
+    );
+}
