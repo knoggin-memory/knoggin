@@ -125,7 +125,12 @@ Snapshot routes (`edge::snapshots`): each process sets its `SnapshotPlace` once 
 `EdgeState::set_snapshot_place` (the daemon `local::LocalPlace`, the router
 `router::place::RouterPlace`); until then the routes answer `not_found` after the store check.
 A restore's end is counted in `knoggin_restores_total{result}` (`edge::snapshots::counted_restore`
-and `counted_drop`), by the local backend here and by the broker on a server.
+and `counted_drop`), by the local backend here and by the broker on a server; a cancel is
+counted by the snapshot routes, also one a failed close ends after an open began loading it.
+The store status carries `restore` always: the store's last restore, or `null`.
+After a restore's close the route opens the store in the background (`open_for_restore`): a
+failed open is tried again every 2 s while that restore still waits, and one still waiting 3
+hours after it was asked for (past a server's 2-hour park limit) ends `failed`, reason `unknown`.
 
 `LocalBackend::set_quota(limit)` sets `limits.stored_bytes_per_user` (`None`, the default, is no
 cap). With a limit, `open` answers `quota_limit`, `reserve` grants up to the limit over every

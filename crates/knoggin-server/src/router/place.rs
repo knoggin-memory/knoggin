@@ -11,7 +11,7 @@ use knoggin_core::StoreId;
 use knoggin_core::snapshot::SnapshotObject;
 use knoggin_http::ApiError;
 use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
-use knoggin_state::record::{LeaseState, Slot, StoreRecord};
+use knoggin_state::record::{LeaseState, ParkReason, Slot, StoreRecord};
 
 use crate::lease::{Fleet, StoreCallFailed, db_error, peer_of};
 use crate::link::api::{StoreCallState, StoreVerb as LinkVerb};
@@ -80,6 +80,61 @@ impl RouterPlace {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+
+    /// The slots whose container may hold the store open: its own, and in the middle of a
+    /// slot change the old holder's while that lease is still warm under the holder's
+    /// generation.
+    async fn slots(&self, record: &StoreRecord) -> Result<Vec<Slot>, ApiError> {
+        let mut slots = vec![record.slot()];
+        if let Some(h) = record.holder
+            && h.slot != record.slot()
+            && self.warm(h.slot).await? == Some(h.generation)
+        {
+            slots.push(h.slot);
+        }
+        Ok(slots)
+    }
+
+    /// One store call to the container of `slot`.
+    async fn send(
+        &self,
+        record: &StoreRecord,
+        slot: Slot,
+        verb: StoreVerb,
+    ) -> Result<(), ApiError> {
+        let generation = self.warm(slot).await?;
+        let link = match verb {
+            StoreVerb::Save => LinkVerb::Save,
+            StoreVerb::Close => LinkVerb::Close,
+            StoreVerb::Open => LinkVerb::Open,
+        };
+        match self
+            .fleet
+            .store_call(slot, record.user_id, record.id, link)
+            .await
+        {
+            Ok(answer) if answer.state == StoreCallState::Locked => Err(ApiError::unavailable(5)),
+            Ok(_) => Ok(()),
+            // The container parks, which saves and closes every store it holds.
+            Err(StoreCallFailed::Parking) => match (verb, generation) {
+                // A close is done once it has. The park is recorded as asked for, whoever
+                // began it, so the restore's open waits for it, and the reconcile loop asks
+                // again should the park fail and the container serve on.
+                (StoreVerb::Close, Some(g)) => {
+                    if self.warm(slot).await? == Some(g) {
+                        self.fleet.ask_park(slot, ParkReason::Restore).await;
+                    }
+                    Ok(())
+                }
+                (StoreVerb::Close, None) => Ok(()),
+                // A Snapshot now marks the newest snapshot, so it waits until the park has
+                // saved it.
+                (StoreVerb::Save, Some(g)) if self.parked(slot, g, SAVE_PARK_WAIT).await => Ok(()),
+                _ => Err(ApiError::unavailable(5)),
+            },
+            Err(StoreCallFailed::Refused(e)) => Err(e),
+        }
+    }
 }
 
 #[async_trait]
@@ -131,41 +186,31 @@ impl SnapshotPlace for RouterPlace {
 
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
         let record = self.record(store).await?;
-        let slot = record.slot();
-        let generation = self.warm(slot).await?;
-        let link = match verb {
-            StoreVerb::Save => LinkVerb::Save,
-            StoreVerb::Close => LinkVerb::Close,
-            StoreVerb::Open => {
-                // A park asked for (by a close that got no answer, say) ends first: the
-                // restore is loaded only once the container that held the store has saved
-                // it and gone.
-                let lease = self.fleet.leases.get(slot).await.map_err(db_error)?;
-                if let Some(l) = lease.filter(|l| {
-                    l.value.state == LeaseState::Warm && l.value.park_requested().is_some()
-                }) && !self.parked(slot, l.value.generation, OPEN_PARK_WAIT).await
-                {
-                    return Err(ApiError::unavailable(5));
+        match verb {
+            StoreVerb::Save => self.send(&record, record.slot(), verb).await,
+            // In the middle of a slot change the old holder may still have the store open:
+            // it is closed there too, as the broker lets nobody open the store before.
+            StoreVerb::Close => {
+                for slot in self.slots(&record).await? {
+                    self.send(&record, slot, verb).await?;
                 }
-                LinkVerb::Open
+                Ok(())
             }
-        };
-        match self
-            .fleet
-            .store_call(slot, record.user_id, store, link)
-            .await
-        {
-            Ok(answer) if answer.state == StoreCallState::Locked => Err(ApiError::unavailable(5)),
-            Ok(_) => Ok(()),
-            // The container parks, which saves and closes every store it holds. A close is
-            // done once it has: the restore's open waits for that. A Snapshot now marks the
-            // newest snapshot, so it waits until the park has saved it.
-            Err(StoreCallFailed::Parking) => match (verb, generation) {
-                (StoreVerb::Close, _) => Ok(()),
-                (StoreVerb::Save, Some(g)) if self.parked(slot, g, SAVE_PARK_WAIT).await => Ok(()),
-                _ => Err(ApiError::unavailable(5)),
-            },
-            Err(StoreCallFailed::Refused(e)) => Err(e),
+            StoreVerb::Open => {
+                // A park asked for (by a close answered by a parking container, or that got
+                // no answer) ends first: the restore is loaded only once the container that
+                // held the store has saved it and gone.
+                for slot in self.slots(&record).await? {
+                    let lease = self.fleet.leases.get(slot).await.map_err(db_error)?;
+                    if let Some(l) = lease.filter(|l| {
+                        l.value.state == LeaseState::Warm && l.value.park_requested().is_some()
+                    }) && !self.parked(slot, l.value.generation, OPEN_PARK_WAIT).await
+                    {
+                        return Err(ApiError::unavailable(5));
+                    }
+                }
+                self.send(&record, record.slot(), verb).await
+            }
         }
     }
 }

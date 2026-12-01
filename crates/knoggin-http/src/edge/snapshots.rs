@@ -687,6 +687,16 @@ impl EdgeState {
         i64::from(self.inner().config.retention_days).saturating_mul(MILLIS_PER_DAY)
     }
 
+    /// Writes `decide` into the store's record: a change of the system that makes no entry
+    /// of "Changes to this app".
+    async fn change<R>(
+        &self,
+        record: &StoreRecord,
+        decide: impl FnMut(&mut StoreRecord) -> Result<R, Refused>,
+    ) -> Result<(R, Versioned<StoreRecord>), ApiError> {
+        self.change_noted(record, |_, _| Vec::new(), decide).await
+    }
+
     /// Writes `decide` into the store's record, with the entries of "Changes to this app"
     /// that `events` finds between the record as read and as decided in the same write.
     async fn change_noted<R>(
@@ -1350,8 +1360,10 @@ pub(crate) async fn last_restore(
     let Some(last) = record.last_restore.as_ref() else {
         return Ok(None);
     };
+    // The store status serves without the bucket: a listing that fails leaves out only
+    // the times of the restore's snapshots.
     let files = match edge.place() {
-        Ok(place) => place.files(record.id).await?,
+        Ok(place) => place.files(record.id).await.unwrap_or_default(),
         Err(_) => Vec::new(),
     };
     Ok(Some(restore_view(record, last, &files)))
@@ -2052,15 +2064,19 @@ async fn begin(
                 Some(detail.clone()),
             )]
         };
-        edge.change_noted(record, ended, |r| {
-            if !r.withdraw_restore(ask.id, earlier.clone(), now)
-                && r.waiting_restore().is_some_and(|(id, _)| id == ask.id)
-            {
-                r.cancel_restore(Some(now));
-            }
-            Ok(())
-        })
-        .await?;
+        let (cancelled, _) = edge
+            .change_noted(record, ended, |r| {
+                let ours = !r.withdraw_restore(ask.id, earlier.clone(), now)
+                    && r.waiting_restore().is_some_and(|(id, _)| id == ask.id);
+                if ours {
+                    r.cancel_restore(Some(now));
+                }
+                Ok(ours)
+            })
+            .await?;
+        if cancelled {
+            counted_restore("cancelled");
+        }
         Err::<Response, _>(reason)
     };
     // Written first, then the listing: a removal that raced the request is seen here.
@@ -2090,15 +2106,7 @@ async fn begin(
         };
         return end(why).await;
     }
-    let edge2 = edge.clone();
-    let id = record.id;
-    tokio::spawn(async move {
-        if let Ok(place) = edge2.place()
-            && let Err(e) = place.call(id, StoreVerb::Open).await
-        {
-            tracing::warn!(store_id = %id, kind = ?e.code, "a restore's open failed; the next request opens the store");
-        }
-    });
+    tokio::spawn(open_for_restore(edge.clone(), record.clone(), ask.id));
     let files = place.files(record.id).await?;
     let last = after
         .value
@@ -2109,6 +2117,55 @@ async fn begin(
         StatusCode::ACCEPTED,
         &restore_view(&after.value, last, &files),
     )
+}
+
+/// How long after it was asked for a restore's open is tried: past the 2 hours a server
+/// gives a container to park before it stops it.
+const RESTORE_OPEN_MS: i64 = 3 * 60 * 60 * 1000;
+/// The pause between two tries of a restore's open.
+const RESTORE_OPEN_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Opens the store so that its open loads the restore `id`. While that restore still
+/// waits after a failed open (the container that held the store is still parking, say),
+/// the open is tried again; one still waiting `RESTORE_OPEN_MS` after it was asked for
+/// ends as failed.
+async fn open_for_restore(edge: EdgeState, record: StoreRecord, id: Uuid) {
+    let Ok(place) = edge.place() else {
+        return;
+    };
+    let waits = |r: &StoreRecord| {
+        r.last_restore
+            .as_ref()
+            .filter(|l| l.id == id && l.state == RestoreState::Waiting)
+            .map(|l| l.at_ms)
+    };
+    loop {
+        let Err(e) = place.call(record.id, StoreVerb::Open).await else {
+            return;
+        };
+        let Ok(Some(asked)) = edge.reread(&record).await.map(|r| waits(&r)) else {
+            return;
+        };
+        if edge.now() - asked >= RESTORE_OPEN_MS {
+            let now = edge.now();
+            let ended = edge
+                .change(&record, |r| {
+                    let ours = waits(r).is_some();
+                    if ours {
+                        r.fail_restore("unknown", Some(now));
+                    }
+                    Ok(ours)
+                })
+                .await;
+            if matches!(ended, Ok((true, _))) {
+                counted_restore("failed");
+                tracing::warn!(store_id = %record.id, kind = ?e.code, "a restore whose store could not be opened ended");
+            }
+            return;
+        }
+        tracing::debug!(store_id = %record.id, kind = ?e.code, "a restore's open failed; it is tried again");
+        tokio::time::sleep(RESTORE_OPEN_RETRY).await;
+    }
 }
 
 #[utoipa::path(delete, path = "/v1/stores/{id}/restore", tag = "snapshots",
