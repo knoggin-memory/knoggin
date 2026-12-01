@@ -135,8 +135,10 @@ hours after it was asked for (past a server's 2-hour park limit) is withdrawn
 restore again. So is one whose open is refused for the storage allowance or the upload budget
 (`edge::snapshots::save_refused`: the save of a close sent again after a park failed).
 A failed read or write of the record in that loop is tried again; the loop ends only with the
-restore's wait or with the store, and one task of a process drives a restore
-(`Inner::driving`). `edge::snapshots::drive_waiting_restores(edge)` drives, the same way, every
+restore's wait or with the store, and then calls `SnapshotPlace::restore_ended(store)`, as a
+cancel does after its close: on a server it takes back a park a close with no answer asked for,
+so a park that then fails leaves nothing that stops the container (a no-op by default). One task
+of a process drives a restore (`Inner::driving`). `edge::snapshots::drive_waiting_restores(edge)` drives, the same way, every
 restore still waiting `RESTORE_REDRIVE_MS` (5 minutes) after it was asked for that no task of this
 process drives (its router may have stopped); the reconcile leader runs it every 5 minutes. It
 knows no restore before the one it drives, and ends one that still waits 5 minutes after the

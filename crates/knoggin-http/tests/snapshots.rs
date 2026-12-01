@@ -1087,6 +1087,9 @@ async fn a_waiting_restore_is_cancelled_and_the_store_keeps_its_state() {
     assert_eq!(r.json["state"], "waiting", "{}", r.json);
     let r = env.local(Method::DELETE, &restore_path(&env), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    // A park the closes for the restore asked for is taken back: one that fails would
+    // otherwise get the container stopped with its unsaved changes.
+    assert_eq!(env.place.ended.load(std::sync::atomic::Ordering::SeqCst), 1);
     let r = env.local(Method::GET, &restore_path(&env), None).await;
     assert_eq!(r.json["state"], "cancelled", "{}", r.json);
     assert!(r.json["finishedAt"].is_string(), "{}", r.json);

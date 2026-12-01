@@ -163,6 +163,20 @@ impl RouterPlace {
 
 #[async_trait]
 impl SnapshotPlace for RouterPlace {
+    async fn restore_ended(&self, store: StoreId) {
+        let Ok(record) = self.record(store).await else {
+            return;
+        };
+        let Ok(slots) = self.slots(&record).await else {
+            return;
+        };
+        for slot in slots {
+            if let Ok(Some(generation)) = self.warm(slot).await {
+                self.fleet.withdraw_restore_park(slot, generation).await;
+            }
+        }
+    }
+
     async fn files(&self, store: StoreId) -> Result<Vec<SnapshotObject>, ApiError> {
         let prefix = names::snapshot_prefix(store);
         let listed = self.fleet.storage.list(&prefix).await.map_err(|_| {

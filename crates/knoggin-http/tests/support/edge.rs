@@ -87,6 +87,8 @@ pub struct HookedPlace {
     /// A refusal the next `open` answers instead of opening (as a container whose park
     /// failed refuses the save of the close sent before it).
     pub refuse_open: Mutex<Option<ApiError>>,
+    /// How many times a restore's end took back a park its close asked for.
+    pub ended: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -123,6 +125,11 @@ impl SnapshotPlace for HookedPlace {
             }
         }
         self.inner.call(store, verb).await
+    }
+
+    async fn restore_ended(&self, store: StoreId) {
+        self.ended.fetch_add(1, Ordering::SeqCst);
+        self.inner.restore_ended(store).await;
     }
 }
 
@@ -224,6 +231,7 @@ impl EdgeEnv {
             refuse_close: Mutex::new(None),
             refuse_opens: Mutex::new(0),
             refuse_open: Mutex::new(None),
+            ended: AtomicUsize::new(0),
         });
         edge.set_snapshot_place(place.clone());
         let modes = mode_routes(LocalState {

@@ -79,6 +79,12 @@ pub trait SnapshotPlace: Send + Sync {
     /// One call. Once `Save` or `Close` answers, the store's record names its newest
     /// snapshot.
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError>;
+    /// A restore of the store no longer waits: takes back a park a close of it asked for
+    /// (a close with no answer), so that a park that then fails leaves nothing that stops
+    /// the container with its unsaved changes later. Nothing locally.
+    async fn restore_ended(&self, store: StoreId) {
+        let _ = store;
+    }
 }
 
 /// The routes that name a store. Each states its least role in the role table.
@@ -2148,8 +2154,10 @@ pub const RESTORE_REDRIVE_MS: i64 = 5 * 60 * 1000;
 /// whose open is refused because the save before it was (a park that failed, and the store
 /// closed where its container serves again), end as a restore whose close failed does:
 /// it never started, and `earlier`, the last restore before it, is the store's last
-/// restore again, so that one can still be undone. A failed read or write of the record is tried again; the loop ends
-/// only with the restore's wait, or with the store. One task of a process drives a restore.
+/// restore again, so that one can still be undone. A failed read or write of the record is
+/// tried again; the loop ends only with the restore's wait, or with the store, and then
+/// takes back a park its closes asked for (`SnapshotPlace::restore_ended`). One task of a
+/// process drives a restore.
 async fn open_for_restore(
     edge: EdgeState,
     record: StoreRecord,
@@ -2173,9 +2181,9 @@ async fn open_for_restore(
         let asked = match edge.reread(&record).await {
             Ok(r) => match waits(&r) {
                 Some(asked) => asked,
-                None => return,
+                None => break,
             },
-            Err(e) if e.code == Code::NotFound => return,
+            Err(e) if e.code == Code::NotFound => break,
             Err(e) => {
                 tracing::debug!(store_id = %record.id, kind = ?e.code, "a waiting restore's record could not be read; it is read again");
                 tokio::time::sleep(RESTORE_OPEN_RETRY).await;
@@ -2191,10 +2199,10 @@ async fn open_for_restore(
             {
                 tracing::warn!(store_id = %record.id, reason = "not_opened", "a restore ended: its store could not be opened");
             }
-            return;
+            break;
         }
         match place.call(record.id, StoreVerb::Open).await {
-            Ok(()) => return,
+            Ok(()) => break,
             Err(e) if save_refused(&e) => {
                 let now = edge.now();
                 if settle(&edge, &record, |r| {
@@ -2204,7 +2212,7 @@ async fn open_for_restore(
                 {
                     tracing::warn!(store_id = %record.id, kind = ?e.code, reason = e.reason, "a restore ended: the save before it was refused");
                 }
-                return;
+                break;
             }
             Err(e) => {
                 tracing::debug!(store_id = %record.id, kind = ?e.code, "a restore's open failed; it is tried again");
@@ -2212,6 +2220,7 @@ async fn open_for_restore(
         }
         tokio::time::sleep(RESTORE_OPEN_RETRY).await;
     }
+    place.restore_ended(record.id).await;
 }
 
 /// Writes `decide` into the store's record, again after a failed write, until it is
@@ -2354,6 +2363,7 @@ async fn cancel(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap) -> Answe
     if let Err(e) = place.call(id, StoreVerb::Close).await {
         tracing::warn!(store_id = %id, kind = ?e.code, "closing a store after a cancelled restore failed");
     }
+    place.restore_ended(id).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

@@ -2733,6 +2733,29 @@ async fn a_close_refused_after_a_failed_park_takes_the_park_request_back() {
     still_serves(&w, &f, u, held).await;
 }
 
+/// A close with no answer asks the container to park. Once the restore it was for no
+/// longer waits (it was cancelled while the container parked, say), the request is taken
+/// back: should that park fail and the container serve again, nothing stops it with its
+/// unsaved changes 2 hours later.
+#[tokio::test]
+async fn a_restore_that_ends_takes_back_the_park_its_close_asked_for() {
+    use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
+    use knoggin_server::router::place::RouterPlace;
+    let w = World::new().await;
+    w.control.exit_on_park.store(false, Ordering::Relaxed);
+    let f = w.fleet(BUILD, true, |_| {});
+    let u = user();
+    let app = w.app(u, false, false).await;
+    let held = warm(&f, u).await;
+    let place = RouterPlace::new(f.clone());
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    place.call(app.id, StoreVerb::Close).await.unwrap();
+    assert_eq!(w.lease(u).await.park_requested(), Some(ParkReason::Restore));
+    place.restore_ended(app.id).await;
+    *w.control.behaviour.lock().unwrap() = Behaviour::Echo;
+    still_serves(&w, &f, u, held).await;
+}
+
 /// A save that a container refuses for the storage allowance or the upload budget reaches
 /// the store call's caller as that refusal, not as a plain `unavailable`.
 #[tokio::test]
