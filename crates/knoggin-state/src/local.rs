@@ -82,7 +82,7 @@ pub struct StateFileSummary {
     pub sequence: u64,
     /// When it was written.
     pub created_ms: u64,
-    /// The stores it holds a record of (`store#` items).
+    /// The stores whose ID index it holds.
     pub store_ids: Vec<StoreId>,
     /// How many API keys it holds (`key#` items).
     pub key_count: usize,
@@ -298,6 +298,7 @@ pub async fn state_file_summary(
     let (header, _, table) = read_state_file(path.clone(), sequence, provider).await?;
     let store_ids = table
         .keys()
+        .filter(|(_, sk)| sk == crate::keys::ONE)
         .filter_map(|(pk, _)| pk.strip_prefix("store#"))
         .filter_map(|id| id.parse().ok().map(StoreId::from_uuid))
         .collect();
