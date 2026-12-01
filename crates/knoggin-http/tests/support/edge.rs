@@ -15,7 +15,7 @@ use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, WrappedKey};
 use knoggin_http::edge::{Arrival, EdgeConfig, EdgeParts, EdgeState, Rate, edge_layer};
 use knoggin_http::host::{Embedder, HostConfig, LocalBackend, Providers, StoreHost};
-use knoggin_http::local::{LocalSessions, LocalState, ensure_local_user, mode_routes};
+use knoggin_http::local::{LocalPlace, LocalSessions, LocalState, ensure_local_user, mode_routes};
 use knoggin_http::store_layer;
 use knoggin_http::testing::fake_model_state;
 use knoggin_state::testing::{TestClock, test_field_keys};
@@ -93,6 +93,16 @@ impl EdgeEnv {
 
     /// With the settings changed by `f`.
     pub async fn with(f: impl FnOnce(&mut EdgeConfig)) -> Self {
+        Self::build(f, false).await
+    }
+
+    /// The daemon's defaults, with the store backend on the test's clock too, so that
+    /// moving it moves the snapshot rules.
+    pub async fn clocked(f: impl FnOnce(&mut EdgeConfig)) -> Self {
+        Self::build(f, true).await
+    }
+
+    async fn build(f: impl FnOnce(&mut EdgeConfig), backend_on_clock: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let clock = TestClock::new();
         let keys = Arc::new(CountingKeys {
@@ -116,7 +126,11 @@ impl EdgeEnv {
             keys.clone(),
             stores.clone(),
             7,
-            knoggin_state::system_clock(),
+            if backend_on_clock {
+                clock.clock()
+            } else {
+                knoggin_state::system_clock()
+            },
         ));
         let (model, rx) = watch::channel(fake_model_state(ModelStatus::Ready));
         let providers = Arc::new(OnceCell::new());
@@ -138,6 +152,10 @@ impl EdgeEnv {
             local: Some(local.clone()),
         };
         let edge = EdgeState::new(config, parts).await.unwrap();
+        edge.set_snapshot_place(Arc::new(LocalPlace {
+            host: host.clone(),
+            backend: backend.clone(),
+        }));
         let modes = mode_routes(LocalState {
             edge: edge.clone(),
             host: host.clone(),

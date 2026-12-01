@@ -34,6 +34,8 @@ key_max_days = 365
 # 0 turns the cap off (docs/operations.md). Both default to 256 MiB.
 # stored_bytes_per_user = 268435456
 # stored_bytes_per_shared_app = 268435456
+# Kept snapshots per store; 0 refuses new keeps and leaves kept ones kept.
+# kept_snapshots_per_store = 10
 # On a host with a small disk, lower the bytes the containers may upload in an hour.
 # upload_bytes_per_hour = 1073741824
 

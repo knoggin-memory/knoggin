@@ -77,6 +77,12 @@ impl Timestamp {
         self.format(format_description!("[year]-[month]-[day]"))
     }
 
+    /// The UTC date and time to the minute, for example `2026-11-27 14:05`, as default
+    /// snapshot names carry it.
+    pub fn utc_minute(self) -> Option<String> {
+        self.format(format_description!("[year]-[month]-[day] [hour]:[minute]"))
+    }
+
     /// The UTC date with its weekday, for example `Fri 2023-01-20`, as a compact recall shows it.
     pub fn utc_weekday_date(self) -> Option<String> {
         self.format(format_description!(

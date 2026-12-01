@@ -434,7 +434,7 @@ pub(crate) struct UserView {
 /// shape is here for the web UI's types.
 #[derive(Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(rename = "Snapshot")]
+#[ts(rename = "AdminSnapshot")]
 #[allow(dead_code, reason = "only the web UI's type export uses it")]
 pub(crate) struct SnapshotView {
     /// `<generation>-<sequence>`, what `knoggin admin restore` takes.

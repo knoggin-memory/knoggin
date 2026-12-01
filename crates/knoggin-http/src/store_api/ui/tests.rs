@@ -15,6 +15,9 @@ use ts_rs::{Config, TS};
 use super::wire::*;
 use crate::edge::openapi::ErrorEnvelope;
 use crate::edge::shapes::*;
+use crate::edge::snapshots::{
+    RestoreRequest, SnapshotList, SnapshotNow, UndoRestore, UpdateSnapshot,
+};
 use crate::host::live::UiEvent;
 use crate::local::{AdminStatus, BrowserCode, CodeBody, SessionToken};
 
@@ -69,6 +72,11 @@ fn export(dir: &Path) {
         Page<UserView>,
         AdminStatus,
         Items<SnapshotView>,
+        SnapshotList,
+        SnapshotNow,
+        UpdateSnapshot,
+        RestoreRequest,
+        UndoRestore,
         BrowserCode,
         CodeBody,
         SessionToken,

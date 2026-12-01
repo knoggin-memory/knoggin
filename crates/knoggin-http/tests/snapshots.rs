@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Snapshot management on a local install, through the daemon's routes over a real store
+//! host and its snapshot folder: Snapshot now and its limits, keep, delete, names, and a
+//! restore with its undo. The clock of the edge and of the snapshot rules is the test's.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout,
+    clippy::print_stderr,
+    dead_code,
+    unreachable_pub
+)]
+
+mod support;
+
+use std::time::Duration;
+
+use http::{Method, StatusCode};
+use knoggin_core::snapshot::SnapshotName;
+use knoggin_http::error::Code;
+use knoggin_state::record::{Keeper, KeeperId, Newest};
+use serde_json::{Value, json};
+
+use support::Resp;
+use support::edge::EdgeEnv;
+
+const MINUTE: i64 = 60_000;
+const HOUR: i64 = 60 * MINUTE;
+
+async fn env() -> EdgeEnv {
+    EdgeEnv::clocked(|_| {}).await
+}
+
+fn snapshots(env: &EdgeEnv) -> String {
+    format!("/v1/stores/{}/snapshots", env.personal)
+}
+
+fn restore_path(env: &EdgeEnv) -> String {
+    format!("/v1/stores/{}/restore", env.personal)
+}
+
+/// Writes a memory into the personal store; returns its ID.
+async fn remember(env: &EdgeEnv, summary: &str) -> String {
+    let r = env
+        .local(
+            Method::POST,
+            "/v1/memories",
+            Some(json!({ "summary": summary })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    // Its embedding lands too, so that nothing changes behind a test's back.
+    for _ in 0..500 {
+        let status = env.host.store_status(env.personal);
+        if status.embedding.is_some_and(|e| e.pending == 0) {
+            return r.json["id"].as_str().unwrap().to_owned();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the embedding never landed");
+}
+
+/// Reads a memory, which records an access: the store has unsaved changes for minutes.
+async fn touch(env: &EdgeEnv, id: &str) {
+    let r = env
+        .local(Method::GET, &format!("/v1/memories/{id}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    for _ in 0..500 {
+        if env.host.has_unsaved(env.personal) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the access was never recorded");
+}
+
+/// The summaries in the personal store, sorted.
+async fn summaries(env: &EdgeEnv) -> Vec<String> {
+    let r = env.local(Method::GET, "/v1/memories?limit=100", None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let mut out: Vec<String> = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["summary"].as_str().unwrap().to_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+async fn snapshot_now(env: &EdgeEnv, body: Value) -> Resp {
+    env.local(Method::POST, &snapshots(env), Some(body)).await
+}
+
+/// Saves the store now; returns the newest snapshot's ID.
+async fn saved(env: &EdgeEnv) -> String {
+    env.host.save(env.personal).await.unwrap();
+    env.backend.flush_store(env.personal).await.unwrap();
+    let list = list(env).await;
+    list["items"][0]["id"].as_str().unwrap().to_owned()
+}
+
+/// Saves the store now and marks the newest snapshot manual, so that thinning keeps it for
+/// `retention.days`; returns its ID.
+async fn point(env: &EdgeEnv) -> String {
+    saved(env).await;
+    let r = snapshot_now(env, json!({})).await;
+    assert!(r.status.is_success(), "{}", r.json);
+    r.json["id"].as_str().unwrap().to_owned()
+}
+
+async fn list(env: &EdgeEnv) -> Value {
+    let r = env.local(Method::GET, &snapshots(env), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    r.json
+}
+
+/// The listed snapshot `id`, if any.
+async fn item(env: &EdgeEnv, id: &str) -> Option<Value> {
+    list(env).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id)
+        .cloned()
+}
+
+async fn patch(env: &EdgeEnv, id: &str, body: Value) -> Resp {
+    env.local(
+        Method::PATCH,
+        &format!("{}/{id}", snapshots(env)),
+        Some(body),
+    )
+    .await
+}
+
+fn files(env: &EdgeEnv) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(env.backend.store_dir(env.personal))
+        .unwrap()
+        .filter_map(|e| {
+            let name = e.unwrap().file_name().into_string().unwrap();
+            name.strip_suffix(".kgs").map(str::to_owned)
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// Thins the store's files at the test's clock.
+async fn thin(env: &EdgeEnv) {
+    env.backend.thin_all(env.clock.now()).await;
+}
+
+/// Waits until the store's last restore is no longer waiting or running.
+async fn finished(env: &EdgeEnv) -> Value {
+    for _ in 0..1000 {
+        let r = env.local(Method::GET, &restore_path(env), None).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        if !matches!(r.json["state"].as_str(), Some("waiting" | "running")) {
+            return r.json;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the restore did not finish");
+}
+
+#[tokio::test]
+async fn snapshot_now_saves_unsaved_changes_at_once() {
+    let env = env().await;
+    let id = remember(&env, "one").await;
+    touch(&env, &id).await;
+    let r = snapshot_now(
+        &env,
+        json!({ "name": "Before the cleanup", "note": "a note" }),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert!(!env.host.has_unsaved(env.personal), "saved at once");
+    assert_eq!(r.json["created"], true);
+    assert_eq!(r.json["kind"], "manual");
+    assert_eq!(r.json["name"], "Before the cleanup");
+    assert_eq!(r.json["nameIsDefault"], false);
+    assert_eq!(r.json["note"], "a note");
+    assert_eq!(r.json["stays"], "latest");
+    let snap = r.json["id"].as_str().unwrap();
+    assert_eq!(files(&env).last().map(String::as_str), Some(snap));
+    let listed = item(&env, snap).await.unwrap();
+    assert_eq!(listed["name"], "Before the cleanup");
+    assert!(
+        listed.get("created").is_none(),
+        "only in the answer to the POST"
+    );
+    assert_eq!(list(&env).await["limits"]["manual"], 1);
+}
+
+#[tokio::test]
+async fn snapshot_now_with_no_change_returns_the_last_one() {
+    let env = env().await;
+    remember(&env, "one").await;
+    let first = snapshot_now(&env, json!({})).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.json);
+    let again = snapshot_now(&env, json!({ "name": "ignored" })).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.json);
+    assert_eq!(again.json["created"], false);
+    assert_eq!(again.json["id"], first.json["id"]);
+    assert_eq!(again.json["nameIsDefault"], true);
+    assert!(again.json["name"].as_str().unwrap().starts_with("Manual, "));
+    assert_eq!(files(&env).len(), 1, "nothing new was written");
+}
+
+#[tokio::test]
+async fn a_second_forced_save_within_a_minute_is_refused() {
+    let env = env().await;
+    let id = remember(&env, "one").await;
+    touch(&env, &id).await;
+    let r = snapshot_now(&env, json!({})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    touch(&env, &id).await;
+    let r = snapshot_now(&env, json!({})).await;
+    assert_eq!(r.error(), Code::RateLimited);
+    let wait: u32 = r.headers["retry-after"].to_str().unwrap().parse().unwrap();
+    assert!((1..=60).contains(&wait), "{wait}");
+    env.clock.advance(MINUTE + 1);
+    let r = snapshot_now(&env, json!({})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+}
+
+#[tokio::test]
+async fn the_21st_manual_snapshot_is_refused() {
+    let env = env().await;
+    for i in 0..20 {
+        remember(&env, &format!("memory {i}")).await;
+        let r = snapshot_now(&env, json!({})).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{i}: {}", r.json);
+        env.clock.advance(MINUTE + 1);
+    }
+    assert_eq!(list(&env).await["limits"]["manual"], 20);
+    remember(&env, "one more").await;
+    let r = snapshot_now(&env, json!({})).await;
+    assert_eq!(r.error(), Code::ResourceExhausted);
+    assert_eq!(r.json["error"]["reason"], "snapshot_limit");
+    // Kept manual snapshots do not count: keeping one makes room.
+    let oldest = list(&env).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|s| s["kind"] == "manual")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        patch(&env, &oldest, json!({ "kept": true })).await.status,
+        StatusCode::OK
+    );
+    let r = snapshot_now(&env, json!({})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+}
+
+#[tokio::test]
+async fn a_kept_file_survives_thinning_and_expiry() {
+    let env = env().await;
+    remember(&env, "kept").await;
+    let kept = saved(&env).await;
+    let r = patch(&env, &kept, json!({ "kept": true })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        (&r.json["kept"], &r.json["keptBy"]["kind"]),
+        (&json!(true), &json!("local"))
+    );
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert!(record.kept_bytes > 0, "a kept snapshot counts");
+    for i in 0..3 {
+        remember(&env, &format!("later {i}")).await;
+        saved(&env).await;
+    }
+    env.clock.advance(30 * 24 * HOUR);
+    remember(&env, "much later").await;
+    let newest = saved(&env).await;
+    thin(&env).await;
+    assert_eq!(files(&env), [kept.clone(), newest]);
+    assert_eq!(item(&env, &kept).await.unwrap()["stays"], "kept");
+    assert_eq!(list(&env).await["limits"]["kept"], 1);
+}
+
+#[tokio::test]
+async fn a_released_old_snapshot_goes_after_24_hours() {
+    let env = env().await;
+    remember(&env, "old").await;
+    let old = saved(&env).await;
+    patch(&env, &old, json!({ "kept": true })).await;
+    remember(&env, "new").await;
+    env.clock.advance(30 * 24 * HOUR);
+    let newest = saved(&env).await;
+    let r = patch(&env, &old, json!({ "kept": false })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["kept"], false);
+    assert_eq!(r.json["stays"], "removing");
+    assert_eq!(r.json["removeBecause"], "deleted");
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!(record.kept_bytes, 0);
+    env.clock.advance(23 * HOUR);
+    thin(&env).await;
+    assert_eq!(files(&env), [old.clone(), newest.clone()], "kept a day");
+    env.clock.advance(2 * HOUR);
+    thin(&env).await;
+    assert_eq!(files(&env), [newest]);
+}
+
+#[tokio::test]
+async fn a_deleted_snapshot_can_be_undeleted_for_24_hours() {
+    let env = env().await;
+    remember(&env, "older").await;
+    let older = point(&env).await;
+    remember(&env, "newer").await;
+    env.clock.advance(HOUR);
+    let newer = saved(&env).await;
+    let url = |id: &str| format!("{}/{id}", snapshots(&env));
+    let r = env.local(Method::DELETE, &url(&newer), None).await;
+    assert_eq!(r.error(), Code::Conflict, "the newest stays");
+    let r = env.local(Method::DELETE, &url(&older), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    let row = item(&env, &older).await.unwrap();
+    assert_eq!(
+        (&row["stays"], &row["removeBecause"]),
+        (&json!("removing"), &json!("deleted"))
+    );
+    // Kept while deleted: refused until undone.
+    let r = patch(&env, &older, json!({ "deleted": false })).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_ne!(r.json["stays"], "removing");
+    env.clock.advance(25 * HOUR);
+    thin(&env).await;
+    assert!(files(&env).contains(&older), "undone");
+    let r = env.local(Method::DELETE, &url(&older), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    env.clock.advance(23 * HOUR);
+    thin(&env).await;
+    assert!(files(&env).contains(&older), "a day to undo");
+    env.clock.advance(2 * HOUR);
+    thin(&env).await;
+    assert_eq!(files(&env), [newer]);
+    // An unknown snapshot is not found.
+    let r = env
+        .local(Method::DELETE, &url("0000000001-0000000001"), None)
+        .await;
+    assert_eq!(r.error(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn zero_kept_limit_refuses_new_keeps_and_holds_old_ones() {
+    let env = EdgeEnv::clocked(|c| c.kept_snapshots_per_store = 0).await;
+    remember(&env, "kept before").await;
+    let old = saved(&env).await;
+    // Kept while the limit was higher.
+    let now = env.clock.now();
+    env.stores
+        .update(env.user, env.personal, |r| {
+            let keeper = Keeper {
+                by: KeeperId::Local,
+                operator: false,
+                at_ms: now,
+                until_ms: None,
+            };
+            r.keep(old.parse::<SnapshotName>().unwrap().into(), keeper, 10, now)
+                .unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    remember(&env, "new").await;
+    env.clock.advance(30 * 24 * HOUR);
+    let newest = saved(&env).await;
+    let r = patch(&env, &newest, json!({ "kept": true })).await;
+    assert_eq!(r.error(), Code::ResourceExhausted);
+    assert_eq!(r.json["error"]["reason"], "snapshot_limit");
+    let r = snapshot_now(&env, json!({ "keep": true })).await;
+    assert_eq!(r.json["error"]["reason"], "snapshot_limit", "{}", r.json);
+    thin(&env).await;
+    assert_eq!(files(&env), [old.clone(), newest]);
+    assert_eq!(item(&env, &old).await.unwrap()["stays"], "kept");
+}
+
+#[tokio::test]
+async fn a_keep_past_the_storage_allowance_is_undone() {
+    let env = EdgeEnv::clocked(|c| c.stored_bytes_per_user = Some(1 << 20)).await;
+    remember(&env, "one").await;
+    let first = saved(&env).await;
+    // The account is at its line already.
+    env.stores
+        .update(env.user, env.personal, |r| {
+            r.snapshot_bytes = 1 << 20;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let r = patch(&env, &first, json!({ "kept": true })).await;
+    assert_eq!(r.error(), Code::ResourceExhausted);
+    assert_eq!(r.json["error"]["reason"], "quota");
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!(record.kept_bytes, 0);
+    assert!(record.marks.iter().all(|m| m.keepers.is_empty()));
+}
+
+#[tokio::test]
+async fn names_and_notes_are_set_cleared_and_dropped_with_their_snapshot() {
+    let env = env().await;
+    remember(&env, "one").await;
+    let first = saved(&env).await;
+    let r = patch(&env, &first, json!({ "name": "  Mine  ", "note": "why" })).await;
+    assert_eq!(
+        (&r.json["name"], &r.json["note"]),
+        (&json!("Mine"), &json!("why"))
+    );
+    let r = patch(&env, &first, json!({ "name": null })).await;
+    assert_eq!(r.json["nameIsDefault"], true);
+    assert_eq!(r.json["note"], "why");
+    let r = patch(&env, &first, json!({ "name": "" })).await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    let r = patch(&env, &first, json!({ "note": "x".repeat(501) })).await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    // The snapshot goes: its text goes with the next listing.
+    remember(&env, "two").await;
+    saved(&env).await;
+    env.clock.advance(30 * 24 * HOUR);
+    remember(&env, "three").await;
+    saved(&env).await;
+    thin(&env).await;
+    assert!(!files(&env).contains(&first));
+    list(&env).await;
+    let texts = env.stores.snapshot_texts(env.personal).await.unwrap();
+    assert!(texts.is_empty());
+}
+
+#[tokio::test]
+async fn a_local_restore_loads_the_snapshot_and_leaves_a_before_restore_one() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    let second = saved(&env).await;
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first, "dryRun": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        (&r.json["dryRun"], &r.json["id"]),
+        (&json!(true), &Value::Null)
+    );
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["requestedBy"]["kind"], "local");
+    let done = finished(&env).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(done["before"], second);
+    assert_eq!(summaries(&env).await, ["first"]);
+    let before = item(&env, &second).await.unwrap();
+    assert_eq!(before["kind"], "before_restore");
+    assert!(
+        before["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("Before restore, ")
+    );
+    assert_eq!(before["stays"], "until");
+    // A second restore within 5 minutes is refused.
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::RateLimited);
+}
+
+#[tokio::test]
+async fn undo_brings_back_later_writes_and_undo_twice_is_refused() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    remember(&env, "second").await;
+    saved(&env).await;
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let id = finished(&env).await["id"].clone();
+    let undo = format!("{}/undo", restore_path(&env));
+    let r = env
+        .local(Method::POST, &undo, Some(json!({ "restore": id })))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["undoes"], id);
+    let done = finished(&env).await;
+    assert_eq!(done["state"], "done", "{done}");
+    assert_eq!(summaries(&env).await, ["first", "second"]);
+    // Sent again, the undo names a restore that is no longer the last.
+    let r = env
+        .local(Method::POST, &undo, Some(json!({ "restore": id })))
+        .await;
+    assert_eq!(r.error(), Code::Conflict);
+    assert_eq!(summaries(&env).await, ["first", "second"]);
+}
+
+#[tokio::test]
+async fn a_restore_can_be_cancelled_and_a_missing_target_is_not_found() {
+    let env = env().await;
+    remember(&env, "first").await;
+    saved(&env).await;
+    let r = env.local(Method::DELETE, &restore_path(&env), None).await;
+    assert_eq!(r.error(), Code::Conflict, "nothing to cancel");
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": "0000000009-0000000009" })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::NotFound);
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "at": "2001-01-01T00:00:00Z" })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::NotFound);
+    assert!(
+        r.json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The oldest snapshot is from "),
+        "{}",
+        r.json
+    );
+    let r = env.local(Method::GET, &restore_path(&env), None).await;
+    assert_eq!(r.error(), Code::NotFound);
+}
+
+#[tokio::test]
+async fn a_restore_by_time_picks_the_newest_snapshot_at_or_before_it() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = point(&env).await;
+    env.clock.advance(2 * HOUR);
+    remember(&env, "second").await;
+    saved(&env).await;
+    let taken = item(&env, &first).await.unwrap()["takenAt"].clone();
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "at": taken, "dryRun": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["target"]["snapshot"], first);
+}
+
+#[tokio::test]
+async fn only_the_three_newest_before_restore_snapshots_are_held() {
+    let env = env().await;
+    remember(&env, "first").await;
+    let first = saved(&env).await;
+    patch(&env, &first, json!({ "kept": true })).await;
+    for i in 0..4 {
+        remember(&env, &format!("write {i}")).await;
+        saved(&env).await;
+        let r = env
+            .local(
+                Method::POST,
+                &restore_path(&env),
+                Some(json!({ "snapshot": first })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{i}: {}", r.json);
+        assert_eq!(finished(&env).await["state"], "done");
+        env.clock.advance(11 * MINUTE);
+    }
+    let before: Vec<Value> = list(&env).await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "before_restore")
+        .cloned()
+        .collect();
+    assert_eq!(before.len(), 3, "{before:?}");
+}
+
+#[tokio::test]
+async fn a_restore_over_a_forget_needs_the_tick_and_brings_the_memory_back() {
+    let env = env().await;
+    let gone = remember(&env, "the marker").await;
+    let first = saved(&env).await;
+    let r = env
+        .local(Method::DELETE, &format!("/v1/memories/{gone}"), None)
+        .await;
+    assert!(r.status.is_success(), "{}", r.json);
+    saved(&env).await;
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first })),
+        )
+        .await;
+    assert_eq!(r.error(), Code::Conflict);
+    assert_eq!(r.json["error"]["reason"], "would_undo_forget");
+    assert_eq!(item(&env, &first).await.unwrap()["holdsForgotten"], true);
+    let pending = &list(&env).await["pendingForget"];
+    assert_eq!(pending["estimated"], false, "{pending}");
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({ "snapshot": first, "undoForgets": true })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    assert_eq!(r.json["bringsBackForgotten"], true);
+    assert_eq!(finished(&env).await["state"], "done");
+    assert_eq!(summaries(&env).await, ["the marker"]);
+}
+
+#[tokio::test]
+async fn the_list_labels_each_point_and_refuses_a_bad_hour() {
+    let env = env().await;
+    remember(&env, "one").await;
+    saved(&env).await;
+    let r = env
+        .local(
+            Method::GET,
+            &format!("{}?hour=nonsense", snapshots(&env)),
+            None,
+        )
+        .await;
+    assert_eq!(r.error(), Code::InvalidArgument);
+    let listed = list(&env).await;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["folded"], json!([]));
+    assert_eq!(listed["items"][0]["storage"]["kind"], "full");
+    assert_eq!(listed["items"][0]["retainedBecause"], json!(["newest"]));
+    let id = Newest::from(
+        listed["items"][0]["id"]
+            .as_str()
+            .unwrap()
+            .parse::<SnapshotName>()
+            .unwrap(),
+    );
+    assert_eq!(id.generation, 1);
+}

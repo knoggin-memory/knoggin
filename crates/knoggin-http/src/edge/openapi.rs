@@ -46,8 +46,9 @@ pub(crate) struct ErrorBody {
     /// A fixed word, where the code has one: the lock reason on `store_locked`;
     /// `account_removed` or `not_allowed` on `permission_denied`; `wrong_address` on
     /// `unauthenticated`; `not_saved` (a forget not saved yet), `out_of_memory` or `crashed`
-    /// on `unavailable`; `quota` on `resource_exhausted`; `containers_per_user` on
-    /// `rate_limited`.
+    /// on `unavailable`; `quota` or `snapshot_limit` on `resource_exhausted`;
+    /// `containers_per_user` on `rate_limited`; `restore_in_progress`, `below_floor`,
+    /// `would_undo_forget` or `snapshot_gone` on `conflict`.
     #[ts(optional)]
     reason: Option<String>,
     /// Only on `store_locked` from `GET /v1/session` on a locked local install.
@@ -368,6 +369,14 @@ struct Idempotency {
         control::user_stores,
         control::remove_user,
         control::restore_user,
+        super::snapshots::list_snapshots,
+        super::snapshots::snapshot_now,
+        super::snapshots::update_snapshot,
+        super::snapshots::delete_snapshot,
+        super::snapshots::get_restore,
+        super::snapshots::restore,
+        super::snapshots::cancel_restore,
+        super::snapshots::undo_restore,
         crate::local::store_status,
         crate::local::admin_status,
         crate::local::snapshots,

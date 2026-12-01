@@ -418,7 +418,7 @@ async fn keep_anchor(keeper: Arc<Keeper>, mut sequence: watch::Receiver<u64>) {
     }
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     (system_clock())()
 }
 
@@ -545,6 +545,7 @@ pub(crate) fn edge_config(
     e.test_mode = test_mode;
     e.oauth = oauth_config(config, role)?;
     e.stored_bytes_per_user = config.stored_bytes_per_user();
+    e.kept_snapshots_per_store = l.kept_snapshots_per_store;
     // Shared apps exist only on a server.
     if role != Role::Local {
         e.stored_bytes_per_shared_app = config.stored_bytes_per_shared_app();
@@ -602,6 +603,10 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
         },
     )
     .await?;
+    edge.set_snapshot_place(Arc::new(local::LocalPlace {
+        host: host.clone(),
+        backend: backend.clone(),
+    }));
     let mode = local::mode_routes(LocalState {
         edge: edge.clone(),
         host: host.clone(),

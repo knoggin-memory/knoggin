@@ -16,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use http::{HeaderValue, StatusCode, header};
+use knoggin_core::snapshot::SnapshotObject;
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::{hash_secret, random_token};
@@ -28,9 +29,10 @@ use uuid::Uuid;
 
 use crate::edge::access::StoreRole;
 use crate::edge::shapes::StoreStatusView;
+use crate::edge::snapshots::{SnapshotPlace, StoreVerb};
 use crate::edge::{Arrival, Caller};
 use crate::error::{ApiError, Code, LockReason};
-use crate::host::{LocalBackend, StoreHost};
+use crate::host::{BackendError, LocalBackend, StoreHost};
 use crate::store_api::extract::JsonBody;
 
 /// What every local web session token starts with.
@@ -155,6 +157,63 @@ impl std::fmt::Debug for LocalState {
         f.debug_struct("LocalState")
             .field("key_provider", &self.key_provider)
             .finish_non_exhaustive()
+    }
+}
+
+/// The daemon's snapshots: the files of `<data dir>/stores/<store id>/`, and the store
+/// host's own save, close and open.
+#[derive(Clone)]
+pub struct LocalPlace {
+    /// The store host.
+    pub host: Arc<StoreHost>,
+    /// Its backend.
+    pub backend: Arc<LocalBackend>,
+}
+
+impl std::fmt::Debug for LocalPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LocalPlace").finish_non_exhaustive()
+    }
+}
+
+#[async_trait::async_trait]
+impl SnapshotPlace for LocalPlace {
+    async fn files(&self, store: StoreId) -> Result<Vec<SnapshotObject>, ApiError> {
+        self.backend.files(store).await.map_err(|e| {
+            tracing::warn!(kind = ?e.kind(), "reading the store folder failed");
+            ApiError::unavailable(1)
+        })
+    }
+
+    async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError> {
+        Ok(self.host.has_unsaved(store))
+    }
+
+    async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
+        let failed = |e: BackendError| match e {
+            BackendError::Locked(reason) => ApiError::store_locked(reason),
+            BackendError::Deleted => ApiError::store_deleting(),
+            BackendError::Internal => ApiError::internal(),
+            other => {
+                tracing::warn!(store_id = %store, kind = other.kind(), "saving a store failed");
+                ApiError::unavailable(2)
+            }
+        };
+        match verb {
+            StoreVerb::Save => self.host.save(store).await.map_err(failed)?,
+            StoreVerb::Close => self.host.close(store).await.map_err(failed)?,
+            StoreVerb::Open => {
+                self.host.clear_lock(store);
+                self.host.open(store).await?
+            }
+        };
+        if verb != StoreVerb::Open {
+            self.backend.flush_store(store).await.map_err(|e| {
+                tracing::warn!(store_id = %store, error = %e, "the store record could not be written");
+                ApiError::unavailable(1)
+            })?;
+        }
+        Ok(())
     }
 }
 

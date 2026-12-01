@@ -150,6 +150,10 @@ impl S {
         .await
         .unwrap();
         edge.discover().await.unwrap();
+        edge.set_snapshot_place(std::sync::Arc::new(knoggin_http::local::LocalPlace {
+            host: e.host.clone(),
+            backend: e.backend.clone(),
+        }));
         let modes = mode_routes(LocalState {
             edge: edge.clone(),
             host: e.host.clone(),
@@ -2124,10 +2128,14 @@ fn role_routes(store: &str) -> Vec<(Method, String, Option<Value>)> {
         .map(|(method, pattern, _)| {
             let path = pattern
                 .replace("{id}", store)
-                .replace("{keyId}", &uuid::Uuid::now_v7().to_string());
+                .replace("{keyId}", &uuid::Uuid::now_v7().to_string())
+                .replace("{snapshotId}", "0000000001-0000000001");
             let method = Method::from_bytes(method.as_bytes()).unwrap();
             let body = match (&method, pattern.ends_with("/keys")) {
                 (&Method::POST, true) => Some(json!({ "name": "agent" })),
+                (&Method::POST, false) if pattern.ends_with("/undo") => {
+                    Some(json!({ "restore": uuid::Uuid::now_v7() }))
+                }
                 (&Method::POST | &Method::PATCH, false) => Some(json!({})),
                 _ => None,
             };
@@ -2142,8 +2150,8 @@ fn no_such_store(r: &Resp) -> bool {
 
 /// The role table on a local install with sign-in on: the owner, by a `knoggin open`
 /// session, gets through the store check on every route; a cookie session from the public
-/// address is refused exactly the key and store deletion routes, and gets through on the
-/// others.
+/// address is refused exactly the key, store deletion and snapshot changing routes, and
+/// gets through on the others.
 #[tokio::test]
 async fn a_local_cookie_session_and_the_owner_against_the_role_table() {
     let s = S::new(Role::Local, |_| {}).await;
@@ -2163,6 +2171,12 @@ async fn a_local_cookie_session_and_the_owner_against_the_role_table() {
         "POST /v1/stores/{id}/keys",
         "POST /v1/stores/{id}/keys/{keyId}/rotate",
         "DELETE /v1/stores/{id}/keys/{keyId}",
+        "POST /v1/stores/{id}/snapshots",
+        "PATCH /v1/stores/{id}/snapshots/{snapshotId}",
+        "DELETE /v1/stores/{id}/snapshots/{snapshotId}",
+        "POST /v1/stores/{id}/restore",
+        "DELETE /v1/stores/{id}/restore",
+        "POST /v1/stores/{id}/restore/undo",
     ];
     let routes = role_routes(&app);
     for ((method, path, body), (_, pattern, _)) in

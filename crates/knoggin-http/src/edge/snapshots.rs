@@ -1,0 +1,1624 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Snapshot management on one store: the list, Snapshot now, keep, delete, names and notes,
+//! and restore with cancel and undo. The checks, the limits and the marks are the same in
+//! both modes; what differs (where the files are, and how one store is saved, closed and
+//! opened) sits behind [`SnapshotPlace`], which the process sets once
+//! ([`EdgeState::set_snapshot_place`]). Until it is set the routes answer as unknown routes,
+//! after the store check.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::{Extension, Router};
+use http::{HeaderValue, StatusCode, header};
+use knoggin_core::Sensitive;
+use knoggin_core::StoreId;
+use knoggin_core::snapshot::{
+    HOUR_MS, MarkKind, RetainedBecause, SnapshotName, SnapshotObject, ThinRules, UNDO_WINDOW_MS,
+    thin,
+};
+use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
+use knoggin_state::record::{
+    Actor, BeginRefused, Keeper, KeeperId, Mark, MarksFull, Newest, RestoreAsk, RestoreRefused,
+    RestoreState, SnapshotText, StoreRecord, StoreRestore,
+};
+use knoggin_state::{StateError, Versioned};
+use serde::{Deserialize, Deserializer, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::access::StoreRole;
+use super::check::{Caller, Credential, state_error};
+use super::{EdgeState, Role};
+use crate::error::{ApiError, Code};
+use crate::store_api::extract::{JsonBody, QueryMap};
+
+/// Manual snapshots one store may hold that nobody keeps.
+pub const MANUAL_PER_STORE: usize = 20;
+/// At most one Snapshot now that has to save the store, per store and minute.
+const FORCED_SAVE_GAP_MS: i64 = 60_000;
+/// The longest note.
+const NOTE_CHARS: usize = 500;
+
+/// One call on a store, as the router sends it to a container or the daemon makes it in
+/// process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreVerb {
+    /// Saves the store now if it is open with unsaved changes.
+    Save,
+    /// Saves the store, then closes it. Nothing else pauses.
+    Close,
+    /// Opens the store, as a request would; a store that could not be opened is tried
+    /// again at once.
+    Open,
+}
+
+/// Where a mode keeps a store's snapshots, and how it saves, closes and opens one store.
+#[async_trait]
+pub trait SnapshotPlace: Send + Sync {
+    /// The store's snapshot files.
+    async fn files(&self, store: StoreId) -> Result<Vec<SnapshotObject>, ApiError>;
+    /// Whether the store is open with changes no snapshot holds yet.
+    async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError>;
+    /// One call. Once `Save` or `Close` answers, the store's record names its newest
+    /// snapshot.
+    async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError>;
+}
+
+/// The routes. Each states its least role in the role table.
+pub(crate) fn routes(edge: EdgeState) -> Router {
+    Router::new()
+        .route(
+            "/v1/stores/{id}/snapshots",
+            get(list_snapshots).post(snapshot_now),
+        )
+        .route(
+            "/v1/stores/{id}/snapshots/{snapshotId}",
+            patch(update_snapshot).delete(delete_snapshot),
+        )
+        .route(
+            "/v1/stores/{id}/restore",
+            get(get_restore).post(restore).delete(cancel_restore),
+        )
+        .route("/v1/stores/{id}/restore/undo", post(undo_restore))
+        .with_state(edge)
+}
+
+type Answer = Result<Response, ApiError>;
+type Edge = State<EdgeState>;
+
+fn json<T: Serialize>(status: StatusCode, value: &T) -> Answer {
+    let body = serde_json::to_vec(value).map_err(|_| ApiError::internal())?;
+    let mut r = (status, body).into_response();
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    Ok(r)
+}
+
+// The shapes.
+
+/// `GET /v1/stores/{id}/snapshots`.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = SnapshotList)]
+#[ts(rename = "SnapshotList")]
+pub(crate) struct SnapshotList {
+    /// Newest first: every restore point retained for a reason of its own.
+    items: Vec<SnapshotView>,
+    /// Per hour, the points retained only because a later point is built on them; `?hour=`
+    /// lists them.
+    folded: Vec<FoldedHour>,
+    /// The forget whose clean-up comes first, while one waits.
+    pending_forget: Option<PendingForget>,
+    /// The store's last restore.
+    restore: Option<RestoreView>,
+    limits: SnapshotLimits,
+}
+
+/// A count of folded points.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FoldedHour {
+    hour: Timestamp,
+    count: u64,
+}
+
+/// A forget whose older snapshots are not removed yet.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PendingForget {
+    /// When the forget's snapshot was written.
+    at: Option<Timestamp>,
+    /// When the snapshots from before it are removed, kept ones too.
+    removes_older_at: Timestamp,
+    /// `removesOlderAt` is an estimate.
+    estimated: bool,
+}
+
+/// How many manual and kept snapshots the store holds, and may.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotLimits {
+    manual: u64,
+    manual_max: u64,
+    kept: u64,
+    kept_max: u64,
+}
+
+/// Someone who made, kept or asked for something.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WhoView {
+    /// `user`, `server_admin`, `key`, `local`, `removed_user` or `set`.
+    kind: &'static str,
+    name: Option<String>,
+}
+
+/// How a point is stored.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StorageView {
+    /// `full` or `changes`.
+    kind: &'static str,
+    size_bytes: u64,
+    /// The file it is built on.
+    based_on: Option<String>,
+}
+
+/// One snapshot of a store.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = Snapshot)]
+#[ts(rename = "Snapshot")]
+pub(crate) struct SnapshotView {
+    /// `<generation>-<sequence>`.
+    id: String,
+    store_id: StoreId,
+    /// Its own name, or the default, `<Kind>, YYYY-MM-DD HH:MM UTC`.
+    name: String,
+    name_is_default: bool,
+    note: Option<String>,
+    /// `automatic`, `manual` or `before_restore`.
+    kind: &'static str,
+    taken_at: Timestamp,
+    marked_at: Option<Timestamp>,
+    /// The bytes needed to restore it.
+    restore_bytes: u64,
+    /// Someone keeps it until they stop.
+    kept: bool,
+    kept_by: Option<WhoView>,
+    kept_at: Option<Timestamp>,
+    /// Who made a manual snapshot.
+    created_by: Option<WhoView>,
+    /// The snapshot sets it is part of.
+    set_ids: Vec<Uuid>,
+    /// `latest`, `kept`, `until`, `thinning` or `removing`.
+    stays: &'static str,
+    /// For `until`, `thinning` (the latest it stays) and `removing`.
+    stays_until: Option<Timestamp>,
+    /// For `removing`: `forget` or `deleted`.
+    remove_because: Option<&'static str>,
+    /// It is from before a forget, so it holds forgotten memories.
+    holds_forgotten: bool,
+    /// Why thinning retains it: `newest`, `restore`, `pinned`, `deleted`, `undo`, `manual`,
+    /// `before_restore`, `last_hour`, `hourly`, `daily`, `chain`, `waiting`.
+    retained_because: Vec<String>,
+    /// Only in the answer to Snapshot now: false when nothing had changed since it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    created: Option<bool>,
+    storage: StorageView,
+}
+
+/// What a restore covers.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScopeView {
+    /// `store`.
+    kind: &'static str,
+    id: StoreId,
+}
+
+/// What a restore goes back to.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestoreTarget {
+    snapshot: String,
+}
+
+/// The counts of a restore.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestoreTotals {
+    stores: u64,
+    restored: u64,
+    waiting: u64,
+    unchanged: u64,
+    skipped: u64,
+    failed: u64,
+}
+
+/// The snapshot one store goes back to.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestorePick {
+    id: String,
+    taken_at: Option<Timestamp>,
+}
+
+/// One store of a restore.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RestoreStore {
+    store_id: StoreId,
+    name: String,
+    snapshot: RestorePick,
+    state: &'static str,
+    reason: Option<String>,
+}
+
+/// A restore.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = Restore)]
+#[ts(rename = "Restore")]
+pub(crate) struct RestoreView {
+    /// `null` for a dry run.
+    id: Option<Uuid>,
+    scope: ScopeView,
+    target: RestoreTarget,
+    dry_run: bool,
+    /// `waiting`, `running`, `done`, `failed`, `cancelled`, `expired` or `undone`.
+    state: &'static str,
+    /// For `failed`: `snapshot_unreadable`, `snapshot_missing`, `out_of_memory`,
+    /// `format_too_new`, `key_unavailable`, `forgot_meanwhile` or `unknown`.
+    reason: Option<String>,
+    requested_by: WhoView,
+    requested_at: Timestamp,
+    finished_at: Option<Timestamp>,
+    /// The snapshot that undoes it, once done.
+    before: Option<String>,
+    /// The restore it undoes.
+    undoes: Option<Uuid>,
+    brings_back_forgotten: bool,
+    totals: RestoreTotals,
+    stores: Vec<RestoreStore>,
+}
+
+/// The body of Snapshot now.
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+#[schema(as = CreateSnapshot)]
+#[ts(rename = "CreateSnapshot")]
+pub(crate) struct SnapshotNow {
+    #[ts(optional)]
+    name: Option<String>,
+    #[ts(optional)]
+    note: Option<String>,
+    /// Also keep it.
+    #[ts(optional)]
+    keep: Option<bool>,
+}
+
+/// A field that may be sent as `null` (back to the default) or left out (unchanged).
+fn sent<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+/// The body of `PATCH /v1/stores/{id}/snapshots/{snapshotId}`.
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(deny_unknown_fields)]
+#[schema(as = UpdateSnapshot)]
+#[ts(rename = "UpdateSnapshot")]
+pub(crate) struct UpdateSnapshot {
+    /// `null` goes back to the default name.
+    #[serde(default, deserialize_with = "sent")]
+    #[schema(value_type = Option<String>)]
+    #[ts(optional)]
+    name: Option<Option<String>>,
+    /// `null` removes the note.
+    #[serde(default, deserialize_with = "sent")]
+    #[schema(value_type = Option<String>)]
+    #[ts(optional)]
+    note: Option<Option<String>>,
+    #[ts(optional)]
+    kept: Option<bool>,
+    /// `false` undoes a delete.
+    #[ts(optional)]
+    deleted: Option<bool>,
+}
+
+/// The body of `POST /v1/stores/{id}/restore`: a snapshot, or the newest one at or before
+/// a time.
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[schema(as = RestoreRequest)]
+#[ts(rename = "RestoreRequest")]
+pub(crate) struct RestoreRequest {
+    #[ts(optional)]
+    snapshot: Option<String>,
+    #[ts(optional)]
+    at: Option<Timestamp>,
+    /// Answer the pick without restoring.
+    #[ts(optional)]
+    dry_run: Option<bool>,
+    /// A person confirms that memories forgotten since come back.
+    #[ts(optional)]
+    undo_forgets: Option<bool>,
+}
+
+/// The body of `POST /v1/stores/{id}/restore/undo`.
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[schema(as = UndoRestore)]
+#[ts(rename = "UndoRestore")]
+pub(crate) struct UndoRestore {
+    /// The restore to undo: the store's last one, done.
+    restore: Uuid,
+    #[ts(optional)]
+    undo_forgets: Option<bool>,
+}
+
+// The errors.
+
+fn conflict(message: &str) -> ApiError {
+    ApiError::new(Code::Conflict, message)
+}
+
+fn snapshot_limit(message: impl Into<String>) -> ApiError {
+    ApiError::new(Code::ResourceExhausted, message).with_reason("snapshot_limit")
+}
+
+fn marks_full(_: MarksFull) -> ApiError {
+    snapshot_limit(
+        "This store holds as many marked snapshots as it can. Delete one or stop keeping one first.",
+    )
+}
+
+fn snapshot_gone() -> ApiError {
+    conflict("That snapshot was just removed.").with_reason("snapshot_gone")
+}
+
+fn no_snapshot() -> ApiError {
+    ApiError::not_found("No such snapshot")
+}
+
+fn begin_refused(why: BeginRefused) -> ApiError {
+    match why {
+        BeginRefused::Deleted => conflict("Undo the deletion first."),
+        BeginRefused::RateLimited { retry_after_ms } => ApiError::new(
+            Code::RateLimited,
+            "A store is restored at most once in 5 minutes and 6 times an hour.",
+        )
+        .with_retry_after(seconds(retry_after_ms)),
+        BeginRefused::PersonNeeded => {
+            ApiError::permission_denied("Only a person can bring back forgotten memories.")
+        }
+        BeginRefused::NotAnUndo => conflict("Only the store's last finished restore can be undone."),
+        BeginRefused::Refused(RestoreRefused::Waiting) => {
+            conflict("A restore of this store is not finished yet.")
+                .with_reason("restore_in_progress")
+        }
+        BeginRefused::Refused(RestoreRefused::BelowFloor) => conflict(
+            "This snapshot is older than a forget made more than a day ago and is being removed.",
+        )
+        .with_reason("below_floor"),
+        BeginRefused::Refused(RestoreRefused::Evicted) => snapshot_gone(),
+        BeginRefused::Refused(RestoreRefused::UndoesForgets) => conflict(
+            "This snapshot is from before a forget. Restoring it brings the forgotten memories back.",
+        )
+        .with_reason("would_undo_forget"),
+    }
+}
+
+/// Whole seconds, rounded up, at least 1.
+fn seconds(ms: i64) -> u32 {
+    u32::try_from(ms.saturating_add(999) / 1000)
+        .unwrap_or(u32::MAX)
+        .max(1)
+}
+
+/// An error of a record update: the route's own, or the database's.
+struct Refused(ApiError);
+
+impl From<StateError> for Refused {
+    fn from(e: StateError) -> Self {
+        Self(state_error(e))
+    }
+}
+
+impl From<ApiError> for Refused {
+    fn from(e: ApiError) -> Self {
+        Self(e)
+    }
+}
+
+// The checks.
+
+/// On a local install, a cookie session from the public address may look and nothing else.
+fn owner_only(edge: &EdgeState, c: &Caller) -> Result<(), ApiError> {
+    if edge.inner().config.role == Role::Local && matches!(c.credential, Credential::Cookie(..)) {
+        return Err(ApiError::permission_denied(
+            "Snapshots are managed on the machine that runs Knoggin. Run knoggin open there.",
+        ));
+    }
+    Ok(())
+}
+
+fn store_id(text: &str) -> Result<StoreId, ApiError> {
+    Uuid::parse_str(text)
+        .map(StoreId::from_uuid)
+        .map_err(|_| ApiError::invalid_argument("id", "the ID must be a UUID"))
+}
+
+fn snapshot_name(text: &str) -> Result<SnapshotName, ApiError> {
+    text.parse()
+        .map_err(|_| ApiError::invalid_argument("snapshotId", "not a snapshot ID"))
+}
+
+/// A name of 1 to 64 characters, or a note of up to 500, with no control characters (a
+/// note may hold line breaks and tabs).
+fn checked_text(field: &str, text: &str) -> Result<String, ApiError> {
+    let text = text.trim();
+    let count = text.chars().count();
+    let (fits, allowed): (bool, &[char]) = match field {
+        "note" => (count <= NOTE_CHARS, &['\n', '\t']),
+        _ => ((1..=64).contains(&count), &[]),
+    };
+    if !fits {
+        return Err(ApiError::invalid_argument(
+            field,
+            match field {
+                "note" => "note must be at most 500 characters".to_owned(),
+                _ => format!("{field} must be 1 to 64 characters"),
+            },
+        ));
+    }
+    if text
+        .chars()
+        .any(|c| c.is_control() && !allowed.contains(&c))
+    {
+        return Err(ApiError::invalid_argument(
+            field,
+            format!("{field} may not hold control characters"),
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+impl EdgeState {
+    /// The place the process set, else `not_found` as for a route it does not serve.
+    fn place(&self) -> Result<Arc<dyn SnapshotPlace>, ApiError> {
+        self.inner()
+            .snapshots
+            .get()
+            .cloned()
+            .ok_or_else(|| ApiError::not_found("No such route"))
+    }
+
+    /// Sets where this process keeps snapshots, the first time only.
+    pub fn set_snapshot_place(&self, place: Arc<dyn SnapshotPlace>) {
+        let _ = self.inner().snapshots.set(place);
+    }
+
+    /// Who keeps a snapshot for `c`.
+    fn keeper(&self, c: &Caller, now: i64) -> Keeper {
+        Keeper {
+            by: match self.inner().config.role {
+                Role::Local => KeeperId::Local,
+                Role::Server => KeeperId::User(c.user.value.id),
+            },
+            operator: false,
+            at_ms: now,
+            until_ms: None,
+        }
+    }
+
+    /// Who asks for a restore.
+    fn actor(&self, c: &Caller) -> Actor {
+        match self.inner().config.role {
+            Role::Local => Actor::Local,
+            Role::Server => Actor::User(c.user.value.id),
+        }
+    }
+
+    fn retention_ms(&self) -> i64 {
+        i64::from(self.inner().config.retention_days).saturating_mul(MILLIS_PER_DAY)
+    }
+
+    /// Writes `decide` into the store's record.
+    async fn change<R>(
+        &self,
+        record: &StoreRecord,
+        decide: impl FnMut(&mut StoreRecord) -> Result<R, Refused>,
+    ) -> Result<(R, Versioned<StoreRecord>), ApiError> {
+        self.inner()
+            .stores
+            .update(record.user_id, record.id, decide)
+            .await
+            .map_err(|r: Refused| r.0)
+    }
+}
+
+/// The label `thin` gives each of `files` under the record at `now`.
+fn labels(
+    record: &StoreRecord,
+    files: &[SnapshotObject],
+    retention_days: u32,
+    now: i64,
+) -> Vec<Option<RetainedBecause>> {
+    let pending = record.not_due_firsts(now);
+    let marks = record.thin_marks(now);
+    let names: Vec<SnapshotName> = files.iter().map(|o| o.name).collect();
+    let abandoned = record.abandoned_names(&names, now);
+    let rules = ThinRules {
+        newest: record.newest.and_then(Newest::name),
+        restore: record.restore.and_then(|r| r.target.name()),
+        floor: record.floor_at(now).and_then(Newest::name),
+        pending: &pending,
+        marks: &marks,
+        abandoned: &abandoned,
+        retention_days,
+    };
+    thin(files, &rules, Timestamp::from_millis(now))
+}
+
+/// The bytes needed to restore `name`: its file and the files it is built on.
+fn restore_bytes(files: &[SnapshotObject], name: SnapshotName) -> u64 {
+    let mut total = 0u64;
+    let mut at = Some(name);
+    while let Some(n) = at {
+        let Some(o) = files.iter().find(|o| o.name == n) else {
+            break;
+        };
+        total = total.saturating_add(o.size_bytes);
+        at = o.prev.filter(|p| *p < n);
+    }
+    total
+}
+
+/// The keepers of `m` that still keep it at `now`.
+fn live(m: &Mark, now: i64) -> impl Iterator<Item = &Keeper> {
+    m.keepers.iter().filter(move |k| k.live_at(now))
+}
+
+/// A keeper that holds the snapshot until released.
+fn keeps(k: &Keeper) -> bool {
+    k.until_ms.is_none()
+}
+
+/// The snapshots people and keys keep (an operator's keeps count against nobody).
+fn kept_count(r: &StoreRecord, now: i64) -> usize {
+    r.marks
+        .iter()
+        .filter(|m| {
+            m.keepers
+                .iter()
+                .any(|k| keeps(k) && !k.operator && k.live_at(now))
+        })
+        .count()
+}
+
+/// Manual snapshots inside their time that nobody keeps.
+fn manual_count(r: &StoreRecord, now: i64) -> usize {
+    r.marks
+        .iter()
+        .filter(|m| m.kind == MarkKind::Manual && m.keep_until_ms.is_some_and(|t| now < t))
+        .filter(|m| !m.keepers.iter().any(keeps))
+        .count()
+}
+
+/// `keeper` keeps `name`, within the store's limit of kept snapshots.
+fn keep_in(
+    r: &mut StoreRecord,
+    name: Newest,
+    keeper: Keeper,
+    bytes: u64,
+    max: u32,
+    now: i64,
+) -> Result<(), ApiError> {
+    let already = r
+        .marks
+        .iter()
+        .any(|m| m.name == name && m.keepers.iter().any(keeps));
+    if !already && !keeper.operator && kept_count(r, now) >= max as usize {
+        return Err(snapshot_limit(format!(
+            "This store already keeps {max} snapshots. Stop keeping one first."
+        )));
+    }
+    // ponytail: each kept point counts its whole path; points that share files (change
+    // files of one chain) count them twice until keeps are counted from one listing
+    r.keep(name, keeper, bytes, now).map_err(marks_full)
+}
+
+/// After a keep: the account must still fit its allowance, else the keep is undone.
+async fn fits_after_keep(
+    edge: &EdgeState,
+    after: &StoreRecord,
+    name: Newest,
+    keeper: KeeperId,
+) -> Result<(), ApiError> {
+    let config = &edge.inner().config;
+    let limit = match after.account() {
+        knoggin_state::record::Account::Owner(_) => config.stored_bytes_per_user,
+        knoggin_state::record::Account::SharedApp(_) => config.stored_bytes_per_shared_app,
+    };
+    let Some(limit) = limit else {
+        return Ok(());
+    };
+    let used = edge
+        .inner()
+        .stores
+        .used(after.account())
+        .await
+        .map_err(state_error)?;
+    if used <= limit {
+        return Ok(());
+    }
+    let now = edge.now();
+    edge.change(after, |r| {
+        r.release(name, keeper, now);
+        Ok(())
+    })
+    .await?;
+    Err(
+        ApiError::new(Code::ResourceExhausted, "No room to keep this snapshot.")
+            .with_reason(crate::error::QUOTA),
+    )
+}
+
+// The views.
+
+fn kind_text(kind: MarkKind) -> (&'static str, &'static str) {
+    match kind {
+        MarkKind::Auto => ("automatic", "Automatic"),
+        MarkKind::Manual => ("manual", "Manual"),
+        MarkKind::BeforeRestore => ("before_restore", "Before restore"),
+    }
+}
+
+fn who_kept(k: &Keeper) -> WhoView {
+    let kind = match k.by {
+        _ if k.operator => "server_admin",
+        KeeperId::User(_) => "user",
+        KeeperId::Key(_) => "key",
+        KeeperId::Set(_) => "set",
+        KeeperId::Local => "local",
+    };
+    WhoView { kind, name: None }
+}
+
+fn who_asked(a: Actor) -> WhoView {
+    let kind = match a {
+        Actor::User(_) => "user",
+        Actor::Key(_) => "key",
+        Actor::Local => "local",
+        Actor::Operator => "server_admin",
+    };
+    WhoView { kind, name: None }
+}
+
+fn state_text(s: RestoreState) -> &'static str {
+    match s {
+        RestoreState::Waiting => "waiting",
+        RestoreState::Running => "running",
+        RestoreState::Done => "done",
+        RestoreState::Failed => "failed",
+        RestoreState::Cancelled => "cancelled",
+        RestoreState::Expired => "expired",
+        RestoreState::Undone => "undone",
+    }
+}
+
+/// What one listing shows of a store at `now`.
+struct Listing<'a> {
+    edge: &'a EdgeState,
+    record: &'a StoreRecord,
+    files: &'a [SnapshotObject],
+    labels: Vec<Option<RetainedBecause>>,
+    texts: &'a [(SnapshotName, Versioned<SnapshotText>)],
+    now: i64,
+}
+
+impl<'a> Listing<'a> {
+    fn new(
+        edge: &'a EdgeState,
+        record: &'a StoreRecord,
+        files: &'a [SnapshotObject],
+        texts: &'a [(SnapshotName, Versioned<SnapshotText>)],
+    ) -> Self {
+        let now = edge.now();
+        let labels = labels(record, files, edge.inner().config.retention_days, now);
+        Self {
+            edge,
+            record,
+            files,
+            labels,
+            texts,
+            now,
+        }
+    }
+
+    fn label(&self, name: SnapshotName) -> Option<RetainedBecause> {
+        self.files
+            .iter()
+            .position(|o| o.name == name)
+            .and_then(|i| self.labels[i])
+    }
+
+    fn view(&self, o: &SnapshotObject) -> SnapshotView {
+        let (record, now) = (self.record, self.now);
+        let name = Newest::from(o.name);
+        let label = self.label(o.name);
+        let mark: Option<&Mark> = record.marks.iter().find(|m| m.name == name);
+        let kind = mark.map_or(MarkKind::Auto, |m| m.kind);
+        let (kind_word, kind_name) = kind_text(kind);
+        let named_at = match (kind, mark) {
+            (MarkKind::Auto, _) | (_, None) => o.last_modified,
+            (_, Some(m)) => Timestamp::from_millis(m.marked_ms),
+        };
+        let text = self
+            .texts
+            .iter()
+            .find(|(n, _)| *n == o.name)
+            .map(|(_, t)| &t.value);
+        let own_name = text
+            .and_then(|t| t.name.as_ref())
+            .map(|n| n.expose().clone());
+        let keeper = mark.and_then(|m| {
+            m.keepers
+                .iter()
+                .filter(|k| keeps(k) && k.live_at(now))
+                .min_by_key(|k| k.at_ms)
+        });
+        let remove_at = (label != Some(RetainedBecause::Newest))
+            .then(|| record.remove_at(name, now))
+            .flatten();
+        let (stays, until, because) = if label == Some(RetainedBecause::Newest) {
+            ("latest", None, None)
+        } else if let Some(t) = remove_at {
+            ("removing", Some(t), Some("forget"))
+        } else if let Some(t) = mark.and_then(|m| m.delete_due_ms) {
+            ("removing", Some(t), Some("deleted"))
+        } else if keeper.is_some() {
+            ("kept", None, None)
+        } else if let Some(t) = mark
+            .and_then(|m| live(m, now).filter_map(|k| k.until_ms).max())
+            .filter(|_| label == Some(RetainedBecause::Pinned))
+        {
+            ("until", Some(t), None)
+        } else if let Some(t) = mark.and_then(|m| m.keep_until_ms).filter(|_| {
+            matches!(
+                label,
+                Some(RetainedBecause::Manual | RetainedBecause::BeforeRestore)
+            )
+        }) {
+            ("until", Some(t), None)
+        } else {
+            // The daily window it is in ends `retention.days` after its day began.
+            let day = o.last_modified.millis().div_euclid(MILLIS_PER_DAY);
+            let end = day
+                .saturating_mul(MILLIS_PER_DAY)
+                .saturating_add(self.edge.retention_ms());
+            ("thinning", Some(end), None)
+        };
+        let created_by = mark.filter(|m| m.kind == MarkKind::Manual).map(|m| {
+            let kind = match (m.by_key, self.edge.inner().config.role) {
+                (true, _) => "key",
+                (false, Role::Local) => "local",
+                (false, Role::Server) => "user",
+            };
+            WhoView { kind, name: None }
+        });
+        SnapshotView {
+            id: o.name.to_string(),
+            store_id: record.id,
+            name_is_default: own_name.is_none(),
+            name: own_name.unwrap_or_else(|| {
+                format!(
+                    "{kind_name}, {} UTC",
+                    named_at.utc_minute().unwrap_or_default()
+                )
+            }),
+            note: text
+                .and_then(|t| t.note.as_ref())
+                .map(|n| n.expose().clone()),
+            kind: kind_word,
+            taken_at: o.last_modified,
+            marked_at: mark
+                .filter(|m| m.kind != MarkKind::Auto)
+                .map(|m| Timestamp::from_millis(m.marked_ms)),
+            restore_bytes: restore_bytes(self.files, o.name),
+            kept: keeper.is_some(),
+            kept_by: keeper.map(who_kept),
+            kept_at: keeper.map(|k| Timestamp::from_millis(k.at_ms)),
+            created_by,
+            set_ids: mark
+                .into_iter()
+                .flat_map(|m| live(m, now))
+                .filter_map(|k| match k.by {
+                    KeeperId::Set(id) => Some(id),
+                    _ => None,
+                })
+                .collect(),
+            stays,
+            stays_until: until.map(Timestamp::from_millis),
+            remove_because: because,
+            holds_forgotten: record.holds_forgotten(name),
+            retained_because: label.map(|l| l.as_str().to_owned()).into_iter().collect(),
+            created: None,
+            storage: StorageView {
+                kind: if o.prev.is_some() { "changes" } else { "full" },
+                size_bytes: o.size_bytes,
+                based_on: o.prev.map(|p| p.to_string()),
+            },
+        }
+    }
+
+    /// A view of the snapshot named `name`, if it is listed.
+    fn view_of(&self, name: SnapshotName) -> Result<SnapshotView, ApiError> {
+        self.files
+            .iter()
+            .find(|o| o.name == name)
+            .map(|o| self.view(o))
+            .ok_or_else(no_snapshot)
+    }
+
+    fn list(&self, hour: Option<i64>) -> SnapshotList {
+        let mut order: Vec<usize> = (0..self.files.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(self.files[i].name));
+        let hour_of = |i: usize| {
+            self.files[i]
+                .last_modified
+                .millis()
+                .div_euclid(HOUR_MS)
+                .saturating_mul(HOUR_MS)
+        };
+        let folded = |i: &usize| self.labels[*i] == Some(RetainedBecause::Chain);
+        let items = order
+            .iter()
+            .filter(|i| self.labels[**i].is_some())
+            .filter(|i| match hour {
+                Some(h) => folded(i) && hour_of(**i) == h,
+                None => !folded(i),
+            })
+            .map(|&i| self.view(&self.files[i]))
+            .collect();
+        let mut hours: Vec<FoldedHour> = Vec::new();
+        for i in order.iter().filter(|i| hour.is_none() && folded(i)) {
+            let h = Timestamp::from_millis(hour_of(*i));
+            match hours.iter_mut().find(|f| f.hour == h) {
+                Some(f) => f.count += 1,
+                None => hours.push(FoldedHour { hour: h, count: 1 }),
+            }
+        }
+        let (record, now) = (self.record, self.now);
+        let pending_forget = record
+            .pending_purges
+            .iter()
+            .filter(|p| !p.due_by(now))
+            .min_by_key(|p| p.first)
+            .map(|p| {
+                let at = p
+                    .first
+                    .name()
+                    .and_then(|n| self.files.iter().find(|o| o.name == n))
+                    .map(|o| o.last_modified);
+                // Before its full copy: the first forget, 10 minutes, 24 hours, rounded up
+                // to the hour.
+                let estimate = || {
+                    let from = at.map_or(now, Timestamp::millis);
+                    let t = from + 10 * 60_000 + UNDO_WINDOW_MS;
+                    (t + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS
+                };
+                PendingForget {
+                    at,
+                    removes_older_at: Timestamp::from_millis(p.due_ms.unwrap_or_else(estimate)),
+                    estimated: p.due_ms.is_none(),
+                }
+            });
+        SnapshotList {
+            items,
+            folded: hours,
+            pending_forget,
+            restore: record
+                .last_restore
+                .as_ref()
+                .map(|r| restore_view(record, r, self.files)),
+            limits: SnapshotLimits {
+                manual: manual_count(record, now) as u64,
+                manual_max: MANUAL_PER_STORE as u64,
+                kept: kept_count(record, now) as u64,
+                kept_max: u64::from(self.edge.inner().config.kept_snapshots_per_store),
+            },
+        }
+    }
+}
+
+fn restore_view(record: &StoreRecord, r: &StoreRestore, files: &[SnapshotObject]) -> RestoreView {
+    let target = r.target.name().map(|n| n.to_string()).unwrap_or_default();
+    let taken_at = r
+        .target
+        .name()
+        .and_then(|n| files.iter().find(|o| o.name == n))
+        .map(|o| o.last_modified);
+    let one = |s: &[RestoreState]| u64::from(s.contains(&r.state));
+    RestoreView {
+        id: Some(r.id),
+        scope: ScopeView {
+            kind: "store",
+            id: record.id,
+        },
+        target: RestoreTarget {
+            snapshot: target.clone(),
+        },
+        dry_run: false,
+        state: state_text(r.state),
+        reason: r.reason.clone(),
+        requested_by: who_asked(r.by),
+        requested_at: Timestamp::from_millis(r.at_ms),
+        finished_at: None,
+        before: r.before.and_then(Newest::name).map(|n| n.to_string()),
+        undoes: r.undoes,
+        brings_back_forgotten: r.undo_forgets,
+        totals: RestoreTotals {
+            stores: 1,
+            restored: one(&[RestoreState::Done, RestoreState::Undone]),
+            waiting: one(&[RestoreState::Waiting, RestoreState::Running]),
+            unchanged: 0,
+            skipped: one(&[RestoreState::Cancelled]),
+            failed: one(&[RestoreState::Failed, RestoreState::Expired]),
+        },
+        stores: vec![RestoreStore {
+            store_id: record.id,
+            name: record.name.expose().clone(),
+            snapshot: RestorePick {
+                id: target,
+                taken_at,
+            },
+            state: state_text(r.state),
+            reason: r.reason.clone(),
+        }],
+    }
+}
+
+// The routes.
+
+#[utoipa::path(get, path = "/v1/stores/{id}/snapshots", tag = "snapshots",
+    params(("hour" = Option<String>, Query, description = "An RFC 3339 hour: list the points folded into it")),
+    responses((status = 200, body = SnapshotList), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn list_snapshots(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    mut q: QueryMap,
+) -> Answer {
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Viewer)
+        .await?;
+    let hour = q
+        .text("hour")?
+        .map(|h| {
+            Timestamp::parse_rfc3339(&h)
+                .map(|t| t.millis().div_euclid(HOUR_MS) * HOUR_MS)
+                .map_err(|_| ApiError::invalid_argument("hour", "hour must be an RFC 3339 time"))
+        })
+        .transpose()?;
+    q.finish()?;
+    let place = edge.place()?;
+    let record = &store.value;
+    let files = place.files(record.id).await?;
+    let stores = &edge.inner().stores;
+    let mut texts = stores
+        .snapshot_texts(record.id)
+        .await
+        .map_err(state_error)?;
+    // Names and notes of snapshots that are gone go too.
+    let gone: Vec<SnapshotName> = texts
+        .iter()
+        .map(|(n, _)| *n)
+        .filter(|n| !files.iter().any(|o| o.name == *n))
+        .collect();
+    for name in &gone {
+        let empty = SnapshotText {
+            name: None,
+            note: None,
+        };
+        stores
+            .set_snapshot_text(record.id, *name, &empty)
+            .await
+            .map_err(state_error)?;
+    }
+    texts.retain(|(n, _)| !gone.contains(n));
+    json(
+        StatusCode::OK,
+        &Listing::new(&edge, record, &files, &texts).list(hour),
+    )
+}
+
+/// Sets the name and the note of a snapshot: `Some(None)` clears one, `None` leaves it.
+async fn set_text(
+    edge: &EdgeState,
+    store: StoreId,
+    name: SnapshotName,
+    own_name: Option<Option<String>>,
+    note: Option<Option<String>>,
+) -> Result<(), ApiError> {
+    if own_name.is_none() && note.is_none() {
+        return Ok(());
+    }
+    let stores = &edge.inner().stores;
+    let mut text = stores
+        .snapshot_text(store, name)
+        .await
+        .map_err(state_error)?
+        .map_or(
+            SnapshotText {
+                name: None,
+                note: None,
+            },
+            |t| t.value,
+        );
+    if let Some(n) = own_name {
+        text.name = n.map(Sensitive::new);
+    }
+    if let Some(n) = note {
+        text.note = n.filter(|n| !n.is_empty()).map(Sensitive::new);
+    }
+    stores
+        .set_snapshot_text(store, name, &text)
+        .await
+        .map_err(state_error)
+}
+
+/// The view of snapshot `name` after a change, from a fresh listing.
+async fn view_after(
+    edge: &EdgeState,
+    place: &dyn SnapshotPlace,
+    record: &StoreRecord,
+    name: SnapshotName,
+) -> Result<SnapshotView, ApiError> {
+    let files = place.files(record.id).await?;
+    let texts = edge
+        .inner()
+        .stores
+        .snapshot_texts(record.id)
+        .await
+        .map_err(state_error)?;
+    Listing::new(edge, record, &files, &texts).view_of(name)
+}
+
+#[utoipa::path(post, path = "/v1/stores/{id}/snapshots", tag = "snapshots", request_body = SnapshotNow,
+    responses((status = 201, body = SnapshotView), (status = 200, description = "Nothing changed since the newest snapshot", body = SnapshotView),
+        (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn snapshot_now(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<SnapshotNow>,
+) -> Answer {
+    q.finish()?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
+    owner_only(&edge, &c)?;
+    if store.value.deleted_at_ms.is_some() {
+        return Err(conflict("Undo the deletion first."));
+    }
+    let own_name = body
+        .name
+        .as_deref()
+        .map(|n| checked_text("name", n))
+        .transpose()?;
+    let note = body
+        .note
+        .as_deref()
+        .map(|n| checked_text("note", n))
+        .transpose()?;
+    let keep = body.keep == Some(true);
+    let place = edge.place()?;
+    let id = store.value.id;
+    // A save is forced at most once a minute per store; with nothing unsaved the newest
+    // snapshot already is the store.
+    let forced = place.unsaved(id).await?;
+    if forced {
+        let now = edge.now();
+        let last = edge
+            .inner()
+            .forced
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&id).copied());
+        if let Some(wait) = last
+            .map(|t| t + FORCED_SAVE_GAP_MS - now)
+            .filter(|w| *w > 0)
+        {
+            return Err(ApiError::new(
+                Code::RateLimited,
+                "Snapshot now saves a store at most once a minute.",
+            )
+            .with_retry_after(seconds(wait)));
+        }
+    }
+    place.call(id, StoreVerb::Save).await?;
+    if forced && let Ok(mut m) = edge.inner().forced.lock() {
+        let now = edge.now();
+        m.retain(|_, t| now - *t < FORCED_SAVE_GAP_MS);
+        m.insert(id, now);
+    }
+    let now = edge.now();
+    let until = now.saturating_add(edge.retention_ms());
+    let keeper = edge.keeper(&c, now);
+    let kept_max = edge.inner().config.kept_snapshots_per_store;
+    let files = place.files(id).await?;
+    let ((created, newest), after) = edge
+        .change(&store.value, |r| {
+            let newest = r
+                .newest
+                .ok_or_else(|| conflict("This store has no snapshot yet."))?;
+            let created = r.mark_of(newest, now).map_err(marks_full)?.kind != MarkKind::Manual;
+            if created {
+                if manual_count(r, now) >= MANUAL_PER_STORE {
+                    return Err(snapshot_limit(format!(
+                        "This store already has {MANUAL_PER_STORE} manual snapshots. Delete one, \
+                         or wait until the oldest expires."
+                    ))
+                    .into());
+                }
+                let mark = r.mark_of(newest, now).map_err(marks_full)?;
+                mark.kind = MarkKind::Manual;
+                mark.marked_ms = now;
+                mark.keep_until_ms = Some(mark.keep_until_ms.unwrap_or(until).max(until));
+                mark.by_key = false;
+            }
+            if keep {
+                let bytes = newest.name().map_or(0, |n| restore_bytes(&files, n));
+                keep_in(r, newest, keeper, bytes, kept_max, now)?;
+            }
+            Ok((created, newest))
+        })
+        .await?;
+    if keep {
+        fits_after_keep(&edge, &after.value, newest, keeper.by).await?;
+    }
+    let name = newest.name().ok_or_else(ApiError::internal)?;
+    if created {
+        set_text(&edge, id, name, own_name.map(Some), note.map(Some)).await?;
+    }
+    let mut view = view_after(&edge, &*place, &after.value, name).await?;
+    view.created = Some(created);
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    json(status, &view)
+}
+
+#[utoipa::path(patch, path = "/v1/stores/{id}/snapshots/{snapshotId}", tag = "snapshots",
+    request_body = UpdateSnapshot,
+    responses((status = 200, body = SnapshotView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn update_snapshot(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path((id, snapshot)): Path<(String, String)>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<UpdateSnapshot>,
+) -> Answer {
+    q.finish()?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
+    owner_only(&edge, &c)?;
+    let name = snapshot_name(&snapshot)?;
+    let own_name = body
+        .name
+        .map(|n| n.as_deref().map(|n| checked_text("name", n)).transpose())
+        .transpose()?;
+    let note = body
+        .note
+        .map(|n| n.as_deref().map(|n| checked_text("note", n)).transpose())
+        .transpose()?;
+    let place = edge.place()?;
+    let after = change_marks(
+        &edge,
+        &c,
+        &*place,
+        &store.value,
+        name,
+        body.kept,
+        body.deleted,
+    )
+    .await?;
+    set_text(&edge, store.value.id, name, own_name, note).await?;
+    json(
+        StatusCode::OK,
+        &view_after(&edge, &*place, &after, name).await?,
+    )
+}
+
+#[utoipa::path(delete, path = "/v1/stores/{id}/snapshots/{snapshotId}", tag = "snapshots",
+    responses((status = 204, description = "Removed in 24 hours unless undone"), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn delete_snapshot(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path((id, snapshot)): Path<(String, String)>,
+    q: QueryMap,
+) -> Answer {
+    q.finish()?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
+    owner_only(&edge, &c)?;
+    let name = snapshot_name(&snapshot)?;
+    let place = edge.place()?;
+    change_marks(&edge, &c, &*place, &store.value, name, None, Some(true)).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// Keep, stop keeping, delete and undo delete of a listed snapshot, in one record update.
+async fn change_marks(
+    edge: &EdgeState,
+    c: &Caller,
+    place: &dyn SnapshotPlace,
+    record: &StoreRecord,
+    name: SnapshotName,
+    kept: Option<bool>,
+    deleted: Option<bool>,
+) -> Result<StoreRecord, ApiError> {
+    let files = place.files(record.id).await?;
+    if !files.iter().any(|o| o.name == name) {
+        return Err(no_snapshot());
+    }
+    if kept.is_none() && deleted.is_none() {
+        return Ok(record.clone());
+    }
+    let now = edge.now();
+    let keeper = edge.keeper(c, now);
+    let kept_max = edge.inner().config.kept_snapshots_per_store;
+    let days = edge.inner().config.retention_days;
+    let highest = files.iter().map(|o| o.name).max();
+    let at = Newest::from(name);
+    let (_, after) = edge
+        .change(record, |r| {
+            match kept {
+                Some(true) => {
+                    let bytes = restore_bytes(&files, name);
+                    keep_in(r, at, keeper, bytes, kept_max, now)?;
+                }
+                Some(false) => {
+                    r.release(at, keeper.by, now);
+                    // Nothing else retains it: it goes 24 hours from now, and can be kept
+                    // again until then.
+                    let i = files.iter().position(|o| o.name == name);
+                    if i.is_some_and(|i| labels(r, &files, days, now)[i].is_none()) {
+                        r.mark_of(at, now).map_err(marks_full)?.delete_due_ms =
+                            Some(now.saturating_add(UNDO_WINDOW_MS));
+                    }
+                }
+                None => {}
+            }
+            match deleted {
+                Some(true) => {
+                    if r.newest == Some(at) || highest == Some(name) {
+                        return Err(conflict("The newest snapshot cannot be deleted.").into());
+                    }
+                    if r.restore.is_some_and(|x| x.target == at) {
+                        return Err(conflict("A restore is loading this snapshot.").into());
+                    }
+                    if r.marks.iter().any(|m| m.name == at && m.kept_at(now)) {
+                        return Err(conflict("Stop keeping it first.").into());
+                    }
+                    let mark = r.mark_of(at, now).map_err(marks_full)?;
+                    if mark.delete_due_ms.is_none() {
+                        mark.delete_due_ms = Some(now.saturating_add(UNDO_WINDOW_MS));
+                    }
+                }
+                Some(false) => {
+                    if r.marks.iter().any(|m| m.name == at) {
+                        r.mark_of(at, now).map_err(marks_full)?.delete_due_ms = None;
+                    }
+                    r.drop_spent_marks(now);
+                }
+                None => {}
+            }
+            Ok(())
+        })
+        .await?;
+    if kept == Some(true) {
+        fits_after_keep(edge, &after.value, at, keeper.by).await?;
+    }
+    Ok(after.value)
+}
+
+#[utoipa::path(get, path = "/v1/stores/{id}/restore", tag = "snapshots",
+    responses((status = 200, body = RestoreView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn get_restore(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    q: QueryMap,
+) -> Answer {
+    q.finish()?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Viewer)
+        .await?;
+    let place = edge.place()?;
+    let record = &store.value;
+    let last = record
+        .last_restore
+        .as_ref()
+        .ok_or_else(|| ApiError::not_found("This store has not been restored"))?;
+    let files = place.files(record.id).await?;
+    json(StatusCode::OK, &restore_view(record, last, &files))
+}
+
+#[utoipa::path(post, path = "/v1/stores/{id}/restore", tag = "snapshots", request_body = RestoreRequest,
+    responses((status = 202, body = RestoreView), (status = 200, description = "A dry run: the pick", body = RestoreView),
+        (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn restore(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<RestoreRequest>,
+) -> Answer {
+    q.finish()?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
+    owner_only(&edge, &c)?;
+    let place = edge.place()?;
+    let record = &store.value;
+    let files = place.files(record.id).await?;
+    let target = match (&body.snapshot, body.at) {
+        (Some(s), None) => {
+            let name: SnapshotName = s
+                .parse()
+                .map_err(|_| ApiError::invalid_argument("snapshot", "not a snapshot ID"))?;
+            files
+                .iter()
+                .any(|o| o.name == name)
+                .then_some(name)
+                .ok_or_else(no_snapshot)?
+        }
+        (None, Some(at)) => pick_at(&edge, record, &files, at)?,
+        _ => {
+            return Err(ApiError::invalid_argument(
+                "snapshot",
+                "send either snapshot or at",
+            ));
+        }
+    };
+    if body.dry_run == Some(true) {
+        let mut view = dry_run(&edge, &c, record, target, &files);
+        view.brings_back_forgotten = record.holds_forgotten(target.into());
+        return json(StatusCode::OK, &view);
+    }
+    let undo_forgets = body.undo_forgets == Some(true);
+    begin(&edge, &c, &*place, record, target, undo_forgets, None).await
+}
+
+/// The newest point at or before `at`.
+fn pick_at(
+    edge: &EdgeState,
+    record: &StoreRecord,
+    files: &[SnapshotObject],
+    at: Timestamp,
+) -> Result<SnapshotName, ApiError> {
+    let labels = labels(
+        record,
+        files,
+        edge.inner().config.retention_days,
+        edge.now(),
+    );
+    let points: Vec<&SnapshotObject> = files
+        .iter()
+        .zip(&labels)
+        .filter(|(_, l)| l.is_some())
+        .map(|(o, _)| o)
+        .collect();
+    if let Some(o) = points
+        .iter()
+        .filter(|o| o.last_modified <= at)
+        .max_by_key(|o| (o.last_modified, o.name))
+    {
+        return Ok(o.name);
+    }
+    let oldest = points.iter().map(|o| o.last_modified).min();
+    Err(ApiError::not_found(
+        match oldest.and_then(Timestamp::utc_minute) {
+            Some(t) => format!("The oldest snapshot is from {t} UTC."),
+            None => "This store has no snapshot yet.".to_owned(),
+        },
+    ))
+}
+
+fn dry_run(
+    edge: &EdgeState,
+    c: &Caller,
+    record: &StoreRecord,
+    target: SnapshotName,
+    files: &[SnapshotObject],
+) -> RestoreView {
+    let r = StoreRestore {
+        id: Uuid::nil(),
+        target: target.into(),
+        before: None,
+        by: edge.actor(c),
+        at_ms: edge.now(),
+        state: RestoreState::Waiting,
+        reason: None,
+        forget_epoch_at_request: record.forget_epoch,
+        undo_forgets: false,
+        undoes: None,
+        scope_restore: None,
+        recent_ms: Vec::new(),
+    };
+    let mut view = restore_view(record, &r, files);
+    view.id = None;
+    view.dry_run = true;
+    view
+}
+
+/// Writes the restore of `target` with the request checks, makes sure the target is still
+/// listed, closes the store and opens it again in the background: the open loads the
+/// target.
+async fn begin(
+    edge: &EdgeState,
+    c: &Caller,
+    place: &dyn SnapshotPlace,
+    record: &StoreRecord,
+    target: SnapshotName,
+    undo_forgets: bool,
+    undoes: Option<Uuid>,
+) -> Answer {
+    let now = edge.now();
+    let ask = RestoreAsk {
+        id: Uuid::now_v7(),
+        target: target.into(),
+        by: edge.actor(c),
+        // The control routes reach people only: no key or access token gets here.
+        person: true,
+        undo_forgets,
+        below_floor: false,
+        undoes,
+        scope_restore: None,
+    };
+    let (_, after) = edge
+        .change(record, |r| {
+            r.begin_restore(&ask, now)
+                .map_err(|why| Refused(begin_refused(why)))
+        })
+        .await?;
+    let end = |reason: ApiError| async move {
+        let now = edge.now();
+        edge.change(record, |r| {
+            if r.last_restore.as_ref().is_some_and(|l| l.id == ask.id) {
+                r.cancel_restore(Some(now));
+            }
+            Ok(())
+        })
+        .await?;
+        Err::<Response, _>(reason)
+    };
+    // Written first, then the listing: a removal that raced the request is seen here.
+    if !place
+        .files(record.id)
+        .await?
+        .iter()
+        .any(|o| o.name == target)
+    {
+        return end(snapshot_gone()).await;
+    }
+    if undo_forgets && after.value.holds_forgotten(target.into()) {
+        tracing::warn!(
+            store_id = %record.id,
+            snapshot = %target,
+            kind = "forget_undone",
+            by = ?ask.by,
+            "a restore brings forgotten memories back"
+        );
+    }
+    if place.call(record.id, StoreVerb::Close).await.is_err() {
+        return end(ApiError::unavailable(5)).await;
+    }
+    let edge2 = edge.clone();
+    let id = record.id;
+    tokio::spawn(async move {
+        if let Ok(place) = edge2.place()
+            && let Err(e) = place.call(id, StoreVerb::Open).await
+        {
+            tracing::warn!(store_id = %id, kind = ?e.code, "a restore's open failed; the next request opens the store");
+        }
+    });
+    let files = place.files(record.id).await?;
+    let last = after
+        .value
+        .last_restore
+        .as_ref()
+        .ok_or_else(ApiError::internal)?;
+    json(
+        StatusCode::ACCEPTED,
+        &restore_view(&after.value, last, &files),
+    )
+}
+
+#[utoipa::path(delete, path = "/v1/stores/{id}/restore", tag = "snapshots",
+    responses((status = 204, description = "Cancelled"), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn cancel_restore(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    q: QueryMap,
+) -> Answer {
+    q.finish()?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
+    owner_only(&edge, &c)?;
+    let place = edge.place()?;
+    let now = edge.now();
+    edge.change(&store.value, |r| {
+        if r.restore.is_none() {
+            return Err(conflict("No restore of this store is waiting or running.").into());
+        }
+        r.cancel_restore(Some(now));
+        Ok(())
+    })
+    .await?;
+    // A load that already began has its save refused, and the store opens from its newest.
+    if let Err(e) = place.call(store.value.id, StoreVerb::Close).await {
+        tracing::warn!(store_id = %store.value.id, kind = ?e.code, "closing a store after a cancelled restore failed");
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[utoipa::path(post, path = "/v1/stores/{id}/restore/undo", tag = "snapshots", request_body = UndoRestore,
+    responses((status = 202, body = RestoreView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn undo_restore(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    Path(id): Path<String>,
+    q: QueryMap,
+    JsonBody(body): JsonBody<UndoRestore>,
+) -> Answer {
+    q.finish()?;
+    let (store, _) = edge
+        .store_access(&c, store_id(&id)?, StoreRole::Admin)
+        .await?;
+    owner_only(&edge, &c)?;
+    let place = edge.place()?;
+    let record = &store.value;
+    let before = record
+        .last_restore
+        .as_ref()
+        .filter(|l| l.id == body.restore && l.state == RestoreState::Done)
+        .and_then(|l| l.before)
+        .and_then(Newest::name)
+        .ok_or_else(|| conflict("Only the store's last finished restore can be undone."))?;
+    if !place
+        .files(record.id)
+        .await?
+        .iter()
+        .any(|o| o.name == before)
+    {
+        return Err(snapshot_gone());
+    }
+    begin(
+        &edge,
+        &c,
+        &*place,
+        record,
+        before,
+        body.undo_forgets == Some(true),
+        Some(body.restore),
+    )
+    .await
+}
