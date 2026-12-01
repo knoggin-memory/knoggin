@@ -23,7 +23,7 @@ use knoggin_http::edge::Arrival;
 use knoggin_http::error::{ApiError, Code};
 use knoggin_http::host::StoreState;
 use knoggin_state::record::{
-    Actor, AppAction, AppEvent, Keeper, KeeperId, Member, MemberRole, Newest, RestoreAsk,
+    Account, Actor, AppAction, AppEvent, Keeper, KeeperId, Member, MemberRole, Newest, RestoreAsk,
     RestoreState, StoreRecord,
 };
 use knoggin_state::{Item, Members, StateDb, StateError, Write};
@@ -37,10 +37,12 @@ use support::edge::EdgeEnv;
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
 
-/// Pauses an edge write so the test can commit a hand-over at a particular point.
+/// Pauses an edge write so another request can run at a particular point.
 #[derive(Debug)]
 enum PauseAt {
     AfterEvent(AppAction),
+    AfterChargedKeep(StoreId),
+    BeforeEvent(AppAction),
     BeforeRestoreSettlement(Uuid),
 }
 
@@ -51,7 +53,13 @@ impl PauseAt {
                 return false;
             };
             match self {
-                Self::AfterEvent(action) => item.doc["action"] == action.as_str(),
+                Self::AfterEvent(action) | Self::BeforeEvent(action) => {
+                    item.doc["action"] == action.as_str()
+                }
+                Self::AfterChargedKeep(store) => {
+                    item.sk == store.to_string()
+                        && item.doc["kept_bytes"].as_u64().is_some_and(|b| b > 0)
+                }
                 Self::BeforeRestoreSettlement(previous) => {
                     item.doc["restore"].is_null()
                         && item.doc["last_restore"]["id"] == json!(previous)
@@ -66,6 +74,27 @@ struct WritePause {
     at: PauseAt,
     reached: oneshot::Sender<()>,
     resume: oneshot::Receiver<()>,
+}
+
+impl WritePause {
+    fn arm(
+        slot: &Mutex<Option<Self>>,
+        at: PauseAt,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrive, reached) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        assert!(
+            slot.lock()
+                .unwrap()
+                .replace(Self {
+                    at,
+                    reached: arrive,
+                    resume: wait,
+                })
+                .is_none()
+        );
+        (reached, resume)
+    }
 }
 
 #[derive(Debug)]
@@ -104,7 +133,7 @@ impl StateDb for PausingDb {
         else {
             return self.inner.write(writes).await;
         };
-        if matches!(at, PauseAt::AfterEvent(_)) {
+        if matches!(at, PauseAt::AfterEvent(_) | PauseAt::AfterChargedKeep(_)) {
             self.inner.write(writes).await?;
             reached.send(()).unwrap();
             resume.await.unwrap();
@@ -168,20 +197,7 @@ impl SharedApp {
     }
 
     fn pause_at(&self, at: PauseAt) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
-        let (arrive, reached) = oneshot::channel();
-        let (resume, wait) = oneshot::channel();
-        assert!(
-            self.pause
-                .lock()
-                .unwrap()
-                .replace(WritePause {
-                    at,
-                    reached: arrive,
-                    resume: wait
-                })
-                .is_none()
-        );
-        (reached, resume)
+        WritePause::arm(&self.pause, at)
     }
 
     fn members(&self) -> Members {
@@ -297,6 +313,18 @@ impl SharedApp {
                 method,
                 &format!("/v1/stores/{}/{path}", self.store),
                 Some(body),
+            )
+            .await
+    }
+
+    async fn selected(&self, method: Method, path: &str, body: Value) -> Resp {
+        self.env
+            .call(
+                Arrival::Socket,
+                method,
+                &format!("/v1/{path}"),
+                Some(body),
+                &[("Knoggin-Store", &self.store.to_string())],
             )
             .await
     }
@@ -852,7 +880,64 @@ async fn a_keep_past_the_storage_allowance_is_undone() {
     assert!(record.marks.iter().all(|m| m.keepers.is_empty()));
 }
 
-async fn refused_keep_after_transfer(snapshot_now: bool) {
+#[tokio::test]
+async fn a_same_actor_repeat_does_not_leave_a_refused_owner_charge() {
+    const LIMIT: u64 = 1 << 20;
+    let pause = Arc::new(Mutex::new(None));
+    let env = EdgeEnv::clocked_over(
+        |c| c.stored_bytes_per_user = Some(LIMIT),
+        |inner| {
+            Arc::new(PausingDb {
+                inner,
+                pause: pause.clone(),
+            })
+        },
+    )
+    .await;
+    remember(&env, "one").await;
+    let snap = saved(&env).await;
+    let filler = env.app("Filler").await;
+    let account = Account::Owner(env.user);
+    let used = env.stores.used(account).await.unwrap();
+    env.stores
+        .update(env.user, filler, |r| {
+            r.snapshot_bytes = LIMIT - used;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::AfterChargedKeep(env.personal));
+    let (first, ()) = tokio::join!(patch(&env, &snap, json!({ "kept": true })), async {
+        wait_for_write(reached).await;
+        let first = env.stores.get(env.personal).await.unwrap().unwrap().value;
+        let first_keeper = first.marks.iter().flat_map(|m| &m.keepers).next().unwrap();
+        assert!(first_keeper.request_id.is_some());
+        assert!(first.kept_bytes > 0);
+        let r = snapshot_now(&env, json!({ "keep": true })).await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+        let repeat = env.stores.get(env.personal).await.unwrap().unwrap().value;
+        let repeat_keeper = repeat.marks.iter().flat_map(|m| &m.keepers).next().unwrap();
+        assert!(repeat_keeper.request_id.is_some());
+        assert_ne!(repeat_keeper.request_id, first_keeper.request_id);
+        assert_eq!(repeat.kept_bytes, first.kept_bytes);
+        resume.send(()).unwrap();
+    });
+    assert_keep_quota(&first);
+    let after = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!(after.kept_bytes, 0);
+    assert!(after.marks.iter().all(|m| m.keepers.is_empty()));
+    assert_eq!(env.stores.used(account).await.unwrap(), LIMIT);
+}
+
+fn assert_keep_quota(r: &Resp) {
+    assert_eq!(r.status, StatusCode::INSUFFICIENT_STORAGE, "{}", r.json);
+    assert_eq!(r.error(), Code::ResourceExhausted, "{}", r.json);
+    assert_eq!(r.json["error"]["reason"], "quota");
+    assert_eq!(r.json["error"]["message"], "No room to keep this snapshot.");
+}
+
+async fn competing_shared_keeps_at_the_allowance(after_transfer: bool) {
     const LIMIT: u64 = 1 << 20;
     let app = SharedApp::new(Some(LIMIT)).await;
     let first = app.save_memory("first").await;
@@ -862,61 +947,59 @@ async fn refused_keep_after_transfer(snapshot_now: bool) {
         .request(Method::PATCH, &first_path, json!({ "kept": true }))
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    if after_transfer {
+        app.transfer().await;
+    }
     let before = app.record().await;
     assert!(before.kept_bytes > 0);
-    app.env
-        .stores
-        .update(app.env.user, app.store, |r| {
-            r.snapshot_bytes = LIMIT - r.kept_bytes;
-            Ok::<_, StateError>(())
-        })
-        .await
-        .unwrap();
+    let members = app.members();
+    let events_before = members.events(app.store, 20, None).await.unwrap();
+    let second_path = format!("snapshots/{second}");
 
-    let (reached, resume) = app.pause_at(PauseAt::AfterEvent(AppAction::SnapshotKept));
-    let (r, ()) = tokio::join!(
+    // The candidate fits at first. Fill the remaining allowance before it can commit.
+    let (reached, resume) = app.pause_at(PauseAt::BeforeEvent(AppAction::SnapshotKept));
+    let (first_request, repeat) = tokio::join!(
         async {
-            if snapshot_now {
+            if after_transfer {
                 app.request(Method::POST, "snapshots", json!({ "keep": true }))
                     .await
             } else {
-                app.request(
-                    Method::PATCH,
-                    &format!("snapshots/{second}"),
-                    json!({ "kept": true }),
-                )
-                .await
+                app.request(Method::PATCH, &second_path, json!({ "kept": true }))
+                    .await
             }
         },
         async {
             wait_for_write(reached).await;
-            let charged = app.record().await;
-            assert!(charged.kept_bytes > before.kept_bytes);
-            assert!(
-                charged
-                    .marks
-                    .iter()
-                    .any(|m| m.name == second.into() && m.kept_at(app.env.clock.now()))
-            );
-            app.transfer().await;
+            let (_, at_limit) = app
+                .env
+                .stores
+                .update(before.user_id, app.store, |r| {
+                    r.reserved_bytes += LIMIT - r.used_bytes();
+                    Ok::<_, StateError>(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(at_limit.value.used_bytes(), LIMIT);
+            assert_eq!(at_limit.value.marks, before.marks);
+            let repeat = if after_transfer {
+                app.selected(Method::PATCH, &second_path, json!({ "kept": true }))
+                    .await
+            } else {
+                app.selected(Method::POST, "snapshots", json!({ "keep": true }))
+                    .await
+            };
+            assert_eq!(app.record().await, at_limit.value);
             resume.send(()).unwrap();
+            repeat
         }
     );
-    assert_eq!(r.error(), Code::ResourceExhausted, "{}", r.json);
-    assert_eq!(r.json["error"]["reason"], "quota");
+    assert_keep_quota(&first_request);
+    assert_keep_quota(&repeat);
     let after = app.record().await;
+    assert_eq!(after.user_id, before.user_id);
     assert_eq!(after.kept_bytes, before.kept_bytes);
     assert_eq!(after.used_bytes(), LIMIT);
-    assert_eq!(
-        after.marks.iter().find(|m| m.name == first.into()),
-        before.marks.iter().find(|m| m.name == first.into())
-    );
-    assert!(
-        after
-            .marks
-            .iter()
-            .all(|m| m.name != second.into() || m.keepers.is_empty())
-    );
+    assert_eq!(after.marks, before.marks);
     let r = app.request(Method::GET, "snapshots", Value::Null).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
     let second = r.json["items"]
@@ -926,19 +1009,56 @@ async fn refused_keep_after_transfer(snapshot_now: bool) {
         .find(|v| v["id"] == second.to_string())
         .unwrap();
     assert_eq!(second["kept"], false);
-    let events = app.members().events(app.store, 20, None).await.unwrap();
-    assert_eq!(events.last().unwrap().action, AppAction::SnapshotReleased);
-    assert_eq!(events.last().unwrap().actor, None);
+    assert_eq!(
+        members.events(app.store, 20, None).await.unwrap(),
+        events_before
+    );
 }
 
 #[tokio::test]
-async fn a_keep_past_the_allowance_is_undone_after_hand_over() {
-    refused_keep_after_transfer(false).await;
+async fn competing_shared_keeps_are_refused_at_the_allowance() {
+    competing_shared_keeps_at_the_allowance(false).await;
 }
 
 #[tokio::test]
-async fn snapshot_now_drops_a_keep_past_the_allowance_after_hand_over() {
-    refused_keep_after_transfer(true).await;
+async fn competing_shared_keeps_are_refused_at_the_allowance_after_hand_over() {
+    competing_shared_keeps_at_the_allowance(true).await;
+}
+
+#[tokio::test]
+async fn a_repeat_can_keep_an_approved_shared_snapshot_over_the_allowance() {
+    const LIMIT: u64 = 1 << 20;
+    let app = SharedApp::new(Some(LIMIT)).await;
+    let snap = app.save_memory("one").await;
+    let path = format!("snapshots/{snap}");
+    let r = app
+        .request(Method::PATCH, &path, json!({ "kept": true }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    app.transfer().await;
+    let (_, before) = app
+        .env
+        .stores
+        .update(app.successor, app.store, |r| {
+            r.reserved_bytes += LIMIT + 1 - r.used_bytes();
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert!(before.value.kept_bytes > 0);
+    let r = app
+        .selected(Method::PATCH, &path, json!({ "kept": true }))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["kept"], true);
+    let r = app
+        .request(Method::POST, "snapshots", json!({ "keep": true }))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["kept"], true);
+    let after = app.record().await;
+    assert_eq!(after.kept_bytes, before.value.kept_bytes);
+    assert_eq!(after.used_bytes(), LIMIT + 1);
 }
 
 #[tokio::test]

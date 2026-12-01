@@ -28,7 +28,7 @@ use knoggin_core::snapshot::{
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{StoreId, UserId};
 use knoggin_state::record::{
-    Actor, AppAction, AppEvent, BeginRefused, Keeper, KeeperId, Mark, MarksFull, Newest,
+    Account, Actor, AppAction, AppEvent, BeginRefused, Keeper, KeeperId, Mark, MarksFull, Newest,
     PendingPurge, RestoreAsk, RestoreRefused, RestoreState, SnapshotText, StoreRecord,
     StoreRestore,
 };
@@ -944,8 +944,7 @@ fn replace_key_made(r: &mut StoreRecord, now: i64) {
     r.drop_spent_marks(now);
 }
 
-/// The previous keep by this actor, if the request replaced one, and whether it added
-/// bytes that still need an allowance check.
+/// The previous keep by this actor, if replaced, and whether it added a charge.
 struct KeepChange {
     previous: Option<(Keeper, u64)>,
     counted: bool,
@@ -984,40 +983,68 @@ fn keep_in(
     Ok(KeepChange { previous, counted })
 }
 
-/// After a keep that counted new bytes: the account must still fit its allowance, else
-/// the request's keep is undone.
-async fn fits_after_keep(
+/// A shared app's entire usage is in the candidate for the conditional write.
+fn check_shared_keep(
+    candidate: &StoreRecord,
+    limit: Option<u64>,
+    keep: Option<&KeepChange>,
+) -> Result<(), ApiError> {
+    if candidate.shared
+        && keep.is_some_and(|k| k.counted)
+        && limit.is_some_and(|limit| candidate.used_bytes() > limit)
+    {
+        return Err(keep_quota());
+    }
+    Ok(())
+}
+
+/// A keep charged to an owner must fit the allowance across all of the owner's stores.
+async fn fits_owner_after_keep(
     edge: &EdgeState,
     after: &StoreRecord,
     name: SnapshotName,
     keeper: Keeper,
     change: KeepChange,
 ) -> Result<(), ApiError> {
-    if !change.counted {
+    if after.shared || !change.counted {
         return Ok(());
     }
-    let config = &edge.inner().config;
-    let limit = match after.account() {
-        knoggin_state::record::Account::Owner(_) => config.stored_bytes_per_user,
-        knoggin_state::record::Account::SharedApp(_) => config.stored_bytes_per_shared_app,
-    };
-    let Some(limit) = limit else {
+    let Some(limit) = edge.inner().config.stored_bytes_per_user else {
         return Ok(());
     };
     let used = edge
         .inner()
         .stores
-        .used(after.account())
+        .used(Account::Owner(after.user_id))
         .await
         .map_err(state_error)?;
     if used <= limit {
         return Ok(());
     }
-    undo_keep(edge, after.id, name, keeper, change).await?;
-    Err(
-        ApiError::new(Code::ResourceExhausted, "No room to keep this snapshot.")
-            .with_reason(crate::error::QUOTA),
+    let now = edge.now();
+    let at = Newest::from(name);
+    edge.finish_change(
+        after.id,
+        |old, new| mark_events(edge, None, name, old, new),
+        |r| {
+            // A repeat by this actor may have reused the refused owner charge.
+            let current = r
+                .marks
+                .iter()
+                .find(|m| m.name == at)
+                .and_then(|m| m.keepers.iter().find(|k| k.by == keeper.by && !k.operator));
+            if let Some(&current) = current {
+                r.undo_keep(at, current, change.previous, now);
+            }
+        },
     )
+    .await?;
+    Err(keep_quota())
+}
+
+fn keep_quota() -> ApiError {
+    ApiError::new(Code::ResourceExhausted, "No room to keep this snapshot.")
+        .with_reason(crate::error::QUOTA)
 }
 
 async fn undo_keep(
@@ -1647,7 +1674,7 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
     let keeper = a.keeper(now);
     // Keys and access tokens hold a few of the manual snapshots, and replace their own.
     let by_key = !a.person;
-    let kept_max = edge.inner().config.kept_snapshots_per_store;
+    let config = &edge.inner().config;
     let files = place.files(id).await?;
     // A keep made with the snapshot is in the app's changes; making one is not.
     let kept = |old: &StoreRecord, new: &StoreRecord| {
@@ -1681,16 +1708,24 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
             }
             let kept = if keep {
                 let bytes = newest.name().map_or(0, |n| restore_bytes(&files, n));
-                Some(keep_in(r, newest, keeper, bytes, kept_max, now)?)
+                Some(keep_in(
+                    r,
+                    newest,
+                    keeper,
+                    bytes,
+                    config.kept_snapshots_per_store,
+                    now,
+                )?)
             } else {
                 None
             };
+            check_shared_keep(r, config.stored_bytes_per_shared_app, kept.as_ref())?;
             Ok((created, newest, kept))
         })
         .await?;
     let name = newest.name().ok_or_else(ApiError::internal)?;
     if let Some(kept) = kept {
-        fits_after_keep(edge, &after.value, name, keeper, kept).await?;
+        fits_owner_after_keep(edge, &after.value, name, keeper, kept).await?;
     }
     if created {
         set_text(edge, id, name, own_name.map(Some), note.map(Some)).await?;
@@ -1812,8 +1847,8 @@ async fn change_marks(
     }
     let now = edge.now();
     let keeper = a.keeper(now);
-    let kept_max = edge.inner().config.kept_snapshots_per_store;
-    let days = edge.inner().config.retention_days;
+    let config = &edge.inner().config;
+    let days = config.retention_days;
     let highest = files.iter().map(|o| o.name).max();
     let at = Newest::from(name);
     let (keep, after) = edge
@@ -1825,7 +1860,14 @@ async fn change_marks(
                 match kept {
                     Some(true) => {
                         let bytes = restore_bytes(&files, name);
-                        keep = Some(keep_in(r, at, keeper, bytes, kept_max, now)?);
+                        keep = Some(keep_in(
+                            r,
+                            at,
+                            keeper,
+                            bytes,
+                            config.kept_snapshots_per_store,
+                            now,
+                        )?);
                     }
                     Some(false) => {
                         // Nothing else retains it: it goes 24 hours from now, and can be kept
@@ -1872,6 +1914,7 @@ async fn change_marks(
                     }
                     None => {}
                 }
+                check_shared_keep(r, config.stored_bytes_per_shared_app, keep.as_ref())?;
                 Ok(keep)
             },
         )
@@ -1883,7 +1926,7 @@ async fn change_marks(
             undo_keep(edge, record.id, name, keeper, keep).await?;
             return Err(snapshot_gone());
         }
-        fits_after_keep(edge, &after.value, name, keeper, keep).await?;
+        fits_owner_after_keep(edge, &after.value, name, keeper, keep).await?;
     }
     Ok(after.value)
 }
