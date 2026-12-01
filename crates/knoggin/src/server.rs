@@ -682,6 +682,12 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
         Role::Router,
     )?;
     edge.role = edge::Role::Server;
+    if config.auth_mode() == crate::config::AuthMode::None && config.auth.open_sign_up {
+        tracing::warn!(
+            kind = "start",
+            "auth.open_sign_up does nothing while sign-in is off (auth.mode = \"none\")"
+        );
+    }
     // `run_router` sets the rates per address and per user, and the idle time, from
     // `settings`.
 
