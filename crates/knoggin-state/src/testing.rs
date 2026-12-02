@@ -4298,10 +4298,17 @@ async fn a_hand_over_carries_every_field_of_the_store_record(
         by: KeeperId::User(owner),
         operator: false,
         at_ms: now,
-        until_ms: Some(now + MILLIS_PER_DAY),
+        until_ms: None,
         request_id: None,
     };
     full.keep(at(4), keeper, 1234, now).unwrap();
+    let timed = Keeper {
+        by: KeeperId::Set(Uuid::now_v7()),
+        until_ms: Some(now + MILLIS_PER_DAY),
+        ..keeper
+    };
+    full.keep(at(4), timed, 0, now).unwrap();
+    assert_eq!(full.kept_bytes, 1234);
     full.chain = Some(ChainFigures {
         base: at(6),
         tip: at(9),
