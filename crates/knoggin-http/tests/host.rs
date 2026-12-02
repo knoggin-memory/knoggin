@@ -1621,7 +1621,7 @@ async fn a_forget_in_fifteen_thousand_memories_writes_kilobytes_and_compacts_on_
         .unwrap()
         .len();
     eprintln!("First forget in a 15,000-memory store wrote {bytes} bytes");
-    assert!(bytes < 16 * 1024, "the forget uploaded {bytes} bytes");
+    assert!(bytes < 4 * 1024, "the forget uploaded {bytes} bytes");
     let record = env.t.stores.get(store).await.unwrap().unwrap().value;
     assert_eq!(record.forget_epoch, 1);
     assert_eq!(record.newest, Some(first.2.name.into()));
@@ -1639,7 +1639,7 @@ async fn a_forget_in_fifteen_thousand_memories_writes_kilobytes_and_compacts_on_
     .unwrap();
     assert_eq!(env.counting.count(), 2);
     assert_eq!(env.counting.saves.lock().unwrap()[1].2.prev, None);
-    assert!(env.counting.times()[1] - first.0 < Duration::from_secs(31));
+    assert!(env.counting.times()[1] - first.0 <= Duration::from_millis(30_001));
     let armed = env.t.stores.get(store).await.unwrap().unwrap().value;
     assert!(armed.rebase.is_none());
     assert!(armed.pending_purges[0].due_ms.is_some());
@@ -1679,7 +1679,7 @@ async fn a_forget_in_fifteen_thousand_memories_writes_kilobytes_and_compacts_on_
     .unwrap();
     assert_eq!(env.counting.count(), 24);
     assert!(env.counting.saves.lock().unwrap()[23].2.prev.is_none());
-    assert!(env.counting.times()[23] - first_forget < Duration::from_secs(601));
+    assert!(env.counting.times()[23] - first_forget <= Duration::from_millis(600_001));
 }
 
 #[tokio::test(start_paused = true)]

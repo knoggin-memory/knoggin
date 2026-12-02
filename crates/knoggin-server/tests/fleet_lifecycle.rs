@@ -209,6 +209,7 @@ async fn a_forget_the_bucket_does_not_take_answers_not_saved() {
 #[tokio::test]
 async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries() {
     use knoggin_core::snapshot::HOUR_MS;
+    use knoggin_server::link::api::StoreVerb;
     use knoggin_state::record::{CleanupReason, FullCopyResult};
     use knoggin_state::testing::TestClock;
 
@@ -217,12 +218,13 @@ async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries(
     let d = Deployment::with_clock(false, "0.1.0", time.clock()).await;
     let r = d
         .router_with("0.1.0", |t| {
-            t.settings.limits.upload_bytes_per_hour = Some(1_500_000);
+            t.settings.limits.upload_bytes_per_hour = Some(1_700_000);
+            t.edge.limits.body_bytes = 2 * 1024 * 1024;
         })
         .await
         .unwrap();
     let (user, id) = local_user(&d).await;
-    let items: Vec<_> = (0..20)
+    let items: Vec<_> = (0..24)
         .map(|i| {
             json!({
                 "summary": format!("memory {i}"), "fullText": "x".repeat(50_000),
@@ -238,30 +240,32 @@ async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries(
     )
     .await;
     assert_eq!(status, 200, "{response}");
-    assert_eq!(response["stored"], 20);
-    let (status, marker) = save(&r, None, "remember the marker").await;
-    assert_eq!(status, 201);
+    assert_eq!(response["stored"], 24);
     let fleet = d
         .fleet("0.1.0", true, &format!("https://{}", r.internal))
         .await;
     fleet_support::settle_embeddings(&d, &fleet, Slot::User(user), id).await;
     fleet
-        .store_call(
-            Slot::User(user),
-            user,
-            id,
-            knoggin_server::link::api::StoreVerb::Save,
-        )
+        .store_call(Slot::User(user), user, id, StoreVerb::Save)
         .await
         .unwrap();
     let base = record_of(&d, user, id).await;
-    assert!(base.snapshot_bytes > 1_000_000 && base.snapshot_bytes < 1_250_000);
+    assert!(base.snapshot_bytes > 1_200_000 && base.snapshot_bytes < 1_400_000);
+    let (status, marker) = save(&r, None, "remember the marker").await;
+    assert_eq!(status, 201);
+    fleet_support::settle_embeddings(&d, &fleet, Slot::User(user), id).await;
+    fleet
+        .store_call(Slot::User(user), user, id, StoreVerb::Save)
+        .await
+        .unwrap();
+    let undo = record_of(&d, user, id).await;
+    assert_eq!(undo.chain.unwrap().change_files, 1);
     let (status, _, forgot) = forget(&r, marker["id"].as_str().unwrap()).await;
     assert_eq!(status, 200, "{forgot}");
     let waiting = record_of(&d, user, id).await;
     let chain = waiting.chain.unwrap();
     assert_eq!(chain.base, base.newest.unwrap());
-    assert_eq!(chain.change_files, 1);
+    assert_eq!(chain.change_files, 2);
     assert!(chain.change_bytes < 16 * 1024);
     assert_eq!(waiting.pending_purges[0].due_ms, None);
     assert!(waiting.rebase.is_some());
@@ -358,7 +362,17 @@ async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries(
         .await
         .unwrap();
     let prefix = names::snapshot_prefix(id);
-    assert!(d.storage.list(&prefix).await.unwrap().len() >= 3);
+    let kept_names: Vec<Newest> = d
+        .storage
+        .list(&prefix)
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|o| names::name_in(&prefix, &o.key).map(|f| f.name.into()))
+        .collect();
+    assert!(kept_names.contains(&base.newest.unwrap()));
+    assert!(kept_names.contains(&undo.newest.unwrap()));
+    assert!(kept_names.contains(&armed.newest.unwrap()));
     cleanup
         .run_once(knoggin_core::Timestamp::from_millis(due))
         .await

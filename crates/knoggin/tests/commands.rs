@@ -612,14 +612,14 @@ fn newer_snapshot(home: &Home, app: &[&str], than: &str) -> String {
 fn snapshots_now_full_replaces_a_chain_with_a_standalone_point() {
     let home = Home::new();
     let _d = home.daemon();
-    let memories: Vec<_> = (0..18)
+    let seeds: Vec<_> = (0..18)
         .map(|i| json!({ "summary": format!("memory {i}"), "fullText": "x".repeat(50_000) }))
         .collect();
     let saved = home.sock(
         "POST",
         "/v1/memories/batch",
         &[],
-        Some(&json!({"memories": memories})),
+        Some(&json!({"memories": seeds})),
     );
     assert_eq!(saved.status, 200, "{}", saved.text());
     let base = newer_snapshot(&home, &[], "");
