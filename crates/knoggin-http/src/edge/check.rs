@@ -17,8 +17,9 @@ use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::{API_KEY_PREFIX, hash_secret};
 use knoggin_state::record::{
-    ApiKey, DeletedBy, Permission, Session, StoreKey, StoreRecord, User, utc_day,
+    Account, ApiKey, DeletedBy, Permission, Session, StoreKey, StoreRecord, User, utc_day,
 };
+use knoggin_state::removal;
 use knoggin_state::users::LOCAL_IDENTITY;
 use knoggin_state::{ApiKeys, NewStore, NewUser, StateError, Versioned};
 use uuid::Uuid;
@@ -152,9 +153,23 @@ pub struct Caller {
     /// An API key's listing copy, when this request was the key's first use of the UTC day
     /// and so compared the two copies.
     pub key_twin: Option<Versioned<StoreKey>>,
-    /// A server admin on a route whose row in the role table lets server admins act on any
-    /// store (`access::server_admin_may`).
+    /// An API key of a shared app: the app. Its requests count toward the app's limits,
+    /// not its owner's.
+    pub shared_app: Option<StoreId>,
+    /// This request's route lets a server admin act on any store
+    /// (`access::server_admin_may`), and the caller is one.
     pub server_admin_route: bool,
+}
+
+impl Caller {
+    /// Whose rate bucket and caps the request counts toward: a shared app's own for its
+    /// keys, else the user's.
+    pub(crate) fn limited_as(&self) -> Account {
+        match self.shared_app {
+            Some(app) => Account::SharedApp(app),
+            None => Account::Owner(self.user.value.id),
+        }
+    }
 }
 
 /// Whether a request carries a credential that this mode reads: an `Authorization` header,
@@ -500,6 +515,28 @@ impl EdgeState {
                     .ok_or_else(unauthenticated)?
             }
         };
+        // A shared app whose owner is marked deleted was not handed on by the removal: the
+        // key's request finishes that, then acts for the app's new owner.
+        if let Some(store) = &key_store
+            && user.value.deleted_at_ms.is_some()
+            && removal::repair(&inner.removal, &store.value, now)
+                .await
+                .map_err(state_error)?
+        {
+            let store = inner
+                .stores
+                .get(store.value.id)
+                .await
+                .map_err(state_error)?
+                .ok_or_else(unauthenticated)?;
+            user = inner
+                .users
+                .get(store.value.user_id)
+                .await
+                .map_err(state_error)?
+                .ok_or_else(unauthenticated)?;
+            key_store = Some(store);
+        }
         if user.value.issuer == LOCAL_IDENTITY {
             // On a server with sign-in on the local identity is nobody's: a key it holds was
             // made while sign-in was off, and switching sign-in on retires it.
@@ -539,11 +576,13 @@ impl EdgeState {
             return Err(ApiError::store_deleting());
         }
         let is_admin = self.is_admin(&user.value);
+        let shared_app = key_store.filter(|s| s.value.shared).map(|s| s.value.id);
         Ok(Some(Caller {
             user,
             credential,
             is_admin,
             key_twin,
+            shared_app,
             server_admin_route: false,
         }))
     }
@@ -734,17 +773,19 @@ impl EdgeState {
             self.inner().per_credential.take(&key, "credential")?;
         }
         match &self.inner().per_user {
-            Some(b) => b.take(&caller.user.value.id, "user"),
+            Some(b) => b.take(&caller.limited_as(), "user"),
             None => Ok(()),
         }
     }
 
     /// The bookkeeping writes of a request that passed the whole check; conflicts and
-    /// failures are ignored.
+    /// failures are ignored. A shared app's key leaves its owner's last active day alone:
+    /// it is the app's activity, not theirs.
     async fn bookkeeping(&self, caller: &Caller) {
         let inner = self.inner();
         let now = self.now();
-        if inner.users.touch_active(&caller.user, now).await.is_err() {
+        if caller.shared_app.is_none() && inner.users.touch_active(&caller.user, now).await.is_err()
+        {
             tracing::debug!(kind = "bookkeeping", "last_active_day not written");
         }
         if let Some((k, hash)) = caller.credential.api_key()
@@ -950,7 +991,7 @@ async fn control_steps(
     if let Err(e) = edge.rate_limit(&caller) {
         return e.into_response();
     }
-    let _in_flight = match edge.inner().caps.take(caller.user.value.id, Cap::InFlight) {
+    let _in_flight = match edge.inner().caps.take(caller.limited_as(), Cap::InFlight) {
         Ok(g) => g,
         Err(e) => return e.into_response(),
     };
@@ -1071,9 +1112,10 @@ async fn prepare(
         .await?;
     edge.rate_limit(&caller)?;
     let user = caller.user.value.id;
-    let mut guards = vec![edge.inner().caps.take(user, Cap::InFlight)?];
+    let counted = caller.limited_as();
+    let mut guards = vec![edge.inner().caps.take(counted, Cap::InFlight)?];
     if let Some(cap) = transfer {
-        guards.push(edge.inner().caps.take(user, cap)?);
+        guards.push(edge.inner().caps.take(counted, cap)?);
     }
     // A key's permissions are its own; a person's follow their role in the store.
     let permissions = match &caller.credential {

@@ -541,12 +541,11 @@ pub struct MarksFull;
 pub const MAX_MARKS: usize = 96;
 /// At most this many keepers on one store record, over all its marks. The store record is
 /// one item, of at most 400 KB in DynamoDB, written whole at every commit. As JSON a keeper
-/// takes at most about 120 bytes (a UUID and two 13-digit times) and a mark about 250
-/// besides its keepers, so 97 marks (`MAX_MARKS` and a restore's undo point) and 256
-/// keepers take at most 97 x 250 + 256 x 120 = about 55 KB, and the rest of the record a
-/// few KB more: well under a quarter of the item. The count is for the whole record, not
-/// per mark: an idle store's one newest snapshot can sit in every set of its user and of
-/// the server (10 and 20) and still be kept by people besides.
+/// takes about 170 bytes with a request ID, and a mark about 300 besides its keepers,
+/// so 97 marks (`MAX_MARKS` and a restore's undo point) and 256 keepers take about
+/// 97 x 300 + 256 x 170 = 73 KB, and the rest of the record adds a few KB. The count
+/// is for the whole record, not per mark: an idle store's newest snapshot can sit in
+/// every set of its user and of the server (10 and 20) and still be kept by people besides.
 pub const MAX_KEEPERS: usize = 256;
 /// The reasons `StoreRecord::fail_restore` stores; any other is stored as
 /// `UNKNOWN_FAILURE`.
@@ -586,6 +585,9 @@ pub struct Mark {
     pub keepers: Vec<Keeper>,
     /// What this mark adds to the record's `kept_bytes` while it is kept.
     pub counted_bytes: u64,
+    /// The request that started this uninterrupted Owner charge, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_charge_id: Option<Uuid>,
     /// A key made this manual mark.
     pub by_key: bool,
 }
@@ -603,6 +605,18 @@ impl Mark {
             .iter()
             .any(|k| !k.operator && k.live_at(now_ms))
     }
+
+    /// Saves this actor's keeper and its charge so a failed replacement can restore them.
+    pub fn keep_for_undo(&self, by: KeeperId) -> Option<ReplacedKeep> {
+        self.keepers
+            .iter()
+            .find(|k| k.by == by)
+            .map(|&keeper| ReplacedKeep {
+                keeper,
+                counted_bytes: self.counted_bytes,
+                owner_charge_id: self.owner_charge_id,
+            })
+    }
 }
 
 /// Someone who keeps a snapshot.
@@ -616,6 +630,9 @@ pub struct Keeper {
     pub at_ms: i64,
     /// `None`: until released. Set for a snapshot set that is not kept.
     pub until_ms: Option<i64>,
+    /// The request that wrote this keep, so its cleanup can distinguish a replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<Uuid>,
 }
 
 impl Keeper {
@@ -623,6 +640,14 @@ impl Keeper {
     pub fn live_at(&self, now_ms: i64) -> bool {
         self.until_ms.is_none_or(|t| now_ms < t)
     }
+}
+
+/// A keeper and its mark's charge before a request replaced it.
+#[derive(Debug, Clone, Copy)]
+pub struct ReplacedKeep {
+    keeper: Keeper,
+    counted_bytes: u64,
+    owner_charge_id: Option<Uuid>,
 }
 
 /// Who a keeper is.
@@ -1774,6 +1799,7 @@ impl StoreRecord {
             released: false,
             keepers: Vec::new(),
             counted_bytes: 0,
+            owner_charge_id: None,
             by_key: false,
         });
         &mut self.marks[i]
@@ -1803,6 +1829,7 @@ impl StoreRecord {
         if held >= MAX_KEEPERS && !again {
             return Err(MarksFull);
         }
+        let owner_charge_id = if self.shared { None } else { keeper.request_id };
         let mark = self.mark_of(name, now_ms)?;
         let counted = mark.counts_at(now_ms);
         mark.keepers.retain(|k| k.by != keeper.by);
@@ -1813,6 +1840,7 @@ impl StoreRecord {
         }
         if !counted && mark.counts_at(now_ms) {
             mark.counted_bytes = counted_bytes;
+            mark.owner_charge_id = owner_charge_id;
             self.kept_bytes = self.kept_bytes.saturating_add(counted_bytes);
         }
         // A keeper whose time is over already, or the one it replaced, frees what it counted.
@@ -1824,6 +1852,38 @@ impl StoreRecord {
     pub fn release(&mut self, name: Newest, by: KeeperId, now_ms: i64) {
         if let Some(m) = self.marks.iter_mut().find(|m| m.name == name) {
             m.keepers.retain(|k| k.by != by);
+        }
+        self.drop_spent_marks(now_ms);
+    }
+
+    /// Unwinds the exact keep written by a request. If it replaced a live keeper, put
+    /// that keeper and the bytes it previously held back. A newer keep is left alone.
+    pub fn undo_keep(
+        &mut self,
+        name: Newest,
+        written: Keeper,
+        previous: Option<ReplacedKeep>,
+        now_ms: i64,
+    ) {
+        let Some(mark) = self.marks.iter_mut().find(|m| m.name == name) else {
+            return;
+        };
+        let Some(index) = mark.keepers.iter().position(|k| *k == written) else {
+            return;
+        };
+        if let Some(previous) = previous.filter(|p| p.keeper.live_at(now_ms)) {
+            let counted = mark.counts_at(now_ms);
+            mark.keepers[index] = previous.keeper;
+            if !counted && mark.counts_at(now_ms) {
+                self.kept_bytes = self
+                    .kept_bytes
+                    .saturating_sub(mark.counted_bytes)
+                    .saturating_add(previous.counted_bytes);
+                mark.counted_bytes = previous.counted_bytes;
+                mark.owner_charge_id = previous.owner_charge_id;
+            }
+        } else {
+            mark.keepers.remove(index);
         }
         self.drop_spent_marks(now_ms);
     }
@@ -1846,6 +1906,7 @@ impl StoreRecord {
             if !protects || !m.counts_at(now_ms) {
                 freed = freed.saturating_add(m.counted_bytes);
                 m.counted_bytes = 0;
+                m.owner_charge_id = None;
             }
             protects
         });

@@ -15,7 +15,6 @@ use std::collections::VecDeque;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -285,7 +284,7 @@ pub(crate) struct Shared {
     activity: Mutex<Activity>,
     bodies: Arc<Semaphore>,
     /// A router's park request stands.
-    park_stands: AtomicBool,
+    park_reason: Mutex<Option<knoggin_state::record::ParkReason>>,
     /// Wakes the main loop: a claim, a park call, a request that finished.
     wake: Notify,
     /// True while a park cuts off the requests that outlived its wait.
@@ -390,7 +389,7 @@ impl Shared {
 
     /// Whether a router's park request is due: at once, or a minute after a failed park.
     fn requested_due(&self, failed_at: Option<Instant>) -> bool {
-        self.park_stands.load(Ordering::SeqCst)
+        lock(&self.park_reason).is_some()
             && failed_at.is_none_or(|f| Instant::now() >= f + self.timings.park_retry)
     }
 
@@ -398,7 +397,7 @@ impl Shared {
     fn next_check(&self, failed_at: Option<Instant>) -> Instant {
         let now = Instant::now();
         let mut at = now + Duration::from_secs(24 * 3600);
-        if self.park_stands.load(Ordering::SeqCst) {
+        if lock(&self.park_reason).is_some() {
             at = at.min(failed_at.map_or(now, |f| f + self.timings.park_retry));
         }
         if let Some(claim) = self.claim.get() {
@@ -538,7 +537,7 @@ fn build(config: ServeConfig) -> Option<(Arc<Shared>, Arc<rustls::ServerConfig>)
             last: Instant::now(),
         }),
         bodies: Arc::new(Semaphore::new(BODY_BYTES_IN_FLIGHT as usize)),
-        park_stands: AtomicBool::new(false),
+        park_reason: Mutex::new(None),
         wake: Notify::new(),
         cut: watch::Sender::new(false),
         nonces: Mutex::new(VecDeque::new()),
@@ -588,13 +587,29 @@ async fn drive(s: &Arc<Shared>, stop: impl Future<Output = ()> + Send) -> ServeE
         }
         let Some(claim) = s.claim.get().cloned() else {
             // A pool container holds nothing: it leaves at once.
-            if stopping || s.park_stands.load(Ordering::SeqCst) {
+            if stopping || lock(&s.park_reason).is_some() {
                 return ServeEnd::of(EndReason::Stopped);
             }
             continue;
         };
         if !(stopping || s.requested_due(failed_at) || s.idle_due(&claim, failed_at)) {
             continue;
+        }
+        tracing::info!(container_id = %s.env.container_id, slot = %claim.slot, "parking");
+        s.set_phase(Phase::Parking);
+        claim.host.end_event_streams();
+        // A move leaves the store live. Let admitted requests finish under their own
+        // time limits. The lease and shutdown deadlines still govern the container.
+        while !stopping
+            && matches!(claim.slot, Slot::Store(_))
+            && *lock(&s.park_reason) == Some(knoggin_state::record::ParkReason::Moved)
+            && s.activity().0 > 0
+        {
+            tokio::select! {
+                () = &mut stop => stopping = true,
+                _ = lost.wait_for(|l| *l) => return ServeEnd::of(EndReason::LeaseLost),
+                () = s.wake.notified() => {}
+            }
         }
         let parked = tokio::select! {
             ok = park(s, &claim, stopping) => ok,
@@ -621,9 +636,6 @@ async fn drive(s: &Arc<Shared>, stop: impl Future<Output = ()> + Send) -> ServeE
 /// Steps 1 and 2 of the park sequence; true when every store was saved. After a stop
 /// signal the snapshots are tried again until they succeed or the process is killed.
 async fn park(s: &Arc<Shared>, claim: &Claim, stopping: bool) -> bool {
-    tracing::info!(container_id = %s.env.container_id, slot = %claim.slot, "parking");
-    s.set_phase(Phase::Parking);
-    claim.host.end_event_streams();
     let deadline = Instant::now() + s.timings.drain;
     while s.activity().0 > 0 && Instant::now() < deadline {
         tokio::select! {

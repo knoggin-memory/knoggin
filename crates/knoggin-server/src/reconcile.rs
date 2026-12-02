@@ -2,7 +2,7 @@
 //! The reconcile loop: one router at a time leads,
 //! through the record `leader/reconcile`, taken when absent or expired or when this
 //! router's build is newer than the holder's, and renewed every 10 seconds. Every 30
-//! seconds the leader runs one pass of thirteen steps, each safe to repeat, and then, with
+//! seconds the leader runs one pass of fourteen steps, each safe to repeat, and then, with
 //! a WorkOS API key, the identity provider's event sync. When the launcher cannot be
 //! reached, the steps that need it are skipped.
 
@@ -40,6 +40,8 @@ const CLAIM_MS: i64 = 60_000;
 const PARK_REQUEST_MS: i64 = 2 * 3_600_000;
 const GONE_KEEP_MS: i64 = 3_600_000;
 const STATUS_LIMIT: Duration = Duration::from_secs(5);
+/// How often step 14 looks for hand-overs that removals left undone.
+const REPAIR_EVERY_MS: i64 = 3_600_000;
 
 /// What one pass read at its start.
 #[derive(Debug, Default)]
@@ -80,6 +82,8 @@ pub struct Reconciler {
     unseen: HashMap<Uuid, u32>,
     /// The counters step of the last pass, if it still runs.
     counters: Option<JoinHandle<()>>,
+    /// When step 14 last looked for undone hand-overs.
+    repaired_ms: Option<i64>,
 }
 
 impl Drop for Reconciler {
@@ -245,7 +249,8 @@ impl Fleet {
     /// One pass of the loop, in order: (1) list; (2) records whose container does not
     /// run; (3) strays; (4) stuck starts; (5) stuck claims; (6) leases without a
     /// container; (7) park requests; (8) lifetime; (9) draining hosts; (10) rollout;
-    /// (11) the pool; (12) counters; (13) cleanup. The step docs below use these numbers.
+    /// (11) the pool; (12) counters; (13) cleanup; (14) once an hour, the shared apps of
+    /// removed people that were not handed on. The step docs below use these numbers.
     pub async fn pass(self: &Arc<Self>, state: &mut Reconciler) -> Result<(), StateError> {
         // 1. List.
         let pass = self.read_pass().await?;
@@ -323,6 +328,27 @@ impl Fleet {
                 && !matches!(e, StateError::Conflict)
             {
                 tracing::warn!(kind = "cleanup", error = %e, "a gone record was not deleted");
+            }
+        }
+        // 14. Hand-overs that a removal left undone, which a key or a person in the app
+        // would otherwise finish only when they next use it.
+        if state.repaired_ms.is_none_or(|t| now - t >= REPAIR_EVERY_MS) {
+            state.repaired_ms = Some(now);
+            match knoggin_state::removal::repair_all(&self.removal, now).await {
+                Ok(done) => {
+                    if done.people > 0 {
+                        tracing::info!(
+                            kind = "hand_over_repaired",
+                            people = done.people,
+                            "shared apps of removed people were handed on"
+                        );
+                    }
+                    if done.failed > 0 {
+                        let e = format!("{} removed people were not handed on", done.failed);
+                        step_failed("hand_over", &StateError::Unavailable(e));
+                    }
+                }
+                Err(e) => step_failed("hand_over", &e),
             }
         }
         Ok(())
@@ -490,13 +516,40 @@ impl Fleet {
     async fn park_requests(&self, pass: &Pass, up: bool) {
         let now = self.now();
         for (slot, lease) in &pass.active {
-            let l = &lease.value;
-            let Some(reason) = l.park_requested() else {
-                continue;
-            };
+            let mut l = lease.value.clone();
             let Some(id) = l.container_id else {
                 continue;
             };
+            // A router that stopped between handing over the store and recording its
+            // park may have left an active lease charged to the previous owner.
+            if l.park_requested().is_none()
+                && let Slot::Store(store) = *slot
+                && let Some(charged) = pass.record(id).and_then(|c| c.value.charged_to)
+            {
+                match self.stores.claim_owner(store).await {
+                    Ok(Some((owner, _))) if owner != charged => {
+                        l.request_park(ParkReason::Moved, now);
+                        match self.leases.put(*slot, &l, lease.cond()).await {
+                            Ok(()) => {}
+                            Err(StateError::Conflict) => continue,
+                            Err(e) => {
+                                tracing::warn!(kind = "lease", slot = %slot, error = %e, "a move's park could not be recorded");
+                                continue;
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(kind = "lease", slot = %slot, error = %e, "the app's owner could not be checked")
+                    }
+                }
+            }
+            let Some(reason) = l.park_requested() else {
+                continue;
+            };
+            if reason == ParkReason::Moved && l.state == LeaseState::Claiming {
+                continue;
+            }
             if l.park_requested_ms()
                 .is_some_and(|t| now - t >= PARK_REQUEST_MS)
             {

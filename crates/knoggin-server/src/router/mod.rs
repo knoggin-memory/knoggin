@@ -560,6 +560,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             log_level: settings.log_level,
             allow_downgrade: settings.rollout.allow_downgrade,
             namespace,
+            shared_apps_per_user: edge.shared_apps_per_user,
         },
         db.clone(),
         fields.clone(),
@@ -570,10 +571,14 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
     .map_err(|e| format!("the link clients: {e}"))?;
     state.set_ask_park({
         let fleet = fleet.clone();
-        Arc::new(move |slot, reason| {
+        Arc::new(move |slot, reason, recorded| {
             let fleet = fleet.clone();
             Box::pin(async move {
-                fleet.ask_park(slot, reason).await;
+                if recorded {
+                    fleet.deliver_recorded_move(slot).await;
+                } else {
+                    fleet.ask_park(slot, reason).await;
+                }
             })
         })
     });
@@ -585,6 +590,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
             edge.test_mode,
             db.clone(),
             fields.clone(),
+            edge.shared_apps_per_user,
             fleet.clock.clone(),
         )?)),
         (Some(_), None) => {

@@ -463,6 +463,8 @@ pub struct StubControl {
     pub refuse_claim: AtomicBool,
     /// Requests seen (headers only).
     pub seen: Mutex<Vec<HeaderMap>>,
+    /// Wakes a test when a forwarded request reaches a container.
+    pub forward_seen: tokio::sync::Notify,
     /// Exit (code 0) after a `park` call.
     pub exit_on_park: AtomicBool,
     /// Never answer a `park` call.
@@ -484,6 +486,7 @@ impl Default for StubControl {
             behaviour: Mutex::new(Behaviour::Echo),
             refuse_claim: AtomicBool::new(false),
             seen: Mutex::new(Vec::new()),
+            forward_seen: tokio::sync::Notify::new(),
             exit_on_park: AtomicBool::new(true),
             hang_park: AtomicBool::new(false),
             status_sent: Arc::new(AtomicUsize::new(0)),
@@ -673,6 +676,7 @@ async fn store_route(State(s): State<Stub>, request: Request) -> Response {
     }
     s.control.seen.lock().unwrap().push(headers.clone());
     let behaviour = *s.control.behaviour.lock().unwrap();
+    s.control.forward_seen.notify_one();
     match behaviour {
         Behaviour::Echo => {
             let path = request.uri().path().to_owned();

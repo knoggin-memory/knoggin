@@ -1324,8 +1324,10 @@ mod tests {
                         operator: false,
                         at_ms: 1,
                         until_ms: Some(2),
+                        request_id: None,
                     }],
                     counted_bytes: MIB,
+                    owner_charge_id: None,
                     by_key: false,
                 });
                 r.kept_bytes = MIB;

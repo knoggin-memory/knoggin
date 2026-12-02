@@ -56,6 +56,7 @@ fn keeper(by: KeeperId) -> Keeper {
         operator: false,
         at_ms: T0,
         until_ms: None,
+        request_id: None,
     }
 }
 
@@ -640,6 +641,75 @@ fn an_operators_keep_counts_against_nobody() {
 }
 
 #[test]
+fn undoing_a_keep_preserves_a_newer_keep_from_the_same_millisecond() {
+    let mut r = record();
+    let name = n(1, 3);
+    let first = Keeper {
+        request_id: Some(Uuid::now_v7()),
+        ..keeper(KeeperId::Local)
+    };
+    let newer = Keeper {
+        request_id: Some(Uuid::now_v7()),
+        ..first
+    };
+    r.keep(name, first, 100, T0).unwrap();
+    r.release(name, first.by, T0);
+    r.keep(name, newer, 125, T0).unwrap();
+
+    r.undo_keep(name, first, None, T0);
+    assert_eq!(r.marks[0].keepers, [newer]);
+    assert_eq!(r.kept_bytes, 125);
+}
+
+#[test]
+fn undoing_a_keep_restores_the_previous_keeper_and_its_charge() {
+    let mut r = record();
+    let name = n(1, 3);
+    let person = keeper(KeeperId::Local);
+    let operator = Keeper {
+        operator: true,
+        request_id: Some(Uuid::now_v7()),
+        ..person
+    };
+    r.keep(name, person, 100, T0).unwrap();
+    let previous = r.marks[0].keep_for_undo(person.by);
+    r.keep(name, operator, 100, T0 + MIN).unwrap();
+    assert_eq!(r.kept_bytes, 0);
+    r.undo_keep(name, operator, previous, T0 + MIN);
+    assert_eq!(r.marks[0].keepers, [person]);
+    assert_eq!(r.kept_bytes, 100);
+    assert_eq!(r.marks[0].owner_charge_id, None);
+
+    r.keep(name, operator, 100, T0 + 2 * MIN).unwrap();
+    let previous = r.marks[0].keep_for_undo(operator.by);
+    let requested = Keeper {
+        request_id: Some(Uuid::now_v7()),
+        ..person
+    };
+    r.keep(name, requested, 125, T0 + 2 * MIN).unwrap();
+    assert_eq!(r.kept_bytes, 125);
+    assert_eq!(r.marks[0].owner_charge_id, requested.request_id);
+    r.undo_keep(name, requested, previous, T0 + 2 * MIN);
+    assert_eq!(r.marks[0].keepers, [operator]);
+    assert_eq!(r.kept_bytes, 0);
+    assert_eq!(r.marks[0].owner_charge_id, None);
+
+    r.keep(name, requested, 125, T0 + 3 * MIN).unwrap();
+    let repeat = Keeper {
+        request_id: Some(Uuid::now_v7()),
+        ..requested
+    };
+    r.keep(name, repeat, 130, T0 + 3 * MIN).unwrap();
+    let previous = r.marks[0].keep_for_undo(repeat.by);
+    r.keep(name, operator, 130, T0 + 4 * MIN).unwrap();
+    assert_eq!(r.marks[0].owner_charge_id, None);
+    r.undo_keep(name, operator, previous, T0 + 4 * MIN);
+    assert_eq!(r.marks[0].keepers, [repeat]);
+    assert_eq!(r.kept_bytes, 125);
+    assert_eq!(r.marks[0].owner_charge_id, requested.request_id);
+}
+
+#[test]
 fn a_store_record_takes_a_bounded_number_of_keepers() {
     let mut r = record();
     let sets: Vec<KeeperId> = (0..MAX_KEEPERS)
@@ -707,9 +777,11 @@ fn a_store_record_at_every_limit_stays_well_under_one_item() {
                     operator: false,
                     at_ms: LATEST,
                     until_ms: Some(LATEST),
+                    request_id: Some(Uuid::now_v7()),
                 })
                 .collect(),
             counted_bytes: u64::MAX,
+            owner_charge_id: Some(Uuid::now_v7()),
             by_key: false,
         })
         .collect();

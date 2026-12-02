@@ -170,25 +170,44 @@ pub(crate) struct KeyView {
     pub(crate) permissions: Vec<&'static str>,
     pub(crate) created_at: Timestamp,
     /// The person who made the key, or last rotated it.
-    pub(crate) created_by: UserId,
+    pub(crate) created_by: KeyMaker,
     pub(crate) expires_at: Timestamp,
     /// `YYYY-MM-DD`, or `null`.
     pub(crate) last_used_on: Option<String>,
     pub(crate) revoked_at: Option<Timestamp>,
+    /// The app is shared and the key's maker is no longer its owner or an app admin:
+    /// rotate the key.
+    pub(crate) maker_left: bool,
+}
+
+/// The person who made or last rotated a key.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = KeyMaker)]
+#[ts(rename = "KeyMaker")]
+pub(crate) struct KeyMaker {
+    pub(crate) id: UserId,
+    /// Their name, or `null` when they gave none or their account is gone.
+    pub(crate) name: Option<String>,
 }
 
 impl KeyView {
-    pub(crate) fn new(k: &ApiKey) -> Self {
+    /// `name` is the maker's; `maker_left` from [`crate::edge::EdgeState::maker_left`].
+    pub(crate) fn new(k: &ApiKey, name: Option<String>, maker_left: bool) -> Self {
         Self {
             id: k.id,
             name: k.name.expose().clone(),
             prefix: k.prefix.clone(),
             permissions: k.permissions.iter().map(|p| p.as_str()).collect(),
             created_at: Timestamp::from_millis(k.created_ms),
-            created_by: k.created_by,
+            created_by: KeyMaker {
+                id: k.created_by,
+                name,
+            },
             expires_at: Timestamp::from_millis(k.key_expires_ms),
             last_used_on: k.last_used_day.clone(),
             revoked_at: k.revoked_ms.map(Timestamp::from_millis),
+            maker_left,
         }
     }
 }
@@ -269,6 +288,17 @@ pub(crate) struct AddMember {
 pub(crate) struct ChangeMember {
     /// `admin`, `editor` or `viewer`.
     pub(crate) role: String,
+}
+
+/// The body of `POST /v1/stores/{id}/owner`.
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+#[schema(as = HandOver)]
+#[ts(rename = "HandOver")]
+pub(crate) struct HandOver {
+    /// The person who becomes the owner: an app admin of the app (a server admin may name
+    /// anyone in it).
+    pub(crate) user_id: UserId,
 }
 
 /// One entry of `GET /v1/stores/{id}/changes`.
@@ -404,7 +434,7 @@ pub(crate) struct SessionCredential {
     #[ts(optional)]
     pub(crate) app: Option<Option<SessionApp>>,
     /// An API key only: `true` when the app is shared and the person who made the key is
-    /// no longer its owner or an admin of it. Not worked out yet, so `false`.
+    /// no longer its owner or an admin of it.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub(crate) maker_left: Option<bool>,

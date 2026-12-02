@@ -8,7 +8,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use knoggin_core::UserId;
+use knoggin_state::record::Account;
 use tokio::time::Instant;
 use uuid::Uuid;
 
@@ -124,30 +124,30 @@ impl Cap {
     }
 }
 
-/// Counters of what each user has open.
+/// Counters of what each user has open; a shared app's keys count toward the app.
 #[derive(Debug, Default)]
 pub(crate) struct Caps {
-    open: Arc<Mutex<HashMap<(UserId, Cap), u32>>>,
+    open: Arc<Mutex<HashMap<(Account, Cap), u32>>>,
 }
 
 /// Holds one slot of a cap until dropped.
 #[derive(Debug)]
 pub(crate) struct CapGuard {
-    open: Arc<Mutex<HashMap<(UserId, Cap), u32>>>,
-    key: (UserId, Cap),
+    open: Arc<Mutex<HashMap<(Account, Cap), u32>>>,
+    key: (Account, Cap),
 }
 
 impl Caps {
-    pub(crate) fn take(&self, user: UserId, cap: Cap) -> Result<CapGuard, ApiError> {
+    pub(crate) fn take(&self, who: Account, cap: Cap) -> Result<CapGuard, ApiError> {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = open.entry((user, cap)).or_insert(0);
+        let n = open.entry((who, cap)).or_insert(0);
         if *n >= cap.max() {
             return Err(rate_limited(1));
         }
         *n += 1;
         Ok(CapGuard {
             open: self.open.clone(),
-            key: (user, cap),
+            key: (who, cap),
         })
     }
 }
@@ -181,6 +181,8 @@ pub(crate) enum CredentialKey {
 
 #[cfg(test)]
 mod tests {
+    use knoggin_core::UserId;
+
     use super::*;
 
     #[tokio::test(start_paused = true)]
@@ -215,7 +217,7 @@ mod tests {
     #[test]
     fn caps_free_their_slot_on_drop() {
         let caps = Caps::default();
-        let user = UserId::from_uuid(Uuid::now_v7());
+        let user = Account::Owner(UserId::from_uuid(Uuid::now_v7()));
         let a = caps.take(user, Cap::Export).unwrap();
         let _b = caps.take(user, Cap::Export).unwrap();
         assert_eq!(

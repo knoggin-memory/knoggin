@@ -21,6 +21,6 @@ expiresAt?: string,
 app?: SessionApp | null, 
 /**
  * An API key only: `true` when the app is shared and the person who made the key is
- * no longer its owner or an admin of it. Not worked out yet, so `false`.
+ * no longer its owner or an admin of it.
  */
 makerLeft?: boolean, };

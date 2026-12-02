@@ -127,6 +127,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
             log_level: LogLevel::Info,
             allow_downgrade: false,
             namespace: None,
+            shared_apps_per_user: 5,
         },
         db.clone(),
         fields.clone(),

@@ -67,6 +67,7 @@ fn export(dir: &Path) {
         Items<MemberView>,
         AddMember,
         ChangeMember,
+        HandOver,
         Page<ChangeView>,
         CreateKey,
         RotateKey,

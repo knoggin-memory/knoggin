@@ -116,7 +116,16 @@ where
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
 {
-    peers_client(peers, true)
+    peers_client(peers, true, false)
+}
+
+/// HTTP/1 forwarding for a request that waits for `100 Continue` before sending its body.
+pub(crate) fn continue_client<B>(peers: Arc<Peers>) -> Result<ForwardClient<B>, LinkError>
+where
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+{
+    peers_client(peers, true, true)
 }
 
 /// The forwarding client's twin that keeps no idle connection, so that every call opens
@@ -126,10 +135,14 @@ where
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
 {
-    peers_client(peers, false)
+    peers_client(peers, false, false)
 }
 
-fn peers_client<B>(peers: Arc<Peers>, pool: bool) -> Result<ForwardClient<B>, LinkError>
+fn peers_client<B>(
+    peers: Arc<Peers>,
+    pool: bool,
+    http1_only: bool,
+) -> Result<ForwardClient<B>, LinkError>
 where
     B: hyper::body::Body + Send + 'static,
     B::Data: Send,
@@ -140,9 +153,12 @@ where
     http.set_connect_timeout(Some(CONNECT_TIMEOUT));
     let https = HttpsConnectorBuilder::new()
         .with_tls_config(peers_client_config(peers)?)
-        .https_only()
-        .enable_all_versions()
-        .wrap_connector(http);
+        .https_only();
+    let https = if http1_only {
+        https.enable_http1().wrap_connector(http)
+    } else {
+        https.enable_all_versions().wrap_connector(http)
+    };
     if pool {
         Ok(pooled(https))
     } else {

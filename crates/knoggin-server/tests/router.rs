@@ -18,6 +18,7 @@ use std::time::Duration;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::response::Response;
+use futures_util::StreamExt;
 use http::{StatusCode, header};
 use http_body_util::BodyExt;
 use knoggin_core::{StoreId, UserId};
@@ -39,7 +40,10 @@ use knoggin_state::record::{
     BuildSpec, ContainerState, Lease, LeaseState, ParkReason, Slot, StopReason,
 };
 use knoggin_state::testing::{TestClock, test_field_keys};
-use knoggin_state::{Containers, Leases, LocalFileDb, Meta, NewStore, StateDb, Stores};
+use knoggin_state::{
+    Containers, Item, Leases, LocalFileDb, Members, Meta, NewStore, NewUser, StateDb, StateError,
+    Stores, Users, Write,
+};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -115,6 +119,7 @@ impl World {
             log_level: LogLevel::Info,
             allow_downgrade: false,
             namespace: None,
+            shared_apps_per_user: 5,
         };
         f(&mut config);
         Fleet::new(
@@ -2216,7 +2221,12 @@ async fn the_per_user_cap_refuses_one_more_isolated_app() {
     .await;
     assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(r.headers().get(header::RETRY_AFTER).unwrap(), "30");
-    assert_eq!(body_json(r).await["error"]["reason"], "containers_per_user");
+    let error = body_json(r).await;
+    assert_eq!(error["error"]["reason"], "containers_per_user");
+    assert_eq!(
+        error["error"]["message"],
+        "This app cannot start right now because its owner has too many apps running. Try again in a few minutes."
+    );
     assert_eq!(
         claims_counted(&metrics.render(), "user_cap"),
         Some(2),
@@ -2270,6 +2280,10 @@ async fn claim_churn_is_bounded_per_user() {
         assert_eq!(
             (e.code, e.reason, e.retry_after),
             (Code::RateLimited, Some("containers_per_user"), Some(60))
+        );
+        assert_eq!(
+            e.message,
+            "This app cannot start right now because its owner has reached the limit for recent app starts. Try again in a few minutes."
         );
     }
     assert_eq!(claims_counted(&metrics.render(), "user_churn"), Some(2));
@@ -2850,4 +2864,688 @@ async fn system_jobs_run_four_at_a_time() {
     assert_eq!(warm().await, SYSTEM_JOBS);
     assert_eq!(w.count(ContainerState::Claimed).await, SYSTEM_JOBS);
     calls.abort_all();
+}
+
+/// A shared app of a new person, with a second person as its app admin: the owner, the
+/// app admin and the app.
+async fn app_with_an_admin(
+    w: &World,
+    keys: &Arc<knoggin_state::FieldKeys>,
+) -> (UserId, UserId, knoggin_state::record::StoreRecord) {
+    use knoggin_state::record::{AppAction, AppEvent, Member, MemberRole};
+
+    let users = Users::new(w.db.clone(), keys.clone());
+    let now = w.clock.now();
+    let mut people = Vec::new();
+    for subject in ["owner", "admin"] {
+        let new = NewUser {
+            id: user(),
+            issuer: "https://issuer.example".into(),
+            subject: knoggin_core::Sensitive::new(subject.into()),
+            email: None,
+            email_verified: false,
+            name: None,
+        };
+        let personal = NewStore {
+            id: StoreId::from_uuid(Uuid::now_v7()),
+            name: knoggin_core::Sensitive::new("Personal".into()),
+        };
+        people.push(users.create(new, personal, now).await.unwrap().0.value.id);
+    }
+    let (owner, admin) = (people[0], people[1]);
+    let app = w.app(owner, false, true).await;
+    let event = AppEvent {
+        id: Uuid::now_v7(),
+        at_ms: now,
+        actor: Some(owner),
+        actor_key: None,
+        as_server_admin: false,
+        action: AppAction::MemberAdded,
+        subject: Some(admin),
+        detail: None,
+    };
+    let member = Member {
+        store_id: app.id,
+        user_id: admin,
+        role: MemberRole::Admin,
+        joined_ms: now,
+        role_since_ms: now,
+        added_by: Some(owner),
+    };
+    Members::new(w.db.clone(), keys.clone())
+        .add(&member, &event)
+        .await
+        .unwrap();
+    (owner, admin, app)
+}
+
+/// A removal that marked its person but handed nothing on, and that nobody uses: the
+/// reconcile loop's next pass hands the shared app to its app admin.
+#[tokio::test]
+async fn the_reconcile_loop_finishes_a_hand_over_a_removal_left_undone() {
+    use knoggin_state::record::DeletedBy;
+
+    let w = World::new().await;
+    let keys = Arc::new(test_field_keys());
+    let (owner, admin, app) = app_with_an_admin(&w, &keys).await;
+    let now = w.clock.now();
+    Users::new(w.db.clone(), keys.clone())
+        .update(owner, |u| {
+            u.deleted_at_ms = Some(now);
+            u.deleted_by = Some(DeletedBy::Admin);
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    let f = w.fleet(BUILD, true, |_| {});
+    f.take_leadership().await.unwrap();
+    f.pass(&mut Reconciler::default()).await.unwrap();
+    let stores = Stores::new(w.db.clone(), keys);
+    let record = stores.get(app.id).await.unwrap().unwrap().value;
+    assert_eq!(record.user_id, admin);
+    assert_eq!(record.deleted_at_ms, None);
+}
+
+/// Its owner is removed while the app's container runs: the hand-over parks that container
+/// once, and the next request is served by a new one charged to the new owner.
+#[tokio::test]
+async fn a_hand_over_parks_the_apps_container_once_and_the_next_request_is_served() {
+    hand_over_and_reclaim(false).await;
+}
+
+#[tokio::test]
+async fn reconcile_recovers_an_existing_move_with_no_park_request() {
+    hand_over_and_reclaim(true).await;
+}
+
+#[tokio::test]
+async fn a_standing_upgrade_park_cannot_serve_new_requests_after_hand_over() {
+    use knoggin_state::record::DeletedBy;
+    use knoggin_state::removal::{self, Removal};
+
+    let w = World::new().await;
+    let keys = Arc::new(test_field_keys());
+    let (owner, admin, app) = app_with_an_admin(&w, &keys).await;
+    let slot = app.slot();
+    let f = w.fleet(BUILD, true, |c| c.containers.claim_wait_ms = 5_000);
+    let get = || Request::get("/v1/memories").body(Body::empty()).unwrap();
+    let first = echoed_container(send_as(&f, ctx_for(admin, app.id), serving(&app), get()).await)
+        .await
+        .parse()
+        .unwrap();
+    let requested_at = w.clock.now();
+    // Record the park while leaving its delivery pending. The old peer still serves.
+    removal::request_park(&w.leases(), slot, ParkReason::Upgrade, requested_at)
+        .await
+        .unwrap();
+    w.clock.advance(1_000);
+    let state = Removal::new(w.db.clone(), keys.clone(), 5);
+    removal::remove_user(&state, owner, DeletedBy::Admin, None, w.clock.now())
+        .await
+        .unwrap();
+    let moved = Stores::new(w.db.clone(), keys)
+        .get(app.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!(moved.user_id, admin);
+    let lease = w.lease_of(slot).await;
+    assert_eq!(lease.state, LeaseState::Warm);
+    assert_eq!(lease.park_requested(), Some(ParkReason::Upgrade));
+    assert_eq!(lease.park_requested_ms(), Some(requested_at));
+    assert_eq!(
+        w.containers()
+            .get(first)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .charged_to,
+        Some(owner)
+    );
+
+    // Exercise a request whose routing context was prepared before the move.
+    let waiting = send_as(&f, ctx_for(admin, app.id), serving(&app), get());
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(5_100)).await;
+    tokio::time::resume();
+    let r = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "2");
+    assert_eq!(body_json(r).await["error"]["code"], "upgrading");
+    let events = Request::get("/v1/ui/events").body(Body::empty()).unwrap();
+    let r = send_as(&f, ctx_for(admin, app.id), serving(&moved), events).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "2");
+    assert_eq!(w.control.seen.lock().unwrap().len(), 1);
+    assert_eq!(w.control.parks.load(Ordering::SeqCst), 0);
+    assert_eq!(w.lease_of(slot).await, lease);
+
+    f.finish_parked(first).await.unwrap();
+    let parked = w.lease_of(slot).await;
+    assert_eq!(parked.state, LeaseState::Parked);
+    assert_eq!(parked.park_requested(), None);
+    let r = send_as(&f, ctx_for(admin, app.id), serving(&moved), get()).await;
+    let next = w.lease_of(slot).await;
+    let next_id = next.container_id.unwrap();
+    assert_eq!(echoed_container(r).await, next_id.to_string());
+    assert_ne!(next_id, first);
+    assert!(next.generation > lease.generation);
+    assert_eq!(
+        w.containers()
+            .get(next_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .charged_to,
+        Some(admin)
+    );
+}
+
+#[tokio::test]
+async fn ending_a_restore_after_hand_over_keeps_the_old_peer_parked_for_the_move() {
+    use knoggin_http::edge::snapshots::SnapshotPlace;
+    use knoggin_server::router::place::RouterPlace;
+    use knoggin_state::record::DeletedBy;
+    use knoggin_state::removal::{self, Removal};
+
+    let w = World::new().await;
+    let keys = Arc::new(test_field_keys());
+    let (owner, admin, app) = app_with_an_admin(&w, &keys).await;
+    let slot = app.slot();
+    w.control.exit_on_park.store(false, Ordering::SeqCst);
+    let f = w.fleet(BUILD, true, |_| {});
+    let old = f
+        .acquire(slot, owner, Duration::from_secs(8))
+        .await
+        .unwrap()
+        .value;
+    let id = old.container_id.unwrap();
+    let state = Removal::new(w.db.clone(), keys, 5);
+    let place = RouterPlace::new(f.clone());
+    removal::request_park(&w.leases(), slot, ParkReason::Restore, w.clock.now())
+        .await
+        .unwrap();
+    place.restore_ended(app.id).await;
+    assert_eq!(w.lease_of(slot).await, old);
+
+    removal::request_park(&w.leases(), slot, ParkReason::Restore, w.clock.now())
+        .await
+        .unwrap();
+    removal::remove_user(&state, owner, DeletedBy::Admin, None, w.clock.now())
+        .await
+        .unwrap();
+    assert_eq!(
+        w.lease_of(slot).await.park_requested(),
+        Some(ParkReason::Restore)
+    );
+
+    place.restore_ended(app.id).await;
+    let lease = w.lease_of(slot).await;
+    assert_eq!(lease.generation, old.generation);
+    assert_eq!(lease.container_id, Some(id));
+    assert_eq!(lease.park_requested(), Some(ParkReason::Moved));
+    let events = Request::get("/v1/ui/events").body(Body::empty()).unwrap();
+    let r = send_as(&f, ctx_for(admin, app.id), serving(&app), events).await;
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(w.control.seen.lock().unwrap().is_empty());
+
+    f.finish_parked(id).await.unwrap();
+    let fresh = f
+        .acquire(slot, owner, Duration::from_secs(8))
+        .await
+        .unwrap()
+        .value;
+    assert!(fresh.generation > old.generation);
+    assert_ne!(fresh.container_id, Some(id));
+    assert_eq!(
+        w.containers()
+            .get(fresh.container_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .charged_to,
+        Some(admin)
+    );
+}
+
+#[derive(Debug)]
+struct SlowWarmLookup {
+    db: Arc<dyn StateDb>,
+    container: String,
+    store: String,
+    owner_reads: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl StateDb for SlowWarmLookup {
+    async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
+        if pk == self.store {
+            self.owner_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        if (pk == "containers" && sk == self.container) || pk == self.store {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        self.db.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<Item>, StateError> {
+        self.db.query(pk, prefix, limit, after).await
+    }
+
+    async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
+        self.db.write(writes).await
+    }
+}
+
+#[tokio::test]
+async fn warm_app_park_ownership_reads_share_the_claim_deadline() {
+    use tokio::time::{advance, pause, resume};
+
+    for (reason, code) in [
+        (ParkReason::Upgrade, "upgrading"),
+        (ParkReason::Restore, "unavailable"),
+    ] {
+        let mut w = World::new().await;
+        let owner = user();
+        let app = w.app(owner, false, true).await;
+        let slot = app.slot();
+        let f = w.fleet(BUILD, true, |_| {});
+        let id = f
+            .acquire(slot, owner, Duration::from_secs(8))
+            .await
+            .unwrap()
+            .value
+            .container_id
+            .unwrap();
+        // A park which has not closed the peer. Its owner and container charge still agree.
+        knoggin_state::removal::request_park(&w.leases(), slot, reason, w.clock.now())
+            .await
+            .unwrap();
+        let lease = w.lease_of(slot).await;
+        assert_eq!(lease.park_requested(), Some(reason));
+        let db = Arc::new(SlowWarmLookup {
+            db: w.db.clone(),
+            container: id.to_string(),
+            store: format!("store#{}", app.id),
+            owner_reads: AtomicUsize::new(0),
+        });
+        w.db = db.clone();
+        let f = w.fleet(BUILD, true, |c| c.containers.claim_wait_ms = 100);
+        let send = |f: Arc<Fleet>, path| {
+            let req = Request::get(path).body(Body::empty()).unwrap();
+            let ctx = ctx_for(owner, app.id);
+            let target = serving(&app);
+            async move { send_as(&f, ctx, target, req).await }
+        };
+
+        pause();
+        let waiting = send(f.clone(), "/v1/memories");
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert_eq!(db.owner_reads.load(Ordering::SeqCst), 0);
+        advance(Duration::from_millis(65)).await;
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert_eq!(db.owner_reads.load(Ordering::SeqCst), 1);
+        advance(Duration::from_millis(40)).await;
+        let std::task::Poll::Ready(r) = futures_util::poll!(&mut waiting) else {
+            panic!("{reason:?}: the claim deadline passed during the owner lookup");
+        };
+        resume();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "2");
+        assert_eq!(body_json(r).await["error"]["code"], code);
+        assert!(w.control.seen.lock().unwrap().is_empty());
+        assert_eq!(w.lease_of(slot).await, lease);
+
+        // The same reads finish in a longer claim window, and event streams still
+        // follow their own warm-only path even with the shorter setting.
+        let long = w.fleet(BUILD, true, |c| c.containers.claim_wait_ms = 5_000);
+        assert_eq!(
+            echoed_container(send(long, "/v1/memories").await).await,
+            id.to_string()
+        );
+        assert_eq!(
+            echoed_container(send(f, "/v1/ui/events").await).await,
+            id.to_string()
+        );
+        assert_eq!(db.owner_reads.load(Ordering::SeqCst), 3);
+        assert_eq!(w.lease_of(slot).await, lease);
+    }
+}
+
+async fn hand_over_and_reclaim(legacy_missing_park: bool) {
+    use knoggin_state::record::DeletedBy;
+    use knoggin_state::removal::{self, Removal};
+
+    let w = World::new().await;
+    let keys = Arc::new(test_field_keys());
+    let (owner, admin, app) = app_with_an_admin(&w, &keys).await;
+    w.control.exit_on_park.store(false, Ordering::SeqCst);
+    let f = w.fleet(BUILD, true, |_| {});
+    let get = || Request::get("/v1/memories").body(Body::empty()).unwrap();
+    let r = send_as(&f, ctx_for(admin, app.id), serving(&app), get()).await;
+    let first = echoed_container(r).await;
+    let original = w.lease_of(app.slot()).await;
+    let state = Removal::new(w.db.clone(), keys.clone(), 5);
+    removal::remove_user(&state, owner, DeletedBy::Admin, None, w.clock.now())
+        .await
+        .unwrap();
+    let moved = Stores::new(w.db.clone(), keys)
+        .get(app.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    assert_eq!((moved.user_id, moved.deleted_at_ms), (admin, None));
+    let recorded = w.leases().get(app.slot()).await.unwrap().unwrap();
+    assert_eq!(recorded.value.park_requested(), Some(ParkReason::Moved));
+    if legacy_missing_park {
+        // Older state could commit an owner change without recording a park.
+        w.leases()
+            .put(app.slot(), &original, recorded.cond())
+            .await
+            .unwrap();
+    }
+    assert!(f.take_leadership().await.unwrap());
+    f.pass(&mut Reconciler::default()).await.unwrap();
+    assert_eq!(
+        w.lease_of(app.slot()).await.park_requested(),
+        Some(ParkReason::Moved)
+    );
+    assert_eq!(w.control.parks.load(Ordering::SeqCst), 1, "asked to park");
+    // The stand-in reports that its save and park finished.
+    w.clock.advance(1_000);
+    f.finish_parked(first.parse().unwrap()).await.unwrap();
+    assert_eq!(w.lease_of(app.slot()).await.state, LeaseState::Parked);
+    // The request captured the old owner. Its new claim still charges the current owner.
+    let r = send_as(&f, ctx_for(admin, app.id), serving(&app), get()).await;
+    let next = echoed_container(r).await;
+    assert_ne!(next, first, "a new container serves it");
+    assert_eq!(w.control.parks.load(Ordering::SeqCst), 1, "parked once");
+    let claimed: Vec<_> = w
+        .containers()
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.value.state == ContainerState::Claimed)
+        .collect();
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].value.charged_to, Some(admin));
+}
+
+#[tokio::test]
+async fn a_streamed_request_waits_for_a_container_that_accepts_its_body() {
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |_| {});
+    let owner = user();
+    let app = w.app(owner, false, true).await;
+    let previous = f
+        .acquire(app.slot(), owner, Duration::from_secs(8))
+        .await
+        .unwrap();
+    *w.control.behaviour.lock().unwrap() = Behaviour::Parking;
+    let produced = Arc::new(AtomicUsize::new(0));
+    let count = produced.clone();
+    let body = Body::from_stream(futures_util::stream::iter(0..3).map(move |_| {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 512 * 1024]))
+    }));
+    let req = Request::post("/v1/import").body(body).unwrap();
+    let arrival = w.control.forward_seen.notified();
+    let forwarded = send_as(&f, ctx_for(owner, app.id), serving(&app), req);
+    tokio::pin!(forwarded);
+    tokio::select! {
+        () = arrival => {}
+        r = &mut forwarded => panic!("the forwarder answered before waiting: {}", r.status()),
+    }
+    assert_eq!(
+        produced.load(Ordering::SeqCst),
+        0,
+        "a parking reply consumes no client bytes"
+    );
+    // The stub remains reachable long enough for its parking answer to arrive. The
+    // parked lease is the acknowledgement the router waits for before making a claim.
+    *w.control.behaviour.lock().unwrap() = Behaviour::Echo;
+    let mut parked = previous.value.clone();
+    w.clock.advance(1_000);
+    parked.set_state(LeaseState::Parked, w.clock.now());
+    w.leases()
+        .put(app.slot(), &parked, previous.cond())
+        .await
+        .unwrap();
+    let r = forwarded.await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let answer = body_json(r).await;
+    assert_eq!(answer["bodyBytes"], 3 * 512 * 1024);
+    assert_ne!(
+        answer["container"],
+        previous.value.container_id.unwrap().to_string()
+    );
+    assert_eq!(
+        produced.load(Ordering::SeqCst),
+        3,
+        "the body was read only once"
+    );
+    assert_eq!(w.control.seen.lock().unwrap().len(), 2);
+    f.finish_parked(previous.value.container_id.unwrap())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_deferred_body_keeps_the_original_claim_deadline_until_admission() {
+    use tokio::time::{advance, pause, resume};
+
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |c| c.containers.claim_wait_ms = 10_000);
+    let owner = user();
+    let app = w.app(owner, false, true).await;
+    f.acquire(app.slot(), owner, Duration::from_secs(8))
+        .await
+        .unwrap();
+    *w.control.behaviour.lock().unwrap() = Behaviour::Parking;
+    let produced = Arc::new(AtomicUsize::new(0));
+    let count = produced.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"import contents"))
+    }));
+    let req = Request::post("/v1/import").body(body).unwrap();
+    let forwarded = send_as(&f, ctx_for(owner, app.id), serving(&app), req);
+    tokio::pin!(forwarded);
+    tokio::select! {
+        () = w.control.forward_seen.notified() => {}
+        r = &mut forwarded => panic!("the first attempt should be refused: {}", r.status()),
+    }
+    // The next attempt reaches a warm, reachable peer which has yet to read the body.
+    *w.control.behaviour.lock().unwrap() = Behaviour::Hang;
+    pause();
+    advance(Duration::from_secs(8)).await;
+    resume();
+    tokio::select! {
+        () = w.control.forward_seen.notified() => {}
+        r = &mut forwarded => panic!("the second attempt should wait: {}", r.status()),
+    }
+    assert!(futures_util::poll!(&mut forwarded).is_pending());
+    assert_eq!(produced.load(Ordering::SeqCst), 0);
+
+    pause();
+    advance(Duration::from_secs(3)).await;
+    let std::task::Poll::Ready(r) = futures_util::poll!(&mut forwarded) else {
+        panic!("the original claim deadline passed before admission");
+    };
+    resume();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "2");
+    assert_eq!(body_json(r).await["error"]["code"], "unavailable");
+    assert_eq!(produced.load(Ordering::SeqCst), 0);
+    assert_eq!(w.control.seen.lock().unwrap().len(), 2);
+    assert_eq!(w.lease_of(app.slot()).await.state, LeaseState::Warm);
+}
+
+#[derive(Debug)]
+struct HeldStop {
+    inner: Arc<FakeLauncher>,
+    stopping: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Launcher for HeldStop {
+    async fn launch(&self, spec: &ContainerSpec) -> Result<LaunchHandle, LaunchError> {
+        self.inner.launch(spec).await
+    }
+
+    async fn describe(&self, handles: &[LaunchHandle]) -> Result<Vec<ContainerInfo>, LaunchError> {
+        self.inner.describe(handles).await
+    }
+
+    async fn list(&self) -> Result<Vec<ContainerInfo>, LaunchError> {
+        self.inner.list().await
+    }
+
+    async fn stop(&self, handle: &LaunchHandle, reason: &str) -> Result<(), LaunchError> {
+        assert_eq!(reason, "unresponsive");
+        self.stopping.notify_one();
+        self.release.notified().await;
+        self.inner.stop(handle, reason).await
+    }
+}
+
+#[tokio::test]
+async fn an_unadmitted_request_expires_while_the_dead_peer_is_still_being_stopped() {
+    use tokio::time::{Instant, advance, pause, resume, sleep_until};
+
+    let w = World::new().await;
+    let launcher = Arc::new(HeldStop {
+        inner: w.launcher.clone(),
+        stopping: Default::default(),
+        release: Default::default(),
+    });
+    let claim_wait = Duration::from_secs(10);
+    let f = w.fleet_on(launcher.clone(), BUILD, true, |c| {
+        c.containers.claim_wait_ms = claim_wait.as_millis().try_into().unwrap();
+    });
+    let owner = user();
+    let app = w.app(owner, false, true).await;
+    let slot = app.slot();
+    let old = f.acquire(slot, owner, claim_wait).await.unwrap().value;
+    let first = old.container_id.unwrap();
+    *w.control.behaviour.lock().unwrap() = Behaviour::Dead;
+
+    let produced = Arc::new(AtomicUsize::new(0));
+    let count = produced.clone();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        count.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"import contents"))
+    }));
+    let req = Request::post("/v1/import").body(body).unwrap();
+    let waiting = send_as(&f, ctx_for(owner, app.id), serving(&app), req);
+    tokio::pin!(waiting);
+    // The forwarder starts the claim window in its first poll. Let the real loopback
+    // traffic reach the held stop, then drive the already-running clock to expiry.
+    let started = Instant::now();
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let just_after = Instant::now() + claim_wait + Duration::from_millis(5);
+    let just_before = started + claim_wait - Duration::from_millis(25);
+    tokio::select! {
+        () = launcher.stopping.notified() => {}
+        r = &mut waiting => panic!("the request answered before cleanup started: {}", r.status()),
+        () = sleep_until(just_before) => panic!("cleanup did not start during the claim window"),
+    }
+    let record = w.containers().get(first).await.unwrap().unwrap().value;
+    assert_eq!(record.state, ContainerState::Claimed);
+    assert_eq!(record.stop_reason(), Some(StopReason::Unresponsive));
+    assert_eq!(w.lease_of(slot).await, old);
+    pause();
+    advance(just_before.saturating_duration_since(Instant::now())).await;
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    advance(just_after.saturating_duration_since(Instant::now())).await;
+    let std::task::Poll::Ready(r) = futures_util::poll!(&mut waiting) else {
+        panic!("cleanup held the request past the original claim deadline");
+    };
+    resume();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.headers()[header::RETRY_AFTER], "2");
+    assert_eq!(body_json(r).await["error"]["code"], "unavailable");
+    assert_eq!(produced.load(Ordering::SeqCst), 0);
+    assert_eq!(w.lease_of(slot).await, old);
+
+    launcher.release.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while w.lease_of(slot).await.state != LeaseState::Parked {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(w.state(first).await, ContainerState::Gone);
+    let parked = w.lease_of(slot).await;
+    assert_eq!(parked.generation, old.generation);
+    assert_eq!(parked.abnormal_ends(w.clock.now()).len(), 1);
+    *w.control.behaviour.lock().unwrap() = Behaviour::Echo;
+    let get = Request::get("/v1/memories").body(Body::empty()).unwrap();
+    let r = send_as(&f, ctx_for(owner, app.id), serving(&app), get).await;
+    let next = w.lease_of(slot).await;
+    let next_id = next.container_id.unwrap();
+    assert_eq!(echoed_container(r).await, next_id.to_string());
+    assert_ne!(next_id, first);
+    assert_eq!(next.state, LeaseState::Warm);
+    assert!(next.generation > old.generation);
+    assert_eq!(w.control.seen.lock().unwrap().len(), 2);
+    assert_eq!(produced.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn an_admitted_deferred_body_keeps_the_ordinary_operation_timeout() {
+    use tokio::time::{advance, pause, resume};
+
+    let w = World::new().await;
+    let f = w.fleet(BUILD, true, |c| c.containers.claim_wait_ms = 1_000);
+    let owner = user();
+    let app = w.app(owner, false, true).await;
+    f.acquire(app.slot(), owner, Duration::from_secs(8))
+        .await
+        .unwrap();
+    let (admitted, admission) = tokio::sync::oneshot::channel();
+    let body = Body::from_stream(futures_util::stream::once(async move {
+        admitted.send(()).unwrap();
+        std::future::pending::<Result<bytes::Bytes, std::io::Error>>().await
+    }));
+    let req = Request::post("/v1/memories")
+        .header("x-short-limit", "1")
+        .body(body)
+        .unwrap();
+    let forwarded = send_as(&f, ctx_for(owner, app.id), serving(&app), req);
+    tokio::pin!(forwarded);
+    tokio::select! {
+        result = admission => result.unwrap(),
+        r = &mut forwarded => panic!("the peer should read the body: {}", r.status()),
+    }
+    pause();
+    advance(Duration::from_millis(1_100)).await;
+    assert!(futures_util::poll!(&mut forwarded).is_pending());
+    advance(Duration::from_secs(1)).await;
+    let std::task::Poll::Ready(r) = futures_util::poll!(&mut forwarded) else {
+        panic!("the ordinary operation deadline passed");
+    };
+    resume();
+    assert_eq!(r.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(body_json(r).await["error"]["code"], "timeout");
+    assert_eq!(w.control.seen.lock().unwrap().len(), 1);
 }

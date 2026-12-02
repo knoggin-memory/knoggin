@@ -1117,7 +1117,7 @@ async fn remove_users(
     if found.is_empty() {
         bail!("nobody here has that sign-in");
     }
-    let removal = Removal::new(db, fields);
+    let removal = Removal::new(db, fields, config.limits.shared_apps_per_user);
     let mut removed = Vec::new();
     let mut failed = false;
     for user in found {

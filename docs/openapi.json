@@ -174,6 +174,191 @@
         }
       }
     },
+    "/v1/admin/stores/{id}/changes": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "operationId": "admin_list_changes",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppChangePage"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin/stores/{id}/members": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "operationId": "admin_list_members",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemberList"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin/stores/{id}/members/{userId}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "operationId": "admin_remove_member",
+        "parameters": [
+          {
+            "name": "revokeKeys",
+            "in": "query",
+            "description": "Revoke the live keys the person made; default true",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "userId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Out of the app"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/admin/stores/{id}/owner": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "operationId": "admin_hand_over",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HandOver"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The person owns the app now; an app deleted with its owner is back"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/context": {
       "get": {
         "tags": [
@@ -2749,6 +2934,48 @@
         }
       }
     },
+    "/v1/stores/{id}/owner": {
+      "post": {
+        "tags": [
+          "members"
+        ],
+        "operationId": "hand_over",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HandOver"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "The person owns the app now"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/stores/{id}/restore": {
       "get": {
         "tags": [
@@ -4396,14 +4623,15 @@
           "permissions",
           "createdAt",
           "createdBy",
-          "expiresAt"
+          "expiresAt",
+          "makerLeft"
         ],
         "properties": {
           "createdAt": {
             "$ref": "#/components/schemas/Timestamp"
           },
           "createdBy": {
-            "$ref": "#/components/schemas/UserId",
+            "$ref": "#/components/schemas/KeyMaker",
             "description": "The person who made the key, or last rotated it."
           },
           "expiresAt": {
@@ -4419,6 +4647,10 @@
               "null"
             ],
             "description": "`YYYY-MM-DD`, or `null`."
+          },
+          "makerLeft": {
+            "type": "boolean",
+            "description": "The app is shared and the key's maker is no longer its owner or an app admin:\nrotate the key."
           },
           "name": {
             "type": "string"
@@ -4467,14 +4699,15 @@
                 "permissions",
                 "createdAt",
                 "createdBy",
-                "expiresAt"
+                "expiresAt",
+                "makerLeft"
               ],
               "properties": {
                 "createdAt": {
                   "$ref": "#/components/schemas/Timestamp"
                 },
                 "createdBy": {
-                  "$ref": "#/components/schemas/UserId",
+                  "$ref": "#/components/schemas/KeyMaker",
                   "description": "The person who made the key, or last rotated it."
                 },
                 "expiresAt": {
@@ -4490,6 +4723,10 @@
                     "null"
                   ],
                   "description": "`YYYY-MM-DD`, or `null`."
+                },
+                "makerLeft": {
+                  "type": "boolean",
+                  "description": "The app is shared and the key's maker is no longer its owner or an app admin:\nrotate the key."
                 },
                 "name": {
                   "type": "string"
@@ -5885,6 +6122,20 @@
           }
         }
       },
+      "HandOver": {
+        "type": "object",
+        "description": "The body of `POST /v1/stores/{id}/owner`.",
+        "required": [
+          "userId"
+        ],
+        "properties": {
+          "userId": {
+            "$ref": "#/components/schemas/UserId",
+            "description": "The person who becomes the owner: an app admin of the app (a server admin may name\nanyone in it)."
+          }
+        },
+        "additionalProperties": false
+      },
       "Health": {
         "type": "object",
         "description": "`GET /healthz`.",
@@ -6054,6 +6305,25 @@
           "message": {
             "type": "string",
             "description": "For people."
+          }
+        }
+      },
+      "KeyMaker": {
+        "type": "object",
+        "description": "The person who made or last rotated a key.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/UserId"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Their name, or `null` when they gave none or their account is gone."
           }
         }
       },
@@ -8295,7 +8565,7 @@
               "boolean",
               "null"
             ],
-            "description": "An API key only: `true` when the app is shared and the person who made the key is\nno longer its owner or an admin of it. Not worked out yet, so `false`."
+            "description": "An API key only: `true` when the app is shared and the person who made the key is\nno longer its owner or an admin of it."
           },
           "permissions": {
             "type": "array",

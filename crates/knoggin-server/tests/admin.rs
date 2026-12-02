@@ -3096,6 +3096,7 @@ async fn keep(rig: &Rig, a: support::Account, name: knoggin_state::record::Newes
         operator: false,
         at_ms: now,
         until_ms: None,
+        request_id: None,
     };
     rig.stores
         .update(a.user, a.store, |r| {

@@ -8,15 +8,21 @@ use knoggin_core::{Sensitive, StoreId, UserId};
 
 use crate::db::{Cond, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
+use crate::leases::Leases;
+use crate::members::Members;
 use crate::record::{
-    Account, SnapshotText, StoreKind, StoreRecord, StoreRef, UserRef, Versioned, decode,
+    Account, AppEvent, Lease, LeaseState, Member, ParkReason, Slot, SnapshotText, StoreKind,
+    StoreRecord, StoreRef, User, UserRef, Versioned, decode,
 };
 use crate::seal::FieldKeys;
 use crate::typed::{self, RETRIES, after_put, put, read, read_all};
-use crate::users::NewStore;
+use crate::users::{NewStore, Users};
 
 /// A user has at most this many apps, counting those that are scheduled for deletion.
 pub const MAX_APPS: usize = 1000;
+
+/// Maximum number of characters in an app name.
+pub const MAX_APP_NAME_CHARS: usize = 64;
 
 /// Typed access to stores.
 #[derive(Debug, Clone)]
@@ -31,12 +37,53 @@ impl Stores {
         Self { db, keys }
     }
 
-    /// A store by ID alone, through its ID index (two reads).
+    /// A store by ID through its ID index. Retry if it moved while being read.
     pub async fn get(&self, id: StoreId) -> Result<Option<Versioned<StoreRecord>>, StateError> {
-        let Some(r) = read::<UserRef>(&*self.db, None, &keys::store(id), ONE).await? else {
+        Ok(self.get_with_index(id).await?.map(|(store, _)| store))
+    }
+
+    pub(crate) async fn get_with_index(
+        &self,
+        id: StoreId,
+    ) -> Result<Option<(Versioned<StoreRecord>, Versioned<UserRef>)>, StateError> {
+        let Some(mut index) = self.index(id).await? else {
             return Ok(None);
         };
-        self.get_of(r.value.user_id, id).await
+        for _ in 0..RETRIES {
+            if let Some(store) = self.get_of(index.value.user_id, id).await? {
+                return Ok(Some((store, index)));
+            }
+            match self.index(id).await? {
+                Some(next) if next.version != index.version => index = next,
+                _ => return Ok(None),
+            }
+        }
+        Err(StateError::Unavailable("the app kept moving".into()))
+    }
+
+    async fn index(&self, id: StoreId) -> Result<Option<Versioned<UserRef>>, StateError> {
+        read(&*self.db, None, &keys::store(id), ONE).await
+    }
+
+    async fn owned_index(
+        &self,
+        user: UserId,
+        id: StoreId,
+    ) -> Result<Versioned<UserRef>, StateError> {
+        self.index(id)
+            .await?
+            .filter(|r| r.value.user_id == user)
+            .ok_or(StateError::NotFound)
+    }
+
+    /// The current owner and the condition a container claim must include to charge them.
+    pub async fn claim_owner(&self, id: StoreId) -> Result<Option<(UserId, Write)>, StateError> {
+        Ok(self.index(id).await?.map(|r| {
+            (
+                r.value.user_id,
+                Write::check(keys::store(id), ONE, r.cond()),
+            )
+        }))
     }
 
     /// A store of a known user (one read).
@@ -187,6 +234,8 @@ impl Stores {
         decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
         extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
     ) -> Result<(R, Versioned<StoreRecord>), E> {
+        // The item version can start over if ownership moves away and then back.
+        let index = self.owned_index(user, id).await?;
         typed::update_with(
             &*self.db,
             Some(&self.keys),
@@ -204,7 +253,9 @@ impl Stores {
                         "a store's identity or name changed outside rename",
                     ));
                 }
-                extra(current, new)
+                let mut writes = extra(current, new)?;
+                writes.push(Write::check(keys::store(id), ONE, index.cond()));
+                Ok(writes)
             },
         )
         .await
@@ -274,6 +325,7 @@ impl Stores {
         mut decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
         extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
     ) -> Result<(R, Versioned<StoreRecord>), E> {
+        let index = self.owned_index(user, id).await?;
         let names = keys::user_store_names(user);
         for _ in 0..RETRIES {
             let current = self.get_of(user, id).await?.ok_or(StateError::NotFound)?;
@@ -296,7 +348,7 @@ impl Stores {
                 current.expires_ms,
             )?;
             let after = after_put(value, &w, Some(current.version));
-            let mut writes = vec![w];
+            let mut writes = vec![w, Write::check(keys::store(id), ONE, index.cond())];
             writes.extend(more);
             if old_hash != new_hash {
                 writes.push(Write::delete(&names, &old_hash, Cond::Any));
@@ -321,6 +373,165 @@ impl Stores {
             }
         }
         Err(StateError::Unavailable("the store record kept changing".into()).into())
+    }
+
+    /// Hands the shared app `store` to `to`, who is in it as `successor`, under `name`, in
+    /// one write with `event`: the record moves to the new owner's partition, cloned whole
+    /// with only its owner and name changed and sealed again for its new place (a sealed
+    /// value is bound to its key), with its ID index and name item; the successor's member
+    /// records go. `old_owner` puts the person handing it over into the app with that
+    /// record (a voluntary hand-over); a removed owner gets none. `undelete` clears the
+    /// app's deletion mark in the same write (a server admin naming an owner for an app
+    /// deleted with its owner).
+    ///
+    /// Every other field moves as it is: marks with their keepers, so a keep the old owner
+    /// made stays theirs until they or an app admin stop it; the restore and chain figures;
+    /// and the sizes, which stay on the app's own account. Snapshots are keyed by the store
+    /// and do not move.
+    ///
+    /// The new owner's shared-app count must be below `shared_limit`. Their user version
+    /// changes with the move, so another increase cannot commit using the same count.
+    /// This write also records a park request if the app has a running or claiming lease.
+    ///
+    /// `Conflict` if a conditional record changed or the successor is marked deleted,
+    /// `LimitReached` at the shared-app bound and `AlreadyExists` on a name collision.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn transfer(
+        &self,
+        store: &Versioned<StoreRecord>,
+        from_user: &Versioned<User>,
+        successor: &Versioned<Member>,
+        to: &Versioned<User>,
+        shared_limit: u64,
+        name: Sensitive<String>,
+        old_owner: Option<&Member>,
+        undelete: bool,
+        event: &AppEvent,
+    ) -> Result<Versioned<StoreRecord>, StateError> {
+        let (from, id) = (store.value.user_id, store.value.id);
+        let new_owner = to.value.id;
+        if store.value.kind != StoreKind::App
+            || !store.value.shared
+            || from != from_user.value.id
+            || from == new_owner
+            || successor.value.store_id != id
+            || successor.value.user_id != new_owner
+            || old_owner.is_some_and(|m| m.store_id != id || m.user_id != from)
+        {
+            return Err(StateError::Invalid(
+                "a hand-over names the wrong app or person",
+            ));
+        }
+        if old_owner.is_some() && from_user.value.deleted_at_ms.is_some() {
+            return Err(StateError::Conflict);
+        }
+        let index = self.owned_index(from, id).await.map_err(|e| match e {
+            StateError::NotFound => StateError::Conflict,
+            e => e,
+        })?;
+        if !self
+            .get_of(from, id)
+            .await?
+            .is_some_and(|r| r.version == store.version && r.doc == store.doc)
+        {
+            return Err(StateError::Conflict);
+        }
+        let owner_write = Users::shared_apps_changed(to)?;
+        if self
+            .list(new_owner)
+            .await?
+            .iter()
+            .filter(|s| s.value.shared)
+            .count() as u64
+            >= shared_limit
+        {
+            return Err(StateError::LimitReached);
+        }
+        let slot = Slot::Store(id);
+        let lease = Leases::new(self.db.clone()).get(slot).await?;
+        let mut record = store.value.clone();
+        record.user_id = new_owner;
+        record.name = name;
+        if undelete {
+            record.deleted_at_ms = None;
+        }
+        let new_names = keys::user_store_names(new_owner);
+        let new_hash = keys::name_hash(&self.keys, record.name.expose());
+        let moved = put(
+            Some(&self.keys),
+            keys::user_stores(new_owner),
+            id.to_string(),
+            &record,
+            None,
+            Cond::Absent,
+            store.expires_ms,
+        )?;
+        let after = after_put(record, &moved, None);
+        let mut writes = vec![
+            Write::delete(keys::user_stores(from), id.to_string(), store.cond()),
+            moved,
+            put(
+                None,
+                keys::store(id),
+                ONE.into(),
+                &UserRef { user_id: new_owner },
+                None,
+                index.cond(),
+                None,
+            )?,
+            Write::delete(
+                keys::user_store_names(from),
+                keys::name_hash(&self.keys, store.value.name.expose()),
+                Cond::Any,
+            ),
+            put(
+                None,
+                new_names.clone(),
+                new_hash.clone(),
+                &StoreRef { store_id: id },
+                None,
+                Cond::Absent,
+                None,
+            )?,
+            Write::delete(
+                keys::store_members(id),
+                new_owner.to_string(),
+                successor.cond(),
+            ),
+            Write::delete(keys::user_apps(new_owner), id.to_string(), Cond::Any),
+            Members::new(self.db.clone(), self.keys.clone()).event_write(id, event)?,
+            Write::check(keys::user(from), ONE, from_user.cond()),
+            owner_write,
+        ];
+        match lease {
+            Some(read) => {
+                let mut lease = read.value.clone();
+                if lease.state != LeaseState::Parked
+                    && lease.request_park(ParkReason::Moved, event.at_ms)
+                {
+                    writes.extend(Leases::writes(slot, &lease, read.cond())?);
+                } else {
+                    writes.push(Write::check(keys::lease(slot), ONE, read.cond()));
+                }
+            }
+            // Inserting the parked lease fences a concurrent first claim on every backend.
+            None => writes.extend(Leases::writes(slot, &Lease::default(), Cond::Absent)?),
+        }
+        if let Some(m) = old_owner {
+            for (pk, sk) in [
+                (keys::store_members(id), from.to_string()),
+                (keys::user_apps(from), id.to_string()),
+            ] {
+                writes.push(put(None, pk, sk, m, None, Cond::Absent, None)?);
+            }
+        }
+        match self.db.write(writes).await {
+            Ok(()) => Ok(after),
+            Err(StateError::Conflict) if self.db.get(&new_names, &new_hash).await?.is_some() => {
+                Err(StateError::AlreadyExists)
+            }
+            Err(e) => Err(e),
+        }
     }
 }
 

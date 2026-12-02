@@ -221,6 +221,41 @@ impl Users {
         .await
     }
 
+    /// Advances the user's version in the transaction that changes their shared apps.
+    /// Read the user before counting; a competing increase invalidates the count. The
+    /// user record itself is unchanged.
+    pub fn shared_apps_changed(user: &Versioned<User>) -> Result<Write, StateError> {
+        if user.value.deleted_at_ms.is_some() {
+            return Err(StateError::Conflict);
+        }
+        Ok(Write::put(
+            Item::new(keys::user(user.value.id), ONE, user.doc.clone()).expiring(user.expires_ms),
+            user.cond(),
+        ))
+    }
+
+    /// Clears a removal only on the user version whose memberships and keys were reviewed.
+    pub async fn clear_removal(
+        &self,
+        user: &Versioned<User>,
+    ) -> Result<Versioned<User>, StateError> {
+        let mut value = user.value.clone();
+        value.deleted_at_ms = None;
+        value.deleted_by = None;
+        let write = put(
+            Some(&self.keys),
+            keys::user(value.id),
+            ONE.into(),
+            &value,
+            Some(user),
+            user.cond(),
+            user.expires_ms,
+        )?;
+        let after = after_put(value, &write, Some(user.version));
+        self.db.write(vec![write]).await?;
+        Ok(after)
+    }
+
     /// Writes `last_active_day` when it is not today, if the user is still as read.
     pub async fn touch_active(&self, user: &Versioned<User>, now: i64) -> Result<(), StateError> {
         let today = utc_day(now);
