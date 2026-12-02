@@ -841,7 +841,7 @@ impl ScopedStore<'_> {
                     {
                         return Err(changed());
                     }
-                    record.begin_restore(&ask, now).map_err(begin_refused)
+                    self.begin_child_restore(record, &ask, now)
                 },
             )
             .await;
@@ -981,8 +981,7 @@ impl ScopedStore<'_> {
                         return Err(conflict("The store has been restored again.")
                             .with_reason("restored_again"));
                     }
-                    r.begin_restore(&ask, self.edge.now())
-                        .map_err(begin_refused)
+                    self.begin_child_restore(r, &ask, self.edge.now())
                 })
                 .await?;
                 self.drive(p, true).await
@@ -990,6 +989,23 @@ impl ScopedStore<'_> {
             RestoreState::Running => Ok(skipped(self.id, "restore_in_progress")),
             _ => Ok(skipped(self.id, "nothing_to_undo")),
         }
+    }
+
+    fn begin_child_restore(
+        &self,
+        record: &mut StoreRecord,
+        ask: &RestoreAsk,
+        now: i64,
+    ) -> Result<(), ApiError> {
+        record.begin_restore(ask, now).map_err(begin_refused)?;
+        // The requesting person's identity keeps the normal restore checks, including
+        // the rate limit. Only the recorded attribution uses the operator label.
+        if self.job.scope == SnapshotScope::Server
+            && let Some(child) = record.last_restore.as_mut()
+        {
+            child.by = Actor::Operator;
+        }
+        Ok(())
     }
 
     async fn write(

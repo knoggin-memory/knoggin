@@ -5142,6 +5142,122 @@ async fn snapshot_app(s: &S, who: &str, app: &str, content: &str) -> String {
 }
 
 #[tokio::test]
+async fn whole_server_restore_shows_operator_attribution_on_both_owners_apps() {
+    use knoggin_core::UserId;
+    use knoggin_state::record::Actor;
+    use knoggin_state::snapshots::{SnapshotScope, SnapshotScopes};
+    use std::time::Duration;
+
+    let s = S::clocked().await;
+    let root = s.sign_in("root").await.unwrap();
+    let bob = s.sign_in("bob").await.unwrap();
+    let alice = s.sign_in("alice").await.unwrap();
+    let root_id = id_of(&s, &root).await;
+    let own = s.new_app(&root, "Admin's shared app").await;
+    let other = s.new_app(&bob, "Bob's shared app").await;
+    let apps = [(&root, &own), (&bob, &other)];
+    for (owner, app) in apps {
+        assert_eq!(s.set_shared(owner, app, true).await.status, StatusCode::OK);
+        snapshot_app(&s, owner, app, "before the restore point").await;
+    }
+    let set = finished_set(&s, &root, "/v1/admin/snapshots", json!({})).await;
+    let set = set.rsplit('/').next().unwrap();
+    s.e.clock.advance(61_000);
+    for (owner, app) in apps {
+        snapshot_app(&s, owner, app, "after the restore point").await;
+    }
+    let jobs = "/v1/admin/restores";
+    let finish = |id: Value| {
+        let (s, root) = (&s, &root);
+        async move {
+            let path = format!("{jobs}/{}", id.as_str().unwrap());
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let reply = s.cookie(root, Method::GET, &path, None).await;
+                    assert_eq!(reply.status, StatusCode::OK, "{}", reply.json);
+                    if reply.json["state"] == "done" {
+                        break reply.json;
+                    }
+                    assert_eq!(reply.json["state"], "running", "{}", reply.json);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let preview = s
+        .cookie(
+            &root,
+            Method::POST,
+            jobs,
+            Some(json!({"set": set, "dryRun": true})),
+        )
+        .await;
+    assert_eq!(preview.status, StatusCode::ACCEPTED, "{}", preview.json);
+    assert_eq!(
+        finish(preview.json["id"].clone()).await["totals"]["ready"],
+        2
+    );
+    let body = json!({"set": set, "preview": preview.json["id"]});
+    let executed = s
+        .cookie(&root, Method::POST, jobs, Some(body.clone()))
+        .await;
+    assert_eq!(executed.status, StatusCode::ACCEPTED, "{}", executed.json);
+    let done = finish(executed.json["id"].clone()).await;
+    assert_eq!(done["totals"]["restored"], 2, "{done}");
+    assert_eq!(
+        done["requestedBy"],
+        json!({"kind": "server_admin", "name": null})
+    );
+    let scopes = SnapshotScopes::new(s.e.db.clone(), s.e.fields.clone());
+    let job = scopes
+        .restore(
+            SnapshotScope::Server,
+            serde_json::from_value(done["id"].clone()).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        job.value.by,
+        Actor::User(UserId::from_uuid(root_id.parse().unwrap()))
+    );
+    let repeated = s.cookie(&root, Method::POST, jobs, Some(body)).await;
+    assert_eq!(repeated.json["id"], done["id"]);
+
+    for (owner, app) in apps {
+        let restore = format!("/v1/stores/{app}/restore");
+        let seen = s.cookie(owner, Method::GET, &restore, None).await;
+        assert_eq!(seen.status, StatusCode::OK, "{}", seen.json);
+        assert_eq!(
+            seen.json["requestedBy"],
+            json!({"kind": "server_admin", "name": null})
+        );
+        assert_eq!(
+            s.cookie(&alice, Method::GET, &restore, None).await.error(),
+            Code::NotFound
+        );
+        let changes = format!("/v1/stores/{app}/changes");
+        let seen = s.cookie(owner, Method::GET, &changes, None).await;
+        assert_eq!(seen.status, StatusCode::OK, "{}", seen.json);
+        let event = seen.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["action"] == "restore_started")
+            .unwrap();
+        assert_eq!(event["actor"], root_id.as_str());
+        assert_eq!(event["asServerAdmin"], true);
+        assert_eq!(event["detail"]["scopeRestore"], done["id"]);
+        assert_eq!(
+            s.cookie(&alice, Method::GET, &changes, None).await.error(),
+            Code::NotFound
+        );
+    }
+}
+
+#[tokio::test]
 async fn sharing_settles_private_keeps_atomically_and_preserves_other_holds_through_transfer() {
     use knoggin_state::record::KeeperId;
 
