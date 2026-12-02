@@ -226,7 +226,7 @@ async fn listed_above(d: &Deployment, store: StoreId, name: Newest) -> bool {
         .unwrap()
         .iter()
         .filter_map(|o| names::name_in(&prefix, &o.key))
-        .any(|n| Newest::from(n) > name)
+        .any(|f| Newest::from(f.name) > name)
 }
 
 #[tokio::test]

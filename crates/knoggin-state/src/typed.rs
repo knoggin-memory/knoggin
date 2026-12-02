@@ -94,25 +94,37 @@ where
         let mut value = current.value.clone();
         let result = decide(&mut value)?;
         let more = extra(&current, &value)?;
-        let w = put(
-            keys,
-            pk.to_owned(),
-            sk.to_owned(),
-            &value,
-            Some(&current),
-            current.cond(),
-            current.expires_ms,
-        )?;
-        let after = after_put(value, &w, Some(current.version));
-        let mut writes = vec![w];
-        writes.extend(more);
-        match db.write(writes).await {
-            Ok(()) => return Ok((result, after)),
+        match write_update(db, keys, (pk, sk), &current, value, more).await {
+            Ok(after) => return Ok((result, after)),
             Err(StateError::Conflict) => {}
             Err(e) => return Err(e.into()),
         }
     }
     Err(StateError::Unavailable("the record kept changing".into()).into())
+}
+
+pub(crate) async fn write_update<T: Record>(
+    db: &dyn StateDb,
+    keys: Option<&FieldKeys>,
+    (pk, sk): (&str, &str),
+    current: &Versioned<T>,
+    value: T,
+    more: Vec<Write>,
+) -> Result<Versioned<T>, StateError> {
+    let w = put(
+        keys,
+        pk.to_owned(),
+        sk.to_owned(),
+        &value,
+        Some(current),
+        current.cond(),
+        current.expires_ms,
+    )?;
+    let after = after_put(value, &w, Some(current.version));
+    let mut writes = vec![w];
+    writes.extend(more);
+    db.write(writes).await?;
+    Ok(after)
 }
 
 /// A bookkeeping write: applied if the record is still as read, and a conflict is ignored.

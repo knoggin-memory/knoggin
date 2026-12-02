@@ -484,6 +484,16 @@ pub fn thin(
     rules: &ThinRules<'_>,
     now: Timestamp,
 ) -> Vec<Option<RetainedBecause>> {
+    thin_protecting(objects, rules, now, &[])
+}
+
+/// Thinning with additional in-use paths, all subject to the forget floor.
+pub fn thin_protecting(
+    objects: &[SnapshotObject],
+    rules: &ThinRules<'_>,
+    now: Timestamp,
+    protected: &[SnapshotName],
+) -> Vec<Option<RetainedBecause>> {
     let (by_name, paths) = paths(objects, rules.floor);
     let points: Vec<bool> = paths.iter().map(Option::is_some).collect();
     let names: Vec<SnapshotName> = objects.iter().map(|o| o.name).collect();
@@ -573,7 +583,13 @@ pub fn thin(
         .newest
         .map(|n| (n, true))
         .into_iter()
-        .chain(restore.into_iter().chain(unplaced).map(|n| (n, false)))
+        .chain(
+            restore
+                .into_iter()
+                .chain(unplaced)
+                .chain(protected.iter().copied())
+                .map(|n| (n, false)),
+        )
         .collect();
     let mut seen = std::collections::BTreeSet::new();
     while let Some((name, past_floor)) = todo.pop() {

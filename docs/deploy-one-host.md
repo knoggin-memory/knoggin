@@ -66,6 +66,8 @@ The bundled SeaweedFS is for trials: its internal interfaces have no sign-in, so
 2. Remove the `KNOGGIN_STORAGE__ENDPOINT_URL` line from the router in `compose.yaml`, so that the router uses that bucket and not the gate.
 3. Give the router a key that can read, list and create objects but not delete them, in `secrets/s3_credentials`. Give the lifecycle task a key that can also delete, in `secrets/s3_credentials_lifecycle`. The router refuses to start with a key that can delete.
 4. A bucket-side undelete (versioning with an expiry for old versions) is optional: it adds its days to how long a forgotten memory or an erased store stays in the bucket. The bucket's own backups do the same for as long as they keep its objects.
+
+   Knoggin thins snapshots by their restore paths. Leave current objects under `stores/` free of age-based expiration rules so a change file can still reach its full copy.
 5. Drop `local-s3` from `COMPOSE_PROFILES` in `.env`.
 6. Run `docker compose exec router knoggin admin selftest`. The router also runs it at every start and refuses a bucket that fails.
 

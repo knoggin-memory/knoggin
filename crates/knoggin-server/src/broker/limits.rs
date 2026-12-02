@@ -108,13 +108,13 @@ impl CallLimits {
     }
 
     /// A slot for one call of `container`, or `None` over a limit.
-    pub(crate) fn enter(self: &Arc<Self>, container: Uuid) -> Option<CallSlot> {
+    pub(crate) fn enter(self: &Arc<Self>, container: Uuid, rate_limited: bool) -> Option<CallSlot> {
         let now = self.clock.ms();
         let mut map = lock(&self.map);
         // ponytail: a scan per call; a timer-driven sweep if the map ever gets large.
         map.retain(|_, c| c.in_flight > 0 || now - c.window.start < REST_MS);
         let c = map.entry(container).or_default();
-        if c.in_flight >= CALLS_IN_FLIGHT || !c.window.take(now, CALLS_PER_MINUTE) {
+        if c.in_flight >= CALLS_IN_FLIGHT || rate_limited && !c.window.take(now, CALLS_PER_MINUTE) {
             return None;
         }
         c.in_flight += 1;
@@ -288,19 +288,29 @@ mod tests {
         let clock = TestClock::new();
         let limits = CallLimits::new(clock.clock());
         let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
-        let held: Vec<_> = (0..4).map(|_| limits.enter(a).unwrap()).collect();
-        assert!(limits.enter(a).is_none(), "a fifth in flight");
+        let held: Vec<_> = (0..4).map(|_| limits.enter(a, true).unwrap()).collect();
+        assert!(limits.enter(a, true).is_none(), "a fifth in flight");
         assert!(
-            limits.enter(b).is_some(),
+            limits.enter(b, true).is_some(),
             "another container is not affected"
         );
         drop(held);
         for _ in 0..596 {
-            drop(limits.enter(a).unwrap());
+            drop(limits.enter(a, true).unwrap());
         }
-        assert!(limits.enter(a).is_none(), "601st in a minute");
+        assert!(limits.enter(a, true).is_none(), "601st in a minute");
+        let downloads: Vec<_> = (0..4).map(|_| limits.enter(a, false).unwrap()).collect();
+        assert!(
+            limits.enter(a, false).is_none(),
+            "downloads still have the in-flight cap"
+        );
+        drop(downloads);
+        assert!(
+            limits.enter(a, true).is_none(),
+            "downloads did not reset the counted window"
+        );
         clock.advance(MINUTE_MS);
-        assert!(limits.enter(a).is_some());
+        assert!(limits.enter(a, true).is_some());
     }
 
     #[test]

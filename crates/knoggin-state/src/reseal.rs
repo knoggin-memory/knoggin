@@ -68,19 +68,24 @@ const fn row(kind: &'static str, holds: &'static str, action: Action) -> Row {
     }
 }
 
-const fn meta(sk: &'static str, holds: &'static str, action: Action) -> Row {
+const fn at(kind: &'static str, sk: &'static str, holds: &'static str, action: Action) -> Row {
     Row {
-        kind: keys::META,
+        kind,
         sk: Some(sk),
         holds,
         action,
     }
 }
 
+const fn meta(sk: &'static str, holds: &'static str, action: Action) -> Row {
+    at(keys::META, sk, holds, action)
+}
+
 /// Every kind of item. A record type added later gets its row here; the dry pass refuses
 /// any item without one.
 const TABLE: &[Row] = &[
-    row("user", "User", Action::Reseal(User::SEALED)),
+    at("user", ONE, "User", Action::Reseal(User::SEALED)),
+    at("user", keys::OWNER_ALLOWANCE, "{}", Action::Rewrite),
     row("users", "{}", Action::Rewrite),
     row("sub", "UserRef", Action::Rename),
     row("user-emails", "UserRef", Action::Rename),
@@ -89,7 +94,13 @@ const TABLE: &[Row] = &[
         "StoreRecord",
         Action::Reseal(StoreRecord::SEALED),
     ),
-    row("store", "UserRef", Action::Rewrite),
+    at("store", ONE, "UserRef", Action::Rewrite),
+    at(
+        "store",
+        keys::SNAPSHOT_GRANTS,
+        "SnapshotGrants",
+        Action::Rewrite,
+    ),
     row("user-store-names", "StoreRef", Action::Rename),
     row("key", "ApiKey", Action::Reseal(ApiKey::SEALED)),
     row("store-keys", "StoreKey", Action::Reseal(StoreKey::SEALED)),
@@ -222,7 +233,7 @@ fn plan(
         }
         let mut group = Vec::new();
         match row.kind {
-            "user" => {
+            "user" if item.sk == ONE => {
                 let issuer = text(&item.doc, "issuer")?;
                 let subject = open_either(item, "subject", old, new)?;
                 let was = text(&item.doc, "sub_hash")?.to_owned();
@@ -373,12 +384,16 @@ mod tests {
     fn each_item_finds_its_row_by_partition_and_sort_key() {
         let at = |pk: &str, sk: &str| row_of(&Item::new(pk, sk, json!({}))).map(|r| r.holds);
         assert_eq!(at("user#1", "-"), Some("User"));
+        assert_eq!(at("user#1", keys::OWNER_ALLOWANCE), Some("{}"));
         assert_eq!(at("users", "1"), Some("{}"));
         assert_eq!(at("user-stores#1", "2"), Some("StoreRecord"));
         assert_eq!(
             at("snapshots#1", "0000000001-0000000002"),
             Some("SnapshotText")
         );
+        assert_eq!(at("store#1", ONE), Some("UserRef"));
+        assert_eq!(at("store#1", keys::SNAPSHOT_GRANTS), Some("SnapshotGrants"));
+        assert_eq!(at("store#1", "unknown"), None);
         assert_eq!(at("user-store-names#1", "ab"), Some("StoreRef"));
         assert_eq!(at("user-emails#ab", "1"), Some("UserRef"));
         assert_eq!(at("store-members#1", "2"), Some("Member"));

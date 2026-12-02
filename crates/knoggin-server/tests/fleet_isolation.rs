@@ -192,7 +192,7 @@ async fn a_container_holding_bobs_token_cannot_reach_alices_stores() {
     let (a, b) = (&t.alice, &t.bob);
     let from = own_address(&b.3);
     let calls = [
-        (Method::POST, paths::open(a.2), json!({})),
+        (Method::POST, paths::open(a.2), json!({"chainOpen": true})),
         (
             Method::POST,
             paths::snapshots(a.2),
@@ -216,7 +216,7 @@ async fn a_container_holding_bobs_token_cannot_reach_alices_stores() {
         from,
         Method::POST,
         &paths::open(b.2),
-        json!({}),
+        json!({"chainOpen": true}),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -247,7 +247,7 @@ async fn a_container_cannot_use_another_containers_identity() {
         own_address(&b.3),
         Method::POST,
         &paths::open(a.2),
-        json!({}),
+        json!({"chainOpen": true}),
     )
     .await;
     assert_eq!(
@@ -264,7 +264,7 @@ async fn a_container_cannot_use_another_containers_identity() {
             Some(other),
             Method::POST,
             &paths::open(b.2),
-            json!({}),
+            json!({"chainOpen": true}),
         )
         .await;
         assert_eq!(
@@ -403,7 +403,7 @@ async fn a_replaced_container_gets_lease_lost() {
         own_address(&b.3),
         Method::POST,
         &paths::open(b.2),
-        json!({}),
+        json!({"chainOpen": true}),
     )
     .await;
     assert_eq!(
@@ -491,7 +491,7 @@ async fn a_container_launched_at_an_ended_containers_address_is_served_at_once()
                 Some(IpAddr::V4(*address.ip())),
                 Method::POST,
                 &paths::open(a.2),
-                json!({}),
+                json!({"chainOpen": true}),
             )
             .await;
         }
@@ -520,7 +520,7 @@ async fn a_container_launched_at_an_ended_containers_address_is_served_at_once()
         own_address(&c),
         Method::POST,
         &paths::open(a.2),
-        json!({}),
+        json!({"chainOpen": true}),
     )
     .await;
     assert_eq!(

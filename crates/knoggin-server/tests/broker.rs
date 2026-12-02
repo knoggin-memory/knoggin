@@ -18,12 +18,12 @@ use axum::body::Body;
 use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
-use knoggin_core::snapshot::SnapshotName;
-use knoggin_core::{StoreId, Timestamp};
+use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
+use knoggin_core::{StoreId, Timestamp, UserId};
 use knoggin_crypto::container::{self, Header};
 use knoggin_crypto::testing::seal_to_vec;
-use knoggin_crypto::{DataKey, KeyScope, WrappedKey};
-use knoggin_server::broker::api::{OpenAnswer, UploadLink, paths};
+use knoggin_crypto::{DataKey, KeyProvider, KeyScope, WrappedKey};
+use knoggin_server::broker::api::{NameParts, OpenAnswer, UploadLink, paths};
 use knoggin_server::link::write_container_call;
 use knoggin_server::storage::{ObjectStorage, names};
 use knoggin_state::record::{
@@ -142,13 +142,16 @@ fn code(body: &Bytes) -> (String, Option<String>) {
 }
 
 async fn open(rig: &Rig, id: Uuid, a: Account, body: &str) -> (StatusCode, Bytes) {
+    let mut body: serde_json::Value =
+        serde_json::from_str(if body.is_empty() { "{}" } else { body }).unwrap();
+    body["chainOpen"] = true.into();
     let (status, _, bytes) = rig
         .broker_call(
             id,
             a.slot(),
             Method::POST,
             &paths::open(a.store),
-            body.to_owned(),
+            body.to_string(),
         )
         .await;
     (status, bytes)
@@ -334,8 +337,8 @@ async fn open_picks_the_snapshot_the_rules_name() {
     assert_eq!(status, StatusCode::OK);
     let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
     assert_eq!((answer.generation, answer.next_sequence), (g, 1));
-    assert!(answer.snapshot.is_none() && answer.restore.is_none());
-    assert!(answer.read_key.is_none());
+    assert!(answer.chain.is_empty() && answer.restore.is_none());
+    assert!(answer.keys.is_empty());
     let scope = KeyScope {
         store: a.store,
         generation: g,
@@ -345,11 +348,13 @@ async fn open_picks_the_snapshot_the_rules_name() {
 
     // The newest, the next sequence under the lease's generation, and the fall-back.
     put(&rig, a.store, g - 1, 5, b"old");
+    assert_eq!(upload_link(&rig, id, a, 1, 3).await.0, StatusCode::OK);
     put(&rig, a.store, g, 1, b"one");
+    assert_eq!(upload_link(&rig, id, a, 3, 5).await.0, StatusCode::OK);
     put(&rig, a.store, g, 3, b"three");
     let (_, body) = open(&rig, id, a, "").await;
     let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
-    let link = answer.snapshot.unwrap();
+    let link = answer.chain.last().unwrap().clone();
     assert_eq!((link.generation, link.sequence, link.size_bytes), (g, 3, 5));
     assert_eq!(answer.next_sequence, 4);
     // A path of the blob route, with no host: each container sends it to its own router
@@ -358,7 +363,7 @@ async fn open_picks_the_snapshot_the_rules_name() {
     let after = format!(r#"{{"after":{{"generation":{g},"sequence":3}}}}"#);
     let (_, body) = open(&rig, id, a, &after).await;
     let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
-    assert_eq!(answer.snapshot.unwrap().sequence, 1);
+    assert_eq!(answer.chain.last().unwrap().clone().sequence, 1);
 
     // Never below the recorded newest.
     rig.stores
@@ -387,7 +392,7 @@ async fn open_picks_the_snapshot_the_rules_name() {
     let (_, body) = open(&rig, id, a, "").await;
     let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
     assert!(answer.restore.is_some());
-    assert_eq!(answer.snapshot.unwrap().sequence, 1);
+    assert_eq!(answer.chain.last().unwrap().clone().sequence, 1);
     rig.stores
         .update(a.user, a.store, |r| {
             r.restore = None;
@@ -486,7 +491,7 @@ async fn open_picks_the_snapshot_the_rules_name() {
     assert_eq!(status, StatusCode::OK);
     let answer = opened(&body);
     assert!(answer.restore.is_none());
-    assert_eq!(answer.snapshot.unwrap().sequence, 2);
+    assert_eq!(answer.chain.last().unwrap().clone().sequence, 2);
 }
 
 #[tokio::test]
@@ -541,10 +546,10 @@ async fn the_read_key_opens_the_chosen_snapshot() {
         let (status, bytes) = open(&rig, id, a, &body).await;
         assert_eq!(status, StatusCode::OK);
         let answer = opened(&bytes);
-        let read = answer.read_key.as_ref().expect("a read key");
+        let read = answer.keys[0].read_key.as_ref().expect("a read key");
         assert_eq!(*read.0, *want.to_base64url());
         // It opens the snapshot the answer links, as the container downloads it.
-        let link = answer.snapshot.unwrap();
+        let link = answer.chain.last().unwrap().clone();
         let (status, sealed) = send_link(
             &rig,
             id,
@@ -574,7 +579,7 @@ async fn the_router_reads_only_the_header_range() {
     let object = names::snapshot_key(a.store, SnapshotName::new(g, 1).unwrap());
     let id = warm_lease(&rig, a.slot(), g).await;
     let answer = opened(&open(&rig, id, a, "").await.1);
-    assert!(answer.read_key.is_some());
+    assert!(answer.keys[0].read_key.is_some());
     let reads: Vec<_> = rig
         .storage
         .seen()
@@ -598,8 +603,8 @@ async fn a_header_from_another_store_gives_no_read_key() {
         let (status, body) = open(&rig, id, a, "").await;
         assert_eq!(status, StatusCode::OK);
         let answer = opened(&body);
-        assert!(answer.snapshot.is_some());
-        answer.read_key.is_none()
+        assert!(!answer.chain.is_empty());
+        answer.keys[0].read_key.is_none()
     };
     // B's snapshot, copied under A's name: its header names B.
     put_sealed(&rig, b.store, g - 1, 1, b"b's".to_vec()).await;
@@ -686,7 +691,7 @@ async fn an_open_while_the_key_service_is_down_is_an_outage() {
     assert_eq!(record_of(&rig, a).await, before);
     let (status, body) = open(&rig, id, a, "").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(opened(&body).read_key.is_some());
+    assert!(opened(&body).keys[0].read_key.is_some());
 }
 
 async fn upload_link(
@@ -886,7 +891,8 @@ async fn uploads_are_create_only_commits_only_raise_newest_and_the_budget_holds(
 #[tokio::test]
 async fn the_blob_route_forwards_only_the_callers_own_objects_and_signed_headers() {
     let rig = Rig::start(Options {
-        upload_bytes_per_hour: 1_000,
+        upload_bytes_per_hour: 2_000,
+        download_bytes_per_hour: 1_000,
         ..Options::default()
     })
     .await;
@@ -898,8 +904,10 @@ async fn the_blob_route_forwards_only_the_callers_own_objects_and_signed_headers
     let (_, body) = open(&rig, id_a, a, "").await;
     let link = serde_json::from_slice::<OpenAnswer>(&body)
         .unwrap()
-        .snapshot
-        .unwrap();
+        .chain
+        .last()
+        .unwrap()
+        .clone();
     let mut extra = link.headers.clone();
     extra.insert("x-extra".into(), "1".into());
     let (status, bytes) =
@@ -1031,7 +1039,8 @@ async fn the_blob_route_forwards_only_the_callers_own_objects_and_signed_headers
     let answer = rig.broker_client().request(req).await.unwrap();
     assert_eq!(answer.status(), StatusCode::BAD_REQUEST, "over the bound");
 
-    // Downloads beyond the hourly budget (1,000 bytes; 14 used).
+    // Downloads beyond their independent hourly budget (1,000 bytes; 14 used).
+    assert_eq!(upload_link(&rig, id_a, a, 3, 1_000).await.0, StatusCode::OK);
     rig.storage.insert(
         &names::snapshot_key(a.store, SnapshotName::new(g, 3).unwrap()),
         vec![0u8; 1_000],
@@ -1040,8 +1049,10 @@ async fn the_blob_route_forwards_only_the_callers_own_objects_and_signed_headers
     let (_, body) = open(&rig, id_a, a, "").await;
     let big = serde_json::from_slice::<OpenAnswer>(&body)
         .unwrap()
-        .snapshot
-        .unwrap();
+        .chain
+        .last()
+        .unwrap()
+        .clone();
     let (status, _) = send_link(
         &rig,
         id_a,
@@ -1094,8 +1105,10 @@ async fn the_blob_route_refuses_another_users_objects_before_the_bucket() {
     let (_, body) = open(&rig, id_a, a, "").await;
     let get = serde_json::from_slice::<OpenAnswer>(&body)
         .unwrap()
-        .snapshot
-        .unwrap();
+        .chain
+        .last()
+        .unwrap()
+        .clone();
     let (_, body) = upload_link(&rig, id_a, a, 2, 3).await;
     let up: UploadLink = serde_json::from_slice(&body).unwrap();
     let keys = rig.storage.keys();
@@ -1130,8 +1143,10 @@ async fn the_blob_route_answers_a_bucket_refusal_as_unavailable() {
     let (_, body) = open(&rig, id, a, "").await;
     let get = serde_json::from_slice::<OpenAnswer>(&body)
         .unwrap()
-        .snapshot
-        .unwrap();
+        .chain
+        .last()
+        .unwrap()
+        .clone();
     let (_, body) = upload_link(&rig, id, a, 2, 1).await;
     let up: UploadLink = serde_json::from_slice(&body).unwrap();
     for bucket in [404, 410, 409, 500] {
@@ -1152,23 +1167,13 @@ async fn the_blob_route_answers_a_bucket_refusal_as_unavailable() {
             assert_eq!(rig.storage.seen().last().unwrap().status, bucket);
         }
     }
-    // A 412 (the name exists) is passed on: the container takes the next sequence.
+    // A 412 (the name exists) is passed on when the object appeared after signing.
     rig.storage
         .set_fault(knoggin_server::storage::Fault::None)
         .await
         .unwrap();
-    let (_, body) = upload_link(&rig, id, a, 1, 1).await;
-    let taken: UploadLink = serde_json::from_slice(&body).unwrap();
-    let (status, _) = send_link(
-        &rig,
-        id,
-        a.slot(),
-        Method::PUT,
-        &taken.url,
-        &taken.headers,
-        b"z",
-    )
-    .await;
+    put(&rig, a.store, g, 2, b"z");
+    let (status, _) = send_link(&rig, id, a.slot(), Method::PUT, &up.url, &up.headers, b"z").await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
 }
 
@@ -1185,8 +1190,10 @@ async fn without_one_host_there_is_no_blob_route() {
     let (_, body) = open(&rig, id, a, "").await;
     let link = serde_json::from_slice::<OpenAnswer>(&body)
         .unwrap()
-        .snapshot
-        .unwrap();
+        .chain
+        .last()
+        .unwrap()
+        .clone();
     assert!(link.url.starts_with(&rig.storage.endpoint()));
     let (status, _, _) = rig
         .broker_call(
@@ -1273,9 +1280,11 @@ async fn a_peer_with_bad_tokens_is_cut_off() {
 }
 
 /// `open` of `store` with `id`'s identity naming `slot`.
+const CHAIN_OPEN: &str = r#"{"chainOpen":true}"#;
+
 async fn open_as(rig: &Rig, id: Uuid, slot: Slot, store: StoreId) -> (StatusCode, Bytes) {
     let (status, _, bytes) = rig
-        .broker_call(id, slot, Method::POST, &paths::open(store), "")
+        .broker_call(id, slot, Method::POST, &paths::open(store), CHAIN_OPEN)
         .await;
     (status, bytes)
 }
@@ -1426,7 +1435,7 @@ async fn only_the_holder_saves_a_store() {
     put(&rig, a.store, g, 1, b"saved");
     let (status, body) = open_as(&rig, first, a.slot(), a.store).await;
     assert_eq!(status, StatusCode::OK);
-    let download = opened(&body).snapshot.unwrap();
+    let download = opened(&body).chain.last().unwrap().clone();
     let (_, body) = upload_link(&rig, first, a, 2, 3).await;
     let upload: UploadLink = serde_json::from_slice(&body).unwrap();
     let holder = rig.stores.get(a.store).await.unwrap().unwrap().value.holder;
@@ -1465,9 +1474,9 @@ async fn only_the_holder_saves_a_store() {
         open_as(&rig, next, a.slot(), a.store).await.0,
         StatusCode::OK
     );
-    assert_eq!(upload_link(&rig, next, a, 1, 3).await.0, StatusCode::OK);
+    assert_eq!(upload_link(&rig, next, a, 2, 3).await.0, StatusCode::OK);
     assert_eq!(
-        commit_as(&rig, next, a.slot(), a.store, (g + 1, 1)).await.0,
+        commit_as(&rig, next, a.slot(), a.store, (g + 1, 2)).await.0,
         StatusCode::OK
     );
 }
@@ -1489,7 +1498,7 @@ async fn a_store_that_changes_slot_waits_for_its_old_container() {
     let own = Slot::Store(app);
     let new = warm_lease(&rig, own, g).await;
     let (status, headers, body) = rig
-        .broker_call(new, own, Method::POST, &paths::open(app), "")
+        .broker_call(new, own, Method::POST, &paths::open(app), CHAIN_OPEN)
         .await;
     assert_eq!(
         (status, code(&body).0.as_str()),
@@ -1513,7 +1522,7 @@ async fn a_store_that_changes_slot_waits_for_its_old_container() {
     // Now the new container opens it, at the snapshot just committed.
     let (status, body) = open_as(&rig, new, own, app).await;
     assert_eq!(status, StatusCode::OK);
-    let link = opened(&body).snapshot.unwrap();
+    let link = opened(&body).chain.last().unwrap().clone();
     assert_eq!((link.generation, link.sequence), (g, 2));
     // The user's next container no longer reaches the app: not to open it, not to save
     // it. That drops this one store and nothing else.
@@ -1583,7 +1592,7 @@ async fn the_same_in_reverse() {
     let next = warm_lease(&rig, a.slot(), rig.generation()).await;
     let (status, body) = open_as(&rig, next, a.slot(), app).await;
     assert_eq!(status, StatusCode::OK);
-    let link = opened(&body).snapshot.unwrap();
+    let link = opened(&body).chain.last().unwrap().clone();
     assert_eq!((link.generation, link.sequence), (g, 1));
 }
 
@@ -1938,7 +1947,10 @@ async fn a_waiting_restore_is_dropped_at_open_when_it_may_not_happen() {
             assert_eq!(status, StatusCode::OK);
             let answer = opened(&body);
             assert_eq!(
-                (answer.snapshot.unwrap().sequence, answer.restore.is_some()),
+                (
+                    answer.chain.last().unwrap().clone().sequence,
+                    answer.restore.is_some()
+                ),
                 (seq, restore)
             );
         }
@@ -2051,7 +2063,7 @@ async fn an_upload_for_a_restore_cleared_without_its_commit_is_never_loaded() {
     assert_eq!(status, StatusCode::OK);
     let answer = opened(&body);
     assert!(answer.restore.is_none());
-    let link = answer.snapshot.unwrap();
+    let link = answer.chain.last().unwrap().clone();
     assert_eq!(
         (link.generation, link.sequence),
         (g - 1, 2),
@@ -2106,24 +2118,33 @@ async fn an_upload_for_a_restore_cleared_without_its_commit_is_never_loaded() {
         .await
         .unwrap();
     // The same container's own next upload, never committed: the next open loads it.
+    assert_eq!(upload_link(&rig, id, a, 2, 1_000).await.0, StatusCode::OK);
     put_sealed(&rig, a.store, g, 2, b"its own".to_vec()).await;
     let (_, body) = open(&rig, id, a, "").await;
-    let link = opened(&body).snapshot.unwrap();
+    let link = opened(&body).chain.last().unwrap().clone();
     assert_eq!((link.generation, link.sequence), (g, 2));
     // A container that died between its upload and its commit, under a later generation:
     // its upload is still what the next open loads.
     let later = warm_lease(&rig, a.slot(), g + 1).await;
+    assert_eq!(open(&rig, later, a, "").await.0, StatusCode::OK);
+    assert_eq!(
+        upload_link(&rig, later, a, 1, 1_000).await.0,
+        StatusCode::OK
+    );
     put_sealed(&rig, a.store, g + 1, 1, b"later".to_vec()).await;
-    let (_, body) = open(&rig, later, a, "").await;
-    let link = opened(&body).snapshot.unwrap();
+    let successor = warm_lease(&rig, a.slot(), g + 2).await;
+    let (_, body) = open(&rig, successor, a, "").await;
+    let link = opened(&body).chain.last().unwrap().clone();
     assert_eq!((link.generation, link.sequence), (g + 1, 1));
     // The range holds no forgotten memory: a commit that raises `newest` past it ends it.
     assert_eq!(
-        commit_epoch(&rig, later, a, (g + 1, 2), 1, None).await.0,
+        commit_epoch(&rig, successor, a, (g + 2, 1), 1, None)
+            .await
+            .0,
         StatusCode::OK
     );
     let record = record_of(&rig, a).await;
-    assert_eq!(record.newest, Some(at(g + 1, 2)));
+    assert_eq!(record.newest, Some(at(g + 2, 1)));
     assert!(record.abandoned.is_empty());
 }
 
@@ -2180,7 +2201,7 @@ async fn a_restore_commit_after_its_target_fell_below_the_floor_is_refused() {
     let (_, body) = open(&rig, id, a, "").await;
     let answer = opened(&body);
     assert!(answer.restore.is_none());
-    let link = answer.snapshot.unwrap();
+    let link = answer.chain.last().unwrap().clone();
     assert_eq!((link.generation, link.sequence), (g, 2));
     assert_eq!(answer.next_sequence, 4);
 }
@@ -2278,7 +2299,7 @@ async fn a_record_without_the_abandoned_restore_fields_still_opens() {
     assert_eq!(status, StatusCode::OK);
     let answer = opened(&body);
     assert!(answer.restore.is_some());
-    assert_eq!(answer.snapshot.unwrap().sequence, 1);
+    assert_eq!(answer.chain.last().unwrap().clone().sequence, 1);
     let record = record_of(&rig, a).await;
     assert_eq!(record.restore.unwrap().opened_after, Some(at(g, 0)));
     assert!(record.abandoned.is_empty());
@@ -2321,7 +2342,7 @@ async fn a_pushed_out_range_stays_while_an_upload_signed_before_it_may_land() {
     put_sealed(&rig, a.store, g, 2, b"late".to_vec()).await;
     let (status, body) = open(&rig, id, a, "").await;
     assert_eq!(status, StatusCode::OK);
-    let link = opened(&body).snapshot.unwrap();
+    let link = opened(&body).chain.last().unwrap().clone();
     assert_eq!(
         (link.generation, link.sequence),
         (g, 1),
@@ -2439,6 +2460,81 @@ async fn sizes(rig: &Rig, store: StoreId, snapshot: u64, reserved: u64) {
 
 async fn record(rig: &Rig, store: StoreId) -> knoggin_state::record::StoreRecord {
     rig.stores.get(store).await.unwrap().unwrap().value
+}
+
+async fn owner_fence(rig: &Rig, user: UserId) -> Option<u64> {
+    rig.db
+        .get(&format!("user#{user}"), "storage-allowance")
+        .await
+        .unwrap()
+        .map(|row| row.version)
+}
+
+async fn directory_version(rig: &Rig, user: UserId) -> u64 {
+    rig.db
+        .get("users", &user.to_string())
+        .await
+        .unwrap()
+        .unwrap()
+        .version
+}
+
+#[tokio::test]
+async fn capped_growth_fences_only_its_owner_and_leaves_the_directory_unchanged() {
+    let limit = 10 * MIB;
+    let rig = capped(limit, limit).await;
+    let a = rig.account().await;
+    let b = rig.account().await;
+    let directory = (
+        directory_version(&rig, a.user).await,
+        directory_version(&rig, b.user).await,
+    );
+    let g = rig.generation();
+    put_bytes(&rig, a.store, g - 1, 1, vec![0; 1_234]);
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    let after_open = owner_fence(&rig, a.user).await.unwrap();
+    assert_eq!(record(&rig, a.store).await.snapshot_bytes, 1_234);
+    assert_eq!(owner_fence(&rig, b.user).await, None);
+
+    assert_eq!(
+        room(&rig, id, a.slot(), a.store, 500).await,
+        (500, 1_734, limit)
+    );
+    let after_room = owner_fence(&rig, a.user).await.unwrap();
+    assert_eq!(after_room, after_open + 1);
+    let other = holding(&rig, b.slot(), b.store).await;
+    assert_eq!(
+        room(&rig, other, b.slot(), b.store, 500).await,
+        (500, 500, limit)
+    );
+    assert_eq!(owner_fence(&rig, a.user).await, Some(after_room));
+    assert!(owner_fence(&rig, b.user).await.is_some());
+
+    assert_eq!(
+        commit_sized(&rig, id, a.slot(), a.store, (g, 1), Some(2_048), 2_048, 0)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 2_048);
+    let after_commit = owner_fence(&rig, a.user).await.unwrap();
+    assert!(after_commit > after_room);
+    assert_eq!(
+        commit_sized(&rig, id, a.slot(), a.store, (g, 2), Some(1_024), 1_024, 0)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 1_024);
+    assert_eq!(owner_fence(&rig, a.user).await, Some(after_commit));
+    assert_eq!(
+        (
+            directory_version(&rig, a.user).await,
+            directory_version(&rig, b.user).await
+        ),
+        directory
+    );
 }
 
 #[tokio::test]
@@ -2733,6 +2829,7 @@ async fn the_upload_budget_is_counted_per_account() {
 async fn the_quota_off_reads_no_store_list() {
     let rig = Rig::start(Options::default()).await;
     let a = rig.account().await;
+    let directory = directory_version(&rig, a.user).await;
     let id = holding(&rig, a.slot(), a.store).await;
     // Another store of the user whose record cannot be read: a list of the user's stores
     // would fail.
@@ -2768,6 +2865,8 @@ async fn the_quota_off_reads_no_store_list() {
         (321, 0),
         "the size is still written, nothing kept"
     );
+    assert_eq!(owner_fence(&rig, a.user).await, None);
+    assert_eq!(directory_version(&rig, a.user).await, directory);
 }
 
 #[tokio::test]
@@ -2945,7 +3044,10 @@ async fn an_open_checks_an_upload_above_the_newest_against_the_hard_line() {
     sizes(&rig, app, 0, 0).await;
     let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(
+        opened(&body).chain.last().unwrap().clone().size_bytes,
+        60 * MIB
+    );
     assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
 }
 
@@ -2984,7 +3086,7 @@ async fn an_open_keeps_counting_the_newest_committed_snapshot() {
     put_bytes(&rig, a.store, g, 2, vec![0; 10]);
     let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 10);
+    assert_eq!(opened(&body).chain.last().unwrap().clone().size_bytes, 10);
     assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
     // So no other store takes that room, and an open from below the upload hands out what
     // the store counts.
@@ -2993,7 +3095,10 @@ async fn an_open_keeps_counting_the_newest_committed_snapshot() {
     let after = format!(r#"{{"after":{{"generation":{g},"sequence":2}}}}"#);
     let (status, body) = open(&rig, id, a, &after).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(
+        opened(&body).chain.last().unwrap().clone().size_bytes,
+        60 * MIB
+    );
     assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
 }
 
@@ -3032,7 +3137,7 @@ async fn a_delete_undone_leaves_the_newest_committed_snapshot_counted() {
     put_bytes(&rig, a.store, g, 2, vec![0; 10]);
     let (status, body) = open_as(&rig, id, a.slot(), a.store).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 10);
+    assert_eq!(opened(&body).chain.last().unwrap().clone().size_bytes, 10);
     rig.stores
         .mark_deleted(a.user, a.store, rig.clock.now())
         .await
@@ -3050,7 +3155,10 @@ async fn a_delete_undone_leaves_the_newest_committed_snapshot_counted() {
     let after = format!(r#"{{"after":{{"generation":{g},"sequence":2}}}}"#);
     let (status, body) = open(&rig, id, a, &after).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(
+        opened(&body).chain.last().unwrap().clone().size_bytes,
+        60 * MIB
+    );
 }
 
 /// However a store came to count less than its newest committed snapshot, an open that
@@ -3107,7 +3215,10 @@ async fn an_open_that_raises_the_counted_size_is_checked_against_the_hard_line()
     sizes(&rig, app, 0, 0).await;
     let (status, body) = open(&rig, id, a, &after).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
-    assert_eq!(opened(&body).snapshot.unwrap().size_bytes, 60 * MIB);
+    assert_eq!(
+        opened(&body).chain.last().unwrap().clone().size_bytes,
+        60 * MIB
+    );
     assert_eq!(record(&rig, a.store).await.counted_bytes(), 60 * MIB);
 }
 
@@ -3349,11 +3460,11 @@ async fn hostile_run(seed: u64) {
                 let prefix = names::snapshot_prefix(store);
                 let listed = rig.storage.list(&prefix).await.unwrap();
                 let body = match next(listed.len() as u64 + 1) as usize {
-                    0 => String::new(),
+                    0 => CHAIN_OPEN.to_owned(),
                     k => {
-                        let n = names::name_in(&prefix, &listed[k - 1].key).unwrap();
+                        let n = names::name_in(&prefix, &listed[k - 1].key).unwrap().name;
                         format!(
-                            r#"{{"after":{{"generation":{},"sequence":{}}}}}"#,
+                            r#"{{"chainOpen":true,"after":{{"generation":{},"sequence":{}}}}}"#,
                             n.generation(),
                             n.sequence()
                         )
@@ -3363,7 +3474,7 @@ async fn hostile_run(seed: u64) {
                     .broker_call(id, a.slot(), Method::POST, &paths::open(store), body)
                     .await;
                 if status == StatusCode::OK {
-                    live[i] = opened(&answer).snapshot.map_or(0, |s| s.size_bytes);
+                    live[i] = opened(&answer).chain.last().map_or(0, |s| s.size_bytes);
                 }
             }
             // The owner deletes the store and undoes it.
@@ -3404,7 +3515,7 @@ async fn hostile_run(seed: u64) {
             let newest = SnapshotName::new(n.generation, n.sequence).unwrap();
             let prefix = names::snapshot_prefix(store);
             for o in rig.storage.list(&prefix).await.unwrap() {
-                if names::name_in(&prefix, &o.key).is_some_and(|n| n < newest) {
+                if names::name_in(&prefix, &o.key).is_some_and(|n| n.name < newest) {
                     rig.storage.remove(&o.key);
                 }
             }
@@ -3427,4 +3538,803 @@ async fn hostile_run(seed: u64) {
             "seed {seed} round {round}: the stores hold {held}"
         );
     }
+}
+
+async fn change_link(
+    rig: &Rig,
+    id: Uuid,
+    a: Account,
+    sequence: u64,
+    prev: SnapshotName,
+    len: u64,
+) -> (StatusCode, Bytes) {
+    let (status, _, body) = rig.broker_call(id, a.slot(), Method::POST, &paths::snapshots(a.store),
+        serde_json::json!({"sequence": sequence, "prev": NameParts::from(prev), "sizeBytes": len}).to_string()).await;
+    (status, body)
+}
+
+async fn commit_change(rig: &Rig, id: Uuid, a: Account, file: SnapshotFile) -> (StatusCode, Bytes) {
+    let (status, _, body) = rig
+        .broker_call(
+            id,
+            a.slot(),
+            Method::POST,
+            &paths::commit(a.store, file.name.sequence()),
+            serde_json::json!({"memoryCount": 1, "namespaceCount": 1,
+            "sizeBytes": 1, "prev": file.prev.map(NameParts::from)})
+            .to_string(),
+        )
+        .await;
+    (status, body)
+}
+
+fn make_change(
+    a: Account,
+    answer: &OpenAnswer,
+    sequence: u64,
+    prev: SnapshotName,
+) -> (SnapshotFile, Vec<u8>) {
+    let g = answer.generation;
+    let file = SnapshotFile {
+        name: SnapshotName::new(g, sequence).unwrap(),
+        prev: Some(prev),
+    };
+    let key = DataKey::from_base64url(&answer.data_key.0).unwrap();
+    let header = Header::new(a.store, g, sequence, 0, 1, wrapped_of(answer));
+    (file, seal_to_vec(header, key, b"changes".to_vec()))
+}
+
+async fn branch_base(rig: &Rig, a: Account) -> SnapshotName {
+    let g = rig.generation();
+    let base = SnapshotName::new(g - 1, 1).unwrap();
+    put_sealed(rig, a.store, g - 1, 1, vec![7; 3 << 20]).await;
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(base.into());
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    base
+}
+
+#[tokio::test]
+async fn a_new_container_fails_closed_against_the_standalone_open_wire() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let c = rig.container(support::quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    assert_eq!(
+        c.claim(a.slot(), g, support::settings(600, 1 << 30)).await,
+        StatusCode::OK
+    );
+    rig.standalone_open
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let path = paths::open(a.store);
+    let (status, _, body) = rig
+        .broker_call(c.id, a.slot(), Method::POST, &path, "{}")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let reply: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply.get("snapshot"), Some(&serde_json::Value::Null));
+    assert!(serde_json::from_slice::<OpenAnswer>(&body).is_err());
+    let (status, _, body) = rig
+        .broker_call(c.id, a.slot(), Method::POST, &path, CHAIN_OPEN)
+        .await;
+    assert_eq!(
+        (status, code(&body).0.as_str()),
+        (StatusCode::BAD_REQUEST, "invalid_argument")
+    );
+    let before = rig.stores.get(a.store).await.unwrap().unwrap();
+    assert_eq!(
+        c.save(a, "must not open empty").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    let after = rig.stores.get(a.store).await.unwrap().unwrap();
+    assert_eq!((after.version, after.value), (before.version, before.value));
+    assert!(support::snapshots(&rig, a.store).is_empty());
+
+    let base = branch_base(&rig, a).await;
+    let point = SnapshotName::new(g - 1, 2).unwrap();
+    let key = names::file_key(
+        a.store,
+        SnapshotFile {
+            name: point,
+            prev: Some(base),
+        },
+    );
+    rig.storage
+        .insert(&key, vec![1], Timestamp::from_millis(rig.clock.now()));
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(point.into());
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let before = rig.stores.get(a.store).await.unwrap().unwrap();
+    let (status, _, body) = rig
+        .broker_call(c.id, a.slot(), Method::POST, &path, "{}")
+        .await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::LOCKED,
+            ("store_locked".into(), Some("snapshot_unreadable".into()))
+        )
+    );
+    let after = rig.stores.get(a.store).await.unwrap().unwrap();
+    assert_eq!((after.version, after.value), (before.version, before.value));
+}
+
+#[tokio::test]
+async fn a_commit_and_thinning_preserve_the_delete_of_a_needed_ancestor() {
+    use knoggin_server::admin::{Admin, AdminError, RestoreFlags};
+    use knoggin_server::lifecycle::Lifecycle;
+    use knoggin_server::settings::RetentionSettings;
+    use knoggin_state::record::{Keeper, KeeperId};
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let base = branch_base(&rig, a).await;
+    let id = warm_lease(&rig, a.slot(), rig.generation()).await;
+    let answer = opened(&open(&rig, id, a, "").await.1);
+    let mut parent = base;
+    let mut keys = vec![names::snapshot_key(a.store, base)];
+    let mut points = Vec::new();
+    for seq in 1..=3 {
+        rig.clock.advance(if seq == 3 {
+            26 * 60 * 60 * 1000
+        } else {
+            60_000
+        });
+        let at = Timestamp::from_millis(rig.clock.now());
+        let (file, bytes) = make_change(a, &answer, seq, parent);
+        let (status, _) = change_link(&rig, id, a, seq, parent, bytes.len() as u64).await;
+        assert_eq!(status, StatusCode::OK);
+        let key = names::file_key(a.store, file);
+        rig.storage.insert(&key, bytes, at);
+        assert_eq!(commit_change(&rig, id, a, file).await.0, StatusCode::OK);
+        points.push((file.name, at));
+        keys.push(key);
+        parent = file.name;
+        if seq == 2 {
+            let now = rig.clock.now();
+            rig.stores
+                .update(a.user, a.store, |r| {
+                    r.keep(
+                        base.into(),
+                        Keeper {
+                            by: KeeperId::Local,
+                            operator: true,
+                            at_ms: now,
+                            until_ms: None,
+                            request_id: None,
+                        },
+                        0,
+                        now,
+                    )
+                    .unwrap();
+                    r.mark_of(points[0].0.into(), now).unwrap().delete_due_ms =
+                        Some(now + 24 * 60 * 60 * 1000);
+                    Ok::<_, StateError>(())
+                })
+                .await
+                .unwrap();
+        }
+    }
+    let (deleted, removed_at) = points[0];
+    assert!(
+        record_of(&rig, a)
+            .await
+            .snapshot_removed(deleted.into(), rig.clock.now())
+    );
+    let lifecycle = Lifecycle {
+        db: rig.db.clone(),
+        postgres: None,
+        storage: rig.storage.clone(),
+        retention: RetentionSettings {
+            days: 7,
+            soft_delete_days: 7,
+        },
+    };
+    assert_eq!(
+        lifecycle
+            .run_once(Timestamp::from_millis(rig.clock.now()))
+            .await
+            .unwrap()
+            .snapshots_deleted,
+        0
+    );
+    assert!(keys.iter().all(|key| rig.storage.get(key).is_some()));
+    let admin = Admin::new(
+        rig.db.clone(),
+        std::sync::Arc::new(knoggin_state::testing::test_field_keys()),
+        rig.storage.clone(),
+        rig.clock.clock(),
+    );
+    assert_eq!(admin.pick_at(a.store, removed_at, 7).await.unwrap(), base);
+    let refused = admin
+        .restore(
+            a.store,
+            deleted,
+            RestoreFlags {
+                undo_forgets: true,
+                below_floor: true,
+            },
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, AdminError::Refused(message) if message == "That snapshot was removed.")
+    );
+    let next = warm_lease(&rig, a.slot(), rig.generation()).await;
+    let (status, reply) = open(&rig, next, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let answer = opened(&reply);
+    assert_eq!(answer.chain.len(), 4);
+
+    // The newest now has no dependency on the deleted point. Only a keep holds the
+    // old chain, so an open can succeed even when that chain's middle file is omitted.
+    let (kept, kept_at) = points[2];
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.release(base.into(), KeeperId::Local, now);
+            r.keep(
+                kept.into(),
+                Keeper {
+                    by: KeeperId::Local,
+                    operator: false,
+                    at_ms: now,
+                    until_ms: None,
+                    request_id: None,
+                },
+                1,
+                now,
+            )
+            .unwrap();
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let newest = SnapshotName::new(answer.generation, answer.next_sequence).unwrap();
+    rig.clock.advance(1_000);
+    put_sealed(
+        &rig,
+        a.store,
+        newest.generation(),
+        newest.sequence(),
+        vec![3; 128],
+    )
+    .await;
+    assert_eq!(
+        commit_sized(
+            &rig,
+            next,
+            a.slot(),
+            a.store,
+            (newest.generation(), newest.sequence()),
+            None,
+            128,
+            0
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    rig.storage
+        .omit_from_next_listing(&names::snapshot_prefix(a.store), &keys[1]);
+    rig.clock.advance(1_000);
+    let holder = warm_lease(&rig, a.slot(), rig.generation()).await;
+    let (status, reply) = open(&rig, holder, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let chain = opened(&reply).chain;
+    assert_eq!(chain.len(), 1);
+    assert_eq!(
+        (chain[0].generation, chain[0].sequence),
+        (newest.generation(), newest.sequence())
+    );
+    let read = record_of(&rig, a).await;
+    assert_eq!(read.newest, Some(newest.into()));
+    assert!(read.snapshot_removed(deleted.into(), rig.clock.now()));
+    assert!(keys.iter().all(|key| rig.storage.get(key).is_some()));
+    assert_eq!(admin.pick_at(a.store, removed_at, 7).await.unwrap(), base);
+    assert_eq!(admin.pick_at(a.store, kept_at, 7).await.unwrap(), kept);
+    let refused = admin
+        .restore(
+            a.store,
+            deleted,
+            RestoreFlags::default(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, AdminError::Refused(message) if message == "That snapshot was removed.")
+    );
+
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.release(kept.into(), KeeperId::Local, now);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    rig.clock.advance(8 * 24 * 60 * 60 * 1000);
+    assert_eq!(
+        lifecycle
+            .run_once(Timestamp::from_millis(rig.clock.now()))
+            .await
+            .unwrap()
+            .snapshots_deleted,
+        keys.len()
+    );
+    assert!(keys.iter().all(|key| rig.storage.get(key).is_none()));
+    let holder = warm_lease(&rig, a.slot(), rig.generation()).await;
+    assert_eq!(open(&rig, holder, a, "").await.0, StatusCode::OK);
+    assert!(
+        !record_of(&rig, a)
+            .await
+            .snapshot_removed(deleted.into(), rig.clock.now())
+    );
+}
+
+#[tokio::test]
+async fn the_broker_commits_and_opens_generation_thirty_three_then_requires_a_full_copy() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    put_sealed(&rig, a.store, g - 32, 1, vec![7; 12 << 20]).await;
+    let mut prev = SnapshotName::new(g - 32, 1).unwrap();
+    for generation in g - 31..g {
+        let name = SnapshotName::new(generation, 1).unwrap();
+        let (key, wrapped) = rig
+            .keys
+            .generate(KeyScope {
+                store: a.store,
+                generation,
+            })
+            .await
+            .unwrap();
+        let bytes = seal_to_vec(
+            Header::new(a.store, generation, 1, 0, 1, wrapped),
+            key,
+            vec![7],
+        );
+        rig.storage.insert(
+            &names::file_key(
+                a.store,
+                SnapshotFile {
+                    name,
+                    prev: Some(prev),
+                },
+            ),
+            bytes,
+            Timestamp::from_millis(rig.clock.now()),
+        );
+        prev = name;
+    }
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(prev.into());
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let (status, body) = open(&rig, id, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let answer = opened(&body);
+    assert_eq!((answer.chain.len(), answer.keys.len()), (32, 32));
+    let (file, bytes) = make_change(a, &answer, 1, prev);
+    let (status, body) = change_link(&rig, id, a, 1, prev, bytes.len() as u64).await;
+    assert_eq!(status, StatusCode::OK);
+    let link: UploadLink = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        send_link(
+            &rig,
+            id,
+            a.slot(),
+            Method::PUT,
+            &link.url,
+            &link.headers,
+            &bytes
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(commit_change(&rig, id, a, file).await.0, StatusCode::OK);
+    assert_eq!(record_of(&rig, a).await.chain.unwrap().generations, 33);
+
+    let next = warm_lease(&rig, a.slot(), g + 1).await;
+    let (status, body) = open(&rig, next, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let answer = opened(&body);
+    assert_eq!((answer.chain.len(), answer.keys.len()), (33, 33));
+    assert_eq!(answer.chain.last().unwrap().generation, g);
+    assert!(answer.keys.iter().all(|key| key.read_key.is_some()));
+    let (status, body) = change_link(&rig, next, a, 1, file.name, 1).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::CONFLICT,
+            ("conflict".into(), Some("rebase_required".into()))
+        )
+    );
+    assert_eq!(upload_link(&rig, next, a, 1, 1).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_broker_checks_file_count_cost_and_floor_independently() {
+    use knoggin_core::snapshot::PER_FILE_BYTES;
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let prev = branch_base(&rig, a).await;
+    let id = warm_lease(&rig, a.slot(), rig.generation()).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    let above = SnapshotName::new(prev.generation(), prev.sequence() + 1).unwrap();
+    for (i, (bound, files, base_bytes, floor, len, success)) in [
+        ("last file", 511, 200 << 20, prev, 1, true),
+        ("too many files", 512, 200 << 20, prev, 1, false),
+        (
+            "cost at the limit",
+            1,
+            2 * PER_FILE_BYTES + 2,
+            prev,
+            1,
+            true,
+        ),
+        (
+            "cost one byte over",
+            1,
+            2 * PER_FILE_BYTES + 2,
+            prev,
+            2,
+            false,
+        ),
+        ("parent at the floor", 1, 200 << 20, prev, 1, true),
+        ("parent below the floor", 1, 200 << 20, above, 1, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rig.stores
+            .update(a.user, a.store, |r| {
+                let head = r.snapshot_writer.as_mut().unwrap().head.as_mut().unwrap();
+                head.change_files = files;
+                head.change_bytes = 1;
+                head.base_bytes = base_bytes;
+                r.purge_below = Some(floor.into());
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+        let (status, body) = change_link(&rig, id, a, i as u64 + 1, prev, len).await;
+        if success {
+            assert_eq!(status, StatusCode::OK, "{bound}");
+        } else {
+            assert_eq!(
+                (status, code(&body)),
+                (
+                    StatusCode::CONFLICT,
+                    ("conflict".into(), Some("rebase_required".into()))
+                ),
+                "{bound}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_change_uploaded_before_a_crash_is_recovered_without_rolling_back_committed_data() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let base = branch_base(&rig, a).await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let open_answer = opened(&open(&rig, id, a, "").await.1);
+    let (file, bytes) = make_change(a, &open_answer, 1, base);
+    let key = names::file_key(a.store, file);
+    let (status, body) = change_link(&rig, id, a, 1, base, bytes.len() as u64).await;
+    assert_eq!(status, StatusCode::OK);
+    let link: UploadLink = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        send_link(
+            &rig,
+            id,
+            a.slot(),
+            Method::PUT,
+            &link.url,
+            &link.headers,
+            &bytes
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(record_of(&rig, a).await.newest, Some(base.into()));
+    assert_eq!(rig.storage.keys().last(), Some(&key));
+
+    let seen = rig.storage.seen().len();
+    let next = warm_lease(&rig, a.slot(), g + 1).await;
+    let answer = opened(&open(&rig, next, a, "").await.1);
+    assert_eq!(
+        answer
+            .chain
+            .iter()
+            .map(|l| (l.generation, l.prev))
+            .collect::<Vec<_>>(),
+        [(g - 1, None), (g, Some(base.into()))]
+    );
+    assert_eq!(
+        answer.keys.iter().map(|k| k.generation).collect::<Vec<_>>(),
+        [g - 1, g]
+    );
+    assert!(answer.keys.iter().all(|k| k.read_key.is_some()));
+    assert_eq!(
+        rig.storage.seen()[seen..]
+            .iter()
+            .filter(|r| r.range.is_some())
+            .count(),
+        2
+    );
+
+    let after = serde_json::json!({"after": NameParts::from(file.name)}).to_string();
+    let fallback = opened(&open(&rig, next, a, &after).await.1);
+    assert_eq!(fallback.chain.len(), 1);
+    assert_eq!(fallback.chain[0].generation, g - 1);
+    let after = serde_json::json!({"after": NameParts::from(base)}).to_string();
+    assert_eq!(open(&rig, next, a, &after).await.0, StatusCode::LOCKED);
+}
+
+#[tokio::test]
+async fn a_signed_change_landing_after_the_next_holder_opens_is_stale() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let base = branch_base(&rig, a).await;
+    let g = rig.generation();
+    let old = warm_lease(&rig, a.slot(), g).await;
+    let answer = opened(&open(&rig, old, a, "").await.1);
+    let (stale, stale_bytes) = make_change(a, &answer, 1, base);
+    let (status, body) = change_link(&rig, old, a, 1, base, stale_bytes.len() as u64).await;
+    assert_eq!(status, StatusCode::OK);
+    let upload: UploadLink = serde_json::from_slice(&body).unwrap();
+
+    let new = warm_lease(&rig, a.slot(), g + 1).await;
+    let current = opened(&open(&rig, new, a, "").await.1);
+    assert_eq!(current.chain.len(), 1);
+    assert_eq!(
+        send_link(
+            &rig,
+            old,
+            a.slot(),
+            Method::PUT,
+            &upload.url,
+            &upload.headers,
+            &stale_bytes
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    // A direct bucket upload may finish after ownership changed. Model that arrival
+    // separately from the one-host relay, which already rejected the former holder.
+    rig.storage.insert(
+        &names::file_key(a.store, stale),
+        stale_bytes,
+        Timestamp::from_millis(rig.clock.now()),
+    );
+    let current = opened(&open(&rig, new, a, "").await.1);
+    assert_eq!(current.chain.len(), 1);
+    assert_eq!(current.chain[0].generation, g - 1);
+    let (file, bytes) = make_change(a, &current, 1, base);
+    let prefix = names::snapshot_prefix(a.store);
+    let lists = rig.storage.lists().len();
+    let (status, body) = change_link(&rig, new, a, 1, base, bytes.len() as u64).await;
+    assert_eq!(status, StatusCode::OK);
+    let upload: UploadLink = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        send_link(
+            &rig,
+            new,
+            a.slot(),
+            Method::PUT,
+            &upload.url,
+            &upload.headers,
+            &bytes
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(commit_change(&rig, new, a, file).await.0, StatusCode::OK);
+    assert_eq!(
+        &rig.storage.lists()[lists..],
+        [
+            format!("{prefix}{}.", file.name),
+            names::file_key(a.store, file)
+        ]
+    );
+    assert_eq!(record_of(&rig, a).await.newest, Some(file.name.into()));
+    let record = record_of(&rig, a).await;
+    let chain = record.chain.unwrap();
+    assert_eq!(
+        (chain.base, chain.tip, chain.change_files, chain.generations),
+        (base.into(), file.name.into(), 1, 2)
+    );
+    assert_eq!(
+        (chain.change_bytes, record.snapshot_bytes),
+        (bytes.len() as u64, chain.base_bytes + bytes.len() as u64)
+    );
+    let (taken, body) = upload_link(&rig, new, a, 1, 1).await;
+    assert_eq!(
+        (taken, code(&body).1.as_deref()),
+        (StatusCode::CONFLICT, Some("name_taken"))
+    );
+    let absent = SnapshotName::new(g, 4).unwrap();
+    assert_eq!(
+        change_link(&rig, new, a, 2, absent, 1).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    // A third holder can open the acknowledged path. Hiding its base locks the store.
+    let third = warm_lease(&rig, a.slot(), g + 2).await;
+    assert_eq!(opened(&open(&rig, third, a, "").await.1).chain.len(), 2);
+    rig.storage.remove(&names::snapshot_key(a.store, base));
+    assert_eq!(open(&rig, third, a, "").await.0, StatusCode::LOCKED);
+}
+
+#[tokio::test]
+async fn refreshing_expired_links_keeps_the_path_and_requires_its_holder() {
+    use knoggin_server::broker::api::ChainLink;
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let base = branch_base(&rig, a).await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let answer = opened(&open(&rig, id, a, "").await.1);
+    let link = &answer.chain[0];
+    let read_count = rig
+        .storage
+        .seen()
+        .iter()
+        .filter(|r| r.range.is_some())
+        .count();
+    rig.clock.advance(301_000);
+    assert!(
+        !send_link(
+            &rig,
+            id,
+            a.slot(),
+            Method::GET,
+            &link.url,
+            &link.headers,
+            b""
+        )
+        .await
+        .0
+        .is_success()
+    );
+    let request =
+        serde_json::json!({"nextSequence": answer.next_sequence, "tip": NameParts::from(base)})
+            .to_string();
+    let path = paths::refresh(a.store);
+    let (status, _, body) = rig
+        .broker_call(id, a.slot(), Method::POST, &path, request.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let links: Vec<ChainLink> = serde_json::from_slice(&body).unwrap();
+    let refreshed = &links[0];
+    assert_eq!(
+        (link.generation, link.sequence, link.prev, link.size_bytes),
+        (
+            refreshed.generation,
+            refreshed.sequence,
+            refreshed.prev,
+            refreshed.size_bytes
+        )
+    );
+    assert!(refreshed.expires_ms > link.expires_ms);
+    assert_eq!(
+        rig.storage
+            .seen()
+            .iter()
+            .filter(|r| r.range.is_some())
+            .count(),
+        read_count
+    );
+    assert_eq!(
+        send_link(
+            &rig,
+            id,
+            a.slot(),
+            Method::GET,
+            &refreshed.url,
+            &refreshed.headers,
+            b""
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    warm_lease(&rig, a.slot(), g + 1).await;
+    assert_eq!(
+        rig.broker_call(id, a.slot(), Method::POST, &path, request)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn an_old_base_rebases_after_the_rollout_cutoff() {
+    use knoggin_state::record::{BuildSpec, Rollout};
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let base = branch_base(&rig, a).await;
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert!(!opened(&open(&rig, id, a, "").await.1).rebase);
+    let build = BuildSpec {
+        build: "0.1.0".to_owned(),
+        spec: String::new(),
+    };
+    let rollout = Rollout {
+        claim: build.clone(),
+        desired: build,
+        retire_before_ms: Some(rig.clock.now()),
+        launches_stopped: false,
+    };
+    knoggin_state::Meta::new(rig.db.clone())
+        .put_rollout(&rollout, Cond::Absent)
+        .await
+        .unwrap();
+    let answer = opened(&open(&rig, id, a, "").await.1);
+    assert!(answer.rebase);
+    assert_eq!(answer.chain[0].generation, base.generation());
+}
+
+#[tokio::test]
+async fn a_new_master_key_reads_the_old_base_and_requests_a_new_full_copy() {
+    let rig = Rig::start(Options {
+        rotated_keys: true,
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let base = SnapshotName::new(g - 1, 1).unwrap();
+    let (key, wrapped) = knoggin_crypto::testing::test_provider()
+        .generate(KeyScope {
+            store: a.store,
+            generation: g - 1,
+        })
+        .await
+        .unwrap();
+    let key_id = wrapped.kek_id.clone();
+    let header = Header::new(a.store, g - 1, 1, rig.clock.now() as u64, 1, wrapped);
+    put_bytes(
+        &rig,
+        a.store,
+        g - 1,
+        1,
+        seal_to_vec(header, key.clone(), b"old".to_vec()),
+    );
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let answer = opened(&open(&rig, id, a, "").await.1);
+    assert_eq!(answer.chain[0].generation, base.generation());
+    assert_eq!(
+        *answer.keys[0].read_key.as_ref().unwrap().0,
+        *key.to_base64url()
+    );
+    assert_ne!(answer.kek_id, key_id);
+    assert!(answer.rebase);
 }

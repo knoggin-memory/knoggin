@@ -18,6 +18,9 @@ mod s3;
 pub use memory::{Fault, MemoryStorage, Weakness};
 pub use s3::S3Storage;
 
+/// Most keys that can share one bucket delete request.
+pub(crate) const DELETE_BATCH: usize = 1000;
+
 /// The bucket.
 #[async_trait]
 pub trait ObjectStorage: Send + Sync {

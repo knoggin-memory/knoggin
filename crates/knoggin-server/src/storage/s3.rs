@@ -17,11 +17,9 @@ use aws_sdk_s3::presigning::{PresignedRequest, PresigningConfig};
 use aws_sdk_s3::types::{Delete, ObjectIdentifier};
 use knoggin_core::Timestamp;
 
-use super::{ObjectInfo, ObjectStorage, SignedRequest, StorageError};
+use super::{DELETE_BATCH, ObjectInfo, ObjectStorage, SignedRequest, StorageError};
 use crate::settings::StorageSettings;
 
-/// S3's limit on keys per delete call.
-const DELETE_BATCH: usize = 1000;
 /// Bounds of every SDK call: one try may wait this long for bytes...
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// ...and one call, with its retries, this long. A listing makes one call per page.

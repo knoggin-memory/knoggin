@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use knoggin_core::snapshot::SnapshotName;
 use knoggin_http::error::Code;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
@@ -17,6 +18,10 @@ pub mod paths {
 
     /// `POST` [`super::OpenRequest`], answers [`super::OpenAnswer`].
     pub const OPEN: &str = "/internal/v1/stores/{store_id}/open";
+    /// Refreshes the download links for one open.
+    pub const REFRESH: &str = "/internal/v1/stores/{store_id}/open/refresh";
+    /// Confirms that an uncommitted upload recovered at open authenticated.
+    pub const OPENED: &str = "/internal/v1/stores/{store_id}/opened";
     /// `POST` [`super::SnapshotsRequest`], answers [`super::UploadLink`].
     pub const SNAPSHOTS: &str = "/internal/v1/stores/{store_id}/snapshots";
     /// `POST` [`super::CommitRequest`].
@@ -33,6 +38,16 @@ pub mod paths {
     /// The `open` path of one store.
     pub fn open(store: StoreId) -> String {
         format!("/internal/v1/stores/{store}/open")
+    }
+
+    /// The download refresh path of one store.
+    pub fn refresh(store: StoreId) -> String {
+        format!("/internal/v1/stores/{store}/open/refresh")
+    }
+
+    /// The recovery confirmation path of one store.
+    pub fn opened(store: StoreId) -> String {
+        format!("/internal/v1/stores/{store}/opened")
     }
 
     /// The `snapshots` path of one store.
@@ -66,13 +81,43 @@ pub struct NameParts {
     pub sequence: u64,
 }
 
+impl From<SnapshotName> for NameParts {
+    fn from(name: SnapshotName) -> Self {
+        Self {
+            generation: name.generation(),
+            sequence: name.sequence(),
+        }
+    }
+}
+
+impl TryFrom<NameParts> for SnapshotName {
+    type Error = knoggin_core::snapshot::NameError;
+
+    fn try_from(parts: NameParts) -> Result<Self, Self::Error> {
+        Self::new(parts.generation, parts.sequence)
+    }
+}
+
 /// The body of `open`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenRequest {
+    /// The container requires and can read the chain open answer.
+    #[serde(default)]
+    pub chain_open: bool,
     /// The newest snapshot below this name, because this one could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<NameParts>,
+}
+
+/// The open and point to refresh or confirm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenPoint {
+    /// The first sequence of this open.
+    pub next_sequence: u64,
+    /// The point the open picked.
+    pub tip: NameParts,
 }
 
 /// A restore on the link: in `open`'s answer the one handed out, in a commit the one it
@@ -135,11 +180,13 @@ pub struct OpenAnswer {
     pub wrapped_key: String,
     /// The master key that wrapped it.
     pub kek_id: String,
-    /// The key of the snapshot to load, from that snapshot's own header. `None` when there
-    /// is no snapshot, or when its header gives no key: the container treats that snapshot
-    /// as unreadable.
+    /// The read key supplied by the first header of each generation in the path.
+    pub keys: Vec<GenerationKey>,
+    /// Write a new full copy after loading this path.
+    pub rebase: bool,
+    /// The host confirms this path if it authenticates. It can then be an undo point.
     #[serde(default)]
-    pub read_key: Option<KeyText>,
+    pub confirm_recovered: bool,
     /// The snapshot is a restore's target: its ID, which the restore's commit names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<RestoreLink>,
@@ -151,18 +198,32 @@ pub struct OpenAnswer {
     /// container reserves room (`room`) before it accepts a client write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_limit_bytes: Option<u64>,
-    /// The snapshot to load; `None` for a new store.
-    pub snapshot: Option<SnapshotLink>,
+    /// Full copy followed by its changes, empty for a new store.
+    pub chain: Vec<ChainLink>,
+}
+
+/// One data key on the path. A header that gives no usable key yields `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationKey {
+    /// The generation that owns the key.
+    pub generation: u64,
+    /// The data key, if it can be read from its header.
+    pub read_key: Option<KeyText>,
 }
 
 /// A snapshot to download and its signed link.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SnapshotLink {
+pub struct ChainLink {
     /// Its generation.
     pub generation: u64,
     /// Its sequence.
     pub sequence: u64,
+    /// The point this change applies to. Absent for a full copy.
+    pub prev: Option<NameParts>,
+    /// When the signed download stops working, in milliseconds since the epoch.
+    pub expires_ms: i64,
     /// Its size in the bucket.
     pub size_bytes: u64,
     /// The signed address. Secret until it expires.
@@ -171,9 +232,9 @@ pub struct SnapshotLink {
     pub headers: BTreeMap<String, String>,
 }
 
-impl fmt::Debug for SnapshotLink {
+impl fmt::Debug for ChainLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SnapshotLink")
+        f.debug_struct("ChainLink")
             .field("generation", &self.generation)
             .field("sequence", &self.sequence)
             .field("size_bytes", &self.size_bytes)
@@ -187,6 +248,9 @@ impl fmt::Debug for SnapshotLink {
 pub struct SnapshotsRequest {
     /// The sequence; the generation is the lease's.
     pub sequence: u64,
+    /// The point to extend, or no predecessor for a full copy.
+    #[serde(default)]
+    pub prev: Option<NameParts>,
     /// The exact length of the sealed file.
     pub size_bytes: u64,
 }
@@ -252,6 +316,9 @@ pub struct CommitRequest {
     /// The client of that write, at most 64 characters. Sensitive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_write_client: Option<String>,
+    /// The predecessor in the linked object name.
+    #[serde(default)]
+    pub prev: Option<NameParts>,
     /// The file's length.
     pub size_bytes: u64,
     /// The restore this open loaded, until a commit succeeds.
@@ -299,6 +366,12 @@ impl BrokerCode {
     }
 }
 
+/// A full copy or change with this name already occupies the sequence.
+pub const NAME_TAKEN: &str = "name_taken";
+
+/// The broker requires a full copy at this point.
+pub const REBASE_REQUIRED: &str = "rebase_required";
+
 /// The reason of a 429 when the hourly upload budget is used up.
 pub const UPLOAD_BUDGET: &str = "upload_budget";
 
@@ -335,30 +408,37 @@ mod tests {
             data_key: KeyText(Zeroizing::new("k".into())),
             wrapped_key: "w".into(),
             kek_id: "local:1".into(),
-            read_key: Some(KeyText(Zeroizing::new("r".into()))),
+            keys: vec![GenerationKey {
+                generation: 2,
+                read_key: Some(KeyText(Zeroizing::new("r".into()))),
+            }],
+            rebase: true,
+            confirm_recovered: false,
             restore: Some(RestoreLink {
                 id: Uuid::nil(),
                 from: "0000000002-0000000005".into(),
             }),
             forget_epoch: 4,
             quota_limit_bytes: Some(256 << 20),
-            snapshot: Some(SnapshotLink {
+            chain: vec![ChainLink {
                 generation: 2,
                 sequence: 5,
                 size_bytes: 10,
+                prev: None,
+                expires_ms: 123,
                 url: "https://x".into(),
                 headers: BTreeMap::new(),
-            }),
+            }],
         };
         let json = serde_json::to_value(&answer).unwrap();
         assert_eq!(json["nextSequence"], 1);
         assert_eq!(json["dataKey"], "k");
         assert_eq!(json["wrappedKey"], "w");
         assert_eq!(json["kekId"], "local:1");
-        assert_eq!(json["readKey"], "r");
+        assert_eq!(json["keys"][0]["readKey"], "r");
         assert_eq!(json["forgetEpoch"], 4);
         assert_eq!(json["quotaLimitBytes"], 256 << 20);
-        assert_eq!(json["snapshot"]["sizeBytes"], 10);
+        assert_eq!(json["chain"][0]["sizeBytes"], 10);
         assert_eq!(json["restore"]["from"], "0000000002-0000000005");
         assert_eq!(json["restore"]["id"], Uuid::nil().to_string());
         assert_eq!(serde_json::from_value::<OpenAnswer>(json).unwrap(), answer);
@@ -390,13 +470,14 @@ mod tests {
         assert!(serde_json::from_str::<SnapshotsRequest>(r#"{"sequence":1}"#).is_err());
         assert_eq!(
             serde_json::to_value(OpenRequest {
+                chain_open: true,
                 after: Some(NameParts {
                     generation: 1,
                     sequence: 2
                 })
             })
             .unwrap(),
-            serde_json::json!({"after": {"generation": 1, "sequence": 2}})
+            serde_json::json!({"chainOpen": true, "after": {"generation": 1, "sequence": 2}})
         );
         assert_eq!(BrokerCode::LeaseLost.as_str(), "lease_lost");
         assert_eq!(

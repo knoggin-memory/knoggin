@@ -183,6 +183,8 @@ impl LocalBackend {
         let now = (self.clock)();
         let name = Newest::from(save.name);
         self.records
+            .clone()
+            .with_owner_allowance(self.quota().is_some())
             .update(user, id, |r| {
                 r.note_forget(name, save.forget_epoch, now);
                 if r.newest.is_none_or(|n| n < name) {
@@ -233,6 +235,8 @@ impl LocalBackend {
         let retention_days = self.retention_days;
         let written = self
             .records
+            .clone()
+            .with_owner_allowance(self.quota().is_some())
             .update(user, store, |r| {
                 let outcome = match r.restore_commit_check(restored.id, restored.from.into(), now) {
                     Err(NotCommitted::Changed) => return Err(LocalCommit::Changed),

@@ -15,6 +15,11 @@ admin_emails = ["admin@test.example"]
 # The test issuer gives every subject `<subject>@test.example`.
 allowed_email_domains = ["test.example"]
 
+[limits]
+# Separate hourly allowances for the snapshot relay. Omitted values use the server defaults.
+# upload_bytes_per_hour = 1073741824
+# download_bytes_per_hour = 10737418240
+
 [log]
 level = "debug"
 format = "json"

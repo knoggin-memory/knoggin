@@ -435,7 +435,9 @@ pub fn key_socket_dir() -> TempDir {
             continue;
         };
         let path = dir.path().join("key.sock");
-        if path.as_os_str().len() <= 100
+        // The unsafe-folder case binds beneath an extra directory. Its path must
+        // fit too, so the test reaches the folder-permission check.
+        if dir.path().join("open/key.sock").as_os_str().len() <= 100
             && knoggin_http::local::check_key_socket_folders(&path, own).is_ok()
         {
             return dir;

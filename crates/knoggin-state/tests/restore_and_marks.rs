@@ -188,6 +188,67 @@ fn a_withdrawn_restore_leaves_no_trace() {
 }
 
 #[test]
+fn a_restarted_restore_driver_can_withdraw_and_restore_the_previous_undo() {
+    let mut r = record();
+    let first = ask(n(1, 3));
+    r.begin_restore(&first, T0).unwrap();
+    r.note_open(n(2, 1), true);
+    r.finish_restore(first.id, n(2, 1), Some(n(1, 9)), 0, T0, 7)
+        .unwrap();
+    let previous = r.last_restore.clone();
+    let undo = RestoreAsk {
+        undoes: Some(first.id),
+        ..ask(n(1, 9))
+    };
+    r.begin_restore(&undo, T0 + MIN).unwrap();
+
+    let mut r: StoreRecord = serde_json::from_slice(&serde_json::to_vec(&r).unwrap()).unwrap();
+    assert!(r.withdraw_restore(undo.id, None, T0 + MIN));
+    assert_eq!(r.last_restore, previous);
+    assert!(r.restore.is_none());
+    r.begin_restore(&undo, T0 + MIN).unwrap();
+}
+
+#[test]
+fn kept_paths_charge_each_file_once_and_transfers_released_charges() {
+    use knoggin_core::Timestamp;
+    use knoggin_core::snapshot::SnapshotObject;
+
+    let mut r = record();
+    let keeper = keeper(KeeperId::Local);
+    let names = [n(1, 1), n(1, 2), n(2, 1)];
+    let objects: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| SnapshotObject {
+            name: name.name().unwrap(),
+            prev: i.checked_sub(1).and_then(|j| names[j].name()),
+            last_modified: Timestamp::from_millis(T0),
+            size_bytes: 100 + i as u64,
+        })
+        .collect();
+    r.keep(names[1], keeper, 0, T0).unwrap();
+    r.keep(names[2], keeper, 0, T0).unwrap();
+    r.recount_kept(&objects, T0).unwrap();
+    assert_eq!(r.kept_bytes, 303);
+    assert_eq!(
+        r.marks.iter().map(|m| m.counted_bytes).collect::<Vec<_>>(),
+        [201, 102]
+    );
+    assert!(
+        r.recount_kept(&objects[1..], T0).is_none(),
+        "missing shared base"
+    );
+    assert_eq!(r.kept_bytes, 303);
+    r.release(names[1], keeper.by, T0);
+    r.recount_kept(&objects, T0).unwrap();
+    assert_eq!(r.kept_bytes, 303);
+    r.release(names[2], keeper.by, T0);
+    r.recount_kept(&objects, T0).unwrap();
+    assert_eq!(r.kept_bytes, 0);
+}
+
+#[test]
 fn only_a_person_brings_forgotten_memories_back() {
     let mut r = record();
     r.note_forget(n(1, 5), 1, T0);
@@ -418,10 +479,31 @@ fn marks_that_protect_nothing_are_dropped() {
         r.marks.iter().map(|m| m.name).collect::<Vec<_>>(),
         [n(1, 6)]
     );
-    // A deleted mark stays an hour past its time, for the pass that removes the snapshot.
+    // The grace hour protects an in-flight delete. A file on a retained path still
+    // needs its marker after that hour, even though it no longer represents a point.
+    assert!(r.missing_delete_marks(&[], T0 + DAY + HOUR).is_empty());
+    let name = n(1, 6).name().unwrap();
+    r.drop_confirmed_delete_marks(&[name], T0 + DAY + HOUR);
     r.drop_spent_marks(T0 + DAY + HOUR);
     assert_eq!(r.marks.len(), 1);
     r.drop_spent_marks(T0 + DAY + HOUR + 1);
+    let file = knoggin_core::snapshot::SnapshotObject {
+        name,
+        prev: Some(n(1, 5).name().unwrap()),
+        last_modified: knoggin_core::Timestamp::from_millis(T0),
+        size_bytes: 1,
+    };
+    let later = T0 + DAY + HOUR + 1;
+    assert!(r.missing_delete_marks(&[file], later).is_empty());
+    let successor = knoggin_core::snapshot::SnapshotObject {
+        name: n(1, 7).name().unwrap(),
+        prev: Some(name),
+        ..file
+    };
+    assert!(r.missing_delete_marks(&[successor], later).is_empty());
+    assert!(r.snapshot_removed(n(1, 6), later));
+    assert_eq!(r.missing_delete_marks(&[], later), [name]);
+    r.drop_confirmed_delete_marks(&[name], later);
     assert!(r.marks.is_empty());
 }
 

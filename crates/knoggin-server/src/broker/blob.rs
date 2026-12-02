@@ -16,7 +16,7 @@ use knoggin_http::ctx::headers;
 use knoggin_http::error::Code;
 
 use super::api::paths;
-use super::{Broker, BrokerError, check, held_store, storage_failed};
+use super::{Broker, BrokerError, check_call, held_store, storage_failed};
 use crate::link::PeerAddr;
 use crate::link::idle_limited;
 use crate::storage::names;
@@ -109,7 +109,7 @@ pub(super) async fn blob(
     if method != Method::GET && method != Method::PUT {
         return Err(BrokerError::api(Code::NotFound));
     }
-    let checked = check(&broker, peer, req.headers()).await?;
+    let checked = check_call(&broker, peer, req.headers(), method != Method::GET).await?;
     let refused = BrokerError::invalid;
     // The raw path, before any decoding: one pattern and nothing else.
     let key = req
@@ -118,8 +118,11 @@ pub(super) async fn blob(
         .strip_prefix(paths::BLOB_PREFIX)
         .ok_or_else(refused)?
         .to_owned();
-    let (store, _) = names::parse_snapshot_key(&key).ok_or_else(refused)?;
+    let (store, file) = names::parse_snapshot_key(&key).ok_or_else(refused)?;
     let record = held_store(&broker, &checked, &store.to_string()).await?;
+    if method == Method::PUT && file.name.generation() != checked.lease.value.generation {
+        return Err(BrokerError::api(Code::NotFound));
+    }
     // The hourly download budget belongs to the store's account.
     let owner = record.value.account();
     let (query, signed_names) =

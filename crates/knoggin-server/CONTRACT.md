@@ -7,7 +7,7 @@ and launchers: what exists and how the pieces fit.
 
 | Module | Offers |
 | --- | --- |
-| `settings` | `RouterSettings` (`trusted_proxies`, `image_digest`, `limits: RouterLimits` (with `stored_bytes_per_user`, `stored_bytes_per_shared_app`), `storage`, `retention`, `containers`, `internal`, `rollout`, `log_level`; `upload_bytes_per_hour()`), `StorageSettings`, `RetentionSettings`, `ContainerSettings` (`memory_limit_bytes()`), `InternalSettings` (`secret: InternalSecret`, `cert` PEM, `key: SecretText`), `KeySettings` (`Kms`/`KeyFile`), `LauncherSettings` (`Ecs`/`Docker`/`Kubernetes`), `KubernetesSettings` (`validate()`; items `NodeLabel`, `Toleration` parse from `key=value`, `key=value:Effect`, `key:Effect`), `LauncherServiceSettings`, `RolloutSettings`, `RateSetting`, `SecretText`, `Cidr` (`contains` canonicalizes, `overlaps`), `store_budget(memory_limit_bytes)`, `MODEL_RESERVE_BYTES` |
+| `settings` | `RouterSettings` (`trusted_proxies`, `image_digest`, `limits: RouterLimits` (with `stored_bytes_per_user`, `stored_bytes_per_shared_app`), `storage`, `retention`, `containers`, `internal`, `rollout`, `log_level`; `upload_bytes_per_hour()`, `download_bytes_per_hour()`), `StorageSettings`, `RetentionSettings`, `ContainerSettings` (`memory_limit_bytes()`), `InternalSettings` (`secret: InternalSecret`, `cert` PEM, `key: SecretText`), `KeySettings` (`Kms`/`KeyFile`), `LauncherSettings` (`Ecs`/`Docker`/`Kubernetes`), `KubernetesSettings` (`validate()`; items `NodeLabel`, `Toleration` parse from `key=value`, `key=value:Effect`, `key:Effect`), `LauncherServiceSettings`, `RolloutSettings`, `RateSetting`, `SecretText`, `Cidr` (`contains` canonicalizes, `overlaps`), `store_budget(memory_limit_bytes)`, `MODEL_RESERVE_BYTES` |
 | `link` | Secrets: `InternalSecret::launch_secret(id)`, `LaunchSecret::{router_token, container_token, hello_proof, check_proof, from_hex, to_hex}`, `Token::{matches, bearer, expose}`, `Nonce`, `CertPin::{of, matches}` (+`FromStr`/`Display`). Certificates: `ServerIdentity::{for_container, from_pem, pin}`, `new_internal_cert(now)` (for `admin internal-cert`). TLS: `server_config`, `pinned_client_config`, `hello_client_config`. Clients: `Peers` (ID to address and pin), `forwarding_client(peers)`, `router_client(pin, local_address)`, `fetch_unpinned(addr, id, request)` (the `hello` call, answer capped at `MAX_ANSWER_BYTES`). Listener: `serve_tls(listener, tls, router, admit, shutdown)` with `PeerAddr` in every request. Calls: `verify_container_call`, `verify_router_call`, `write_container_call`, `write_router_call`. Bodies: `link::api` (`HelloAnswer`, `ClaimRequest`/`ClaimSettings`/`ClaimLimits`, `ParkRequest`, `StatusAnswer`/`StoreReport`/`StoreLock`/`Counters`, `ContainerPhase`, `PROTOCOLS`, `shared_protocol`, `paths`) |
 | `storage` | `ObjectStorage`, `ObjectInfo`, `SignedRequest`, `StorageError`; `names` (`snapshot_prefix`, `store_prefix`, `snapshot_key`, `parse_snapshot_key` (strict, for the blob route's raw path), `name_in`, `SELFTEST`); `S3Storage::{connect, from_sdk_config, from_conf, s3_config}`; `MemoryStorage::{start(clock), without_delete, endpoint, bucket, set_fault, insert, get, remove, keys, seen}` (`without_delete` is a handle on the same bucket whose deletes are refused, as a router's key is) with `Fault::{None, Fail, Stall, Gone, Answer(status)}` |
 | `launcher` | `Launcher` (`launch`, `describe`, `list`, `stop`), `ContainerSpec`, `LaunchHandle`, `ContainerInfo` (`RunState`, `Ended { reason: EndReason, exit_code }`), `ContainerEnv` (`to_vars`, `from_lookup`, `env_names`), `LogLevel`, `LaunchError`, `BuildInfo::{new, compare, is_newer_than}` (semantic versions) |
@@ -59,8 +59,7 @@ Outside the crate: `knoggin_http::ctx::headers::{CONTAINER_ID, INTERNAL_STATUS}`
   writes is the holder asks it to park (`moved`) and answers 503.
 - **Signed links.** `ObjectStorage::presign_put_new` / `presign_get` with
   `Duration::from_secs(s.storage.link_ttl_seconds)` and `now`. The container sends a
-  `SignedRequest` exactly as given (method, URL, every header). `names::snapshot_key(store,
-  name)` is the only way to build a key.
+  `SignedRequest` exactly as given (method, URL, every header). `names::file_key(store, file)` builds either a full copy or a change key. Open returns the full copy and each linked change, plus one read key per generation. The holder can refresh the same path without making a new write key.
 - **Memory budget.** `settings::store_budget(memory_limit_bytes)` on both sides; the broker's
   `sizeBytes` bound is twice `store_budget(containers.memory_limit_bytes())`. A container
   budgets on the smaller of its claim's `memory_limit_bytes` and its own cgroup limit.
@@ -157,10 +156,11 @@ other path as a forwarded store request (`RequestContext::write_internal_headers
 ```rust
 let peers = PeerLimits::new(clock.clone());          // keep it: the listener's admit uses it too
 let router = broker::broker_router(BrokerConfig {
-    secret, leases, stores, keys, storage, clock,
+    secret, leases, meta, stores, keys, storage, clock,
     link_ttl: Duration::from_secs(s.storage.link_ttl_seconds),
     memory_limit_bytes: s.containers.memory_limit_bytes(),
     upload_bytes_per_hour: s.upload_bytes_per_hour(),
+    download_bytes_per_hour: s.download_bytes_per_hour(),
     retention_days: s.retention.days, // a restore that waited longer is dropped at open
     stored_bytes_per_user: s.limits.stored_bytes_per_user,             // None: no cap
     stored_bytes_per_shared_app: s.limits.stored_bytes_per_shared_app, // None: no cap

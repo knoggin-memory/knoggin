@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use knoggin_core::StoreId;
-use knoggin_core::snapshot::SnapshotObject;
+use knoggin_core::snapshot::{SnapshotName, SnapshotObject};
 use knoggin_http::ApiError;
 use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
 use knoggin_state::record::{LeaseState, Slot, StoreRecord};
@@ -185,15 +185,14 @@ impl SnapshotPlace for RouterPlace {
         })?;
         Ok(listed
             .iter()
-            .filter_map(|o| {
-                Some(SnapshotObject {
-                    name: names::name_in(&prefix, &o.key)?,
-                    prev: None,
-                    last_modified: o.last_modified,
-                    size_bytes: o.size,
-                })
-            })
+            .filter_map(|o| names::listed(&prefix, o))
             .collect())
+    }
+
+    async fn snapshot_exists(&self, store: StoreId, name: SnapshotName) -> Result<bool, ApiError> {
+        names::snapshot_exists(&*self.fleet.storage, store, name)
+            .await
+            .map_err(|_| ApiError::unavailable(2))
     }
 
     async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError> {

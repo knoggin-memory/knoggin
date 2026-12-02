@@ -446,6 +446,8 @@ enum SnapshotCommand {
         file: PathBuf,
         #[arg(long)]
         out: PathBuf,
+        #[arg(long)]
+        chain_dir: Option<PathBuf>,
     },
 }
 
@@ -667,8 +669,14 @@ async fn dispatch(cli: Cli, env: &Env, warnings: Vec<&'static str>) -> anyhow::R
             ctx.print(&v, || flat_text(&v));
             Ok(0)
         }
-        Command::Admin(AdminCommand::Snapshot(SnapshotCommand::Export { file, out })) => {
-            let lines = transfer::snapshot_export(&config, &ctx.home, &file, &out).await?;
+        Command::Admin(AdminCommand::Snapshot(SnapshotCommand::Export {
+            file,
+            out,
+            chain_dir,
+        })) => {
+            let lines =
+                transfer::snapshot_export(&config, &ctx.home, &file, chain_dir.as_deref(), &out)
+                    .await?;
             ctx.print(
                 &json!({ "out": out.display().to_string(), "lines": lines }),
                 || format!("Wrote {} ({lines} lines).", out.display()),
@@ -1666,11 +1674,20 @@ fn admin_snapshot_line(i: &Value) -> String {
         Some(p) => format!("  on {p}"),
         None => String::new(),
     };
+    let path = i["chain"].as_array().filter(|p| p.len() > 1).map_or_else(
+        || i["path"].as_str().unwrap_or("").to_owned(),
+        |p| {
+            p.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        },
+    );
     format!(
         "{}  {}{prev}  {}  {} bytes  {}  {}{removed}{}",
         i["name"].as_str().unwrap_or(""),
         i["storage"].as_str().unwrap_or(""),
-        i["path"].as_str().unwrap_or(""),
+        path,
         i["sizeBytes"],
         i["lastModified"].as_str().unwrap_or(""),
         i["retainedBecause"]

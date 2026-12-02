@@ -7,7 +7,8 @@ use std::str::FromStr;
 
 pub use knoggin_core::snapshot::MarkKind;
 use knoggin_core::snapshot::{
-    AbandonedName, BEFORE_RESTORE_HELD, HOUR_MS, Mark as ThinMark, SnapshotName, UNDO_WINDOW_MS,
+    AbandonedName, BEFORE_RESTORE_HELD, HOUR_MS, Mark as ThinMark, RetainedBecause, SnapshotName,
+    SnapshotObject, ThinRules, UNDO_WINDOW_MS, thin_protecting,
 };
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
@@ -347,6 +348,50 @@ pub(crate) struct ForgetFields<'a> {
 }
 
 impl ForgetFields<'_> {
+    pub(crate) fn thin_snapshots(
+        &self,
+        marks: &[Mark],
+        writer: Option<&SnapshotWriter>,
+        grants: &[SnapshotGrant],
+        objects: &[SnapshotObject],
+        retention_days: u32,
+        now: Timestamp,
+    ) -> Vec<Option<RetainedBecause>> {
+        let now_ms = now.millis();
+        let pending = self.not_due_firsts(now_ms);
+        let names: Vec<_> = objects.iter().map(|o| o.name).collect();
+        let abandoned = self.abandoned_names(&names, now_ms);
+        let marks = thin_marks(marks, now_ms);
+        let rules = ThinRules {
+            newest: self.newest.and_then(Newest::name),
+            restore: self.restore.and_then(|r| r.target.name()),
+            floor: self.floor_at(now_ms).and_then(Newest::name),
+            pending: &pending,
+            marks: &marks,
+            abandoned: &abandoned,
+            retention_days,
+        };
+        let protected: Vec<_> = grants
+            .iter()
+            .map(|g| g.name)
+            .filter(|name| self.newest.is_none_or(|newest| *name > newest))
+            .chain(writer.into_iter().flat_map(|w| {
+                w.candidates.iter().map(|g| g.name).chain(
+                    [
+                        w.recovered.map(|g| g.name),
+                        w.head.map(|f| f.tip),
+                        w.previous.map(|f| f.tip),
+                    ]
+                    .into_iter()
+                    .flatten(),
+                )
+            }))
+            .filter_map(Newest::name)
+            .filter(|n| !abandoned.iter().any(|a| a.name == *n))
+            .collect();
+        thin_protecting(objects, &rules, now, &protected)
+    }
+
     /// Every purge that is not folded yet: the pending ones and a lowered floor's return.
     fn purges(&self) -> impl Iterator<Item = &PendingPurge> {
         self.pending.iter().chain(self.floor_again.as_ref())
@@ -593,6 +638,11 @@ pub struct Mark {
 }
 
 impl Mark {
+    fn past_delete_grace(&self, listed_at_ms: i64) -> bool {
+        self.delete_due_ms
+            .is_some_and(|due| listed_at_ms > due.saturating_add(HOUR_MS))
+    }
+
     /// Whether someone keeps the snapshot at `now_ms`.
     pub fn kept_at(&self, now_ms: i64) -> bool {
         self.keepers.iter().any(|k| k.live_at(now_ms))
@@ -777,6 +827,47 @@ pub struct ChainFigures {
     pub generations: u32,
 }
 
+/// The exact object for which the current broker holder received a write link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotGrant {
+    /// The granted name.
+    pub name: Newest,
+    /// The granted predecessor, if this is a change file.
+    pub prev: Option<Newest>,
+}
+
+/// Upload receipts for one open, kept beside the store ID index so a blocked store
+/// commit can still leave a recoverable upload. No key or signed address is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SnapshotGrants {
+    pub holder: Holder,
+    pub first: Newest,
+    pub grants: Vec<SnapshotGrant>,
+}
+
+impl Record for SnapshotGrants {}
+
+/// The broker's bounded write and recovery state. No key or signed address is stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotWriter {
+    /// The first name of this open. An older open may still hold signed links.
+    pub first: Newest,
+    /// The path the writer loaded or last committed.
+    pub head: Option<ChainFigures>,
+    /// The latest commit's parent, for one retry after a lost upload answer.
+    pub previous: Option<ChainFigures>,
+    /// A fresh key in a generation already on the path requires a full copy.
+    pub must_full: bool,
+    /// The recovered, uncommitted normal point, also the undo point of a restore.
+    pub recovered: Option<SnapshotGrant>,
+    /// The container authenticated the recovered point before serving it.
+    #[serde(default)]
+    pub recovered_verified: bool,
+    /// Other completed uploads seen at open, eligible for bounded corruption fallback.
+    #[serde(default)]
+    pub candidates: Vec<SnapshotGrant>,
+}
+
 /// A full copy that a forget waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebaseDue {
@@ -937,9 +1028,15 @@ pub struct StoreRecord {
     /// set; only the restore methods write either.
     #[serde(default)]
     pub last_restore: Option<StoreRestore>,
+    /// Last restore before a waiting request that may still be withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_restore: Option<StoreRestore>,
     /// Figures of the newest chain, updated at every commit.
     #[serde(default)]
     pub chain: Option<ChainFigures>,
+    /// Snapshot links and the write path of the current broker holder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_writer: Option<SnapshotWriter>,
     /// Set while a forget waits for its full copy.
     #[serde(default)]
     pub rebase: Option<RebaseDue>,
@@ -988,7 +1085,9 @@ impl StoreRecord {
             kept_bytes: 0,
             marks: Vec::new(),
             last_restore: None,
+            previous_restore: None,
             chain: None,
+            snapshot_writer: None,
             rebase: None,
         }
     }
@@ -1380,6 +1479,13 @@ impl StoreRecord {
             })
             .chain([self.newest, self.restore.and_then(|r| r.opened_after)])
             .flatten()
+            .chain(self.snapshot_writer.iter().flat_map(|w| {
+                std::iter::once(Newest {
+                    sequence: w.first.sequence.saturating_sub(1),
+                    ..w.first
+                })
+                .chain(w.candidates.iter().map(|g| g.name))
+            }))
             .filter(|x| x.generation == generation)
             .map(|x| x.sequence);
         listed.into_iter().chain(named).max().map_or(1, |s| s + 1)
@@ -1401,6 +1507,7 @@ impl StoreRecord {
             r.opened_after = Some(r.opened_after.map_or(after, |a| a.min(after)));
             if let Some(last) = self.last_restore.as_mut().filter(|l| l.state.unfinished()) {
                 last.state = RestoreState::Running;
+                self.previous_restore = None;
             }
         }
     }
@@ -1655,6 +1762,7 @@ impl StoreRecord {
     fn note_asked(&mut self, ask: &RestoreAsk, mut recent: Vec<i64>, now_ms: i64) {
         recent.push(now_ms);
         recent.drain(..recent.len().saturating_sub(RESTORES_PER_HOUR));
+        self.previous_restore.clone_from(&self.last_restore);
         self.last_restore = Some(StoreRestore {
             id: ask.id,
             target: ask.target,
@@ -1698,6 +1806,7 @@ impl StoreRecord {
             self.mark_before_restore(before, until, now_ms);
         }
         let undid = self.restore_committed(target, name, epoch, now_ms);
+        self.previous_restore = None;
         if let Some(last) = self.last_restore.as_mut() {
             last.before = before;
         }
@@ -1749,13 +1858,15 @@ impl StoreRecord {
         {
             return false;
         }
+        let previous = self.previous_restore.take().or(earlier);
         self.cancel_restore(Some(now_ms));
-        self.last_restore = earlier;
+        self.last_restore = previous;
         true
     }
 
     fn end_restore(&mut self, state: RestoreState, reason: Option<&str>, now_ms: Option<i64>) {
         self.abandon_restore(now_ms);
+        self.previous_restore = None;
         if let Some(last) = self.last_restore.as_mut().filter(|l| l.state.unfinished()) {
             last.state = state;
             last.reason = reason.map(str::to_owned);
@@ -1764,6 +1875,23 @@ impl StoreRecord {
     }
 
     // The marks. `kept_bytes` counts what kept marks hold; only these methods change it.
+
+    /// The retention label of each file in listing order.
+    pub fn thin_snapshots(
+        &self,
+        objects: &[SnapshotObject],
+        retention_days: u32,
+        now: Timestamp,
+    ) -> Vec<Option<RetainedBecause>> {
+        self.fields().thin_snapshots(
+            &self.marks,
+            self.snapshot_writer.as_ref(),
+            &[],
+            objects,
+            retention_days,
+            now,
+        )
+    }
 
     /// The marks as thinning reads them at `now_ms`.
     pub fn thin_marks(&self, now_ms: i64) -> Vec<ThinMark> {
@@ -1888,8 +2016,85 @@ impl StoreRecord {
         self.drop_spent_marks(now_ms);
     }
 
-    /// Drops the marks that protect nothing at `now_ms`: below the floor; deleted more than
-    /// an hour ago; or not deleted, kept by nobody, and past their keep-until time. Keepers
+    /// Assigns shared path bytes to the first charged mark that reaches each file.
+    /// Incomplete listings leave the previous charges intact.
+    pub fn recount_kept(&mut self, objects: &[SnapshotObject], now_ms: i64) -> Option<()> {
+        use knoggin_core::snapshot::{SnapshotFile, path};
+        let files: Vec<_> = objects
+            .iter()
+            .map(|o| SnapshotFile {
+                name: o.name,
+                prev: o.prev,
+            })
+            .collect();
+        let sizes: std::collections::BTreeMap<_, _> =
+            objects.iter().map(|o| (o.name, o.size_bytes)).collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut charges = Vec::with_capacity(self.marks.len());
+        for mark in &self.marks {
+            let charge = if mark.counts_at(now_ms) {
+                path(&files, mark.name.name()?)?
+                    .into_iter()
+                    .filter(|file| seen.insert(file.name))
+                    .map(|file| sizes[&file.name])
+                    .fold(0, u64::saturating_add)
+            } else {
+                0
+            };
+            charges.push(charge);
+        }
+        self.kept_bytes = charges.iter().copied().fold(0, u64::saturating_add);
+        for (mark, charge) in self.marks.iter_mut().zip(charges) {
+            mark.counted_bytes = charge;
+        }
+        Some(())
+    }
+
+    /// Whether a removal deadline has passed, even when a later point still uses the file.
+    pub fn snapshot_removed(&self, name: Newest, now_ms: i64) -> bool {
+        self.marks
+            .iter()
+            .any(|m| m.name == name && m.delete_due_ms.is_some_and(|due| due <= now_ms))
+    }
+
+    /// Old removal markers whose files can be checked for absence. A listed successor
+    /// naming the file still needs it, even if the listing skipped the file itself.
+    /// `listed_at_ms` is the time before the listing was requested.
+    pub fn missing_delete_marks(
+        &self,
+        objects: &[SnapshotObject],
+        listed_at_ms: i64,
+    ) -> Vec<SnapshotName> {
+        self.marks
+            .iter()
+            .filter_map(|m| {
+                let name = m.name.name()?;
+                (m.past_delete_grace(listed_at_ms)
+                    && !objects
+                        .iter()
+                        .any(|o| o.name == name || o.prev == Some(name)))
+                .then_some(name)
+            })
+            .collect()
+    }
+
+    /// Clears markers for the exact names confirmed absent in a follow-up lookup.
+    pub fn drop_confirmed_delete_marks(&mut self, missing: &[SnapshotName], listed_at_ms: i64) {
+        let mut freed = 0u64;
+        self.marks.retain(|m| {
+            let gone = m.past_delete_grace(listed_at_ms)
+                && m.name.name().is_some_and(|name| missing.contains(&name));
+            if gone {
+                freed = freed.saturating_add(m.counted_bytes);
+            }
+            !gone
+        });
+        self.kept_bytes = self.kept_bytes.saturating_sub(freed);
+    }
+
+    /// Drops the marks that protect nothing at `now_ms`: below the floor, or kept by
+    /// nobody and past their keep-until time. A removal marker stays while its file exists,
+    /// since a later point may still use that file. Keepers
     /// whose time is over are dropped, and a mark that no longer counts (`Mark::counts_at`:
     /// nobody, or only a server operator, keeps it) no longer counts toward `kept_bytes`.
     /// Every writer of the record calls it.
@@ -1898,17 +2103,18 @@ impl StoreRecord {
         let mut freed = 0u64;
         self.marks.retain_mut(|m| {
             m.keepers.retain(|k| k.live_at(now_ms));
-            let protects = !floor.is_some_and(|f| m.name < f)
-                && match m.delete_due_ms {
-                    Some(t) => now_ms <= t.saturating_add(HOUR_MS),
-                    None => !m.keepers.is_empty() || m.keep_until_ms.is_some_and(|t| now_ms < t),
-                };
+            let below_floor = floor.is_some_and(|f| m.name < f);
+            if below_floor {
+                m.keepers.clear();
+            }
+            let protects = !below_floor
+                && (!m.keepers.is_empty() || m.keep_until_ms.is_some_and(|t| now_ms < t));
             if !protects || !m.counts_at(now_ms) {
                 freed = freed.saturating_add(m.counted_bytes);
                 m.counted_bytes = 0;
                 m.owner_charge_id = None;
             }
-            protects
+            protects || m.delete_due_ms.is_some()
         });
         self.kept_bytes = self.kept_bytes.saturating_sub(freed);
     }

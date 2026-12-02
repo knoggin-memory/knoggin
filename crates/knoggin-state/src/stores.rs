@@ -6,16 +6,17 @@ use std::sync::Arc;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{Sensitive, StoreId, UserId};
 
-use crate::db::{Cond, StateDb, StateError, Write};
+use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::Leases;
 use crate::members::Members;
 use crate::record::{
-    Account, AppEvent, Lease, LeaseState, Member, ParkReason, Slot, SnapshotText, StoreKind,
-    StoreRecord, StoreRef, User, UserRef, Versioned, decode,
+    Account, AppEvent, Holder, Lease, LeaseState, Member, Newest, ParkReason, Slot, SnapshotGrant,
+    SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef, Versioned,
+    decode,
 };
 use crate::seal::FieldKeys;
-use crate::typed::{self, RETRIES, after_put, put, read, read_all};
+use crate::typed::{RETRIES, after_put, put, read, read_all, write_update};
 use crate::users::{NewStore, Users};
 
 /// A user has at most this many apps, counting those that are scheduled for deletion.
@@ -29,12 +30,24 @@ pub const MAX_APP_NAME_CHARS: usize = 64;
 pub struct Stores {
     db: Arc<dyn StateDb>,
     keys: Arc<FieldKeys>,
+    owner_allowance: bool,
 }
 
 impl Stores {
     /// Over `db`, sealing with `keys`.
     pub fn new(db: Arc<dyn StateDb>, keys: Arc<FieldKeys>) -> Self {
-        Self { db, keys }
+        Self {
+            db,
+            keys,
+            owner_allowance: false,
+        }
+    }
+
+    /// Enlists quota-relevant growth in the Owner allowance transaction, including
+    /// producers that perform their own reservation and rollback checks.
+    pub fn with_owner_allowance(mut self, capped: bool) -> Self {
+        self.owner_allowance = capped;
+        self
     }
 
     /// A store by ID through its ID index. Retry if it moved while being read.
@@ -99,6 +112,97 @@ impl Stores {
             &id.to_string(),
         )
         .await
+    }
+
+    /// The upload receipts belonging to this exact store open.
+    pub async fn snapshot_grants(
+        &self,
+        record: &StoreRecord,
+    ) -> Result<Vec<SnapshotGrant>, StateError> {
+        let Some((holder, writer)) = record.holder.zip(record.snapshot_writer.as_ref()) else {
+            return Ok(Vec::new());
+        };
+        read_snapshot_grants(&*self.db, record.id, holder, writer.first).await
+    }
+
+    /// Registers an exact object before its link is returned. A name already granted
+    /// with a different predecessor returns false. An older open cannot replace a
+    /// newer open's receipts, and the ID-index condition fences erasure and moves.
+    pub async fn register_snapshot_grant(
+        &self,
+        store: StoreId,
+        holder: Holder,
+        first: Newest,
+        grant: SnapshotGrant,
+    ) -> Result<bool, StateError> {
+        let pk = keys::store(store);
+        let sk = keys::SNAPSHOT_GRANTS;
+        for _ in 0..RETRIES {
+            let index = read::<UserRef>(&*self.db, None, &pk, ONE)
+                .await?
+                .ok_or(StateError::NotFound)?;
+            let current = self
+                .get_of(index.value.user_id, store)
+                .await?
+                .ok_or(StateError::NotFound)?;
+            if current.value.deleted_at_ms.is_some()
+                || current.value.holder != Some(holder)
+                || current
+                    .value
+                    .snapshot_writer
+                    .as_ref()
+                    .is_none_or(|w| w.first != first)
+            {
+                return Err(StateError::Conflict);
+            }
+            let before = read::<SnapshotGrants>(&*self.db, None, &pk, sk).await?;
+            if before.as_ref().is_some_and(|r| {
+                r.value.first > first || r.value.first == first && r.value.holder != holder
+            }) {
+                return Err(StateError::Conflict);
+            }
+            let mut next = before
+                .as_ref()
+                .filter(|r| r.value.first == first)
+                .map_or_else(
+                    || SnapshotGrants {
+                        holder,
+                        first,
+                        grants: Vec::new(),
+                    },
+                    |r| r.value.clone(),
+                );
+            if let Some(old) = next.grants.iter().find(|g| g.name == grant.name) {
+                return Ok(*old == grant);
+            }
+            // A host saves one snapshot at a time. Keep a few additional grants while
+            // broker calls are in flight, with a bounded record on disk.
+            const RECENT: usize = 8;
+            if next.grants.len() == RECENT {
+                next.grants.remove(0);
+            }
+            next.grants.push(grant);
+            let cond = before.as_ref().map_or(Cond::Absent, Versioned::cond);
+            let write = put(
+                None,
+                pk.clone(),
+                sk.to_owned(),
+                &next,
+                before.as_ref(),
+                cond,
+                None,
+            )?;
+            match self
+                .db
+                .write(vec![Write::check(&pk, ONE, index.cond()), write])
+                .await
+            {
+                Ok(()) => return Ok(true),
+                Err(StateError::Conflict) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(StateError::Conflict)
     }
 
     /// The name and note set on snapshot `name` of `store`, if any.
@@ -234,31 +338,111 @@ impl Stores {
         decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
         extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
     ) -> Result<(R, Versioned<StoreRecord>), E> {
+        self.update_with_allowance(user, id, decide, extra, |_, _| None)
+            .await
+    }
+
+    /// Updates a store and optionally checks its candidate account usage against a limit.
+    /// `allowance` supplies a limit and the error to return if the candidate exceeds it.
+    pub async fn update_with_allowance<R, E: From<StateError>>(
+        &self,
+        user: UserId,
+        id: StoreId,
+        mut decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
+        extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
+        allowance: impl Fn(&StoreRecord, &StoreRecord) -> Option<(u64, E)>,
+    ) -> Result<(R, Versioned<StoreRecord>), E> {
         // The item version can start over if ownership moves away and then back.
         let index = self.owned_index(user, id).await?;
-        typed::update_with(
-            &*self.db,
-            Some(&self.keys),
-            &keys::user_stores(user),
-            &id.to_string(),
-            decide,
-            |current, new| {
-                let old = &current.value;
-                if old.id != new.id
-                    || old.user_id != new.user_id
-                    || old.kind != new.kind
-                    || old.name != new.name
-                {
-                    return Err(StateError::Invalid(
-                        "a store's identity or name changed outside rename",
-                    ));
-                }
-                let mut writes = extra(current, new)?;
-                writes.push(Write::check(keys::store(id), ONE, index.cond()));
-                Ok(writes)
-            },
-        )
-        .await
+        let pk = keys::user_stores(user);
+        let sk = id.to_string();
+        for _ in 0..RETRIES {
+            let current = self.get_of(user, id).await?.ok_or(StateError::NotFound)?;
+            let old = &current.value;
+            let mut new = old.clone();
+            let result = decide(&mut new)?;
+            if old.id != new.id
+                || old.user_id != new.user_id
+                || old.kind != new.kind
+                || old.name != new.name
+            {
+                return Err(StateError::Invalid(
+                    "a store's identity or name changed outside rename",
+                )
+                .into());
+            }
+            let allowance = allowance(old, &new);
+            let mut writes = extra(&current, &new)?;
+            writes.push(Write::check(keys::store(id), ONE, index.cond()));
+            writes.extend(
+                self.owner_growth_guard(old, &new, allowance.is_some())
+                    .await?,
+            );
+            let mut usage = new.used_bytes();
+            if let Account::Owner(owner) = new.account()
+                && allowance.is_some()
+            {
+                usage = self
+                    .list(owner)
+                    .await?
+                    .iter()
+                    .filter(|r| r.value.id != id && r.value.account() == Account::Owner(owner))
+                    .map(|r| r.value.used_bytes())
+                    .fold(usage, u64::saturating_add);
+            }
+            if let Some((limit, refused)) = allowance
+                && usage > limit
+            {
+                return Err(refused);
+            }
+            match write_update(
+                &*self.db,
+                Some(&self.keys),
+                (&pk, &sk),
+                &current,
+                new,
+                writes,
+            )
+            .await
+            {
+                Ok(after) => return Ok((result, after)),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StateError::Unavailable("the record kept changing".into()).into())
+    }
+
+    /// Read the owner's fence before summing usage. Positive growth and admission
+    /// advance it atomically with the store, so sibling growth forces a retry.
+    async fn owner_growth_guard(
+        &self,
+        old: &StoreRecord,
+        new: &StoreRecord,
+        checking_allowance: bool,
+    ) -> Result<Option<Write>, StateError> {
+        let Account::Owner(owner) = new.account() else {
+            return Ok(None);
+        };
+        let credited_before = if old.account() == new.account() {
+            old.used_bytes()
+        } else {
+            0
+        };
+        if !checking_allowance && (!self.owner_allowance || new.used_bytes() <= credited_before) {
+            return Ok(None);
+        }
+        let pk = keys::user(owner);
+        let sk = keys::OWNER_ALLOWANCE;
+        let cond = self
+            .db
+            .get(&pk, sk)
+            .await?
+            .map_or(Cond::Absent, |item| Cond::Version(item.version));
+        Ok(Some(Write::put(
+            Item::new(pk, sk, serde_json::json!({})),
+            cond,
+        )))
     }
 
     /// Marks the store deleted at `at`, keeping an earlier mark, and gives back the room
@@ -338,6 +522,9 @@ impl Stores {
             }
             value.name = name.clone();
             let more = extra(&current, &value)?;
+            let guard = self
+                .owner_growth_guard(&current.value, &value, false)
+                .await?;
             let w = put(
                 Some(&self.keys),
                 keys::user_stores(user),
@@ -350,6 +537,7 @@ impl Stores {
             let after = after_put(value, &w, Some(current.version));
             let mut writes = vec![w, Write::check(keys::store(id), ONE, index.cond())];
             writes.extend(more);
+            writes.extend(guard);
             if old_hash != new_hash {
                 writes.push(Write::delete(&names, &old_hash, Cond::Any));
                 writes.push(put(
@@ -574,4 +762,19 @@ pub(crate) fn store_writes(
             None,
         )?,
     ])
+}
+
+/// Receipts a keyless lifecycle read can match against its current writer.
+pub(crate) async fn read_snapshot_grants(
+    db: &dyn StateDb,
+    store: StoreId,
+    holder: Holder,
+    first: Newest,
+) -> Result<Vec<SnapshotGrant>, StateError> {
+    Ok(
+        read::<SnapshotGrants>(db, None, &keys::store(store), keys::SNAPSHOT_GRANTS)
+            .await?
+            .filter(|r| r.value.holder == holder && r.value.first == first)
+            .map_or_else(Vec::new, |r| r.value.grants),
+    )
 }
