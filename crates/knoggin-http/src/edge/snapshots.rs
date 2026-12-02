@@ -1723,7 +1723,9 @@ async fn list(edge: &EdgeState, c: &Caller, id: StoreId, mut q: QueryMap) -> Ans
             .map_err(state_error)?;
     }
     texts.retain(|(n, _)| !gone.contains(n));
-    let mut list = Listing::new(edge, record, &files, &texts, &a).await.list(hour);
+    let mut list = Listing::new(edge, record, &files, &texts, &a)
+        .await
+        .list(hour);
     if record.shared && a.person && hour.is_none() {
         let members = edge
             .inner()

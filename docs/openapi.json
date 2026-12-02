@@ -358,6 +358,15 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "failureCursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
@@ -687,6 +696,15 @@
             "name": "setId",
             "in": "path",
             "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "failureCursor",
+            "in": "query",
+            "required": false,
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -5280,6 +5298,15 @@
             "name": "setId",
             "in": "path",
             "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "failureCursor",
+            "in": "query",
+            "required": false,
             "schema": {
               "type": "string",
               "format": "uuid"
@@ -10045,10 +10072,14 @@
         "type": "object",
         "required": [
           "storeId",
-          "name"
+          "name",
+          "reason"
         ],
         "properties": {
           "name": {
+            "type": "string"
+          },
+          "reason": {
             "type": "string"
           },
           "storeId": {
@@ -10210,6 +10241,7 @@
           "takenAt",
           "restoreBytes",
           "kept",
+          "canReleaseKeep",
           "releaseRemoves",
           "setIds",
           "stays",
@@ -10218,6 +10250,10 @@
           "storage"
         ],
         "properties": {
+          "canReleaseKeep": {
+            "type": "boolean",
+            "description": "The caller can release an independent keep. Set holds are managed through their set."
+          },
           "created": {
             "type": [
               "boolean",
@@ -10298,6 +10334,13 @@
           "releaseRemoves": {
             "type": "boolean",
             "description": "Kept, and once the caller stops keeping it nothing else holds it: it is then removed\n24 hours later."
+          },
+          "releasedKeep": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether this release request removed an independent keep."
           },
           "removeBecause": {
             "type": [
@@ -10584,9 +10627,25 @@
           "nameIsDefault": {
             "type": "boolean"
           },
+          "nextFailureCursor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StoreId"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "note": {
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "pendingKeep": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
