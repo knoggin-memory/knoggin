@@ -5,6 +5,8 @@ import asyncio
 import os
 import time
 import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import datetime
 
 import pytest
@@ -29,6 +31,41 @@ from .conftest import Live, Target, socket_client
 from .test_memories import wait_embedded
 
 pytestmark = pytest.mark.snapshot
+
+
+@contextmanager
+def local_owner(
+    backend: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Generator[tuple[Client, Daemon | None]]:
+    from knoggin.testing import fake
+
+    if backend == "fake":
+        with fake() as f:
+            yield f.client, None
+    else:
+        daemon: Daemon = request.getfixturevalue("daemon")
+        exe = binary()
+        assert exe is not None and daemon.proc.poll() is None
+        isolated = Daemon(exe)
+        try:
+            with socket_client(isolated, monkeypatch) as c:
+                yield c, isolated
+        finally:
+            isolated.remove()
+
+
+def wait_account_snapshot(d: Daemon | None, created: SnapshotSet) -> None:
+    if d is None:
+        return
+    for _ in range(100):
+        report = d.control("GET", f"/v1/account/snapshots/{created.id}")
+        assert report.status_code == 200, report.text
+        if report.json()["state"] != "running":
+            assert report.json()["state"] == "done", report.text
+            assert report.json()["failed"] == 0, report.text
+            return
+        time.sleep(0.1)
+    pytest.fail(f"Account snapshot {created.id} never finished")
 
 
 def test_session_names_the_connection_and_store(target: Target, via: str, request: pytest.FixtureRequest) -> None:
@@ -161,9 +198,7 @@ def test_async_client_checks_snapshot_read_and_session_contract(target: Target) 
 def test_account_restore_previews_the_set_then_applies_and_undoes_it(
     backend: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from knoggin.testing import fake
-
-    def exercise(c: Client, d: Daemon | None) -> None:
+    with local_owner(backend, request, monkeypatch) as (c, d):
         ns = f"ct-scope-{uuid.uuid4().hex[:10]}"
         with c.with_options(namespace=ns) as scoped:
             scoped.namespaces.create(ns)
@@ -172,17 +207,7 @@ def test_account_restore_previews_the_set_then_applies_and_undoes_it(
             created = scoped.snapshots.create("My private stores", keep=True, scope="account")
             assert isinstance(created, SnapshotSet)
             assert created.scope.kind == "user" and created.name == "My private stores"
-            if d is not None:
-                for _ in range(100):
-                    report = d.control("GET", f"/v1/account/snapshots/{created.id}")
-                    assert report.status_code == 200, report.text
-                    if report.json()["state"] != "running":
-                        assert report.json()["state"] == "done", report.text
-                        assert report.json()["failed"] == 0, report.text
-                        break
-                    time.sleep(0.1)
-                else:
-                    pytest.fail(f"Account snapshot {created.id} never finished")
+            wait_account_snapshot(d, created)
 
             second = scoped.memories.store("Access added after the snapshot")
             wait_embedded(scoped, second.id)
@@ -199,19 +224,55 @@ def test_account_restore_previews_the_set_then_applies_and_undoes_it(
             assert undone.state == "done" and undone.undoes == result.id
             assert {m.id for m in scoped.memories.list()} == {first.id, second.id}
 
-    if backend == "fake":
-        with fake() as f:
-            exercise(f.client, None)
-    else:
-        daemon: Daemon = request.getfixturevalue("daemon")
-        exe = binary()
-        assert exe is not None and daemon.proc.poll() is None
-        isolated = Daemon(exe)
-        try:
-            with socket_client(isolated, monkeypatch) as c:
-                exercise(c, isolated)
-        finally:
-            isolated.remove()
+
+@pytest.mark.parametrize("backend", ["daemon", "fake"])
+def test_forget_user_requires_explicit_permission_to_restore(
+    backend: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with local_owner(backend, request, monkeypatch) as (c, _), c.for_user("forgotten-fixture") as user:
+        memory = user.memories.store("A memory in the forgotten user's namespace")
+        wait_embedded(user, memory.id)
+        point = c.snapshots.create()
+        deleted = c.forget_user("forgotten-fixture")
+        assert deleted.deleted and deleted.memories_deleted == 1
+        assert not list(user.memories.list())
+
+        preview = c.snapshots.restore(point.id, dry_run=True)
+        assert preview.dry_run and preview.brings_back_forgotten
+        with pytest.raises(ConflictError) as denied:
+            c.snapshots.restore(point.id)
+        assert (denied.value.code, denied.value.reason) == ("conflict", "would_undo_forget")
+        assert not list(user.memories.list())
+
+        restored = c.snapshots.restore(point.id, undo_forgets=True)
+        assert restored.state == "done" and restored.brings_back_forgotten
+        assert [m.id for m in user.memories.list()] == [memory.id]
+
+
+@pytest.mark.parametrize("backend", ["daemon", "fake"])
+def test_account_restore_preserves_a_store_skipped_to_honor_a_forget(
+    backend: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with local_owner(backend, request, monkeypatch) as (c, d):
+        memory = c.memories.store("A memory that should stay forgotten")
+        wait_embedded(c, memory.id)
+        snapshot_set = c.snapshots.create(scope="account")
+        wait_account_snapshot(d, snapshot_set)
+        assert c.memories.forget(memory.id).deleted
+
+        preview = c.snapshots.restore(snapshot_set.id, scope="account", dry_run=True)
+        result = c.snapshots.restore(snapshot_set.id, scope="account")
+        for job in (preview, result):
+            assert job.state == "done"
+            assert job.totals.ready == job.totals.restored == job.totals.failed == 0
+            assert job.totals.stores == job.totals.skipped == 1
+            assert job.totals.skipped_by_reason == {"would_undo_forget": 1}
+            (store,) = job.stores
+            assert store.store_id == c.session().store_id
+            assert store.snapshot is not None and store.brings_back_forgotten
+            assert (store.state, store.reason) == ("skipped", "would_undo_forget")
+        assert result.stores == preview.stores
+        assert not list(c.memories.list())
 
 
 def test_daemon_maps_snapshot_and_storage_caps_to_sdk_errors(daemon: Daemon, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -24,6 +24,7 @@ import httpx
 
 Json = dict[str, Any]
 _StoreImage = tuple[dict[str, Json], dict[str, Json], list[Json]]
+WOULD_UNDO_FORGET = "would_undo_forget"
 
 DEFAULT_POLICY: Json = {
     "initialStability": 3.7145,
@@ -493,7 +494,7 @@ class FakeServer:
         before = None
         if not dry_run:
             if forgotten and not undo_forgets:
-                raise Refused("conflict", "This restore would bring back forgotten memories.", reason="below_floor")
+                raise Refused("conflict", "This restore would bring back forgotten memories.", reason=WOULD_UNDO_FORGET)
             before = self._capture("before_restore", {})["id"]
             self.namespaces, self.memories, self.edges = deepcopy(image)
             if undo_forgets:
@@ -582,28 +583,56 @@ class FakeServer:
         self.snapshot_sets[set_id] = set_, row["id"]
         return 202, set_
 
+    def _scope_pick(self, row: Json, undo_forgets: bool) -> Json:
+        forgotten = not self.forgotten.isdisjoint(self.snapshots[row["id"]][1][1])
+        skip = forgotten and not undo_forgets
+        return {
+            "storeId": self.store_id,
+            "name": "Personal store",
+            "snapshot": {"id": row["id"], "takenAt": row["takenAt"]},
+            "bringsBackForgotten": forgotten,
+            "state": "skipped" if skip else "ready",
+            "reason": WOULD_UNDO_FORGET if skip else None,
+        }
+
     def _scope_result(
-        self, single: Json, target: Json, *, preview: str | None = None, undo_forgets: bool = False
+        self,
+        pick: Json,
+        target: Json,
+        *,
+        dry_run: bool = False,
+        preview: str | None = None,
+        undo_forgets: bool = False,
+        single: Json | None = None,
     ) -> Json:
+        state = "done" if single is not None else pick["state"]
+        skipped = {pick["reason"]: 1} if state == "skipped" else {}
+        at = now()
         result: Json = {
-            **{k: v for k, v in single.items() if k != "before"},
-            "preview": preview,
-            "bringsBackForgotten": undo_forgets,
             "id": str(uuid.uuid4()),
             "state": "done",
             "scope": {"kind": "user", "id": self.user_id},
             "target": target,
-            "totals": {**single["totals"], "ready": int(single["dryRun"]), "waiting": 0, "skippedByReason": {}},
-            "stores": [
-                {
-                    **s,
-                    "bringsBackForgotten": single["bringsBackForgotten"],
-                    "state": "ready" if single["dryRun"] else "done",
-                }
-                for s in single["stores"]
-            ],
+            "dryRun": dry_run,
+            "preview": preview,
+            "bringsBackForgotten": undo_forgets,
+            "requestedBy": {"kind": "local"},
+            "requestedAt": at,
+            "finishedAt": at,
+            "undoes": single["undoes"] if single is not None else None,
+            "totals": {
+                "stores": 1,
+                "restored": int(state == "done"),
+                "ready": int(state == "ready"),
+                "waiting": 0,
+                "unchanged": 0,
+                "skipped": len(skipped),
+                "skippedByReason": skipped,
+                "failed": 0,
+            },
+            "stores": [{**pick, "state": state}],
         }
-        self.scope_restores[result["id"]] = result, single["before"]
+        self.scope_restores[result["id"]] = result, single["before"] if single is not None else None
         return result
 
     def account_restore(self, r: Request) -> tuple[int, Json]:
@@ -618,19 +647,26 @@ class FakeServer:
         preview = body.get("preview")
         if dry_run:
             row = self._pick(self.snapshot_sets[set_id][1] if set_id else None, target.get("at"), "set")
-            single = self._restore(row, dry_run=True)
-        else:
-            saved = self.scope_restores.get(preview) if isinstance(preview, str) else None
-            source = saved[0] if saved is not None else None
-            if (
-                source is None
-                or not source["dryRun"]
-                or source["target"] != target
-                or source["bringsBackForgotten"] != undo_forgets
-            ):
-                raise invalid("use a completed preview for this restore", "preview")
-            single = self._restore(self._point(source["stores"][0]["snapshot"]["id"]), undo_forgets=undo_forgets)
-        return (200 if dry_run else 202), self._scope_result(single, target, preview=preview, undo_forgets=undo_forgets)
+            return 200, self._scope_result(
+                self._scope_pick(row, undo_forgets), target, dry_run=True, undo_forgets=undo_forgets
+            )
+
+        saved = self.scope_restores.get(preview) if isinstance(preview, str) else None
+        source = saved[0] if saved is not None else None
+        if (
+            source is None
+            or not source["dryRun"]
+            or source["target"] != target
+            or source["bringsBackForgotten"] != undo_forgets
+        ):
+            raise invalid("use a completed preview for this restore", "preview")
+        selected = source["stores"][0]
+        row = self._pick(self.snapshot_sets[set_id][1] if set_id else None, target.get("at"), "set")
+        pick = self._scope_pick(row, undo_forgets)
+        if pick != selected:
+            pick.update(state="skipped", reason="changed_since_preview", snapshot=None, bringsBackForgotten=False)
+        single = self._restore(row, undo_forgets=undo_forgets) if pick["state"] == "ready" else None
+        return 202, self._scope_result(pick, target, preview=preview, undo_forgets=undo_forgets, single=single)
 
     def account_status(self, r: Request, id: str) -> tuple[int, Json]:
         self._may_manage(r)
@@ -643,8 +679,10 @@ class FakeServer:
         _, before = self.scope_restores[id]
         if prior["dryRun"] or prior["state"] != "done" or before is None:
             raise Refused("conflict", "This restore cannot be undone yet.")
-        single = self._restore(self._point(before), undoes=id)
-        return 202, self._scope_result(single, prior["target"])
+        row = self._point(before)
+        pick = self._scope_pick(row, False)
+        single = self._restore(row, undoes=id)
+        return 202, self._scope_result(pick, prior["target"], single=single)
 
     def new_memory(self, item: Json, namespace: str, *, create: bool = False) -> Json:
         """Checks an item and saves it; nothing is saved when a check fails. With `create`
@@ -1027,6 +1065,7 @@ class FakeServer:
         if r.query("dryRun") == "true":
             return 200, {**answer, "deleted": False}
         for m in found:
+            self.forgotten.add(m["id"])
             self.remove(m["id"])
         del self.namespaces[ns["name"].lower()]
         return 200, {**answer, "deleted": True}

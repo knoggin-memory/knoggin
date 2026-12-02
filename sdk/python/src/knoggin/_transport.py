@@ -5,10 +5,13 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 import time
 import uuid
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, wait
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
@@ -75,6 +78,8 @@ class Op(Generic[T]):
     """Or the request to send instead, for an answer the client cannot make up alone."""
     deadline: float | None = None
     """A deadline shared with the operation waiting for this read."""
+    retry_ambiguous: bool = True
+    """Whether to retry a failure that leaves the request outcome unknown."""
 
 
 def remaining(deadline: float | None) -> float:
@@ -84,6 +89,75 @@ def remaining(deadline: float | None) -> float:
     if seconds <= 0:
         raise KnogginTimeoutError("Timed out waiting for the restore")
     return seconds
+
+
+async def async_status_request(
+    client: httpx.AsyncClient,
+    op: Op[Any],
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    check: Callable[[], None] | None = None,
+) -> httpx.Response:
+    # HTTPX's phase timeouts can renew on every read. Bound the full request, including the body.
+    timer = asyncio.timeout(remaining(op.deadline))
+    try:
+        async with timer:
+            if check is not None:
+                await asyncio.to_thread(check)
+                remaining(op.deadline)
+            response = await client.request(
+                op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=timeout
+            )
+    except TimeoutError:
+        if timer.expired():
+            raise KnogginTimeoutError("Timed out waiting for the restore") from None
+        raise
+    remaining(op.deadline)
+    return response
+
+
+def sync_status_request(
+    client: httpx.Client,
+    connection: Wire[httpx.BaseTransport],
+    settings: Settings,
+    op: Op[Any],
+    headers: dict[str, str],
+    timeout: float,
+) -> httpx.Response:
+    """Run a waited status read with cancellable I/O, even on a thread already running an event loop."""
+    assert op.deadline is not None
+    result: Future[httpx.Response] = Future()
+
+    async def request() -> httpx.Response:
+        remaining(op.deadline)
+        connection.check(settings)
+        if client.is_closed:
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
+        transport = (
+            connection.transport if isinstance(connection.transport, httpx.MockTransport) else async_transport(settings)
+        )
+        try:
+            reader = httpx.AsyncClient(transport=transport, cookies=client.cookies.jar, **client_args(settings))
+        except (ImportError, ValueError) as e:
+            raise proxy_error(e) from None
+        async with reader:
+            return await async_status_request(reader, op, headers, timeout)
+
+    def read() -> None:
+        try:
+            result.set_result(asyncio.run(request()))
+        except BaseException as e:
+            result.set_exception(e)
+
+    # The worker owns and closes its client after cancellation. The caller need not wait
+    # for loop shutdown, which can wait for an operating-system DNS lookup to finish.
+    thread = threading.Thread(target=copy_context().run, args=(read,), daemon=True)
+    thread.start()
+    while not result.done():
+        wait((result,), timeout=min(remaining(op.deadline), threading.TIMEOUT_MAX))
+    remaining(op.deadline)
+    return result.result()
 
 
 def query(**values: Any) -> httpx.QueryParams:
@@ -364,7 +438,15 @@ class Attempt:
             h["Idempotency-Key"] = self.op.idempotency_key
         return h
 
-    def outcome(self, response: httpx.Response | None, error: KnogginError | None) -> tuple[bool, float]:
+    def no_response(self, error: httpx.TransportError, settings: Settings) -> tuple[bool, float]:
+        before_send = isinstance(
+            error, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout | httpx.ProxyError
+        )
+        return self.outcome(None, no_answer(error, settings), before_send=before_send)
+
+    def outcome(
+        self, response: httpx.Response | None, error: KnogginError | None, *, before_send: bool = False
+    ) -> tuple[bool, float]:
         """After one attempt: whether to try again, and how long to wait first."""
         if response is not None:
             note_expiry(response)
@@ -372,8 +454,9 @@ class Attempt:
         assert error is not None
         self.last = error
         retryable = isinstance(error, KnogginConnectionError | KnogginTimeoutError) or error.code in RETRIED_CODES
-        self.unanswered |= retryable and error.code not in REFUSED_BEFORE_START
-        if not retryable or self.number >= self.max_retries:
+        ambiguous = retryable and error.code not in REFUSED_BEFORE_START
+        self.unanswered |= ambiguous and (self.op.retry_ambiguous or not before_send)
+        if not retryable or self.number >= self.max_retries or (self.unanswered and not self.op.retry_ambiguous):
             return False, 0.0
         self.number += 1
         wait = BACKOFF_START * 2 ** (self.number - 1) * random.uniform(0.5, 1.5)  # noqa: S311 - jitter, not a secret

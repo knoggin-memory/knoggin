@@ -15,7 +15,10 @@ from knoggin import (
     Client,
     ConfigurationError,
     KnogginTimeoutError,
+    NotFoundError,
     RestoreFailed,
+    ScopeRestore,
+    WriteOutcomeUnknown,
     _transport,
     scope,
 )
@@ -61,6 +64,20 @@ SCOPED: dict[str, Any] = {
     "scope": {"kind": "user", "id": ID},
     "target": {"set": ID},
     "totals": {**RESTORE["totals"], "ready": 0, "skippedByReason": {}},
+}
+SNAPSHOT_SET: dict[str, Any] = {
+    "id": ID,
+    "scope": SCOPED["scope"],
+    "name": "Before",
+    "nameIsDefault": False,
+    "takenAt": T,
+    "createdBy": {"kind": "local"},
+    "kept": False,
+    "state": "running",
+    "stores": 1,
+    "failed": 0,
+    "failedStores": [],
+    "failureVersion": ID,
 }
 
 
@@ -215,26 +232,12 @@ def test_account_restore_uses_an_exact_preview_and_polls_the_returned_job(api: r
             httpx.Response(202, json=execute),
         ]
     )
-    created = api.post("/v1/account/snapshots").respond(
-        202,
-        json={
-            "id": ID,
-            "scope": SCOPED["scope"],
-            "name": "Before",
-            "nameIsDefault": False,
-            "takenAt": T,
-            "createdBy": {"kind": "local"},
-            "kept": False,
-            "state": "running",
-            "stores": 1,
-            "failed": 0,
-            "failedStores": [],
-            "failureVersion": ID,
-        },
-    )
+    created = api.post("/v1/account/snapshots").respond(202, json=SNAPSHOT_SET)
     status = api.get(f"/v1/account/restores/{execute_id}").respond(json={**execute, "state": "done"})
     recent = api.get("/v1/account/snapshots").respond(json={"restores": [{**execute, "state": "done"}]})
-    undo = api.post(f"/v1/account/restores/{execute_id}/undo").respond(202, json={**SCOPED, "undoes": execute_id})
+    undone = {**SCOPED, "undoes": execute_id}
+    undo = api.post(f"/v1/account/restores/{execute_id}/undo").respond(202, json=undone)
+    undo_status = api.get(f"/v1/account/restores/{ID}").respond(json=undone)
     with Client(base_url=BASE) as c:
         assert c.snapshots.create("Before", scope="account").id == ID
         assert c.snapshots.restore(ID, scope="account", undo_forgets=True).id == execute_id
@@ -244,7 +247,111 @@ def test_account_restore_uses_an_exact_preview_and_polls_the_returned_job(api: r
         {"set": ID, "dryRun": True, "undoForgets": True},
         {"set": ID, "preview": ID, "undoForgets": True},
     ]
-    assert all(route.called for route in (status, recent, undo))
+    assert all(route.called for route in (status, recent, undo, undo_status))
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("undo", [False, True])
+def test_waited_account_replay_reads_partial_outcomes_by_execution_id(
+    api: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, kind: str, undo: bool
+) -> None:
+    job_id = f"{ID}-executed"
+    totals = {
+        **SCOPED["totals"],
+        "stores": 3,
+        "failed": 1,
+        "skipped": 1,
+        "skippedByReason": {"would_undo_forget": 1},
+    }
+    ack = {**SCOPED, "id": job_id, "totals": totals, **({"undoes": ID} if undo else {"preview": ID})}
+    common = {"name": "Private", "bringsBackForgotten": False}
+    rows = [
+        {**common, "storeId": f"{ID}-0", "state": "done"},
+        {**common, "storeId": f"{ID}-1", "state": "failed", "reason": "snapshot_unreadable"},
+        {
+            **common,
+            "storeId": f"{ID}-2",
+            "state": "skipped",
+            "reason": "would_undo_forget",
+            "bringsBackForgotten": True,
+        },
+    ]
+    clock = 0.0
+    executed = False
+
+    def accept_replay(request: httpx.Request) -> httpx.Response:
+        nonlocal clock, executed
+        if request.content and json.loads(request.content).get("dryRun"):
+            return httpx.Response(200, json={**SCOPED, "dryRun": True})
+        if not executed:
+            executed = True
+            raise httpx.ReadError("The server applied the request before the response was lost", request=request)
+        clock += 8
+        return httpx.Response(202, json=ack)
+
+    monkeypatch.setattr(_transport, "monotonic", lambda: clock)
+    if undo:
+        api.get("/v1/account/snapshots").respond(json={"restores": [SCOPED]})
+        submission = api.post(f"/v1/account/restores/{ID}/undo").mock(side_effect=accept_replay)
+    else:
+        submission = api.post("/v1/account/restores").mock(side_effect=accept_replay)
+    exact = api.get(f"/v1/account/restores/{job_id}").respond(json={**ack, "stores": rows})
+
+    async def async_result() -> ScopeRestore:
+        async with AsyncClient(base_url=BASE) as c:
+            if undo:
+                return await c.snapshots.undo_restore(scope="account", timeout=1)
+            return await c.snapshots.restore(ID, scope="account", timeout=1)
+
+    if kind == "async":
+        result = asyncio.run(async_result())
+    else:
+        with Client(base_url=BASE) as c:
+            if undo:
+                result = c.snapshots.undo_restore(scope="account", timeout=1)
+            else:
+                result = c.snapshots.restore(ID, scope="account", timeout=1)
+    assert result.id == job_id and result.state == "done"
+    assert result.totals.restored == result.totals.failed == result.totals.skipped == 1
+    assert result.totals.skipped_by_reason == {"would_undo_forget": 1}
+    assert [(row.store_id, row.state, row.reason) for row in result.stores] == [
+        (r["storeId"], r["state"], r.get("reason")) for r in rows
+    ]
+    assert exact.call_count == 1
+    assert submission.call_count == (2 if undo else 3)
+    first, repeat = requests(submission)[-2:]
+    assert first.headers["Idempotency-Key"] == repeat.headers["Idempotency-Key"]
+
+
+def test_account_preview_and_no_wait_do_not_read_a_status(api: respx.MockRouter) -> None:
+    start = api.post("/v1/account/restores").mock(
+        side_effect=[httpx.Response(200, json={**SCOPED, "dryRun": True})] * 2 + [httpx.Response(202, json=SCOPED)]
+    )
+    api.get("/v1/account/snapshots").respond(json={"restores": [SCOPED]})
+    undo = api.post(f"/v1/account/restores/{ID}/undo").respond(202, json=SCOPED)
+    with Client(base_url=BASE) as c:
+        assert c.snapshots.restore(ID, scope="account", dry_run=True).dry_run
+        assert c.snapshots.restore(ID, scope="account", wait=False).id == ID
+        assert c.snapshots.undo_restore(scope="account", wait=False).id == ID
+    assert start.call_count == 3 and undo.call_count == 1
+
+
+@pytest.mark.parametrize("code", ["unavailable", "timeout"])
+def test_account_create_does_not_repeat_an_ambiguous_server_error(api: respx.MockRouter, code: str) -> None:
+    route = api.post("/v1/account/snapshots").respond(503 if code == "unavailable" else 504, json=error(code))
+    with Client(base_url=BASE) as c, pytest.raises(WriteOutcomeUnknown) as caught:
+        c.snapshots.create(scope="account")
+    assert caught.value.code == code
+    assert route.call_count == 1
+
+
+def test_account_create_retries_a_pre_send_failure_and_preserves_a_definite_refusal(api: respx.MockRouter) -> None:
+    route = api.post("/v1/account/snapshots").mock(
+        side_effect=[httpx.ConnectTimeout("No connection"), httpx.Response(404, json=error("not_found"))]
+    )
+    with Client(base_url=BASE) as c, pytest.raises(NotFoundError):
+        c.snapshots.create(scope="account")
+    assert route.call_count == 2
 
 
 @pytest.mark.parametrize("fields", [{}, {"app": {"name": "Travel", "shared": True}, "makerLeft": True, "expiresAt": T}])

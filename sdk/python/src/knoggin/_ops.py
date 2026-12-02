@@ -76,7 +76,16 @@ def snapshot_create(
     """Captures a restore point, or starts a snapshot set for the account."""
     payload = body(name=name, note=note, keep=keep or None)
     if account_scope(scope):
-        return Op("POST", "/v1/account/snapshots", SnapshotSet.model_validate, json=payload, write=True, touches=False)
+        # The server does not deduplicate snapshot sets by idempotency key.
+        return Op(
+            "POST",
+            "/v1/account/snapshots",
+            SnapshotSet.model_validate,
+            json=payload,
+            write=True,
+            touches=False,
+            retry_ambiguous=False,
+        )
     return Op("POST", "/v1/snapshots", Snapshot.model_validate, json=payload, write=True, touches=False)
 
 

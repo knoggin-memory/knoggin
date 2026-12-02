@@ -520,19 +520,26 @@ class Client(_Runner):
     def _send(self, op: Op[T], extra: dict[str, str], namespace: str | None) -> T:
         attempt = Attempt(op, self._settings.max_retries)
         while True:
-            self._wire.check(self._settings)
+            if op.deadline is None:
+                self._wire.check(self._settings)
             headers = {**request_headers(self._settings), **extra, **attempt.request_headers()}
             timeout = min(self._settings.timeout, _transport.remaining(op.deadline))
             try:
-                r = self._http.request(
-                    op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=timeout
-                )
+                if op.deadline is None:
+                    r = self._http.request(
+                        op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=timeout
+                    )
+                else:
+                    r = _transport.sync_status_request(self._http, self._wire, self._settings, op, headers, timeout)
             except httpx.TransportError as e:
-                again, wait = attempt.outcome(None, no_answer(e, self._settings))
+                again, wait = attempt.no_response(e, self._settings)
             else:
                 if r.is_success:
-                    return parse(op, r, namespace)
+                    result = parse(op, r, namespace)
+                    _transport.remaining(op.deadline)
+                    return result
                 again, wait = attempt.outcome(r, None)
+            remaining = _transport.remaining(op.deadline)
             if not again:
                 raise attempt.failure()
-            _transport.sleep(min(wait, _transport.remaining(op.deadline)))
+            _transport.sleep(min(wait, remaining))

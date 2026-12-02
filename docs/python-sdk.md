@@ -160,15 +160,19 @@ the same manual snapshot already represents the store. To edit, keep, release, d
 restore, undo, or cancel, a key needs `snapshots:manage`.
 
 `restore(id)` and `restore(at=...)` wait for the result by default. Use `dry_run=True` to see the
-chosen snapshot, or `wait=False` to return after submitting a restore. The wait raises
-`RestoreFailed` with the server's reason if the restore fails, expires, or is cancelled, and
-`KnogginTimeoutError` if it is still in progress when the timeout expires.
+chosen snapshot, or `wait=False` to return after submitting a restore. For both `restore` and
+`undo_restore`, preparation and submission use the client's request timeout and retry settings.
+After the submission is acknowledged, the method's `timeout` covers polling and status-request
+retries. If the SDK has no result by that deadline, it raises `KnogginTimeoutError` and the
+server can continue the restore. A failed, expired, or cancelled restore raises `RestoreFailed`
+with the server's reason.
 
 On the local owner's socket, `create`, `restore`, and `undo_restore` accept `scope="account"` for
 the account's private stores. Account creation starts a snapshot set and returns its ID and
 state. Account restore accepts a set ID or time, previews the selection, and returns the
-scope job and its store outcomes. Only the local owner can use `undo_forgets=True` through the
-SDK.
+scope job. With `wait=True`, account `restore` and `undo_restore` read the submitted job by ID for
+its store outcomes, including any failed or skipped stores. Only the local owner can use
+`undo_forgets=True` through the SDK.
 
 ## Errors and retries
 
@@ -176,7 +180,17 @@ Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `requ
 
 When a forget answers, it has been saved. If saving fails, the forget answers `unavailable`; send it again with the same idempotency key, which the client's own retries do. This covers `forget`, `forget_many`, `namespaces.delete` and `forget_user`.
 
-Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout` are retried with back-off, honouring `Retry-After`. Every write but an import carries one idempotency key for all its attempts, so a retry is never applied twice. A write that ends without a known outcome raises `WriteOutcomeUnknown`. Knoggin answers `rate_limited` and `upgrading` only before it starts on a request (a server that had to send a request again to a new container answers every refusal but `invalid_argument` with `unavailable` instead, because the first try may have been applied), so a write refused with one of those two was not applied and ends with the last error; after `unavailable`, `timeout` or no answer its outcome is unknown. An import is sent once; sending the same file again is safe, because lines already there are skipped.
+Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout`
+are generally retried with back-off, honouring `Retry-After`. For retryable writes the SDK sends
+the same idempotency key on each attempt. A write that ends without a known outcome raises
+`WriteOutcomeUnknown`. Knoggin uses `rate_limited` and `upgrading` for refusals before a write
+begins. The server uses `unavailable` for a refusal after it retries a write whose first attempt
+may have reached a container, except for `invalid_argument`.
+
+For account snapshot creation, the SDK retries only failures before sending or refusals before
+the write begins. If a set may already have been started, the SDK raises `WriteOutcomeUnknown`
+immediately. The SDK sends imports once. Repeating an import is safe because the server skips
+lines already present.
 
 ## Typed memories
 
