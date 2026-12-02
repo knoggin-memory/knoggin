@@ -227,7 +227,7 @@ class Status {
       const beforeCleanup = this.status?.forgetCleanup;
       const cleanup = st.forgetCleanup;
       this.status = st;
-      if (beforeCleanup && (
+      if (beforeCleanup && cleanup && (
         beforeCleanup.pending !== cleanup.pending ||
         beforeCleanup.overdue !== cleanup.overdue ||
         beforeCleanup.removesOlderAt !== cleanup.removesOlderAt ||

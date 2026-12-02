@@ -52,7 +52,7 @@
       queryFn: () => get<SnapshotList>(`/v1/stores/${target}/snapshots`),
       enabled: !!target && !scoped,
       refetchInterval: (q: { state: { data?: SnapshotList } }) =>
-        running(q.state.data?.restore) ? 1_000 : q.state.data?.forgetCleanup.pending ? 60_000 : false,
+        running(q.state.data?.restore) ? 1_000 : q.state.data?.forgetCleanup?.pending ? 60_000 : false,
     };
   });
   const accessFailure = $derived.by(() => {
