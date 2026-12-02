@@ -169,8 +169,10 @@ def scope_restore_start(
     )
 
 
-def scope_restore_status(id: str) -> Op[ScopeRestore]:
-    return Op("GET", f"/v1/account/restores/{_seg(id)}", ScopeRestore.model_validate, touches=False)
+def scope_restore_status(id: str, *, cursor: str | None = None) -> Op[ScopeRestore]:
+    return Op(
+        "GET", f"/v1/account/restores/{_seg(id)}", ScopeRestore.model_validate, query(cursor=cursor), touches=False
+    )
 
 
 def scope_latest_restore() -> Op[ScopeRestore | None]:

@@ -36,7 +36,6 @@ from ._transport import (
     Attempt,
     Op,
     api_error,
-    client_args,
     no_answer,
     note_expiry,
     parse,
@@ -306,9 +305,9 @@ class Client(_Runner):
         # Set once a save of the model's tool was refused as read-only; shared with every copy of this
         # client, so later tool saves send nothing.
         self._read_only = threading.Event()
-        self._wire = wire(settings)
         try:
-            self._http = httpx.Client(transport=self._wire.transport, **client_args(settings))
+            self._wire = wire(settings)
+            self._http = self._wire.client(settings)
         except (ImportError, ValueError) as e:
             raise proxy_error(e) from None
         self._attach()

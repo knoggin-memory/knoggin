@@ -597,16 +597,19 @@ class FakeServer:
 
     def _scope_result(
         self,
-        pick: Json,
+        pick: Json | None,
         target: Json,
         *,
         dry_run: bool = False,
         preview: str | None = None,
         undo_forgets: bool = False,
         single: Json | None = None,
+        undoes: str | None = None,
     ) -> Json:
-        state = "done" if single is not None else pick["state"]
-        skipped = {pick["reason"]: 1} if state == "skipped" else {}
+        state = pick["state"] if pick is not None else None
+        if single is not None:
+            state = "done"
+        skipped = {pick["reason"]: 1} if pick is not None and state == "skipped" else {}
         at = now()
         result: Json = {
             "id": str(uuid.uuid4()),
@@ -619,9 +622,9 @@ class FakeServer:
             "requestedBy": {"kind": "local"},
             "requestedAt": at,
             "finishedAt": at,
-            "undoes": single["undoes"] if single is not None else None,
+            "undoes": undoes,
             "totals": {
-                "stores": 1,
+                "stores": int(pick is not None),
                 "restored": int(state == "done"),
                 "ready": int(state == "ready"),
                 "waiting": 0,
@@ -630,7 +633,7 @@ class FakeServer:
                 "skippedByReason": skipped,
                 "failed": 0,
             },
-            "stores": [{**pick, "state": state}],
+            "stores": [{**pick, "state": state}] if pick is not None else [],
         }
         self.scope_restores[result["id"]] = result, single["before"] if single is not None else None
         return result
@@ -677,12 +680,14 @@ class FakeServer:
     def account_undo(self, r: Request, id: str) -> tuple[int, Json]:
         _, prior = self.account_status(r, id)
         _, before = self.scope_restores[id]
-        if prior["dryRun"] or prior["state"] != "done" or before is None:
+        if prior["dryRun"] or prior["state"] != "done":
             raise Refused("conflict", "This restore cannot be undone yet.")
+        if before is None:
+            return 202, self._scope_result(None, prior["target"], undoes=id)
         row = self._point(before)
         pick = self._scope_pick(row, False)
         single = self._restore(row, undoes=id)
-        return 202, self._scope_result(pick, prior["target"], single=single)
+        return 202, self._scope_result(pick, prior["target"], single=single, undoes=id)
 
     def new_memory(self, item: Json, namespace: str, *, create: bool = False) -> Json:
         """Checks an item and saves it; nothing is saved when a check fails. With `create`

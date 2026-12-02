@@ -15,10 +15,11 @@ from contextvars import copy_context
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 import httpcore
 import httpx
+from httpx._utils import get_environment_proxies
 
 from ._config import NOT_RUNNING, Settings, check_key_socket, check_socket, is_loopback, peer_uid
 from .errors import (
@@ -33,6 +34,9 @@ from .errors import (
     WriteOutcomeUnknown,
 )
 from .models import Recalled
+
+if TYPE_CHECKING:
+    from ssl import SSLContext
 
 T = TypeVar("T")
 
@@ -119,7 +123,7 @@ async def async_status_request(
 
 def sync_status_request(
     client: httpx.Client,
-    connection: Wire[httpx.BaseTransport],
+    connection: SyncWire,
     settings: Settings,
     op: Op[Any],
     headers: dict[str, str],
@@ -134,14 +138,7 @@ def sync_status_request(
         connection.check(settings)
         if client.is_closed:
             raise RuntimeError("Cannot send a request, as the client has been closed.")
-        transport = (
-            connection.transport if isinstance(connection.transport, httpx.MockTransport) else async_transport(settings)
-        )
-        try:
-            reader = httpx.AsyncClient(transport=transport, cookies=client.cookies.jar, **client_args(settings))
-        except (ImportError, ValueError) as e:
-            raise proxy_error(e) from None
-        async with reader:
+        async with connection.status_client(settings, client) as reader:
             return await async_status_request(reader, op, headers, timeout)
 
     def read() -> None:
@@ -201,10 +198,8 @@ def client_args(settings: Settings) -> dict[str, Any]:
 # The one seam between a client and the wire: `wire` and `async_wire`. Each client asks once,
 # when it is made, for its transport and for the check it runs before each send. Inside
 # `knoggin.testing.fake()` both come from the in-memory server; after `block_real_clients()`
-# a client made outside it is refused. Otherwise only an https address of another host uses httpx's own transport (None), which honours
-# HTTPS_PROXY and the other proxy settings. A plain http address (which may carry a key only
-# to loopback), any loopback address, the local daemon and the key-only socket get a transport
-# of their own: httpx then uses no proxy for them, whatever the environment or the system says.
+# a client made outside it is refused. Only an HTTPS address of another host honours HTTPS_PROXY
+# and the other proxy settings. Plain HTTP, loopback addresses and Unix sockets always connect directly.
 
 # httpx's own default pool size, which a pool made here keeps.
 _LIMITS: dict[str, Any] = {"max_connections": 100, "max_keepalive_connections": 20, "keepalive_expiry": 5.0}
@@ -238,6 +233,41 @@ class Wire(Generic[T]):
     check: Callable[[Settings], None]
 
 
+@dataclass(frozen=True)
+class SyncWire(Wire[httpx.BaseTransport]):
+    """The sync sender and its per-read async client share the trust and proxy settings resolved here."""
+
+    tls: SSLContext | None = None
+    proxies: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
+
+    def _tcp_args(self, make_transport: type[httpx.HTTPTransport] | type[httpx.AsyncHTTPTransport]) -> dict[str, Any]:
+        if self.tls is None:
+            return {}
+        return {
+            "verify": self.tls,
+            "trust_env": False,
+            "mounts": {
+                pattern: None if url is None else make_transport(verify=self.tls, proxy=url, trust_env=False)
+                for pattern, url in self.proxies.items()
+            },
+        }
+
+    def client(self, settings: Settings) -> httpx.Client:
+        return httpx.Client(transport=self.transport, **client_args(settings), **self._tcp_args(httpx.HTTPTransport))
+
+    def status_client(self, settings: Settings, sender: httpx.Client) -> httpx.AsyncClient:
+        transport: httpx.AsyncBaseTransport | None = None
+        if isinstance(self.transport, httpx.MockTransport):
+            transport = self.transport
+        elif settings.base_url is None:
+            assert self.tls is not None
+            transport = async_transport(settings, verify=self.tls)
+        args = {**client_args(settings), "headers": sender.headers}
+        return httpx.AsyncClient(
+            transport=transport, cookies=sender.cookies.jar, **args, **self._tcp_args(httpx.AsyncHTTPTransport)
+        )
+
+
 def _no_check(settings: Settings) -> None:
     pass
 
@@ -255,10 +285,14 @@ def _double() -> Handler | None:
     return None
 
 
-def wire(settings: Settings) -> Wire[httpx.BaseTransport]:
+def wire(settings: Settings) -> SyncWire:
     if (handler := _double()) is not None:
-        return Wire(httpx.MockTransport(handler), _no_check)
-    return Wire(transport(settings), before_send)
+        return SyncWire(httpx.MockTransport(handler), _no_check)
+    tls = httpx.create_ssl_context()
+    if settings.base_url is None:
+        return SyncWire(transport(settings, verify=tls), before_send, tls)
+    proxies = {} if _direct(settings) else get_environment_proxies()
+    return SyncWire(None, before_send, tls, proxies)
 
 
 def async_wire(settings: Settings) -> Wire[httpx.AsyncBaseTransport]:
@@ -267,12 +301,12 @@ def async_wire(settings: Settings) -> Wire[httpx.AsyncBaseTransport]:
     return Wire(async_transport(settings), before_send)
 
 
-def transport(settings: Settings) -> httpx.BaseTransport | None:
+def transport(settings: Settings, *, verify: SSLContext | bool = True) -> httpx.BaseTransport | None:
     if not _direct(settings):
         return None
     if settings.base_url is not None:
-        return httpx.HTTPTransport()
-    t = httpx.HTTPTransport(uds=str(settings.socket))
+        return httpx.HTTPTransport(verify=verify)
+    t = httpx.HTTPTransport(uds=str(settings.socket), verify=verify)
     if settings.socket_path is not None:
         # httpx takes no network backend, so its pool is made again with one.
         if type(t._pool) is not httpcore.ConnectionPool:
@@ -281,12 +315,12 @@ def transport(settings: Settings) -> httpx.BaseTransport | None:
     return t
 
 
-def async_transport(settings: Settings) -> httpx.AsyncBaseTransport | None:
+def async_transport(settings: Settings, *, verify: SSLContext | bool = True) -> httpx.AsyncBaseTransport | None:
     if not _direct(settings):
         return None
     if settings.base_url is not None:
-        return httpx.AsyncHTTPTransport()
-    t = httpx.AsyncHTTPTransport(uds=str(settings.socket))
+        return httpx.AsyncHTTPTransport(verify=verify)
+    t = httpx.AsyncHTTPTransport(uds=str(settings.socket), verify=verify)
     if settings.socket_path is not None:
         if type(t._pool) is not httpcore.AsyncConnectionPool:
             raise ConfigurationError("socket_path does not work with this version of httpx")
@@ -454,7 +488,11 @@ class Attempt:
         assert error is not None
         self.last = error
         retryable = isinstance(error, KnogginConnectionError | KnogginTimeoutError) or error.code in RETRIED_CODES
-        ambiguous = retryable and error.code not in REFUSED_BEFORE_START
+        # A gateway can return a 5xx after the daemon accepted a write it cannot deduplicate.
+        unstructured_server_error = response is not None and response.is_server_error and not error.code
+        ambiguous = (retryable and error.code not in REFUSED_BEFORE_START) or (
+            not self.op.retry_ambiguous and unstructured_server_error
+        )
         self.unanswered |= ambiguous and (self.op.retry_ambiguous or not before_send)
         if not retryable or self.number >= self.max_retries or (self.unanswered and not self.op.retry_ambiguous):
             return False, 0.0

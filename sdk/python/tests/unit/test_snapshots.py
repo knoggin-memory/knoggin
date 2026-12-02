@@ -63,6 +63,7 @@ SCOPED: dict[str, Any] = {
     **RESTORE,
     "scope": {"kind": "user", "id": ID},
     "target": {"set": ID},
+    "stores": [{"storeId": ID, "name": "Private", "state": "done", "bringsBackForgotten": False}],
     "totals": {**RESTORE["totals"], "ready": 0, "skippedByReason": {}},
 }
 SNAPSHOT_SET: dict[str, Any] = {
@@ -263,7 +264,13 @@ def test_waited_account_replay_reads_partial_outcomes_by_execution_id(
         "skipped": 1,
         "skippedByReason": {"would_undo_forget": 1},
     }
-    ack = {**SCOPED, "id": job_id, "totals": totals, **({"undoes": ID} if undo else {"preview": ID})}
+    ack: dict[str, Any] = {
+        **SCOPED,
+        "id": job_id,
+        "totals": totals,
+        "stores": [],
+        **({"undoes": ID} if undo else {"preview": ID}),
+    }
     common = {"name": "Private", "bringsBackForgotten": False}
     rows = [
         {**common, "storeId": f"{ID}-0", "state": "done"},
@@ -295,7 +302,15 @@ def test_waited_account_replay_reads_partial_outcomes_by_execution_id(
         submission = api.post(f"/v1/account/restores/{ID}/undo").mock(side_effect=accept_replay)
     else:
         submission = api.post("/v1/account/restores").mock(side_effect=accept_replay)
-    exact = api.get(f"/v1/account/restores/{job_id}").respond(json={**ack, "stores": rows})
+    path = f"/v1/account/restores/{job_id}"
+    cursor = rows[0]["storeId"]
+    rest = api.get(path, params={"cursor": cursor}).mock(
+        side_effect=[
+            httpx.Response(503, json=error("unavailable")),
+            httpx.Response(200, json={**ack, "stores": rows[1:]}),
+        ]
+    )
+    exact = api.get(path).respond(json={**ack, "stores": rows[:1], "nextCursor": cursor})
 
     async def async_result() -> ScopeRestore:
         async with AsyncClient(base_url=BASE) as c:
@@ -312,12 +327,14 @@ def test_waited_account_replay_reads_partial_outcomes_by_execution_id(
             else:
                 result = c.snapshots.restore(ID, scope="account", timeout=1)
     assert result.id == job_id and result.state == "done"
+    assert result.next_cursor is None and result.totals.stores == len(rows)
     assert result.totals.restored == result.totals.failed == result.totals.skipped == 1
     assert result.totals.skipped_by_reason == {"would_undo_forget": 1}
     assert [(row.store_id, row.state, row.reason) for row in result.stores] == [
         (r["storeId"], r["state"], r.get("reason")) for r in rows
     ]
     assert exact.call_count == 1
+    assert rest.call_count == 2
     assert submission.call_count == (2 if undo else 3)
     first, repeat = requests(submission)[-2:]
     assert first.headers["Idempotency-Key"] == repeat.headers["Idempotency-Key"]
@@ -334,6 +351,66 @@ def test_account_preview_and_no_wait_do_not_read_a_status(api: respx.MockRouter)
         assert c.snapshots.restore(ID, scope="account", wait=False).id == ID
         assert c.snapshots.undo_restore(scope="account", wait=False).id == ID
     assert start.call_count == 3 and undo.call_count == 1
+
+
+@pytest.mark.parametrize("kind", ["sync", "async"])
+@pytest.mark.parametrize("failure", ["timeout", "not_found", "replaced", "incomplete_results"])
+def test_account_result_page_failure_cannot_return_partial_success(
+    api: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, kind: str, failure: str
+) -> None:
+    clock = 0.0
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        nonlocal clock
+        waits.append(seconds)
+        clock += seconds
+
+    async def asleep(seconds: float) -> None:
+        sleep(seconds)
+
+    monkeypatch.setattr(_transport, "monotonic", lambda: clock)
+    monkeypatch.setattr(_transport, "sleep", sleep)
+    monkeypatch.setattr(_transport, "async_sleep", asleep)
+    submitted = {**SCOPED, "totals": {**SCOPED["totals"], "stores": 2, "restored": 2}}
+    api.post("/v1/account/restores").mock(
+        side_effect=[
+            httpx.Response(200, json={**SCOPED, "dryRun": True}),
+            httpx.Response(202, json={**submitted, "stores": []}),
+        ]
+    )
+
+    def first_page(_: httpx.Request) -> httpx.Response:
+        nonlocal clock
+        clock += 0.625
+        return httpx.Response(200, json={**submitted, "nextCursor": ID})
+
+    path = f"/v1/account/restores/{ID}"
+    later = api.get(path, params={"cursor": ID})
+    if failure == "timeout":
+        later.respond(503, headers={"Retry-After": "0.75"}, json=error("unavailable"))
+    elif failure == "not_found":
+        later.respond(404, json=error("not_found"))
+    else:
+        later.respond(json={**submitted, "id": f"other-{ID}" if failure == "replaced" else ID, "stores": []})
+    api.get(path).mock(side_effect=first_page)
+
+    async def restore() -> None:
+        async with AsyncClient(base_url=BASE) as c:
+            await c.snapshots.restore(ID, scope="account", timeout=1)
+
+    with pytest.raises(KnogginTimeoutError if failure == "timeout" else RestoreFailed) as caught:
+        if kind == "async":
+            asyncio.run(restore())
+        else:
+            with Client(base_url=BASE) as c:
+                c.snapshots.restore(ID, scope="account", timeout=1)
+    assert later.call_count == 1
+    if failure == "timeout":
+        assert waits == [0.375] and clock == 1
+        assert 0 < requests(later)[0].extensions["timeout"]["read"] <= 0.375
+    else:
+        assert caught.value.reason == failure
 
 
 @pytest.mark.parametrize("code", ["unavailable", "timeout"])
