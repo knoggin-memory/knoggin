@@ -562,11 +562,7 @@ impl EdgeState {
         }
         // On a server, unless sign-up is open, the allow-list on the stored verified email,
         // which a token with a verified email has just refreshed.
-        if !local_role
-            && let Some(o) = oauth
-            && !o.config.open_sign_up
-            && !stored_verified(&user.value).is_some_and(|e| o.config.allowed(e))
-        {
+        if !local_role && !self.allowed_on_server(&user.value) {
             return Err(not_allowed());
         }
         // Step 11 for an API key: its store must be live.
@@ -585,6 +581,13 @@ impl EdgeState {
             shared_app,
             server_admin_route: false,
         }))
+    }
+
+    pub(crate) fn allowed_on_server(&self, user: &User) -> bool {
+        self.inner().oauth.as_ref().is_none_or(|o| {
+            o.config.open_sign_up
+                || stored_verified(user).is_some_and(|email| o.config.allowed(email))
+        })
     }
 
     /// Step 8 up to the UI header: the session of a cookie value's hash, unless it is

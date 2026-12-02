@@ -163,6 +163,10 @@ pub(crate) struct SnapshotList {
     /// The store's last restore.
     restore: Option<RestoreView>,
     limits: SnapshotLimits,
+    /// The number of people affected by a restore, for a shared app only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    people: Option<u64>,
 }
 
 /// A count of folded points.
@@ -1467,6 +1471,7 @@ impl<'a> Listing<'a> {
                 kept: kept_count(record, now) as u64,
                 kept_max: u64::from(self.edge.inner().config.kept_snapshots_per_store),
             },
+            people: None,
         }
     }
 }
@@ -1611,10 +1616,17 @@ async fn list(edge: &EdgeState, c: &Caller, id: StoreId, mut q: QueryMap) -> Ans
             .map_err(state_error)?;
     }
     texts.retain(|(n, _)| !gone.contains(n));
-    json(
-        StatusCode::OK,
-        &Listing::new(edge, record, &files, &texts, &a).list(hour),
-    )
+    let mut list = Listing::new(edge, record, &files, &texts, &a).list(hour);
+    if record.shared && a.person && hour.is_none() {
+        let members = edge
+            .inner()
+            .members
+            .list(record.id)
+            .await
+            .map_err(state_error)?;
+        list.people = Some(members.len() as u64 + 1);
+    }
+    json(StatusCode::OK, &list)
 }
 
 /// Sets the name and the note of a snapshot: `Some(None)` clears one, `None` leaves it.

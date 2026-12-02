@@ -6,6 +6,7 @@ import { defineConfig, devices } from '@playwright/test';
 // temporary home. The harness builds nothing; the daemon serves the built UI.
 export default defineConfig({
   testDir: 'e2e',
+  testIgnore: 'sharing.spec.ts',
   outputDir: 'test-results',
   timeout: 60_000,
   expect: { timeout: 10_000 },

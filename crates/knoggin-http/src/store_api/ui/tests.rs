@@ -74,6 +74,7 @@ fn export(dir: &Path) {
         CreatedKey,
         DeleteAccount,
         AccountDeleted,
+        Items<SharedAppRemoval>,
         Page<UserView>,
         AdminStatus,
         SnapshotList,

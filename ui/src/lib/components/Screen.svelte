@@ -14,6 +14,7 @@
   import { count } from '$lib/format';
   import { queryClient } from '$lib/query';
   import { store } from '$lib/store.svelte';
+  import { lostAppAccess } from '$lib/sharing';
   import type { Store } from '$lib/api/shapes';
 
   let { title, loose = false, children }: { title: string; loose?: boolean; children: Snippet } = $props();
@@ -36,6 +37,11 @@
 </script>
 
 <main class="screen" class:loose>
+  {#if store.lostApp}
+    <Banner warn role="status" title={lostAppAccess(store.lostApp)}>
+      {#snippet action()}<button type="button" class="btn-secondary btn-small" onclick={() => (store.lostApp = null)}>Dismiss</button>{/snippet}
+    </Banner>
+  {/if}
   {#if ind?.kind === 'not-running'}
     {#if ind.remote}
       <Banner role="alert" title="Knoggin cannot be reached." text="It may not be running on the machine that hosts it." />

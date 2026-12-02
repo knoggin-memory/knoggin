@@ -15,6 +15,7 @@
   import { days, daysUntil, keyLifetime, longDate } from '$lib/format';
   import type { ApiKey } from '$lib/api/shapes';
   import { KEYS_ELSEWHERE } from '$lib/sentences';
+  import { canManageApp, ROTATE_MAKER_LEFT } from '$lib/sharing';
 
   const stores = storesQuery();
   const current = $derived(stores.data?.find((s) => s.id === store.id));
@@ -25,11 +26,14 @@
   const expiring = (k: ApiKey) => daysUntil(k.expiresAt) <= Math.min(14, keyLifetime(k) / 2);
   const soon = $derived(live.filter(expiring).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))[0]);
   // A cookie session at a local install's public address cannot make, rotate or revoke keys.
-  const own = $derived(!session.remoteLocal);
+  const own = $derived(!session.remoteLocal && current?.status === 'active' && canManageApp(current.role));
   let creating = $state(false);
   let rotating = $state<ApiKey | null>(null);
   let revoking = $state<ApiKey | null>(null);
-  const perms = (k: ApiKey) => (k.permissions.includes('memory:write') ? ['Read', 'Write'] : ['Read only']);
+  const perms = (k: ApiKey) => [
+    ...(k.permissions.includes('memory:write') ? ['Read', 'Write'] : ['Read only']),
+    ...(k.permissions.includes('snapshots:manage') ? ['Manage snapshots'] : []),
+  ];
 </script>
 
 <Screen title="API keys">
@@ -38,7 +42,7 @@
     <p class="lede">A key reaches {current?.kind === 'app' ? name : 'your personal store'} and nothing else. Use one for an agent that cannot sign in, such as a bot or a script.</p>
     {#if own}<div class="end"><button type="button" class="btn-primary" onclick={() => (creating = true)}>New key</button></div>{/if}
   </div>
-  {#if !own}<p class="caption">{KEYS_ELSEWHERE}</p>{/if}
+  {#if session.remoteLocal}<p class="caption">{KEYS_ELSEWHERE}</p>{/if}
 
   {#if keys.isPending}
     <Loading />
@@ -54,7 +58,7 @@
     {/if}
     {#if !live.length}
       <div class="empty">
-        <p>No keys for this store yet. Create one for an agent that cannot sign in, such as a bot or a script.</p>
+        <p>{own ? 'No keys for this store yet. Create one for an agent that cannot sign in, such as a bot or a script.' : 'No keys for this store yet.'}</p>
         {#if own}<button type="button" class="btn-primary" onclick={() => (creating = true)}>New key</button>{/if}
       </div>
     {:else}
@@ -62,14 +66,21 @@
         <div class="table-scroll">
           <div class="table keys-table" role="table" aria-label="API keys">
             <div class="thead" role="row">
-              <span role="columnheader">Name</span><span role="columnheader">Key</span><span role="columnheader">Permissions</span><span role="columnheader">Created</span><span role="columnheader">Last used</span><span role="columnheader">Expires</span><span role="columnheader"><span class="visually-hidden">Actions</span></span>
+              <span role="columnheader">Name</span><span role="columnheader">Key</span><span role="columnheader">Permissions</span><span role="columnheader">Made by</span><span role="columnheader">Created</span><span role="columnheader">Last used</span><span role="columnheader">Expires</span><span role="columnheader"><span class="visually-hidden">Actions</span></span>
             </div>
             {#each live as k (k.id)}
               {@const left = daysUntil(k.expiresAt)}
               <div class="trow" role="row">
-                <span role="cell" class="cell-main"><strong class="key-name">{k.name}</strong></span>
+                <span role="cell" class="cell-main">
+                  <strong class="key-name">{k.name}</strong>
+                  {#if k.makerLeft}
+                    <span class="caption">{ROTATE_MAKER_LEFT}</span>
+                    {#if own}<button type="button" class="link small rotate" aria-label="Rotate {k.name}" onclick={() => (rotating = k)}>Rotate…</button>{/if}
+                  {/if}
+                </span>
                 <span role="cell" class="val">knoggin_live_{k.prefix}…</span>
                 <span role="cell" class="tags">{#each perms(k) as p (p)}<span class="tag">{p}</span>{/each}</span>
+                <span role="cell" class="val">{k.createdBy.id === session.value?.user?.id ? (k.createdBy.name ?? 'You') : (k.createdBy.name ?? 'Unnamed person')}</span>
                 <span role="cell" class="val">{longDate(k.createdAt)}</span>
                 <span role="cell" class="val">{dayLabel(k.lastUsedOn)}</span>
                 <span role="cell"><span class={expiring(k) ? 'tag warn' : 'val'}>in {left} d</span></span>
@@ -107,4 +118,5 @@
   .end {
     justify-self: end;
   }
+  .rotate { align-self: start; }
 </style>

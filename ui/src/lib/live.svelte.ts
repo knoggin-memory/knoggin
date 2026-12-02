@@ -69,6 +69,9 @@ class Live {
       () => this.storeId,
       (event, at) => this.receive({ event: normalize(event), at }),
       (c) => (this.connected = c),
+      (id, accessLost) => {
+        if (store.id === id) store.gone(accessLost);
+      },
     );
   }
 

@@ -342,7 +342,7 @@ button.logo { cursor: pointer; }
 
 /* ── DataTable (new: the Explore table's look, for short lists) ── */
 .table-card { padding: 0; overflow: hidden; }
-.table-scroll { overflow-x: auto; }
+.table-scroll { position: relative; overflow-x: auto; }
 .table { display: grid; min-width: 100%; }
 .trow, .thead { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; column-gap: var(--space-5); padding: 0 var(--space-4); }
 .thead { min-height: 36px; border-bottom: var(--hairline) solid var(--color-border); }
@@ -460,7 +460,7 @@ button.logo { cursor: pointer; }
 .kv { margin: 0; display: grid; grid-template-columns: minmax(120px, 180px) minmax(0, 1fr); gap: var(--space-2) var(--space-5); }
 .kv dt { color: var(--color-text-muted); }
 .kv dd { margin: 0; font: var(--text-value) / 1.7 var(--font-mono); overflow-wrap: anywhere; }
-.keys-table { grid-template-columns: minmax(140px, 1.2fr) minmax(150px, auto) auto auto auto auto 36px; }
+.keys-table { grid-template-columns: minmax(160px, 1.2fr) minmax(150px, auto) auto auto auto auto auto 36px; }
 .apps-table { grid-template-columns: minmax(200px, 1.6fr) auto auto auto auto minmax(96px, auto); }
 .users-table { grid-template-columns: minmax(220px, 1.6fr) auto minmax(150px, auto) auto auto minmax(36px, auto); }
 .snaps-table { grid-template-columns: minmax(220px, 2fr) auto auto minmax(140px, auto) minmax(220px, auto); }

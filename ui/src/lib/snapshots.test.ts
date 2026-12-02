@@ -70,17 +70,22 @@ describe('snapshot rows', () => {
 describe('who may do what', () => {
   it('maps each role to its controls', () => {
     expect(controls('owner')).toEqual({ manage: true, text: true });
-    expect(controls('app_admin')).toEqual({ manage: true, text: true });
+    expect(controls('admin')).toEqual({ manage: true, text: true });
     expect(controls('server_admin')).toEqual({ manage: true, text: false });
+    expect(controls('server_admin_member')).toEqual({ manage: true, text: true });
     expect(controls('editor')).toEqual({ manage: false, text: false });
     expect(controls('viewer')).toEqual({ manage: false, text: false });
   });
   it('the owner of a local install, a cookie session at its public address, and a server', () => {
-    expect(roleOf({ local: true, remoteLocal: false, own: true, isAdmin: false })).toBe('owner');
-    expect(roleOf({ local: true, remoteLocal: true, own: true, isAdmin: false })).toBe('viewer');
-    expect(roleOf({ local: false, remoteLocal: false, own: true, isAdmin: true })).toBe('owner');
-    expect(roleOf({ local: false, remoteLocal: false, own: false, isAdmin: true })).toBe('server_admin');
-    expect(roleOf({ local: false, remoteLocal: false, own: false, isAdmin: false })).toBe('viewer');
+    expect(roleOf({ local: true, remoteLocal: false, role: 'owner', isAdmin: false })).toBe('owner');
+    expect(roleOf({ local: true, remoteLocal: true, role: 'owner', isAdmin: false })).toBe('viewer');
+    expect(roleOf({ local: false, remoteLocal: false, role: 'owner', isAdmin: true })).toBe('owner');
+    expect(roleOf({ local: false, remoteLocal: false, isAdmin: true })).toBe('server_admin');
+    expect(roleOf({ local: false, remoteLocal: false, isAdmin: false })).toBe('viewer');
+    expect(roleOf({ local: false, remoteLocal: false, role: 'admin', isAdmin: false })).toBe('admin');
+    expect(roleOf({ local: false, remoteLocal: false, role: 'editor', isAdmin: false })).toBe('editor');
+    expect(roleOf({ local: false, remoteLocal: false, role: 'viewer', isAdmin: false })).toBe('viewer');
+    expect(roleOf({ local: false, remoteLocal: false, role: 'viewer', isAdmin: true })).toBe('server_admin_member');
   });
 });
 

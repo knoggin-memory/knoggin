@@ -18,7 +18,14 @@
   });
 </script>
 
-<dialog bind:this={el} class="dialog" role={alert ? 'alertdialog' : undefined} aria-labelledby="{id}-t" onclose={() => (open = false)}>
+<dialog
+  bind:this={el}
+  class="dialog"
+  role={alert ? 'alertdialog' : undefined}
+  aria-labelledby="{id}-t"
+  oncancel={(event) => { event.preventDefault(); open = false; }}
+  onclose={() => { if (!el.open) open = false; }}
+>
   {#if open}
     <h2 class="card-title" id="{id}-t">{title}</h2>
     {@render children?.()}

@@ -3,7 +3,7 @@
 // ['store', <store id>, ...], so a store switch drops it.
 import { createQuery } from '@tanstack/svelte-query';
 import { get, sget } from './api/client';
-import type { ApiKey, Items, Namespace, Store } from './api/shapes';
+import type { ApiKey, Items, Member, Namespace, Store } from './api/shapes';
 import { store } from './store.svelte';
 import { session } from './session.svelte';
 
@@ -37,6 +37,25 @@ export const keysQuery = (id: () => string | null) =>
     queryFn: () => get<Items<ApiKey>>(`/v1/stores/${id()}/keys`).then((r) => r.items),
     enabled: !!id(),
   }));
+
+export const storeDetailQuery = (id: () => string | null) =>
+  createQuery(() => ({
+    queryKey: ['store-detail', id()],
+    queryFn: () => get<Store>(`/v1/stores/${id()}`),
+    enabled: !!id(),
+  }));
+
+export const membersQuery = (id: () => string | null, operator = () => false) =>
+  createQuery(() => ({
+    queryKey: ['members', id(), operator()],
+    queryFn: () => get<Items<Member>>(`/v1/${operator() ? 'admin/' : ''}stores/${id()}/members`).then((r) => r.items),
+    enabled: !!id(),
+  }));
+
+export const currentStoreQuery = () => {
+  const stores = storesQuery();
+  return () => stores.data?.find((s) => s.id === store.id && s.status === 'active');
+};
 
 /** A key that still works: neither revoked nor expired. */
 export const liveKey = (k: ApiKey, now = Date.now()) => !k.revokedAt && Date.parse(k.expiresAt) > now;

@@ -22,6 +22,7 @@
   import { ago, bytes, dayMonth, dayMonthTime, days, ms } from '$lib/format';
   import { cleanupDelayed, restoreFailed, snapshotRefusal, SNAPSHOTS, type Named } from '$lib/sentences';
   import { chips, controls, displayName, isStoreId, keptTitle, roleOf, staysText, whoText, withFolds } from '$lib/snapshots';
+  import { restoreForEveryone } from '$lib/sharing';
 
   const DAY = 86_400_000;
   const stores = storesQuery();
@@ -30,7 +31,7 @@
   const id = $derived(asked === null ? store.id : isStoreId(asked) ? asked : null);
   const current = $derived(stores.data?.find((s) => s.id === id));
   const storeName = $derived(current?.kind === 'personal' ? 'Personal store' : (current?.name ?? 'This store'));
-  const role = $derived(roleOf({ local: !!session.local, remoteLocal: session.remoteLocal, own: !stores.isSuccess || !!current, isAdmin: session.isAdmin }));
+  const role = $derived(roleOf({ local: !!session.local, remoteLocal: session.remoteLocal, role: current?.role, isAdmin: session.isAdmin }));
   const can = $derived(controls(role));
   const retention = $derived(session.value?.retentionDays ?? 7);
   const base = $derived(`/v1/stores/${id}`);
@@ -385,6 +386,7 @@
   {:else if (mode === 'restore' || mode === 'undo') && chosen}
     <ul class="points">
       {#each SNAPSHOTS.restorePoints(heldUntil) as p (p)}<li>{p}</li>{/each}
+      {#if data?.people}<li>{restoreForEveryone(data.people)}</li>{/if}
     </ul>
     {#if chosen.holdsForgotten}
       <label class="check forgot" for="snap-forgets">
