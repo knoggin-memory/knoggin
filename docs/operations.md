@@ -28,6 +28,8 @@ Alert when the lifecycle task has not logged `a lifecycle pass ended` for an hou
 | `knoggin_container_snapshot_failures_total`, `knoggin_upload_budget_refused_total` | Snapshots that could not be saved |
 | `knoggin_container_embed_queue_depth`, `knoggin_container_open_stores` | Load on the containers |
 | `knoggin_reconcile_seconds`, `knoggin_hosts_draining` | The router's own loop |
+| `knoggin_forget_cleanup_overdue` | Stores that have waited at least 15 minutes for a full copy after a forget |
+| `knoggin_full_copy_jobs_total` | Full-copy jobs that finished, by `outcome`: `done` or `failed` |
 | `knoggin_restores_total` | Restores that ended, by `result`: `done`, `failed`, `expired`, `cancelled`. A restore dropped because its store could not be saved or opened for it, after it was answered, counts as `failed`. A cancel counts when it comes through the web app or the API; `knoggin admin restore --cancel` runs in its own process and is not counted |
 | `knoggin_state_items_refused_total` | Records in the state database that do not open with the state key. Any at all means a record was changed outside Knoggin |
 | `knoggin_provider_events_lag_seconds` | With the WorkOS event sync on: how old the last event the router handled was, set at every pass. It grows while nobody is deleted at WorkOS, and when the router cannot read the events; the logs then say `provider_events_failed` |
@@ -77,6 +79,7 @@ Admin commands run where the router runs, with its config, and act on the state 
 | --- | --- |
 | `admin selftest` | Checks the database, the key and the bucket |
 | `admin snapshots --store <id>` | Lists a store's snapshots with the path of each in the bucket, how it is stored (`storage`, `prev`), why it is retained (`retainedBecause`), when it is removed (`removeAt`, `removeBecause`) and whether it is from before a forget (`holdsForgotten`) |
+| `admin full-copy [--store <id>]` | Asks the running router to write a standalone copy of one store or all active stores and waits for the results |
 | `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot; `--at <time>` picks the newest at or before a time (RFC 3339, or `YYYY-MM-DD HH:MM` in UTC). `--undo <restore id>` undoes the store's last restore. `--undo-forgets` confirms that forgotten memories come back. `--cancel` takes a restore back |
 | `admin retire-before now` | Parks the containers started before now, a few at a time. Also an RFC 3339 time, or `clear` |
 | `admin retire-before clear` | Removes the time, and lets the routers launch user containers again after `--stop-all` (for example after a failed uninstall). Before any router has started against the state database it has nothing to clear: it says so, writes nothing and exits 0 |
@@ -123,9 +126,17 @@ Do not skip a release whose notes say it changes the internal protocol.
 
 ## Forgets
 
-When a forget answers, it has been saved: a snapshot without the memory has been written (on a server, uploaded and recorded as the store's newest), so a crash cannot bring the memory back. This holds for forgetting one memory, a batch forget, and deleting a namespace with its memories. If saving fails, the forget answers `unavailable` with reason `not_saved` and a `Retry-After`; send it again with the same idempotency key. The memory stays removed meanwhile, and the store keeps trying to save. While a store's hourly upload budget is used up, forgets answer `rate_limited`, like every other write.
+A successful forget has committed a snapshot point without the memory. Stores with room to extend their snapshot chain usually write only a small change file. The full copy follows after 30 seconds without another forget, within 10 minutes of the first one. If the storage allowance is used up, Knoggin attempts the full copy immediately so the forget can free space. This applies to forgetting one memory, a batch, or the memories in a deleted namespace.
 
-The older snapshots that still hold the memory stay for a day, so a forget can be undone by restoring one of them, and then go: every snapshot below the forget's own is removed 24 to 25 hours after the forget was saved, kept ones included, at the lifecycle task's next pass. Forgets of the same hour share one removal time. The store's newest saved snapshot is never removed. The day is counted from the forget's commit: if a container stops between its upload and its commit, the next container's first save starts the day, and nothing older goes before that store is saved again. Deleting an app is not a forget (it has its own undo period), and neither is a memory that fades away.
+If the forget cannot be saved, it answers `unavailable` with reason `not_saved` and `Retry-After`. Retry with the same idempotency key. The store keeps trying to save the change. When its hourly upload allowance is used up, writes and forgets answer `rate_limited`.
+
+A full copy starts the undo window. Older snapshots, including kept ones, go 24 to 25 hours after that copy commits. Forgets whose full copies commit in the same hour share a removal time. Deleting an app and memories fading over time follow their own schedules.
+
+- Normally, the forgotten memory is gone from all snapshot files within about 25.5 hours, including the lifecycle task’s next pass.
+- After a crash, the next open writes the full copy. The hourly recovery job opens idle stores waiting more than an hour, for about 28 hours total when recovery succeeds.
+- A store that cannot open waits until it can. After 15 minutes, the store and the Snapshots screen show the delay. Alert on `knoggin_forget_cleanup_overdue`. The reconcile leader also logs `forget_cleanup_overdue` with the store and reason, at most once per hour for each store.
+
+Bucket versioning with `undelete_days` keeps deleted versions for that many more days.
 
 Keep the clocks of the routers and the lifecycle task in sync, for example with NTP. A router sets the removal time by its clock, and the lifecycle task carries it out by its own: a lifecycle clock that runs ahead removes the snapshots earlier by as much, and shortens the day to undo a forget; one that runs behind keeps them longer.
 

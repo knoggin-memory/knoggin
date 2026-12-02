@@ -204,6 +204,10 @@ impl SnapshotPlace for LocalPlace {
         let saved = match verb {
             StoreVerb::Save => self.host.save(store).await,
             StoreVerb::Close => self.host.close(store).await,
+            StoreVerb::Compact => {
+                self.host.compact(store).await?;
+                Ok(None)
+            }
             StoreVerb::Open => {
                 self.host.clear_lock(store);
                 self.host.open(store).await?;
@@ -217,6 +221,14 @@ impl SnapshotPlace for LocalPlace {
             tracing::warn!(store_id = %store, error = %e, "the store record could not be written");
             ApiError::unavailable(1)
         })
+    }
+
+    async fn cleanup_context(&self, record: &knoggin_state::record::StoreRecord) -> (bool, bool) {
+        let state = self.host.store_status(record.id).state;
+        (
+            state != crate::host::StoreState::Parked,
+            matches!(state, crate::host::StoreState::Locked(_)),
+        )
     }
 }
 
@@ -257,6 +269,12 @@ pub(crate) async fn store_status(
     let status = s.host.store_status(id);
     let mut view = StoreStatusView::new(&status, Some(s.host.model_state()));
     view.restore = crate::edge::snapshots::last_restore(&s.edge, &record.value).await?;
+    view.forget_cleanup = crate::edge::snapshots::forget_cleanup(
+        &record.value,
+        s.edge.now(),
+        status.state != crate::host::StoreState::Parked,
+        matches!(status.state, crate::host::StoreState::Locked(_)),
+    );
     ok(&view)
 }
 
@@ -309,6 +327,7 @@ pub(crate) struct AdminStatus {
     rollout: Option<serde_json::Value>,
     users: UserCounts,
     retire_before: Option<Timestamp>,
+    forget_cleanup_overdue: u64,
 }
 
 #[utoipa::path(get, path = "/v1/admin/status", tag = "admin",
@@ -337,6 +356,7 @@ pub(crate) async fn admin_status(
             deleting: u64::from(c.user.value.deleted_at_ms.is_some()),
         },
         retire_before: None,
+        forget_cleanup_overdue: 0,
     })
 }
 

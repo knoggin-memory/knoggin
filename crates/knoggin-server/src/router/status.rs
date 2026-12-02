@@ -15,7 +15,7 @@ use http::{HeaderValue, StatusCode, header};
 use knoggin_core::{StoreId, Timestamp};
 use knoggin_http::ApiError;
 use knoggin_http::edge::access::StoreRole;
-use knoggin_http::edge::snapshots::last_restore_json;
+use knoggin_http::edge::snapshots::{forget_cleanup, last_restore_json};
 use knoggin_http::edge::{Caller, EdgeState};
 use knoggin_state::Users;
 use knoggin_state::record::{ContainerState, LeaseState, StoreRecord};
@@ -97,6 +97,13 @@ async fn store_status(
     view["restore"] = last_restore_json(&s.edge, &record.value)
         .await?
         .unwrap_or(Value::Null);
+    let state = view["state"].as_str();
+    view["forgetCleanup"] = json!(forget_cleanup(
+        &record.value,
+        s.fleet.now(),
+        state != Some("parked"),
+        state == Some("locked"),
+    ));
     ok(&view)
 }
 
@@ -172,6 +179,13 @@ async fn admin_status(State(s): State<ModeState>) -> Answer {
         .as_ref()
         .and_then(|r| r.value.retire_before_ms)
         .and_then(|t| Timestamp::from_millis(t).to_rfc3339());
+    let now = s.fleet.now();
+    let forget_cleanup_overdue = knoggin_state::thin_targets(&*s.fleet.db)
+        .await
+        .map_err(db_error)?
+        .iter()
+        .filter(|target| target.rebase.is_some_and(|w| w.overdue(now)))
+        .count();
     ok(&json!({
         "version": config.build.version,
         "imageDigest": s.info.image_digest,
@@ -196,5 +210,6 @@ async fn admin_status(State(s): State<ModeState>) -> Answer {
         "rollout": rollout_view,
         "users": { "total": total, "deleting": deleting },
         "retireBefore": retire,
+        "forgetCleanupOverdue": forget_cleanup_overdue,
     }))
 }

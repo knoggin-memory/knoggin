@@ -226,7 +226,7 @@ impl From<SnapshotName> for Newest {
 pub struct PendingPurge {
     /// The first forget snapshot of this hour. Anything below it is from before the forget.
     pub first: Newest,
-    /// The last forget snapshot of this hour. Everything below it is deleted when due.
+    /// The last forget while waiting, then the full copy. Everything below it goes when due.
     pub below: Newest,
     /// When the purge takes effect, in milliseconds; unset while it waits for its full copy.
     pub due_ms: Option<i64>,
@@ -876,6 +876,72 @@ pub struct RebaseDue {
     pub attempts: u8,
     /// The job's next try.
     pub next_try_ms: i64,
+    /// Why the most recent attempt to make a full copy failed.
+    #[serde(default)]
+    pub reason: Option<CleanupReason>,
+}
+
+/// Reasons a forget is still waiting for its full copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupReason {
+    UploadBudget,
+    StorageUnavailable,
+    StoreLocked,
+    WaitingForStore,
+    Unknown,
+}
+
+impl CleanupReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UploadBudget => "upload_budget",
+            Self::StorageUnavailable => "storage_unavailable",
+            Self::StoreLocked => "store_locked",
+            Self::WaitingForStore => "waiting_for_store",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl RebaseDue {
+    pub fn job_due(self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.since_ms) > HOUR_MS && now_ms >= self.next_try_ms
+    }
+
+    pub fn overdue(self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.since_ms) >= 15 * 60_000
+    }
+
+    pub fn cleanup_reason(self, live: bool, locked: bool) -> CleanupReason {
+        if locked || self.reason == Some(CleanupReason::StoreLocked) {
+            CleanupReason::StoreLocked
+        } else if !live {
+            CleanupReason::WaitingForStore
+        } else {
+            self.reason.unwrap_or(CleanupReason::Unknown)
+        }
+    }
+
+    pub fn back_off(&mut self, now_ms: i64, reason: CleanupReason) {
+        let hours = (1_i64 << self.attempts.min(5)).min(24);
+        self.attempts = self.attempts.saturating_add(1);
+        self.next_try_ms = now_ms.saturating_add(hours * HOUR_MS);
+        self.reason = Some(reason);
+    }
+}
+
+/// An operator's request for the router to compact a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FullCopyRequest {
+    pub id: Uuid,
+    pub result: Option<FullCopyResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FullCopyResult {
+    Done { committed: Option<Newest> },
+    Failed(CleanupReason),
 }
 
 /// The marks as thinning reads them at `now_ms`; a mark on a name no snapshot can have is
@@ -1039,6 +1105,12 @@ pub struct StoreRecord {
     /// Set while a forget waits for its full copy.
     #[serde(default)]
     pub rebase: Option<RebaseDue>,
+    /// The last time a router took the store's hourly clean-up alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_alerted_ms: Option<i64>,
+    /// The operator's most recent explicit full-copy request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_copy_request: Option<FullCopyRequest>,
 }
 
 /// Whose storage allowance a store counts toward.
@@ -1088,6 +1160,8 @@ impl StoreRecord {
             chain: None,
             snapshot_writer: None,
             rebase: None,
+            cleanup_alerted_ms: None,
+            full_copy_request: None,
         }
     }
 
@@ -1125,14 +1199,67 @@ impl StoreRecord {
     // them; the lifecycle task reads them through `ThinTarget`.
 
     /// A committed snapshot `name` carries forget counter `epoch`. A counter above every
-    /// one committed before means it holds a new forget: everything below it goes 24 to 25
-    /// hours from now. A lower or equal counter changes nothing.
-    pub fn note_forget(&mut self, name: Newest, epoch: u64, now_ms: i64) {
-        if epoch <= self.forget_epoch {
+    /// one committed before means it holds a new forget. The undo window starts when a
+    /// durable full copy contains that forget.
+    pub fn note_forget(&mut self, name: Newest, epoch: u64, now_ms: i64, full: bool) {
+        if epoch > self.forget_epoch {
+            self.forget_epoch = epoch;
+            if full && self.rebase.is_none() {
+                self.schedule_purge(name, now_ms);
+            } else {
+                self.fold_due(now_ms);
+                if let Some(wait) = self.pending_purges.iter_mut().find(|p| p.due_ms.is_none()) {
+                    wait.first = wait.first.min(name);
+                    wait.below = wait.below.max(name);
+                    wait.last_epoch = epoch;
+                } else {
+                    self.pending_purges.push(PendingPurge {
+                        first: name,
+                        below: name,
+                        due_ms: None,
+                        last_epoch: epoch,
+                    });
+                }
+                self.rebase.get_or_insert(RebaseDue {
+                    since_ms: now_ms,
+                    attempts: 0,
+                    next_try_ms: now_ms,
+                    reason: None,
+                });
+            }
+        }
+        if full {
+            self.arm_purge(name, epoch, now_ms);
+        }
+    }
+
+    fn arm_purge(&mut self, name: Newest, epoch: u64, now_ms: i64) {
+        let Some(i) = self.pending_purges.iter().position(|p| p.due_ms.is_none()) else {
+            self.rebase = None;
+            return;
+        };
+        let waiting = self.pending_purges[i];
+        if name < waiting.below
+            || epoch < waiting.last_epoch
+            || self.newest.is_some_and(|n| name < n)
+        {
             return;
         }
-        self.forget_epoch = epoch;
-        self.schedule_purge(name, now_ms);
+        self.fold_due(now_ms);
+        self.pending_purges.retain(|p| p.due_ms.is_some());
+        let armed = self.purge_entry(name, now_ms);
+        armed.first = armed.first.min(waiting.first);
+        self.rebase = None;
+    }
+
+    /// The base below which writers may no longer build a change file.
+    pub fn newest_forget_full_copy(&self) -> Option<Newest> {
+        self.fields()
+            .purges()
+            .filter(|p| p.due_ms.is_some())
+            .map(|p| p.below)
+            .chain(self.purge_below)
+            .max()
     }
 
     /// Everything below `name` goes 24 to 25 hours from now; `name` is a forget snapshot.
@@ -1541,6 +1668,7 @@ impl StoreRecord {
         self.pending_purges
             .retain(|p| p.first <= target || p.last_epoch > asked);
         self.forget_epoch = self.forget_epoch.max(epoch);
+        self.arm_purge(name, epoch, now_ms);
         if undid {
             self.remember_left_behind(target, name);
         }

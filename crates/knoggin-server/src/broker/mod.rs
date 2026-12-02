@@ -60,8 +60,8 @@ use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, container};
 use knoggin_http::error::{Code, LockReason, QUOTA};
 use knoggin_http::host::{ROOM_CHUNK, header_key};
 use knoggin_state::record::{
-    Account, ChainFigures, Holder, Lease, LeaseState, Newest, NotCommitted, ParkReason, Slot,
-    SnapshotWriter, StoreRecord,
+    Account, ChainFigures, CleanupReason, Holder, Lease, LeaseState, Newest, NotCommitted,
+    ParkReason, Slot, SnapshotWriter, StoreRecord,
 };
 use knoggin_state::{Clock, Leases, Meta, StateError, Stores, Versioned};
 use serde::Serialize;
@@ -761,7 +761,8 @@ async fn open(
     } else {
         None
     };
-    let rebase = next.snapshot_writer.as_ref().is_some_and(|w| w.must_full)
+    let rebase = next.rebase.is_some()
+        || next.snapshot_writer.as_ref().is_some_and(|w| w.must_full)
         || base_header.is_some_and(|h| {
             h.kek_id != wrapped.kek_id
                 || cutoff.is_some_and(|before| {
@@ -1077,7 +1078,7 @@ fn write_parent(
             .and_then(Newest::name)
             .is_some_and(|f| prev < f)
         || record
-            .newest_forget()
+            .newest_forget_full_copy()
             .and_then(Newest::name)
             .is_some_and(|f| prev < f)
     {
@@ -1099,6 +1100,27 @@ fn write_parent(
         return Err(require_full());
     }
     Ok(Some(parent))
+}
+
+/// Records an observable failure only for the same writer and outstanding cleanup.
+async fn note_rebase_refusal(broker: &Broker, record: &StoreRecord, reason: CleanupReason) {
+    let Some(waiting) = record.rebase else { return };
+    if let Err(e) = broker
+        .config
+        .stores
+        .update(record.user_id, record.id, |r| {
+            if r.holder == record.holder
+                && r.forget_epoch == record.forget_epoch
+                && let Some(current) = r.rebase.as_mut().filter(|w| w.since_ms == waiting.since_ms)
+            {
+                current.reason = Some(reason);
+            }
+            Ok::<_, StateError>(())
+        })
+        .await
+    {
+        tracing::warn!(store_id = %record.id, error = %e, "the full-copy failure could not be recorded");
+    }
 }
 
 fn named_conflict(reason: &'static str) -> BrokerError {
@@ -1132,12 +1154,22 @@ async fn snapshots(
             .map_err(|_| BrokerError::invalid())?,
     };
     let prefix = names::snapshot_prefix(record.value.id);
-    if broker
+    let names = match broker
         .config
         .storage
         .list(&format!("{prefix}{name}."))
         .await
-        .map_err(storage_failed)?
+    {
+        Ok(names) => names,
+        Err(e) => {
+            if file.prev.is_none() {
+                note_rebase_refusal(&broker, &record.value, CleanupReason::StorageUnavailable)
+                    .await;
+            }
+            return Err(storage_failed(e));
+        }
+    };
+    if names
         .iter()
         .any(|o| names::name_in(&prefix, &o.key).is_some_and(|f| f.name == name))
     {
@@ -1159,13 +1191,16 @@ async fn snapshots(
     }
     // The hourly budget belongs to the store's account, whichever container saves.
     if !broker.uploads.take(account, request.size_bytes) {
+        if file.prev.is_none() {
+            note_rebase_refusal(&broker, &record.value, CleanupReason::UploadBudget).await;
+        }
         return Err(BrokerError {
             code: BrokerCode::Api(Code::RateLimited),
             reason: Some(UPLOAD_BUDGET),
         });
     }
     let object = names::file_key(record.value.id, file);
-    let signed = broker
+    let signed = match broker
         .config
         .storage
         .presign_put_new(
@@ -1175,7 +1210,16 @@ async fn snapshots(
             broker.now(),
         )
         .await
-        .map_err(storage_failed)?;
+    {
+        Ok(signed) => signed,
+        Err(e) => {
+            if file.prev.is_none() {
+                note_rebase_refusal(&broker, &record.value, CleanupReason::StorageUnavailable)
+                    .await;
+            }
+            return Err(storage_failed(e));
+        }
+    };
     let grant = chain::grant(file);
     if let Some(writer) = &record.value.snapshot_writer {
         if grant.name < writer.first {
@@ -1269,7 +1313,16 @@ async fn commit(
         return Err(BrokerError::invalid());
     }
     // Count the exact object as stored, never the size in the body.
-    let real = listed_size(&broker, record.value.id, file).await?;
+    let real = match listed_size(&broker, record.value.id, file).await {
+        Ok(real) => real,
+        Err(e) => {
+            if file.prev.is_none() {
+                note_rebase_refusal(&broker, &record.value, CleanupReason::StorageUnavailable)
+                    .await;
+            }
+            return Err(e);
+        }
+    };
     let limit = broker.limit_of(record.value.account());
     let grants = if file.prev.is_some() {
         broker
@@ -1288,9 +1341,10 @@ async fn commit(
         .and_then(|w| w.head)
         .filter(|head| restored.is_some_and(|(_, from)| head.tip.name() == Some(from)))
         .map_or(0, |head| head.base_bytes.saturating_add(head.change_bytes));
-    // Under a cap a commit without its object is refused: an object uploaded after its
-    // commit would never be counted.
-    if (limit.is_some() || file.prev.is_some()) && real.is_none() {
+    // A change has a registered upload. Under a cap, a commit without its object
+    // would never count it. A purge also needs proof of a durable object.
+    let present = real.is_some();
+    if (limit.is_some() || file.prev.is_some()) && !present {
         return Err(BrokerError::invalid());
     }
     let real = real.unwrap_or(0);
@@ -1317,6 +1371,12 @@ async fn commit(
                 if r.abandoned(Newest::from(name)) {
                     return Err(CommitError::RestoreChanged);
                 }
+                if !present
+                    && (r.rebase.is_some()
+                        || (restored.is_none() && request.forget_epoch > r.forget_epoch))
+                {
+                    return Err(CommitError::Rejected(BrokerError::invalid()));
+                }
                 let outcome = 'commit: {
                     match restored {
                         Some((id, from)) => match r.restore_commit_check(id, from.into(), now_ms) {
@@ -1334,7 +1394,12 @@ async fn commit(
                         },
                         // Even when the name is not above `newest`: a late commit still holds
                         // the forget it carries.
-                        None => r.note_forget(Newest::from(name), request.forget_epoch, now_ms),
+                        None => r.note_forget(
+                            Newest::from(name),
+                            request.forget_epoch,
+                            now_ms,
+                            file.prev.is_none(),
+                        ),
                     }
                     // Only ever raise `newest`; a lower name is answered as done.
                     if r.newest.and_then(name_of).is_some_and(|n| n >= name) {

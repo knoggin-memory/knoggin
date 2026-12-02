@@ -18,8 +18,8 @@ use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::lease_deletes;
 use crate::record::{
-    AbandonedRange, ForgetFields, Holder, Mark, Newest, PendingPurge, Restore, Slot, SnapshotGrant,
-    SnapshotWriter, thin_marks,
+    AbandonedRange, ForgetFields, FullCopyRequest, Holder, Mark, Newest, PendingPurge, RebaseDue,
+    Restore, Slot, SnapshotGrant, SnapshotWriter, thin_marks,
 };
 use crate::sessions::delete_session_pairs;
 use crate::stores::read_snapshot_grants;
@@ -79,6 +79,19 @@ pub struct ThinTarget {
     /// A restore that waits.
     #[serde(default)]
     pub restore: Option<Restore>,
+    /// A forget waiting for its full copy.
+    #[serde(default)]
+    pub rebase: Option<RebaseDue>,
+    /// The last time a router took the store's hourly clean-up alert.
+    #[serde(default)]
+    pub cleanup_alerted_ms: Option<i64>,
+    /// The operator's most recent full-copy request.
+    #[serde(default)]
+    pub full_copy_request: Option<FullCopyRequest>,
+    #[serde(default)]
+    shared: bool,
+    #[serde(default)]
+    isolated: bool,
     #[serde(default)]
     purge_below: Option<Newest>,
     #[serde(default)]
@@ -99,6 +112,15 @@ pub struct ThinTarget {
 }
 
 impl ThinTarget {
+    /// The routing slot of the store, including apps served in a separate container.
+    pub fn slot(&self) -> Slot {
+        if self.shared || self.isolated {
+            Slot::Store(self.store)
+        } else {
+            Slot::User(self.user)
+        }
+    }
+
     fn fields(&self) -> ForgetFields<'_> {
         ForgetFields {
             newest: self.newest,

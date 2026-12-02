@@ -48,7 +48,7 @@ A compromised router reads everything: it holds the keys, and every request and 
 
 ### Forgotten memories
 
-A forgotten memory can be brought back for a day by a person who may restore the store, never by an API key or an access token. After 24 to 25 hours, plus the lifecycle task's next pass, it is gone from the snapshots Knoggin keeps. On a local install the daemon removes them 24 to 26 hours after the forget.
+A person who may restore the store can bring back a forgotten memory. This requires a person's credential. The 24 to 25 hour undo window starts when the store commits a full copy without the forgotten memory. After that window, the lifecycle task's next pass removes the older snapshots. On a local install the daemon's minute task removes them.
 
 The day to undo a forget does not hold against someone who has taken over the router: they can have older snapshots removed at the lifecycle task's next pass. On AWS, `undelete_days` keeps deleted snapshots as old versions out of every Knoggin role's reach for that many days, for operators who rank that higher, at the price of a longer forget bound: a forgotten memory then stays that many days more in the bucket ([Deploy on AWS](deploy-aws.md#restore)).
 

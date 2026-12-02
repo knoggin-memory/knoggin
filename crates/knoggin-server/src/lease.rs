@@ -1306,13 +1306,22 @@ impl Fleet {
             // A save refused for the storage allowance or the upload budget: the caller
             // learns why.
             Ok((status, h, body))
-                if matches!(verb, StoreVerb::Save | StoreVerb::Close)
-                    && matches!(
-                        status,
-                        StatusCode::INSUFFICIENT_STORAGE | StatusCode::TOO_MANY_REQUESTS
-                    ) =>
+                if matches!(
+                    verb,
+                    StoreVerb::Save | StoreVerb::Close | StoreVerb::Compact
+                ) && matches!(
+                    status,
+                    StatusCode::INSUFFICIENT_STORAGE | StatusCode::TOO_MANY_REQUESTS
+                ) =>
             {
-                Err(save_refused(status, &h, &body).into())
+                let error = save_refused(status, &h, &body);
+                let error = if verb == StoreVerb::Compact && status == StatusCode::TOO_MANY_REQUESTS
+                {
+                    error.with_reason(crate::broker::api::UPLOAD_BUDGET)
+                } else {
+                    error
+                };
+                Err(error.into())
             }
             Ok((status, _, _)) => {
                 tracing::warn!(

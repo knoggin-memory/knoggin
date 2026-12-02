@@ -23,6 +23,20 @@ use super::{
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How often a store that is idle but not yet closable is looked at again.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
+const FORGET_REBASE_QUIET: Duration = Duration::from_secs(30);
+const FORGET_REBASE_LONGEST: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ForgetWait {
+    first: Instant,
+    last: Instant,
+}
+
+impl ForgetWait {
+    fn deadline(self) -> Instant {
+        (self.last + FORGET_REBASE_QUIET).min(self.first + FORGET_REBASE_LONGEST)
+    }
+}
 
 /// When the timers of `open` next want a snapshot.
 fn timer_deadline(open: &OpenStore, timing: SnapshotTiming) -> Option<Instant> {
@@ -35,10 +49,10 @@ fn timer_deadline(open: &OpenStore, timing: SnapshotTiming) -> Option<Instant> {
         _ => None,
     };
     let bookkeeping = t.bookkeeping_first.map(|first| first + timing.bookkeeping);
-    match (content, bookkeeping) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
-    }
+    [content, bookkeeping, t.forget_full]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 /// The task of one open store: snapshots on its timers with back-off on failure, the
@@ -89,7 +103,14 @@ pub(super) async fn store_task(host: Weak<StoreHost>, open: Arc<OpenStore>) {
             None => timer_deadline(&open, timing).is_some_and(|t| now >= t),
         };
         if due {
-            *lock(&open.timers) = super::Timers::default();
+            {
+                let mut timers = lock(&open.timers);
+                let forget_full = timers.forget_full;
+                *timers = super::Timers {
+                    forget_full,
+                    ..Default::default()
+                };
+            }
             match snapshot(&host, &open).await {
                 Ok(()) => retry = None,
                 Err(BackendError::LeaseLost | BackendError::Deleted) => return,
@@ -142,7 +163,7 @@ async fn sweep(host: &StoreHost, open: &Arc<OpenStore>) {
 /// Takes one snapshot of `open` if it has unsaved changes. One runs at a time per store. A
 /// store that was dropped is never saved.
 pub(super) async fn snapshot(host: &StoreHost, open: &Arc<OpenStore>) -> Result<(), BackendError> {
-    save(host, open, false).await
+    save(host, open, Save::Normal).await
 }
 
 /// Save the outstanding changes before attempting a full copy, if a change file fits.
@@ -150,13 +171,25 @@ pub(super) async fn final_snapshot(
     host: &StoreHost,
     open: &Arc<OpenStore>,
 ) -> Result<(), BackendError> {
-    save(host, open, true).await
+    save(host, open, Save::Closing).await
 }
 
-async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<(), BackendError> {
+pub(super) async fn compact(host: &StoreHost, open: &Arc<OpenStore>) -> Result<(), BackendError> {
+    save(host, open, Save::Compact).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Save {
+    Normal,
+    Closing,
+    Compact,
+}
+
+async fn save(host: &StoreHost, open: &Arc<OpenStore>, mode: Save) -> Result<(), BackendError> {
     let mut state = open.save.lock().await;
     let policy = host.backend.chain_policy();
     let max_len = host.config.memory_budget.unwrap_or(u64::MAX);
+    let mut follow_with_full = false;
     loop {
         if open.dropped.load(Ordering::SeqCst) {
             return Ok(());
@@ -167,13 +200,33 @@ async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<
         let key = open.key.clone();
         let wrapped = open.wrapped.clone();
         let (id, saved) = (open.id, state.saved);
-        let force_full = state.restored.is_some() || state.rebase;
         let chain = state.chain;
+        let must_full = state.restored.is_some() || state.rebase || follow_with_full;
+        let at_cap = open.quota_blocked.load(Ordering::Relaxed)
+            || open
+                .room
+                .limit
+                .is_some_and(|limit| chain.is_some_and(|c| c.bytes() >= limit))
+            || open
+                .room
+                .state
+                .lock()
+                .await
+                .last
+                .is_some_and(|r| r.used >= r.limit);
+        let closing = mode == Save::Closing;
+        let compacting = mode == Save::Compact
+            || state
+                .forget_wait
+                .is_some_and(|wait| closing || at_cap || Instant::now() >= wait.deadline());
         let started = std::time::Instant::now();
         let prepared = tokio::task::spawn_blocking(move || {
             let guard = store.read().map_err(|_| ())?;
             let counters = guard.changes();
-            if counters == saved && !force_full {
+            if counters == saved
+                && !must_full
+                && !(compacting && chain.is_none_or(|c| c.stats.change_files != 0))
+            {
                 return Ok(None);
             }
             let created_ms = u64::try_from(now().millis()).unwrap_or(0);
@@ -188,12 +241,13 @@ async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<
             let mut prev = None;
             let mut rebase_after = false;
             let mut change = None;
-            // A forget stays on a full copy so the current purge always names a
-            // self-contained point.
+            let new_forget = counters.forgets > saved.forgets;
             if let (Some(policy), Some(chain)) = (policy, chain)
-                && !force_full
+                && !must_full
                 && !guard.needs_base()
-                && counters.forgets == saved.forgets
+                && (!compacting
+                    || new_forget
+                    || ((closing || mode == Save::Normal) && counters != saved))
             {
                 let (content, mark) = guard.encode_changes(chain.tip);
                 let len = container::sealed_len(&header, content.len() as u64);
@@ -208,13 +262,13 @@ async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<
                         .and(ChainPolicy::BROKER.max_generations),
                     ..ChainPolicy::BROKER
                 };
-                let final_change = closing
+                let final_change = (closing || new_forget)
                     && chain.stats.base_bytes >= 2 * PER_FILE_BYTES
                     && must_rebase(&spare, &chain.stats, len, new_generation).is_none();
                 if fits && (!rebase || final_change) {
                     change = Some((content, mark));
                     prev = Some(chain.tip);
-                    rebase_after = closing;
+                    rebase_after = closing || compacting || (new_forget && (at_cap || rebase));
                 }
             }
             let (content, mark) = change.unwrap_or_else(|| guard.encode_full());
@@ -279,10 +333,23 @@ async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<
                 }
                 if let (Some(_), Some(chain)) = (prev, &mut state.chain) {
                     chain.append(name, len);
+                    if counters.forgets > saved.forgets {
+                        let now = Instant::now();
+                        let wait = state.forget_wait.get_or_insert(ForgetWait {
+                            first: now,
+                            last: now,
+                        });
+                        wait.last = now;
+                        lock(&open.timers).forget_full = Some(wait.deadline());
+                        open.wake.notify_one();
+                    }
                 } else {
                     state.chain = Some(SavedChain::full(name, len));
+                    state.forget_wait = None;
+                    lock(&open.timers).forget_full = None;
                 }
-                state.rebase = rebase_after;
+                state.rebase = rebase_after && closing && state.forget_wait.is_none();
+                follow_with_full = rebase_after;
                 state.saved = counters;
                 *lock(&open.saved) = counters;
                 open.snapshot_failed.store(false, Ordering::Relaxed);
@@ -311,6 +378,11 @@ async fn save(host: &StoreHost, open: &Arc<OpenStore>, closing: bool) -> Result<
             // A name already taken: take the next sequence at once.
             Err(BackendError::NameTaken) => state.next_sequence += 1,
             Err(BackendError::RebaseRequired) if prev.is_some() => state.rebase = true,
+            // The small file grew the path beyond the account's hard line. Try the
+            // smaller standalone copy under the same allowance.
+            Err(BackendError::OverQuota) if prev.is_some() && counters.forgets > saved.forgets => {
+                state.rebase = true;
+            }
             Err(e) => {
                 open.snapshot_failed.store(true, Ordering::Relaxed);
                 let backoff = match open.backoff.load(Ordering::Relaxed) {

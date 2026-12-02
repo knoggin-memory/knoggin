@@ -211,6 +211,8 @@ struct Timers {
     bookkeeping_first: Option<Instant>,
     /// When a forget began to wait: save now (a failed snapshot's retry wait still holds).
     urgent: Option<Instant>,
+    /// The separate deadline for compacting already committed forgets.
+    forget_full: Option<Instant>,
 }
 
 /// How far the saved snapshots of an open store reach, for the forgets that wait on them.
@@ -230,6 +232,7 @@ struct SaveState {
     restored: Option<RestoreRef>,
     chain: Option<SavedChain>,
     rebase: bool,
+    forget_wait: Option<schedule::ForgetWait>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -928,6 +931,7 @@ impl StoreHost {
                 restored,
                 chain,
                 rebase,
+                forget_wait: None,
             }),
             saved: Mutex::new(saved),
             current: Mutex::new(current),
@@ -1320,7 +1324,7 @@ impl StoreHost {
     }
 
     // The store call's verbs on one store (the router's on a server, the daemon's
-    // locally): `save`, `close` and `open`. Nothing else in the host pauses.
+    // locally): `save`, `close`, `open` and `compact`. Nothing else in the host pauses.
 
     /// Saves one open store now if it has unsaved changes and waits for the commit; a store
     /// that is not open is left alone. A load in flight is waited for first. Returns the
@@ -1350,6 +1354,18 @@ impl StoreHost {
     /// `store_locked` (`lock_of` says why).
     pub async fn open(&self, id: StoreId) -> Result<Option<SnapshotName>, ApiError> {
         Ok(self.open_store(id).await?.committed())
+    }
+
+    /// Opens one store and waits for its full copy. A clean standalone copy can be reused.
+    pub async fn compact(&self, id: StoreId) -> Result<Option<SnapshotName>, ApiError> {
+        let open = self.open_store(id).await?;
+        if let Err(e) = schedule::compact(self, &open).await {
+            return Err(self.save_error(id, e).await);
+        }
+        if open.dropped.load(Ordering::SeqCst) {
+            return Err(ApiError::unavailable(1));
+        }
+        Ok(open.save.lock().await.chain.map(|chain| chain.tip))
     }
 
     /// The open store once its load in flight, if any, has ended; `None` when it is not

@@ -206,6 +206,172 @@ async fn a_forget_the_bucket_does_not_take_answers_not_saved() {
     assert_eq!(summaries(&r, None).await, (200, Vec::new()));
 }
 
+#[tokio::test]
+async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries() {
+    use knoggin_core::snapshot::HOUR_MS;
+    use knoggin_state::record::{CleanupReason, FullCopyResult};
+    use knoggin_state::testing::TestClock;
+
+    let time = TestClock::new();
+    time.advance(knoggin_state::system_clock()() - time.now());
+    let d = Deployment::with_clock(false, "0.1.0", time.clock()).await;
+    let r = d
+        .router_with("0.1.0", |t| {
+            t.settings.limits.upload_bytes_per_hour = Some(1_500_000);
+        })
+        .await
+        .unwrap();
+    let (user, id) = local_user(&d).await;
+    let items: Vec<_> = (0..20)
+        .map(|i| {
+            json!({
+                "summary": format!("memory {i}"), "fullText": "x".repeat(50_000),
+            })
+        })
+        .collect();
+    let (status, response) = json(
+        r.req(reqwest::Method::POST, "/v1/memories/batch")
+            .json(&json!({"memories": items}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{response}");
+    assert_eq!(response["stored"], 20);
+    let (status, marker) = save(&r, None, "remember the marker").await;
+    assert_eq!(status, 201);
+    let fleet = d
+        .fleet("0.1.0", true, &format!("https://{}", r.internal))
+        .await;
+    fleet_support::settle_embeddings(&d, &fleet, Slot::User(user), id).await;
+    fleet
+        .store_call(
+            Slot::User(user),
+            user,
+            id,
+            knoggin_server::link::api::StoreVerb::Save,
+        )
+        .await
+        .unwrap();
+    let base = record_of(&d, user, id).await;
+    assert!(base.snapshot_bytes > 1_000_000 && base.snapshot_bytes < 1_250_000);
+    let (status, _, forgot) = forget(&r, marker["id"].as_str().unwrap()).await;
+    assert_eq!(status, 200, "{forgot}");
+    let waiting = record_of(&d, user, id).await;
+    let chain = waiting.chain.unwrap();
+    assert_eq!(chain.base, base.newest.unwrap());
+    assert_eq!(chain.change_files, 1);
+    assert!(chain.change_bytes < 16 * 1024);
+    assert_eq!(waiting.pending_purges[0].due_ms, None);
+    assert!(waiting.rebase.is_some());
+
+    let fields = Meta::new(d.db.clone()).field_keys(&*d.keys).await.unwrap();
+    let admin = Admin::new(
+        d.db.clone(),
+        Arc::new(fields),
+        d.storage.clone(),
+        time.clock(),
+    );
+    let request = admin.request_full_copies(Some(id)).await.unwrap()[0].1;
+    assert_eq!(
+        admin.request_full_copies(Some(id)).await.unwrap(),
+        vec![(id, request)]
+    );
+    let mut reconcile = Reconciler::default();
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let metrics = recorder.handle();
+    let _local = metrics::set_default_local_recorder(&recorder);
+    fleet.pass(&mut reconcile).await.unwrap();
+    assert_eq!(
+        admin.full_copy_result(id, request).await.unwrap(),
+        Some(FullCopyResult::Failed(CleanupReason::UploadBudget))
+    );
+    time.advance(15 * 60_000);
+    fleet.pass(&mut reconcile).await.unwrap();
+    assert!(
+        metrics
+            .render()
+            .contains("knoggin_forget_cleanup_overdue 1")
+    );
+    let alerted = record_of(&d, user, id).await.cleanup_alerted_ms;
+    assert_eq!(alerted, Some(time.now()));
+    time.advance(30_000);
+    fleet.pass(&mut Reconciler::default()).await.unwrap();
+    assert_eq!(record_of(&d, user, id).await.cleanup_alerted_ms, alerted);
+    for path in [
+        format!("/v1/stores/{id}/status"),
+        format!("/v1/stores/{id}/snapshots"),
+    ] {
+        let (status, response) =
+            json(r.req(reqwest::Method::GET, &path).send().await.unwrap()).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response["forgetCleanup"],
+            json!({
+                "pending": true, "removesOlderAt": null, "overdue": true, "reason": "upload_budget",
+            })
+        );
+    }
+    let (_, server) = json(
+        r.req(reqwest::Method::GET, "/v1/admin/status")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(server["forgetCleanupOverdue"], 1);
+
+    time.advance(HOUR_MS);
+    let retry = admin.request_full_copies(Some(id)).await.unwrap()[0].1;
+    assert_ne!(retry, request);
+    fleet.pass(&mut reconcile).await.unwrap();
+    let armed = record_of(&d, user, id).await;
+    assert_eq!(armed.rebase, None);
+    assert_eq!(armed.chain.unwrap().change_files, 0);
+    let purge = armed.pending_purges[0];
+    assert_eq!(purge.first, waiting.newest.unwrap());
+    assert_eq!(purge.below, armed.newest.unwrap());
+    let due = purge.due_ms.unwrap();
+    assert!(due > time.now() + 24 * HOUR_MS);
+    assert_eq!(
+        admin.full_copy_result(id, retry).await.unwrap(),
+        Some(FullCopyResult::Done {
+            committed: armed.newest
+        })
+    );
+    time.advance(30_000);
+    fleet.pass(&mut reconcile).await.unwrap();
+    assert!(
+        metrics
+            .render()
+            .contains("knoggin_forget_cleanup_overdue 0")
+    );
+    let cleanup = knoggin_server::lifecycle::Lifecycle {
+        db: d.db.clone(),
+        postgres: None,
+        storage: d.storage.clone(),
+        retention: Default::default(),
+    };
+    cleanup
+        .run_once(knoggin_core::Timestamp::from_millis(due - 1))
+        .await
+        .unwrap();
+    let prefix = names::snapshot_prefix(id);
+    assert!(d.storage.list(&prefix).await.unwrap().len() >= 3);
+    cleanup
+        .run_once(knoggin_core::Timestamp::from_millis(due))
+        .await
+        .unwrap();
+    let files = d.storage.list(&prefix).await.unwrap();
+    assert_eq!(files.len(), 1);
+    let kept = names::name_in(&prefix, &files[0].key).unwrap();
+    assert_eq!(
+        (kept.name, kept.prev),
+        (armed.newest.unwrap().name().unwrap(), None)
+    );
+}
+
 /// The store's record.
 async fn record_of(d: &Deployment, user: UserId, store: StoreId) -> StoreRecord {
     d.stores()

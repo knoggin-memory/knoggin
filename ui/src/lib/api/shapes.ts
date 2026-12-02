@@ -65,8 +65,4 @@ export type AdminStatus = Omit<GeneratedAdminStatus, 'storage' | 'containers'> &
   containers: { claimed: number; ready: number; starting: number } | null;
 };
 
-/** A snapshot list. `forgetCleanup` comes with the clean-up after a forget; until a server sends
- *  it, the list has none and its banner does not show. */
-export type SnapshotList = GeneratedSnapshotList & {
-  forgetCleanup?: { pending: boolean; removesOlderAt: string; overdue: boolean; reason: string | null } | null;
-};
+export type SnapshotList = GeneratedSnapshotList;

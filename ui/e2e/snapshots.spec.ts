@@ -20,6 +20,30 @@ interface Memories {
   items: { summary: string }[];
 }
 
+test('delayed forget clean-up appears once across the store’s screens', async ({ page }) => {
+  const stores = (await api<{ items: { id: string; kind: string }[] }>(
+    daemon(), 'GET', '/v1/stores',
+  )).body.items;
+  const personal = stores.find((store) => store.kind === 'personal');
+  expect(personal).toBeDefined();
+  await page.route(`**/v1/stores/${personal!.id}/status`, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({
+      response,
+      json: {
+        ...await response.json(),
+        forgetCleanup: { pending: true, removesOlderAt: null, overdue: true, reason: 'upload_budget' },
+      },
+    });
+  });
+  const banner = page.getByText('Clean-up after a forget is delayed. This server has used its upload allowance for this hour. Older snapshots still hold the forgotten memory until it finishes.');
+  await open(page, '/explore');
+  await expect(banner).toBeVisible();
+  await page.getByRole('link', { name: 'Snapshots' }).click();
+  await expect(banner).toHaveCount(1);
+  await expect(banner).toBeVisible();
+});
+
 test('snapshot now, rename, keep, restore and undo, delete and undo delete, and a forget', async ({ page }) => {
   test.setTimeout(180_000);
   const d = daemon();

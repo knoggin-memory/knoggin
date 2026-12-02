@@ -169,6 +169,8 @@ pub struct Counting {
     pub stall_fallback: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     /// Notified when a save starts.
     pub save_entered: Notify,
+    /// Notified after a successful file and record write.
+    pub save_finished: Notify,
     /// The next save waits until this is sent (or dropped).
     pub stall_save: Mutex<Option<oneshot::Receiver<()>>>,
     /// The bytes each `reserve` asked for.
@@ -190,6 +192,7 @@ impl Counting {
             lock_with: Mutex::new(None),
             stall_fallback: Mutex::new(None),
             save_entered: Notify::new(),
+            save_finished: Notify::new(),
             stall_save: Mutex::new(None),
             reserves: Mutex::new(Vec::new()),
         }
@@ -274,6 +277,7 @@ impl StoreBackend for Counting {
             .lock()
             .unwrap()
             .push((tokio::time::Instant::now(), store, file));
+        self.save_finished.notify_one();
         if self.lose_save_answer.swap(false, Ordering::SeqCst) {
             return Err(BackendError::Unavailable);
         }

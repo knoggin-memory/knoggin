@@ -1148,6 +1148,114 @@ async fn a_store_call_for_a_store_of_another_slot_opens_nothing() {
     }
 }
 
+#[tokio::test]
+async fn a_shared_apps_full_copy_job_never_runs_in_a_users_container() {
+    use knoggin_core::snapshot::HOUR_MS;
+    use knoggin_server::link::api::StoreVerb;
+    use knoggin_server::reconcile::Reconciler;
+    use knoggin_state::{StateError, testing::TestClock};
+
+    let time = TestClock::new();
+    time.advance(knoggin_state::system_clock()() - time.now());
+    let d = Deployment::with_clock(false, "0.1.0", time.clock()).await;
+    let r = d.router("0.1.0").await;
+    let (owner, personal) = local_user(&d).await;
+    let (app, key) = app_with_key(&r, json!({"name": "shared"})).await;
+    let shared = StoreId::from_uuid(app["id"].as_str().unwrap().parse().unwrap());
+    let stores = d.stores().await;
+    stores
+        .update(owner, shared, |r| {
+            r.shared = true;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(save(&r, None, "personal only").await.0, 201);
+    let personal_container = d.lease(owner).await.container_id.unwrap();
+    let memories: Vec<_> = (0..18)
+        .map(|i| {
+            json!({
+                "summary": format!("shared memory {i}"), "fullText": "x".repeat(50_000),
+            })
+        })
+        .collect();
+    let (status, body) = json(
+        r.req(reqwest::Method::POST, "/v1/memories/batch")
+            .bearer_auth(&key)
+            .json(&json!({"memories": memories}))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["stored"], 18);
+    let (status, marker) = save(&r, Some(&key), "a forgotten app marker").await;
+    assert_eq!(status, 201);
+    let fleet = d
+        .fleet("0.1.0", true, &format!("https://{}", r.internal))
+        .await;
+    let slot = Slot::Store(shared);
+    fleet_support::settle_embeddings(&d, &fleet, slot, shared).await;
+    fleet
+        .store_call(slot, owner, shared, StoreVerb::Save)
+        .await
+        .unwrap();
+    let id = marker["id"].as_str().unwrap();
+    assert_eq!(
+        r.req(reqwest::Method::DELETE, &format!("/v1/memories/{id}"))
+            .bearer_auth(&key)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let before = stores.get(shared).await.unwrap().unwrap().value;
+    let change = before.newest.unwrap();
+    assert!(before.rebase.is_some());
+    assert_eq!(before.pending_purges[0].due_ms, None);
+    assert_eq!(before.chain.unwrap().change_files, 1);
+    let crashed = d.lease_of(slot).await.container_id.unwrap();
+    d.launcher
+        .kill(&d.launcher.handle_of(crashed).unwrap(), false);
+
+    let mut reconcile = Reconciler::default();
+    fleet.pass(&mut reconcile).await.unwrap();
+    assert_eq!(
+        stores.get(shared).await.unwrap().unwrap().value.newest,
+        Some(change)
+    );
+    time.advance(HOUR_MS + 1);
+    fleet.pass(&mut reconcile).await.unwrap();
+    let record = stores.get(shared).await.unwrap().unwrap().value;
+    assert_eq!(record.rebase, None, "{record:?}");
+    assert_eq!(record.chain.unwrap().change_files, 0);
+    assert!(record.newest > Some(change));
+    assert!(record.pending_purges[0].due_ms.unwrap() > time.now() + 24 * HOUR_MS);
+    let shared_lease = d.lease_of(slot).await;
+    assert_ne!(shared_lease.container_id, Some(crashed));
+    assert_ne!(shared_lease.container_id, Some(personal_container));
+    assert_eq!(record.holder.unwrap().slot, slot);
+    assert_eq!(d.lease(owner).await.container_id, Some(personal_container));
+    let personal_record = d
+        .containers()
+        .get(personal_container)
+        .await
+        .unwrap()
+        .unwrap()
+        .value;
+    let status = fleet
+        .status(personal_container, peer(&personal_record), None, LIMIT)
+        .await
+        .unwrap();
+    assert_eq!(
+        status.stores.iter().map(|s| s.store_id).collect::<Vec<_>>(),
+        [personal]
+    );
+}
+
 /// The snapshot routes on a server: Snapshot now saves the open store through the store
 /// call and marks the newest snapshot, a restore through the route closes the store and
 /// opens it again (the open claims as a system job and loads the snapshot), the store

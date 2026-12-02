@@ -609,6 +609,42 @@ fn newer_snapshot(home: &Home, app: &[&str], than: &str) -> String {
 }
 
 #[test]
+fn snapshots_now_full_replaces_a_chain_with_a_standalone_point() {
+    let home = Home::new();
+    let _d = home.daemon();
+    let memories: Vec<_> = (0..18)
+        .map(|i| json!({ "summary": format!("memory {i}"), "fullText": "x".repeat(50_000) }))
+        .collect();
+    let saved = home.sock(
+        "POST",
+        "/v1/memories/batch",
+        &[],
+        Some(&json!({"memories": memories})),
+    );
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let base = newer_snapshot(&home, &[], "");
+    assert_eq!(
+        home.sock(
+            "POST",
+            "/v1/memories",
+            &[],
+            Some(&json!({"summary": "new"}))
+        )
+        .status,
+        201
+    );
+    let change = newer_snapshot(&home, &[], &base);
+    let before = home.json(&["snapshots", "list"]);
+    assert_eq!(before["items"][0]["id"], change);
+    assert_eq!(before["items"][0]["storage"]["kind"], "changes");
+    let copy = home.json(&["snapshots", "now", "--full"]);
+    assert_ne!(copy["id"], change);
+    assert_eq!(copy["storage"]["kind"], "full");
+    assert_eq!(copy["storage"]["basedOn"], Value::Null);
+    assert_eq!(memories(&home, None).len(), 19);
+}
+
+#[test]
 fn snapshots_and_restore_from_the_command_line() {
     let home = Home::new();
     let _d = home.daemon();

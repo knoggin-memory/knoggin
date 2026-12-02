@@ -1909,7 +1909,7 @@ async fn a_restore_from_before_a_forget_needs_the_flag_and_none_after_the_window
     rig.stores
         .update(a.user, a.store, |r| {
             r.newest = Some(newest(7, 2));
-            r.note_forget(newest(7, 2), 1, now);
+            r.note_forget(newest(7, 2), 1, now, true);
             Ok::<_, knoggin_state::StateError>(())
         })
         .await

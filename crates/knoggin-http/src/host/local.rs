@@ -5,7 +5,7 @@
 //!
 //! A save that holds a new forget or starts an extendable chain writes the store record
 //! at once. Other saves reach the record within a minute. Thinning runs
-//! after every save, at open and from `thin_all`, with the server's rules (`thin`): marks,
+//! at open and from `thin_all`, with the server's rules (`thin`): marks,
 //! the forget rules, so older files go 24 to 25 hours after a forget, and the windows.
 //!
 //! With a storage limit (`set_quota`), the store sizes and reservations live in memory
@@ -36,7 +36,7 @@ use knoggin_state::{Clock, StateError, Stores};
 use super::backend::{
     BackendError, OpenedStore, Reserved, RestoreRef, SealedSnapshot, SnapshotSource, header_key,
 };
-use super::{LoadError, MAX_SNAPSHOT_TRIES, read_chain};
+use super::{LoadError, MAX_SNAPSHOT_TRIES, StoreHost, read_chain};
 use crate::error::LockReason;
 
 /// A temporary file nothing has written to for this long belongs to no save in progress:
@@ -73,6 +73,7 @@ struct Tracked {
     user: UserId,
     recorded: Option<SnapshotName>,
     forget_epoch: u64,
+    rebase_pending: bool,
     last: Option<LastSave>,
     /// The newest readable point on the normal line when this restore opened.
     before_restore: Option<SnapshotName>,
@@ -91,6 +92,7 @@ struct LastSave {
     last_write_ms: Option<i64>,
     last_write_client: Option<String>,
     forget_epoch: u64,
+    full: bool,
     /// The full path's size.
     len: u64,
 }
@@ -182,11 +184,12 @@ impl LocalBackend {
     ) -> Result<(), StateError> {
         let now = (self.clock)();
         let name = Newest::from(save.name);
-        self.records
+        let (_, updated) = self
+            .records
             .clone()
             .with_owner_allowance(self.quota().is_some())
             .update(user, id, |r| {
-                r.note_forget(name, save.forget_epoch, now);
+                r.note_forget(name, save.forget_epoch, now, save.full);
                 if r.newest.is_none_or(|n| n < name) {
                     r.newest = Some(name);
                     r.snapshot_bytes = save.len;
@@ -202,6 +205,9 @@ impl LocalBackend {
         if let Some(t) = self.saves().get_mut(&id) {
             t.recorded = t.recorded.max(Some(save.name));
             t.forget_epoch = t.forget_epoch.max(save.forget_epoch);
+            if t.recorded == Some(save.name) {
+                t.rebase_pending = updated.value.rebase.is_some();
+            }
         }
         Ok(())
     }
@@ -269,7 +275,12 @@ impl LocalBackend {
             })
             .await;
         match written {
-            Ok((Ok(()), _)) => crate::edge::snapshots::counted_restore("done"),
+            Ok((Ok(()), ref updated)) => {
+                crate::edge::snapshots::counted_restore("done");
+                if let Some(t) = self.saves().get_mut(&store) {
+                    t.rebase_pending = updated.value.rebase.is_some();
+                }
+            }
             Ok((Err(LocalCommit::Dropped(why)), _)) => {
                 crate::edge::snapshots::counted_drop(why);
                 tracing::warn!(
@@ -323,6 +334,7 @@ impl LocalBackend {
             user: record.user_id,
             recorded,
             forget_epoch: record.forget_epoch,
+            rebase_pending: record.rebase.is_some(),
             last: None,
             before_restore: None,
             snapshot_bytes: 0,
@@ -331,6 +343,7 @@ impl LocalBackend {
         t.user = record.user_id;
         t.recorded = t.recorded.max(recorded);
         t.forget_epoch = t.forget_epoch.max(record.forget_epoch);
+        t.rebase_pending = record.rebase.is_some();
         t.before_restore = before_restore;
         (t.snapshot_bytes, t.reserved) = (size, 0);
     }
@@ -434,6 +447,10 @@ impl LocalBackend {
     /// logged and the next pass tries again.
     async fn thin_store(&self, record: &StoreRecord, now_ms: i64) {
         let dir = self.store_dir(record.id);
+        let held = self
+            .saves()
+            .get(&record.id)
+            .and_then(|t| t.last.as_ref().map(|s| s.name));
         let record = record.clone();
         let retention_days = self.retention_days;
         let thinned = tokio::task::spawn_blocking(move || {
@@ -484,7 +501,7 @@ impl LocalBackend {
                 abandoned: &abandoned,
                 retention_days,
             };
-            thin(&dir, &objects, &rules, now_ms)
+            thin(&dir, &objects, &rules, now_ms, held.as_slice())
         })
         .await;
         match thinned {
@@ -514,6 +531,16 @@ impl LocalBackend {
     /// the record's rules at `now_ms`. The daemon runs it at start and every minute, so a
     /// purge that fell due while the daemon was stopped happens at its next run.
     pub async fn thin_all(&self, now_ms: i64) {
+        self.maintain_stores(now_ms, None).await;
+    }
+
+    /// The daemon's minute pass. Closed stores waiting for a full copy are opened and
+    /// write it before their ordinary idle close.
+    pub async fn maintain(&self, now_ms: i64, host: &StoreHost) {
+        self.maintain_stores(now_ms, Some(host)).await;
+    }
+
+    async fn maintain_stores(&self, now_ms: i64, host: Option<&StoreHost>) {
         let dir = self.stores_dir.clone();
         let listed = tokio::task::spawn_blocking(move || -> io::Result<Vec<StoreId>> {
             let entries = match fs::read_dir(&dir) {
@@ -544,6 +571,15 @@ impl LocalBackend {
         };
         for id in ids {
             self.thin_current(id, now_ms).await;
+            if let Some(host) = host
+                && !host.is_open(id)
+                && self.records.get(id).await.is_ok_and(|r| {
+                    r.is_some_and(|r| r.value.deleted_at_ms.is_none() && r.value.rebase.is_some())
+                })
+                && let Err(e) = host.compact(id).await
+            {
+                tracing::warn!(store_id = %id, code = e.code.as_str(), "the store's full copy could not be written");
+            }
         }
     }
 }
@@ -745,13 +781,14 @@ impl super::backend::StoreBackend for LocalBackend {
         };
         // Older full copies can stand on their own even before their record is flushed.
         // Anchor one recovered ahead of its record before writing changes based on it.
-        let rebase = chain.first().is_some_and(|base| {
-            base_kek.is_some_and(|kek| kek != wrapped.kek_id)
-                || floor.is_some_and(|floor| base.file.name < floor)
-                || (chain.len() == 1
-                    && can_anchor(size)
-                    && recorded.is_some_and(|n| n < base.file.name))
-        });
+        let rebase = record.rebase.is_some()
+            || chain.first().is_some_and(|base| {
+                base_kek.is_some_and(|kek| kek != wrapped.kek_id)
+                    || floor.is_some_and(|floor| base.file.name < floor)
+                    || (chain.len() == 1
+                        && can_anchor(size)
+                        && recorded.is_some_and(|n| n < base.file.name))
+            });
         self.remember_open(&next, size, before_restore);
         Ok(OpenedStore {
             key,
@@ -793,6 +830,7 @@ impl super::backend::StoreBackend for LocalBackend {
             last_write_ms: last_write_at.map(|t| t.millis()),
             last_write_client,
             forget_epoch,
+            full: prev.is_none(),
             len,
         };
         // The commit: the store counts at the file's size, keeping reserved at most the
@@ -815,7 +853,10 @@ impl super::backend::StoreBackend for LocalBackend {
             t.last = Some(save.clone());
             let counted = t.snapshot_bytes.saturating_add(t.reserved);
             (t.snapshot_bytes, t.reserved) = (len, keep.min(counted.saturating_sub(len)));
-            (t.user, replaces || forget_epoch > t.forget_epoch)
+            (
+                t.user,
+                replaces || forget_epoch > t.forget_epoch || (save.full && t.rebase_pending),
+            )
         });
         if let Some(lock) = lock {
             lock.committed();
@@ -830,7 +871,6 @@ impl super::backend::StoreBackend for LocalBackend {
                 return Err(state_error(&e));
             }
         }
-        self.thin_current(store, (self.clock)()).await;
         Ok(())
     }
 
@@ -1181,8 +1221,9 @@ fn thin(
     all: &[SnapshotObject],
     rules: &ThinRules<'_>,
     now_ms: i64,
+    protected: &[SnapshotName],
 ) -> io::Result<Vec<SnapshotName>> {
-    let labels = snapshot::thin(all, rules, Timestamp::from_millis(now_ms));
+    let labels = snapshot::thin_protecting(all, rules, Timestamp::from_millis(now_ms), protected);
     let mut removed = Vec::new();
     for (o, label) in all.iter().zip(labels) {
         if label.is_some() {
@@ -1497,7 +1538,7 @@ mod tests {
             .into_iter()
             .map(|chunk| {
                 if chunk == b"second" {
-                    thin(dir, &list(dir).unwrap(), &rules, now).unwrap();
+                    thin(dir, &list(dir).unwrap(), &rules, now, &[]).unwrap();
                     thinned = true;
                 }
                 Ok(chunk)
@@ -1569,7 +1610,7 @@ mod tests {
             .map(|(o, _)| o.name)
             .collect();
         expected.sort();
-        thin(dir, &list(dir).unwrap(), &rules, now).unwrap();
+        thin(dir, &list(dir).unwrap(), &rules, now, &[]).unwrap();
         let mut left = listed_names(dir);
         left.sort();
         assert_eq!(left, expected);
@@ -1625,15 +1666,21 @@ mod tests {
                 (base, Some(RetainedBecause::Chain)),
             ]
         );
-        assert_eq!(thin(dir, &files, &rules, now).unwrap(), vec![obsolete]);
+        assert_eq!(thin(dir, &files, &rules, now, &[]).unwrap(), vec![obsolete]);
         assert_eq!(
             listed_names(dir),
             vec![highest, waiting, newest, floor, base]
         );
         assert!(
-            thin(dir, &list(dir).unwrap(), &rules, now + 7 * MILLIS_PER_DAY)
-                .unwrap()
-                .contains(&waiting)
+            thin(
+                dir,
+                &list(dir).unwrap(),
+                &rules,
+                now + 7 * MILLIS_PER_DAY,
+                &[]
+            )
+            .unwrap()
+            .contains(&waiting)
         );
         assert_eq!(listed_names(dir), vec![highest, newest, base]);
     }
@@ -1651,7 +1698,7 @@ mod tests {
             retention_days: 7,
             ..ThinRules::default()
         };
-        let removed = thin(dir, &list(dir).unwrap(), &rules, now).unwrap();
+        let removed = thin(dir, &list(dir).unwrap(), &rules, now, &[]).unwrap();
         assert_eq!(removed, vec![names[3], names[2], names[1], names[0]]);
         assert_eq!(listed_names(dir), vec![names[4]]);
         // A floor removes what is below it; the highest always stays.
@@ -1661,7 +1708,7 @@ mod tests {
             newest: None,
             ..rules
         };
-        thin(dir, &list(dir).unwrap(), &floored, now).unwrap();
+        thin(dir, &list(dir).unwrap(), &floored, now, &[]).unwrap();
         assert_eq!(listed_names(dir), vec![SnapshotName::new(2, 1).unwrap()]);
     }
 }

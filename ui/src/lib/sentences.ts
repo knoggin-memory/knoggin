@@ -166,8 +166,10 @@ export const SNAPSHOTS = {
       ? ['Restored to ', name, ` (${time}) by ${who}. What was saved after that point is in the snapshot `, before.name, ` until ${before.until}.`]
       : ['Restored to ', name, ` (${time}) by ${who}.`],
   expired: (name: string): Named => ['The restore to ', name, ' was dropped because that snapshot was removed first. The store is unchanged.'],
-  forgetWaiting: (at: string | null, removes: string) =>
-    `A memory was forgotten ${at ? `on ${at}` : 'recently'}. Snapshots from before then are removed on ${removes}, kept ones too. Restoring one before then brings the forgotten memory back.`,
+  forgetWaiting: (at: string | null, removes: string | null) =>
+    `A memory was forgotten ${at ? `on ${at}` : 'recently'}. ${removes
+      ? `Snapshots from before then are removed on ${removes}, kept ones too. Restoring one before then brings the forgotten memory back.`
+      : 'After a new snapshot is saved, older snapshots stay for the undo window, kept ones too. Restoring an older snapshot brings the forgotten memory back.'}`,
   manualLimit: (max: number, date: string) => `This store already has ${max} manual snapshots. Delete one, or wait until ${date} when the oldest expires.`,
   unchanged: (name: string): Named => ['Nothing has changed since ', name, '. No new snapshot was made.'],
   stopKeeping: (time: string) => `Nothing else holds this snapshot. It will be removed on ${time}. You can keep it again until then.`,

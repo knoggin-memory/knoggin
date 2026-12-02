@@ -270,7 +270,12 @@ async fn store_call(State(s): S, body: Body) -> Response {
             if call.verb == StoreVerb::Open {
                 host.clear_lock(id);
             }
-            return match host.open(id).await {
+            let opened = if call.verb == StoreVerb::Compact {
+                host.compact(id).await
+            } else {
+                host.open(id).await
+            };
+            return match opened {
                 Ok(committed) => json(&answer(StoreCallState::Open, committed, None)),
                 Err(e) => match host.lock_of(id) {
                     Some(reason) => json(&answer(StoreCallState::Locked, None, Some(reason))),

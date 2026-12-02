@@ -2029,6 +2029,7 @@ async fn marks_restores_and_chain_figures_round_trip(
         since_ms: now,
         attempts: 2,
         next_try_ms: now + 1000,
+        reason: Some(crate::record::CleanupReason::UploadBudget),
     });
     // A purge that waits for its full copy has no due time yet.
     expected.pending_purges.push(PendingPurge {
@@ -4528,7 +4529,15 @@ async fn a_hand_over_carries_every_field_of_the_store_record(
         since_ms: now,
         attempts: 2,
         next_try_ms: now + 1000,
+        reason: Some(crate::record::CleanupReason::UploadBudget),
     });
+    full.full_copy_request = Some(crate::record::FullCopyRequest {
+        id: Uuid::now_v7(),
+        result: Some(crate::record::FullCopyResult::Failed(
+            crate::record::CleanupReason::UploadBudget,
+        )),
+    });
+    full.cleanup_alerted_ms = Some(now);
     full.deleted_at_ms = Some(now);
     stores
         .update(owner, app, |r| {

@@ -72,6 +72,8 @@ pub enum StoreVerb {
     /// Opens the store, as a request would; a store that could not be opened is tried
     /// again at once.
     Open,
+    /// Opens the store and waits for a standalone full copy.
+    Compact,
 }
 
 /// Where a mode keeps a store's snapshots, and how it saves, closes and opens one store.
@@ -91,6 +93,10 @@ pub trait SnapshotPlace: Send + Sync {
     /// One call. Once `Save` or `Close` answers, the store's record names its newest
     /// snapshot.
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError>;
+    /// Whether the store has a live writer and whether it is locked.
+    async fn cleanup_context(&self, _record: &StoreRecord) -> (bool, bool) {
+        (true, false)
+    }
     /// A restore of the store no longer waits: takes back a park a close of it asked for
     /// (a close with no answer), so that a park that then fails leaves nothing that stops
     /// the container with its unsaved changes later. Nothing locally.
@@ -168,6 +174,7 @@ pub(crate) struct SnapshotList {
     folded: Vec<FoldedHour>,
     /// The forget whose clean-up comes first, while one waits.
     pending_forget: Option<PendingForget>,
+    forget_cleanup: ForgetCleanup,
     /// The store's last restore.
     restore: Option<RestoreView>,
     limits: SnapshotLimits,
@@ -175,6 +182,37 @@ pub(crate) struct SnapshotList {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     people: Option<u64>,
+}
+
+/// When older snapshots go after a forget, and whether the work is delayed.
+#[derive(Debug, Default, Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgetCleanup {
+    pending: bool,
+    removes_older_at: Option<Timestamp>,
+    overdue: bool,
+    /// `upload_budget`, `storage_unavailable`, `store_locked`, `waiting_for_store` or `unknown`.
+    reason: Option<&'static str>,
+}
+
+pub fn forget_cleanup(record: &StoreRecord, now: i64, live: bool, locked: bool) -> ForgetCleanup {
+    let mut pending = false;
+    let mut armed_at = None;
+    for purge in record.pending_purges.iter().filter(|p| !p.due_by(now)) {
+        pending = true;
+        if let Some(at) = purge.due_ms {
+            armed_at = Some(armed_at.map_or(at, |current: i64| current.min(at)));
+        }
+    }
+    let wait = record.rebase.filter(|w| w.overdue(now));
+    ForgetCleanup {
+        pending,
+        removes_older_at: armed_at
+            .filter(|_| record.rebase.is_none())
+            .map(Timestamp::from_millis),
+        overdue: wait.is_some(),
+        reason: wait.map(|w| w.cleanup_reason(live, locked).as_str()),
+    }
 }
 
 /// A count of folded points.
@@ -371,6 +409,22 @@ pub(crate) struct SnapshotNow {
     /// Also keep it.
     #[ts(optional)]
     keep: Option<bool>,
+    /// On a local install, save a full copy.
+    #[ts(optional)]
+    full: Option<bool>,
+}
+
+fn snapshot_verb(edge: &EdgeState, full: Option<bool>) -> Result<StoreVerb, ApiError> {
+    if full != Some(true) {
+        return Ok(StoreVerb::Save);
+    }
+    if edge.inner().config.role != Role::Local {
+        return Err(ApiError::invalid_argument(
+            "full",
+            "On a server, use knoggin admin full-copy.",
+        ));
+    }
+    Ok(StoreVerb::Compact)
 }
 
 /// A field that may be sent as `null` (back to the default) or left out (unchanged).
@@ -1515,7 +1569,7 @@ impl<'a> Listing<'a> {
             .ok_or_else(no_snapshot)
     }
 
-    fn list(&self, hour: Option<i64>) -> SnapshotList {
+    fn list(&self, hour: Option<i64>, forget_cleanup: ForgetCleanup) -> SnapshotList {
         let mut order: Vec<usize> = (0..self.files.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.files[i].name));
         let hour_of = |i: usize| {
@@ -1571,6 +1625,7 @@ impl<'a> Listing<'a> {
             items,
             folded: hours,
             pending_forget,
+            forget_cleanup,
             restore: record
                 .last_restore
                 .as_ref()
@@ -1726,9 +1781,15 @@ async fn list(edge: &EdgeState, c: &Caller, id: StoreId, mut q: QueryMap) -> Ans
             .map_err(state_error)?;
     }
     texts.retain(|(n, _)| !gone.contains(n));
+    let now = edge.now();
+    let (live, locked) = if record.rebase.is_some_and(|w| w.overdue(now)) {
+        place.cleanup_context(record).await
+    } else {
+        (true, false)
+    };
     let mut list = Listing::new(edge, record, &files, &texts, &a)
         .await
-        .list(hour);
+        .list(hour, forget_cleanup(record, now, live, locked));
     if record.shared && a.person && hour.is_none() {
         let members = edge
             .inner()
@@ -1826,10 +1887,11 @@ async fn force_save(
     edge: &EdgeState,
     place: &dyn SnapshotPlace,
     id: StoreId,
+    verb: StoreVerb,
 ) -> Result<(), ApiError> {
     // A save is forced at most once a minute per store; with nothing unsaved the newest
     // snapshot already is the store.
-    let forced = place.unsaved(id).await?;
+    let forced = verb == StoreVerb::Compact || place.unsaved(id).await?;
     if forced {
         let now = edge.now();
         let last = edge
@@ -1849,7 +1911,7 @@ async fn force_save(
             .with_retry_after(seconds(wait)));
         }
     }
-    place.call(id, StoreVerb::Save).await?;
+    place.call(id, verb).await?;
     if forced && let Ok(mut m) = edge.inner().forced.lock() {
         let now = edge.now();
         m.retain(|_, t| now - *t < FORCED_SAVE_GAP_MS);
@@ -1882,7 +1944,8 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
         .map(|n| checked_text("note", n))
         .transpose()?;
     let place = edge.place()?;
-    force_save(edge, &*place, id).await?;
+    let verb = snapshot_verb(edge, body.full)?;
+    force_save(edge, &*place, id, verb).await?;
     let now = edge.now();
     let until = now.saturating_add(edge.retention_ms());
     let keeper = a.keeper(now);

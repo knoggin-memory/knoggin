@@ -673,7 +673,7 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
             }
         }
     }));
-    let (b, run) = (backend.clone(), w.home.run());
+    let (b, h, run) = (backend.clone(), host.clone(), w.home.run());
     tasks.push(tokio::spawn(async move {
         let mut every = tokio::time::interval(MINUTE);
         loop {
@@ -682,7 +682,7 @@ async fn go_live(w: &Wiring, u: Unlocked) -> anyhow::Result<(Router, Live)> {
                 tracing::warn!(kind = "flush_failed", error = %e, "the store records could not be written");
             }
             // The first tick is at start. The minute pass also covers stores nobody opens.
-            b.thin_all(now_ms()).await;
+            b.maintain(now_ms(), &h).await;
             let r = run.clone();
             let _ = tokio::task::spawn_blocking(move || remove_old_open_files(&r)).await;
         }
