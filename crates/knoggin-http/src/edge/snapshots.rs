@@ -1000,8 +1000,11 @@ fn keep_in(
         .into());
     }
     let previous = mark.and_then(|m| m.keep_for_undo(keeper.by));
+    let used = r.kept_bytes;
     r.keep(name, keeper, 0, now).map_err(marks_full)?;
-    if !keeper.operator {
+    // An operator can replace an owner keeper of the same set, leaving its shared
+    // bytes charged to other kept points.
+    if !keeper.operator || r.kept_bytes < used {
         r.recount_kept(files, now)
             .ok_or(MarkRefused::StaleListing)?;
     }
@@ -2694,6 +2697,64 @@ mod tests {
     use super::*;
 
     const DAY: i64 = MILLIS_PER_DAY;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_operator_replacing_a_set_keeper_leaves_the_descendants_charge() {
+        let now = 20_000 * DAY;
+        let at = Timestamp::from_millis(now);
+        let base = SnapshotName::new(1, 1).unwrap();
+        let child = SnapshotName::new(1, 2).unwrap();
+        let files = [
+            SnapshotObject {
+                name: base,
+                prev: None,
+                last_modified: at,
+                size_bytes: 11,
+            },
+            SnapshotObject {
+                name: child,
+                prev: Some(base),
+                last_modified: at,
+                size_bytes: 5,
+            },
+        ];
+        let set = Keeper {
+            by: KeeperId::Set(Uuid::now_v7()),
+            operator: false,
+            at_ms: now,
+            until_ms: None,
+            request_id: Some(Uuid::now_v7()),
+        };
+        let owner = UserId::from_uuid(Uuid::now_v7());
+        let mut r = StoreRecord::new(
+            StoreId::from_uuid(Uuid::now_v7()),
+            owner,
+            knoggin_state::record::StoreKind::Personal,
+            "Personal store".into(),
+            now,
+        );
+        assert!(keep_in(&mut r, base.into(), set, &files, 10, now).is_ok());
+        let independent = Keeper {
+            by: KeeperId::User(owner),
+            request_id: Some(Uuid::now_v7()),
+            ..set
+        };
+        assert!(keep_in(&mut r, child.into(), independent, &files, 10, now).is_ok());
+        assert_eq!(r.marks[0].counted_bytes, 11);
+        assert_eq!(r.marks[1].counted_bytes, 5);
+
+        let operator = Keeper {
+            operator: true,
+            request_id: Some(Uuid::now_v7()),
+            ..set
+        };
+        assert!(keep_in(&mut r, base.into(), operator, &files, 10, now).is_ok());
+        assert_eq!(r.marks[0].counted_bytes, 0);
+        assert_eq!(r.marks[1].counted_bytes, 16);
+        assert_eq!(r.marks[1].owner_charge_id, independent.request_id);
+        assert_eq!(r.kept_bytes, 16);
+    }
 
     #[test]
     fn a_window_point_stays_at_most_until_its_last_window_ends() {
