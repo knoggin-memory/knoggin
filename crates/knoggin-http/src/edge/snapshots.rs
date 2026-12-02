@@ -1067,40 +1067,41 @@ async fn check_kept_path(
 ) -> Result<(), ApiError> {
     let now = edge.now();
     let floor = after.floor_at(now).and_then(Newest::name);
-    let first = place.files(after.id).await?;
-    if complete_restore_point(&restore_files(&first), name, floor) {
+    let first = place.files(after.id).await;
+    if first
+        .as_ref()
+        .is_ok_and(|files| complete_restore_point(&restore_files(files), name, floor))
+    {
         return Ok(());
     }
-    let current = match place.files(after.id).await {
-        Ok(files) => files,
-        Err(error) => {
-            // The entire listing may be unavailable even though the admitted path's
-            // files can still be checked individually.
-            let admitted_path = path(&restore_files(admitted), name).ok_or(error)?;
-            let mut missing = false;
-            for file in admitted_path {
-                if !place.snapshot_exists(after.id, file.name).await? {
-                    missing = true;
-                    break;
-                }
-            }
-            if !missing {
-                return Ok(());
-            }
-            Vec::new()
-        }
-    };
-    let paths = restore_files(&current);
+    let current = place.files(after.id).await;
+    let paths = restore_files(current.as_deref().unwrap_or_default());
     if complete_restore_point(&paths, name, floor) {
         return Ok(());
     }
+    if let Some(error) = current.as_ref().err().or_else(|| first.as_ref().err()) {
+        // With a failed listing, check the admitted path's files individually before
+        // undoing the keep. An inconclusive lookup leaves the approved request in place.
+        let admitted_path = path(&restore_files(admitted), name).ok_or_else(|| error.clone())?;
+        let mut missing = false;
+        for file in admitted_path {
+            if !place.snapshot_exists(after.id, file.name).await? {
+                missing = true;
+                break;
+            }
+        }
+        if !missing {
+            return Ok(());
+        }
+    }
     // Use earlier metadata to account for surviving keeps even if the refreshed
-    // listing omitted their immutable objects. Only the refresh can confirm loss.
-    let mut known = current;
+    // listing omitted their immutable objects.
+    let mut known = current.unwrap_or_default();
     let mut seen: std::collections::BTreeSet<_> = known.iter().map(|o| o.name).collect();
     known.extend(
         first
             .into_iter()
+            .flatten()
             .chain(admitted.iter().copied())
             .filter(|o| seen.insert(o.name)),
     );

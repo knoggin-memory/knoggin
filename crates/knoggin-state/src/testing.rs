@@ -2598,6 +2598,23 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
     let users = Users::new(db.clone(), keys.clone());
     let now = clock.now();
     let (owner, app, di) = shared_app(db, keys, now, "erase-user").await;
+    let personal = users
+        .get(di)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .personal_store_id;
+    Stores::new(db.clone(), keys.clone())
+        .with_owner_allowance(true)
+        .update(di, personal, |r| {
+            r.snapshot_bytes = 1;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let user_pk = keys::user(di);
+    assert_eq!(raw(&**db, &user_pk, keys::OWNER_ALLOWANCE).await, json!({}));
     members
         .add(
             &member_of(app, di, MemberRole::Viewer, owner, now),
@@ -2627,6 +2644,12 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
     .await
     .unwrap();
     assert!(users.get(di).await.unwrap().is_none());
+    assert!(
+        db.get(&user_pk, keys::OWNER_ALLOWANCE)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(members.apps_of(di).await.unwrap().is_empty());
     assert!(members.get(app, di).await.unwrap().is_none());
     assert!(
@@ -2978,6 +3001,7 @@ pub fn numbered_field_keys(n: u8) -> Arc<FieldKeys> {
 #[derive(Debug, Clone)]
 pub struct WalkFixture {
     user: UserId,
+    personal: StoreId,
     app: StoreId,
     key_hash: [u8; 32],
 }
@@ -3002,6 +3026,11 @@ pub async fn walk_conformance(
     meta.check_schema().await.unwrap();
     meta.field_keys(&test_provider()).await.unwrap();
     let fixture = fill_every_kind(&fill, clock).await;
+    let user_pk = keys::user(fixture.user);
+    assert_eq!(
+        version(&*fill, &user_pk, keys::OWNER_ALLOWANCE).await,
+        Some(1)
+    );
     the_walk_refuses_a_database_without_its_schema_record(&fill, &walk).await;
     an_unknown_partition_stops_the_walk_before_any_write(&walk).await;
     an_item_that_opens_under_no_key_stops_the_walk_before_any_write(&walk).await;
@@ -3011,12 +3040,17 @@ pub async fn walk_conformance(
     assert_eq!(
         report,
         Report {
-            items_resealed: 21,
+            items_resealed: 22,
             sessions_ended: 1,
             unclaimed_removed: 3,
         }
     );
+    assert_eq!(
+        version(&*walk, &user_pk, keys::OWNER_ALLOWANCE).await,
+        Some(2)
+    );
     after_the_walk_everything_opens_under_the_new_keys_only(&walk, &fixture, 2, 1).await;
+    allowance_still_guards_growth_after_the_walk(&walk, &fixture, 2).await;
     the_walk_signs_everyone_out(&walk, 2).await;
     api_keys_still_work_after_the_walk(&walk, &fixture, 2).await;
     an_interrupted_walk_can_be_run_again(&walk, &fixture, clock, 2).await
@@ -3031,6 +3065,15 @@ async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixtur
     let user = make_user(&users, WALK_ISSUER, WALK_SUBJECT, now)
         .await
         .value;
+    Stores::new(db.clone(), keys.clone())
+        .with_owner_allowance(true)
+        .update(user.id, user.personal_store_id, |r| {
+            assert_eq!(r.account(), Account::Owner(user.id));
+            r.snapshot_bytes = 7;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
     let app = Stores::new(db.clone(), keys.clone())
         .create_app(user.id, new_store("Marker App"), now)
         .await
@@ -3130,6 +3173,7 @@ async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixtur
     .unwrap();
     let fixture = WalkFixture {
         user: user.id,
+        personal: user.personal_store_id,
         app,
         key_hash,
     };
@@ -3342,6 +3386,13 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
         .unwrap()
         .value;
     assert_eq!(user.id, fixture.user);
+    assert_eq!(user.personal_store_id, fixture.personal);
+    assert_eq!(user.issuer, WALK_ISSUER);
+    assert_eq!(user.subject.expose(), WALK_SUBJECT);
+    assert_eq!(
+        user.name.unwrap().expose(),
+        &format!("marker-name-{WALK_SUBJECT}")
+    );
     assert_eq!(
         user.email.unwrap().expose(),
         &format!("marker-email-{WALK_SUBJECT}@example.com")
@@ -3384,6 +3435,47 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
         .await
         .unwrap();
     assert_eq!(names.len(), 2);
+    let allowance = db
+        .get(&keys::user(fixture.user), keys::OWNER_ALLOWANCE)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(allowance.doc, json!({}));
+    assert_eq!(allowance.expires_ms, None);
+}
+
+async fn allowance_still_guards_growth_after_the_walk(
+    db: &Arc<dyn StateDb>,
+    fixture: &WalkFixture,
+    new: u8,
+) {
+    let stores = Stores::new(db.clone(), numbered_field_keys(new));
+    let user_pk = keys::user(fixture.user);
+    let before = version(&**db, &user_pk, keys::OWNER_ALLOWANCE)
+        .await
+        .unwrap();
+    let grow = |limit| {
+        stores.update_with_allowance(
+            fixture.user,
+            fixture.personal,
+            |r| {
+                r.snapshot_bytes += 1;
+                Ok(())
+            },
+            |_, _| Ok(Vec::new()),
+            move |_, _| Some((limit, StateError::LimitReached)),
+        )
+    };
+    assert!(matches!(grow(7).await, Err(StateError::LimitReached)));
+    assert_eq!(
+        version(&**db, &user_pk, keys::OWNER_ALLOWANCE).await,
+        Some(before)
+    );
+    grow(8).await.unwrap();
+    assert_eq!(
+        version(&**db, &user_pk, keys::OWNER_ALLOWANCE).await,
+        Some(before + 1)
+    );
 }
 
 async fn the_walk_signs_everyone_out(db: &Arc<dyn StateDb>, new: u8) {

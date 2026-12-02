@@ -1323,7 +1323,9 @@ async fn a_repeat_can_keep_an_approved_shared_snapshot_over_the_allowance() {
 
 #[tokio::test]
 async fn a_keep_of_a_snapshot_removed_during_hand_over_is_undone() {
-    for take in [false, true] {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    for (take, first_fails) in [(false, false), (true, false), (false, true), (true, true)] {
         let app = SharedApp::new(None).await;
         let independent = app.save_memory("kept before").await;
         let r = app
@@ -1365,18 +1367,18 @@ async fn a_keep_of_a_snapshot_removed_during_hand_over_is_undone() {
                         .join(target.file_name()),
                 )
                 .unwrap();
-                app.env
-                    .place
-                    .listing_omissions
-                    .lock()
-                    .unwrap()
-                    .extend([vec![newest, independent], vec![newest, independent]]);
-                if take {
+                let mut omissions = app.env.place.listing_omissions.lock().unwrap();
+                omissions.push_back(vec![newest, independent]);
+                if first_fails {
+                    app.env.place.fail_listing.store(true, SeqCst);
+                } else {
+                    omissions.push_back(vec![newest, independent]);
+                }
+                drop(omissions);
+                if take && !first_fails {
                     let place = Arc::clone(&app.env.place);
                     *app.env.place.after_listing.lock().unwrap() = Some(Box::pin(async move {
-                        place
-                            .fail_listing
-                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        place.fail_listing.store(true, SeqCst);
                     }));
                 }
                 resume.send(()).unwrap();
@@ -1409,13 +1411,16 @@ async fn a_keep_of_a_snapshot_removed_during_hand_over_is_undone() {
                 .unwrap()
                 .is_none()
         );
+        assert!(!app.env.place.fail_listing.load(SeqCst));
         assert!(app.env.place.listing_omissions.lock().unwrap().is_empty());
     }
 }
 
 #[tokio::test]
 async fn a_keep_survives_a_one_listing_omission_after_hand_over() {
-    for take in [false, true] {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    for (take, first_fails) in [(false, false), (true, false), (false, true), (true, true)] {
         let app = SharedApp::new(None).await;
         let target = app.save_memory("still present").await;
         let path = format!("snapshots/{target}");
@@ -1436,12 +1441,14 @@ async fn a_keep_survives_a_one_listing_omission_after_hand_over() {
                 assert!(admitted.kept_bytes > 0);
                 let newest = app.save_memory("unrelated newest").await;
                 app.transfer().await;
-                app.env
-                    .place
-                    .listing_omissions
-                    .lock()
-                    .unwrap()
-                    .extend([vec![target, newest], vec![newest]]);
+                let mut omissions = app.env.place.listing_omissions.lock().unwrap();
+                omissions.push_back(vec![target, newest]);
+                if first_fails {
+                    app.env.place.fail_listing.store(true, SeqCst);
+                } else {
+                    omissions.push_back(vec![newest]);
+                }
+                drop(omissions);
                 resume.send(()).unwrap();
                 admitted
             }
@@ -1462,6 +1469,7 @@ async fn a_keep_survives_a_one_listing_omission_after_hand_over() {
         assert_eq!(after.kept_bytes, admitted.kept_bytes);
         assert_eq!(after.marks, admitted.marks);
         assert_eq!(after.user_id, app.successor);
+        assert!(!app.env.place.fail_listing.load(SeqCst));
         assert!(app.env.place.listing_omissions.lock().unwrap().is_empty());
         let events = app.members().events(app.store, 20, None).await.unwrap();
         assert!(
@@ -1470,6 +1478,47 @@ async fn a_keep_survives_a_one_listing_omission_after_hand_over() {
                 .all(|e| e.action != AppAction::SnapshotReleased)
         );
     }
+}
+
+#[tokio::test]
+async fn an_unconfirmed_keep_path_leaves_the_approved_keep_in_place() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let app = SharedApp::new(None).await;
+    let target = app.save_memory("still present").await;
+    let path = format!("snapshots/{target}");
+    let (reached, resume) = app.pause_at(PauseAt::AfterEvent(AppAction::SnapshotKept));
+    let (r, admitted) = tokio::join!(
+        app.request(Method::PATCH, &path, json!({ "kept": true })),
+        async {
+            wait_for_write(reached).await;
+            let admitted = app.record().await;
+            let place = &app.env.place;
+            place.fail_listing.store(true, SeqCst);
+            place
+                .listing_omissions
+                .lock()
+                .unwrap()
+                .push_back(vec![target]);
+            let lookup = Arc::clone(place);
+            *place.after_listing.lock().unwrap() = Some(Box::pin(async move {
+                lookup.fail_listing.store(true, SeqCst);
+            }));
+            resume.send(()).unwrap();
+            admitted
+        }
+    );
+    assert_eq!(r.error(), Code::Unavailable, "{}", r.json);
+    assert_eq!(r.headers["retry-after"], "2");
+    assert!(!app.env.place.fail_listing.load(SeqCst));
+    assert!(app.env.place.listing_omissions.lock().unwrap().is_empty());
+    assert_eq!(app.record().await, admitted);
+    let events = app.members().events(app.store, 20, None).await.unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|e| e.action != AppAction::SnapshotReleased)
+    );
 }
 
 #[tokio::test]

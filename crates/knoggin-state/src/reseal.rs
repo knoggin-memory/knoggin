@@ -233,7 +233,7 @@ fn plan(
         }
         let mut group = Vec::new();
         match row.kind {
-            "user" => {
+            "user" if item.sk == ONE => {
                 let issuer = text(&item.doc, "issuer")?;
                 let subject = open_either(item, "subject", old, new)?;
                 let was = text(&item.doc, "sub_hash")?.to_owned();
