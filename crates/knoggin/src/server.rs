@@ -982,6 +982,13 @@ pub(crate) async fn lifecycle(config: &Config, every: Option<Duration>) -> anyho
             .require_initialized()
             .await
             .context("the initialized state database")?;
+        if let Some(keys) = keys.as_deref() {
+            state
+                .db
+                .validate_state_key(keys)
+                .await
+                .context("the initialized state database")?;
+        }
     }
     let (stop, _watching) = stop_signal()?;
     let code = knoggin_server::lifecycle::run(
