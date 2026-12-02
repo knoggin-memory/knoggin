@@ -4445,6 +4445,71 @@ async fn a_scope_restore_recovers_the_exact_child_after_a_lost_write_reply() {
 }
 
 #[tokio::test]
+async fn retry_renews_a_still_readable_linked_legacy_preview() {
+    use knoggin_state::Cond;
+
+    let (env, pause) = paused_scope_env().await;
+    remember(&env, "earlier").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "later").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    let preview_id = preview["id"].as_str().unwrap();
+    let legacy_expiry = env.clock.now() + HOUR;
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::AfterScopedChild(env.personal));
+    let body = json!({"set": set["id"], "preview": preview_id});
+    let first = scope_call(&env, Method::POST, "restores", Some(body.clone())).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.json);
+    wait_for_write(reached).await;
+    let header = (format!("restores#{}", env.user), preview_id.to_owned());
+    let pick = (
+        format!("restore-picks#{preview_id}"),
+        env.personal.to_string(),
+    );
+    let mut writes = Vec::new();
+    for (pk, sk) in [&header, &pick] {
+        let row = env.db.get(pk, sk).await.unwrap().unwrap();
+        let condition = Cond::Version(row.version);
+        writes.push(Write::put(row.expiring(Some(legacy_expiry)), condition));
+    }
+    env.db.write(writes).await.unwrap();
+    let waiting = env
+        .stores
+        .get(env.personal)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .last_restore
+        .unwrap();
+    env.clock.advance(HOUR - MINUTE);
+    let retry = scope_call(&env, Method::POST, "restores", Some(body.clone())).await;
+    assert_eq!(retry.status, StatusCode::ACCEPTED, "{}", retry.json);
+    assert_eq!(retry.json["id"], first.json["id"]);
+    let done = finished_scope(&env, "restores", &retry.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    assert_eq!(finished(&env).await["id"], json!(waiting.id));
+    resume.send(()).unwrap();
+
+    env.clock.advance(MINUTE + 1);
+    for (pk, sk) in [&header, &pick] {
+        let renewed = env.db.get(pk, sk).await.unwrap().unwrap();
+        assert!(renewed.expires_ms.unwrap() > legacy_expiry);
+    }
+    let late_retry = scope_call(&env, Method::POST, "restores", Some(body)).await;
+    assert_eq!(
+        late_retry.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        late_retry.json
+    );
+    assert_eq!(late_retry.json["id"], first.json["id"]);
+    assert_eq!(finished(&env).await["id"], json!(waiting.id));
+}
+
+#[tokio::test]
 async fn a_new_save_leaves_a_confirmed_set_pick_eligible_at_the_write() {
     let (env, pause) = paused_scope_env().await;
     remember(&env, "point in the set").await;

@@ -299,6 +299,16 @@ async fn followup(
                     &view(&edge, &access, &old.value, Vec::new(), None),
                 );
             }
+            if job.preview.is_some() {
+                // Older writers left a linked preview on its original one-hour expiry.
+                // A retry of that same execution can retain the plan while it still exists.
+                // The original execution time also keeps a durable plan on its usual deadline.
+                match db.retain_restore_picks(&source, old.value.at_ms).await {
+                    Ok(_) => {}
+                    Err(StateError::Conflict) => continue,
+                    Err(e) => return Err(state_error(e)),
+                }
+            }
             let mut next = old.value.clone();
             next.state = JobState::Running;
             next.finished_ms = None;

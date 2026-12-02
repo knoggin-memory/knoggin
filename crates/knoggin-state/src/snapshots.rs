@@ -717,27 +717,37 @@ impl SnapshotScopes {
         } else {
             source.clone()
         };
+        let mut retained = 0u64;
         loop {
             let rows = self.db.query(&part, "", limit, cursor.as_deref()).await?;
             let n = rows.len();
             if n == 0 {
                 break;
             }
+            retained += n as u64;
             cursor = rows.last().map(|item| item.sk.clone());
             let mut writes = vec![Write::check(
                 keys::scope_restores(source.value.scope),
                 source.value.id.to_string(),
                 source.cond(),
             )];
-            writes.extend(rows.into_iter().map(|item| {
-                let cond = Cond::Version(item.version);
-                let deadline = item.expires_ms.unwrap_or(expires).max(expires);
-                Write::put(item.expiring(Some(deadline)), cond)
-            }));
-            self.db.write(writes).await?;
+            writes.extend(
+                rows.into_iter()
+                    .filter(|item| item.expires_ms.is_some_and(|deadline| deadline < expires))
+                    .map(|item| {
+                        let cond = Cond::Version(item.version);
+                        Write::put(item.expiring(Some(expires)), cond)
+                    }),
+            );
+            if writes.len() > 1 {
+                self.db.write(writes).await?;
+            }
             if n < limit {
                 break;
             }
+        }
+        if source.value.dry_run && retained != source.value.totals.stores {
+            return Err(StateError::NotFound);
         }
         Ok(source)
     }
