@@ -19,7 +19,7 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
-use knoggin_core::{StoreId, Timestamp};
+use knoggin_core::{StoreId, Timestamp, UserId};
 use knoggin_crypto::container::{self, Header};
 use knoggin_crypto::testing::seal_to_vec;
 use knoggin_crypto::{DataKey, KeyProvider, KeyScope, WrappedKey};
@@ -2462,6 +2462,81 @@ async fn record(rig: &Rig, store: StoreId) -> knoggin_state::record::StoreRecord
     rig.stores.get(store).await.unwrap().unwrap().value
 }
 
+async fn owner_fence(rig: &Rig, user: UserId) -> Option<u64> {
+    rig.db
+        .get(&format!("user#{user}"), "storage-allowance")
+        .await
+        .unwrap()
+        .map(|row| row.version)
+}
+
+async fn directory_version(rig: &Rig, user: UserId) -> u64 {
+    rig.db
+        .get("users", &user.to_string())
+        .await
+        .unwrap()
+        .unwrap()
+        .version
+}
+
+#[tokio::test]
+async fn capped_growth_fences_only_its_owner_and_leaves_the_directory_unchanged() {
+    let limit = 10 * MIB;
+    let rig = capped(limit, limit).await;
+    let a = rig.account().await;
+    let b = rig.account().await;
+    let directory = (
+        directory_version(&rig, a.user).await,
+        directory_version(&rig, b.user).await,
+    );
+    let g = rig.generation();
+    put_bytes(&rig, a.store, g - 1, 1, vec![0; 1_234]);
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    let after_open = owner_fence(&rig, a.user).await.unwrap();
+    assert_eq!(record(&rig, a.store).await.snapshot_bytes, 1_234);
+    assert_eq!(owner_fence(&rig, b.user).await, None);
+
+    assert_eq!(
+        room(&rig, id, a.slot(), a.store, 500).await,
+        (500, 1_734, limit)
+    );
+    let after_room = owner_fence(&rig, a.user).await.unwrap();
+    assert_eq!(after_room, after_open + 1);
+    let other = holding(&rig, b.slot(), b.store).await;
+    assert_eq!(
+        room(&rig, other, b.slot(), b.store, 500).await,
+        (500, 500, limit)
+    );
+    assert_eq!(owner_fence(&rig, a.user).await, Some(after_room));
+    assert!(owner_fence(&rig, b.user).await.is_some());
+
+    assert_eq!(
+        commit_sized(&rig, id, a.slot(), a.store, (g, 1), Some(2_048), 2_048, 0)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 2_048);
+    let after_commit = owner_fence(&rig, a.user).await.unwrap();
+    assert!(after_commit > after_room);
+    assert_eq!(
+        commit_sized(&rig, id, a.slot(), a.store, (g, 2), Some(1_024), 1_024, 0)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(record(&rig, a.store).await.counted_bytes(), 1_024);
+    assert_eq!(owner_fence(&rig, a.user).await, Some(after_commit));
+    assert_eq!(
+        (
+            directory_version(&rig, a.user).await,
+            directory_version(&rig, b.user).await
+        ),
+        directory
+    );
+}
+
 #[tokio::test]
 async fn room_grants_up_to_the_limit_and_no_further() {
     let rig = capped(10 * MIB, 10 * MIB).await;
@@ -2754,6 +2829,7 @@ async fn the_upload_budget_is_counted_per_account() {
 async fn the_quota_off_reads_no_store_list() {
     let rig = Rig::start(Options::default()).await;
     let a = rig.account().await;
+    let directory = directory_version(&rig, a.user).await;
     let id = holding(&rig, a.slot(), a.store).await;
     // Another store of the user whose record cannot be read: a list of the user's stores
     // would fail.
@@ -2789,6 +2865,8 @@ async fn the_quota_off_reads_no_store_list() {
         (321, 0),
         "the size is still written, nothing kept"
     );
+    assert_eq!(owner_fence(&rig, a.user).await, None);
+    assert_eq!(directory_version(&rig, a.user).await, directory);
 }
 
 #[tokio::test]
@@ -3695,7 +3773,114 @@ async fn a_commit_and_thinning_preserve_the_delete_of_a_needed_ancestor() {
     let next = warm_lease(&rig, a.slot(), rig.generation()).await;
     let (status, reply) = open(&rig, next, a, "").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(opened(&reply).chain.len(), 4);
+    let answer = opened(&reply);
+    assert_eq!(answer.chain.len(), 4);
+
+    // The newest now has no dependency on the deleted point. Only a keep holds the
+    // old chain, so an open can succeed even when that chain's middle file is omitted.
+    let (kept, kept_at) = points[2];
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.release(base.into(), KeeperId::Local, now);
+            r.keep(
+                kept.into(),
+                Keeper {
+                    by: KeeperId::Local,
+                    operator: false,
+                    at_ms: now,
+                    until_ms: None,
+                    request_id: None,
+                },
+                1,
+                now,
+            )
+            .unwrap();
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let newest = SnapshotName::new(answer.generation, answer.next_sequence).unwrap();
+    rig.clock.advance(1_000);
+    put_sealed(
+        &rig,
+        a.store,
+        newest.generation(),
+        newest.sequence(),
+        vec![3; 128],
+    )
+    .await;
+    assert_eq!(
+        commit_sized(
+            &rig,
+            next,
+            a.slot(),
+            a.store,
+            (newest.generation(), newest.sequence()),
+            None,
+            128,
+            0
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    rig.storage
+        .omit_from_next_listing(&names::snapshot_prefix(a.store), &keys[1]);
+    rig.clock.advance(1_000);
+    let holder = warm_lease(&rig, a.slot(), rig.generation()).await;
+    let (status, reply) = open(&rig, holder, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let chain = opened(&reply).chain;
+    assert_eq!(chain.len(), 1);
+    assert_eq!(
+        (chain[0].generation, chain[0].sequence),
+        (newest.generation(), newest.sequence())
+    );
+    let read = record_of(&rig, a).await;
+    assert_eq!(read.newest, Some(newest.into()));
+    assert!(read.snapshot_removed(deleted.into(), rig.clock.now()));
+    assert!(keys.iter().all(|key| rig.storage.get(key).is_some()));
+    assert_eq!(admin.pick_at(a.store, removed_at, 7).await.unwrap(), base);
+    assert_eq!(admin.pick_at(a.store, kept_at, 7).await.unwrap(), kept);
+    let refused = admin
+        .restore(
+            a.store,
+            deleted,
+            RestoreFlags::default(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, AdminError::Refused(message) if message == "That snapshot was removed.")
+    );
+
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.release(kept.into(), KeeperId::Local, now);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    rig.clock.advance(8 * 24 * 60 * 60 * 1000);
+    assert_eq!(
+        lifecycle
+            .run_once(Timestamp::from_millis(rig.clock.now()))
+            .await
+            .unwrap()
+            .snapshots_deleted,
+        keys.len()
+    );
+    assert!(keys.iter().all(|key| rig.storage.get(key).is_none()));
+    let holder = warm_lease(&rig, a.slot(), rig.generation()).await;
+    assert_eq!(open(&rig, holder, a, "").await.0, StatusCode::OK);
+    assert!(
+        !record_of(&rig, a)
+            .await
+            .snapshot_removed(deleted.into(), rig.clock.now())
+    );
 }
 
 #[tokio::test]

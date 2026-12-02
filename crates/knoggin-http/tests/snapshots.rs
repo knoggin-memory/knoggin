@@ -32,7 +32,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use support::Resp;
-use support::edge::EdgeEnv;
+use support::edge::{EdgeEnv, fixed};
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -41,8 +41,8 @@ const HOUR: i64 = 60 * MINUTE;
 #[derive(Debug)]
 enum PauseAt {
     AfterEvent(AppAction),
-    AfterChargedKeep(StoreId),
-    BeforeKeepRollback(StoreId),
+    BeforeChargedKeep(StoreId),
+    AfterOwnerUsage(UserId),
     BeforeEvent(AppAction),
     BeforeRestoreSettlement(Uuid),
 }
@@ -57,13 +57,11 @@ impl PauseAt {
                 Self::AfterEvent(action) | Self::BeforeEvent(action) => {
                     item.doc["action"] == action.as_str()
                 }
-                Self::AfterChargedKeep(store) => {
+                Self::BeforeChargedKeep(store) => {
                     item.sk == store.to_string()
                         && item.doc["kept_bytes"].as_u64().is_some_and(|b| b > 0)
                 }
-                Self::BeforeKeepRollback(store) => {
-                    item.sk == store.to_string() && item.doc["kept_bytes"] == 0
-                }
+                Self::AfterOwnerUsage(_) => false,
                 Self::BeforeRestoreSettlement(previous) => {
                     item.doc["restore"].is_null()
                         && item.doc["last_restore"]["id"] == json!(previous)
@@ -120,7 +118,18 @@ impl StateDb for PausingDb {
         limit: usize,
         after: Option<&str>,
     ) -> Result<Vec<Item>, StateError> {
-        self.inner.query(pk, sk_prefix, limit, after).await
+        let result = self.inner.query(pk, sk_prefix, limit, after).await;
+        let pause = self.pause.lock().unwrap().take_if(|p| {
+            matches!(p.at, PauseAt::AfterOwnerUsage(user) if pk == format!("user-stores#{user}"))
+        });
+        if let Some(WritePause {
+            reached, resume, ..
+        }) = pause
+        {
+            reached.send(()).unwrap();
+            resume.await.unwrap();
+        }
+        result
     }
 
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
@@ -137,7 +146,7 @@ impl StateDb for PausingDb {
         else {
             return self.inner.write(writes).await;
         };
-        if matches!(at, PauseAt::AfterEvent(_) | PauseAt::AfterChargedKeep(_)) {
+        if matches!(at, PauseAt::AfterEvent(_)) {
             self.inner.write(writes).await?;
             reached.send(()).unwrap();
             resume.await.unwrap();
@@ -886,52 +895,113 @@ async fn a_keep_past_the_storage_allowance_is_undone() {
 
 #[tokio::test]
 async fn a_same_actor_repeat_does_not_leave_a_refused_owner_charge() {
-    const LIMIT: u64 = 1 << 20;
-    let pause = Arc::new(Mutex::new(None));
-    let env = EdgeEnv::clocked_over(
-        |c| c.stored_bytes_per_user = Some(LIMIT),
-        |inner| {
-            Arc::new(PausingDb {
-                inner,
-                pause: pause.clone(),
+    for take in [false, true] {
+        const LIMIT: u64 = 1 << 20;
+        let pause = Arc::new(Mutex::new(None));
+        let env = EdgeEnv::clocked_over(
+            |c| c.stored_bytes_per_user = Some(LIMIT),
+            |inner| {
+                Arc::new(PausingDb {
+                    inner,
+                    pause: pause.clone(),
+                })
+            },
+        )
+        .await;
+        remember(&env, "one").await;
+        let snap = saved(&env).await;
+        let bytes = item(&env, &snap).await.unwrap()["restoreBytes"]
+            .as_u64()
+            .unwrap();
+        let filler = env.app("Filler").await;
+        let account = Account::Owner(env.user);
+        for n in 0..25 {
+            env.app(&format!("Sibling {n}")).await;
+        }
+        let used = env.stores.used(account).await.unwrap();
+        let stores = env.stores.clone().with_owner_allowance(true);
+        let movable = if take {
+            let sibling = env.app("Separate allowance").await;
+            stores
+                .update(env.user, sibling, |r| {
+                    r.shared = true;
+                    r.snapshot_bytes = bytes;
+                    Ok::<_, StateError>(())
+                })
+                .await
+                .unwrap();
+            Some(sibling)
+        } else {
+            None
+        };
+        stores
+            .update(env.user, filler, |r| {
+                r.snapshot_bytes = LIMIT - used - bytes;
+                Ok::<_, StateError>(())
             })
-        },
-    )
-    .await;
-    remember(&env, "one").await;
-    let snap = saved(&env).await;
-    let filler = env.app("Filler").await;
-    let account = Account::Owner(env.user);
-    let used = env.stores.used(account).await.unwrap();
-    env.stores
-        .update(env.user, filler, |r| {
-            r.snapshot_bytes = LIMIT - used;
-            Ok::<_, StateError>(())
-        })
-        .await
-        .unwrap();
+            .await
+            .unwrap();
 
-    let (reached, resume) = WritePause::arm(&pause, PauseAt::AfterChargedKeep(env.personal));
-    let (first, ()) = tokio::join!(patch(&env, &snap, json!({ "kept": true })), async {
-        wait_for_write(reached).await;
-        let first = env.stores.get(env.personal).await.unwrap().unwrap().value;
-        let first_keeper = first.marks.iter().flat_map(|m| &m.keepers).next().unwrap();
-        assert!(first_keeper.request_id.is_some());
-        assert!(first.kept_bytes > 0);
-        let r = snapshot_now(&env, json!({ "keep": true })).await;
-        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
-        let repeat = env.stores.get(env.personal).await.unwrap().unwrap().value;
-        let repeat_keeper = repeat.marks.iter().flat_map(|m| &m.keepers).next().unwrap();
-        assert!(repeat_keeper.request_id.is_some());
-        assert_ne!(repeat_keeper.request_id, first_keeper.request_id);
-        assert_eq!(repeat.kept_bytes, first.kept_bytes);
-        resume.send(()).unwrap();
-    });
-    assert_keep_quota(&first);
-    let after = env.stores.get(env.personal).await.unwrap().unwrap().value;
-    assert_eq!(after.kept_bytes, 0);
-    assert!(after.marks.iter().all(|m| m.keepers.is_empty()));
-    assert_eq!(env.stores.used(account).await.unwrap(), LIMIT);
+        // The first keep priced the point and summed the sibling stores. A positive
+        // change on a sibling must invalidate the prepared write.
+        let before = stores.get(env.personal).await.unwrap().unwrap();
+        let request = async |take| {
+            if take {
+                snapshot_now(&env, json!({ "keep": true, "name": "Declined" })).await
+            } else {
+                patch(&env, &snap, json!({ "kept": true, "name": "Declined" })).await
+            }
+        };
+        let (reached, resume) = WritePause::arm(&pause, PauseAt::BeforeChargedKeep(env.personal));
+        let (first, repeat) = tokio::join!(request(take), async {
+            wait_for_write(reached).await;
+            assert_eq!(
+                stores.get(env.personal).await.unwrap().unwrap().value,
+                before.value
+            );
+            if let Some(sibling) = movable {
+                stores
+                    .rename_with(
+                        env.user,
+                        sibling,
+                        Sensitive::new("Back on Owner allowance".into()),
+                        |r| {
+                            r.shared = false;
+                            Ok::<_, StateError>(())
+                        },
+                        |_, _| Ok(Vec::new()),
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                stores
+                    .update(env.user, filler, |r| {
+                        r.snapshot_bytes += bytes;
+                        Ok::<_, StateError>(())
+                    })
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(stores.used(account).await.unwrap(), LIMIT);
+            let repeat = request(!take).await;
+            assert_keep_quota(&repeat);
+            resume.send(()).unwrap();
+            repeat
+        });
+        assert_keep_quota(&first);
+        assert_keep_quota(&repeat);
+        let after = stores.get(env.personal).await.unwrap().unwrap();
+        assert_eq!((after.version, after.value), (before.version, before.value));
+        assert_eq!(stores.used(account).await.unwrap(), LIMIT);
+        let name = snap.parse().unwrap();
+        assert!(
+            stores
+                .snapshot_text(env.personal, name)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }
 
 #[tokio::test]
@@ -955,9 +1025,17 @@ async fn a_refused_owner_keep_preserves_a_fresh_keep_after_release() {
         .unwrap();
     assert!(bytes > 0);
     let filler = env.app("Filler").await;
+    let (key, _) = env
+        .key(
+            env.personal,
+            json!(["snapshots:manage", "memory:write", "memory:read"]),
+            90,
+        )
+        .await;
     let account = Account::Owner(env.user);
-    let used = env.stores.used(account).await.unwrap();
-    env.stores
+    let stores = env.stores.clone().with_owner_allowance(true);
+    let used = stores.used(account).await.unwrap();
+    stores
         .update(env.user, filler, |r| {
             r.snapshot_bytes = LIMIT - used;
             Ok::<_, StateError>(())
@@ -965,49 +1043,77 @@ async fn a_refused_owner_keep_preserves_a_fresh_keep_after_release() {
         .await
         .unwrap();
 
-    // Pause after the first request detects the overage and prepares its rollback.
-    let (reached, resume) = WritePause::arm(&pause, PauseAt::BeforeKeepRollback(env.personal));
+    // The refused keep has read the full account, with no keeper or charge written.
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::AfterOwnerUsage(env.user));
     let (first, approved) = tokio::join!(patch(&env, &snap, json!({ "kept": true })), async {
         wait_for_write(reached).await;
-        let first = env.stores.get(env.personal).await.unwrap().unwrap().value;
-        let refused_keeper = first.marks.iter().flat_map(|m| &m.keepers).next().unwrap();
-        assert_eq!(first.kept_bytes, bytes);
-        assert_eq!(env.stores.used(account).await.unwrap(), LIMIT + bytes);
-
-        let r = patch(&env, &snap, json!({ "kept": false })).await;
-        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
-        assert_eq!(r.json["kept"], false);
-        assert_eq!(env.stores.used(account).await.unwrap(), LIMIT);
-        env.stores
+        let before = stores.get(env.personal).await.unwrap().unwrap().value;
+        assert_eq!(before.kept_bytes, 0);
+        assert!(before.marks.iter().all(|m| m.keepers.is_empty()));
+        assert_eq!(stores.used(account).await.unwrap(), LIMIT);
+        stores
             .update(env.user, filler, |r| {
                 r.snapshot_bytes -= bytes;
                 Ok::<_, StateError>(())
             })
             .await
             .unwrap();
-
         let r = patch(&env, &snap, json!({ "kept": true })).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.json);
-        assert_eq!(r.json["kept"], true);
-        let approved = env.stores.get(env.personal).await.unwrap().unwrap().value;
-        let keeper = approved
+        let initial = stores.get(env.personal).await.unwrap().unwrap().value;
+        let initial_keeper = *initial
             .marks
             .iter()
             .flat_map(|m| &m.keepers)
             .next()
             .unwrap();
-        assert_eq!(keeper.by, refused_keeper.by);
-        assert!(refused_keeper.request_id.is_some() && keeper.request_id.is_some());
-        assert_ne!(keeper.request_id, refused_keeper.request_id);
-        assert_eq!(approved.kept_bytes, bytes);
+
+        for held_by_key in [false, true] {
+            if held_by_key {
+                let r = env
+                    .bearer(
+                        fixed(),
+                        &key,
+                        Method::PATCH,
+                        &format!("/v1/snapshots/{snap}"),
+                        Some(json!({ "kept": true })),
+                    )
+                    .await;
+                assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+            }
+            let r = patch(&env, &snap, json!({ "kept": false })).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+            assert_eq!(r.json["kept"], held_by_key);
+            assert_eq!(
+                stores.used(account).await.unwrap(),
+                if held_by_key { LIMIT } else { LIMIT - bytes }
+            );
+            let r = patch(&env, &snap, json!({ "kept": true })).await;
+            assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+            assert_eq!(r.json["kept"], true);
+            let renewed = stores.get(env.personal).await.unwrap().unwrap().value;
+            let keepers: Vec<_> = renewed.marks.iter().flat_map(|m| &m.keepers).collect();
+            assert_eq!(keepers.len(), if held_by_key { 2 } else { 1 });
+            assert_eq!(renewed.kept_bytes, bytes);
+            let renewed = keepers
+                .into_iter()
+                .find(|k| k.by == initial_keeper.by)
+                .unwrap();
+            assert!(initial_keeper.request_id.is_some() && renewed.request_id.is_some());
+            assert_ne!(initial_keeper.request_id, renewed.request_id);
+        }
+        let approved = stores.get(env.personal).await.unwrap().unwrap();
         resume.send(()).unwrap();
         approved
     });
     assert_keep_quota(&first);
-    let after = env.stores.get(env.personal).await.unwrap().unwrap().value;
-    assert_eq!(after.kept_bytes, bytes);
-    assert_eq!(after.marks, approved.marks);
-    assert_eq!(env.stores.used(account).await.unwrap(), LIMIT);
+    let after = stores.get(env.personal).await.unwrap().unwrap();
+    assert_eq!(
+        (after.version, &after.value),
+        (approved.version, &approved.value)
+    );
+    assert_eq!(after.value.kept_bytes, bytes);
+    assert_eq!(stores.used(account).await.unwrap(), LIMIT);
 }
 
 fn assert_keep_quota(r: &Resp) {
@@ -1106,6 +1212,80 @@ async fn competing_shared_keeps_are_refused_at_the_allowance_after_hand_over() {
 }
 
 #[tokio::test]
+async fn a_keep_prepared_before_hand_over_cannot_write_to_the_stale_owner() {
+    const LIMIT: u64 = 1 << 20;
+    for take in [false, true] {
+        let app = SharedApp::new(Some(LIMIT)).await;
+        let prior = app.save_memory("already kept").await;
+        let r = app
+            .request(
+                Method::PATCH,
+                &format!("snapshots/{prior}"),
+                json!({ "kept": true }),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        let target = app.save_memory("candidate").await;
+        let path = format!("snapshots/{target}");
+        let keep = || async {
+            if take {
+                app.request(
+                    Method::POST,
+                    "snapshots",
+                    json!({ "keep": true, "name": "Declined" }),
+                )
+                .await
+            } else {
+                app.request(
+                    Method::PATCH,
+                    &path,
+                    json!({ "kept": true, "name": "Declined" }),
+                )
+                .await
+            }
+        };
+        let (reached, resume) = app.pause_at(PauseAt::BeforeEvent(AppAction::SnapshotKept));
+        let (stale, (before, events)) = tokio::join!(keep(), async {
+            wait_for_write(reached).await;
+            app.transfer().await;
+            let (_, at_limit) = app
+                .env
+                .stores
+                .update(app.successor, app.store, |r| {
+                    r.reserved_bytes += LIMIT - r.used_bytes();
+                    Ok::<_, StateError>(())
+                })
+                .await
+                .unwrap();
+            let events = app.members().events(app.store, 20, None).await.unwrap();
+            resume.send(()).unwrap();
+            (at_limit, events)
+        });
+        assert_eq!(
+            stale.status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{}",
+            stale.json
+        );
+        assert_keep_quota(&keep().await);
+        let after = app.env.stores.get(app.store).await.unwrap().unwrap();
+        assert_eq!((after.version, after.value), (before.version, before.value));
+        assert_eq!(
+            app.members().events(app.store, 20, None).await.unwrap(),
+            events
+        );
+        assert!(
+            app.env
+                .stores
+                .snapshot_text(app.store, target)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_repeat_can_keep_an_approved_shared_snapshot_over_the_allowance() {
     const LIMIT: u64 = 1 << 20;
     let app = SharedApp::new(Some(LIMIT)).await;
@@ -1143,32 +1323,153 @@ async fn a_repeat_can_keep_an_approved_shared_snapshot_over_the_allowance() {
 
 #[tokio::test]
 async fn a_keep_of_a_snapshot_removed_during_hand_over_is_undone() {
-    let app = SharedApp::new(None).await;
-    let first = app.save_memory("first").await;
-    app.save_memory("second").await;
-    let path = format!("snapshots/{first}");
-    let (reached, resume) = app.pause_at(PauseAt::AfterEvent(AppAction::SnapshotKept));
-    let (r, ()) = tokio::join!(
-        app.request(Method::PATCH, &path, json!({ "kept": true })),
-        async {
-            wait_for_write(reached).await;
-            assert!(app.record().await.kept_bytes > 0);
-            app.transfer().await;
-            std::fs::remove_file(
-                app.env
-                    .backend
-                    .store_dir(app.store)
-                    .join(format!("{first}.kgs")),
+    for take in [false, true] {
+        let app = SharedApp::new(None).await;
+        let independent = app.save_memory("kept before").await;
+        let r = app
+            .request(
+                Method::PATCH,
+                &format!("snapshots/{independent}"),
+                json!({ "kept": true }),
             )
-            .unwrap();
-            resume.send(()).unwrap();
-        }
-    );
-    assert_eq!(r.error(), Code::Conflict, "{}", r.json);
-    assert_eq!(r.json["error"]["reason"], "snapshot_gone");
-    let after = app.record().await;
-    assert_eq!(after.kept_bytes, 0);
-    assert!(after.marks.iter().all(|m| m.keepers.is_empty()));
+            .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+        let before = app.record().await;
+        assert!(before.kept_bytes > 0);
+        let target = app.save_memory("kept by this request").await;
+        let path = format!("snapshots/{target}");
+        let (reached, resume) = app.pause_at(PauseAt::AfterEvent(AppAction::SnapshotKept));
+        let (r, newest) = tokio::join!(
+            async {
+                if take {
+                    app.selected(
+                        Method::POST,
+                        "snapshots",
+                        json!({ "keep": true, "name": "Missing" }),
+                    )
+                    .await
+                } else {
+                    app.request(Method::PATCH, &path, json!({ "kept": true }))
+                        .await
+                }
+            },
+            async {
+                wait_for_write(reached).await;
+                assert!(app.record().await.kept_bytes > before.kept_bytes);
+                let newest = app.save_memory("unrelated newest").await;
+                app.transfer().await;
+                std::fs::remove_file(
+                    app.env
+                        .backend
+                        .store_dir(app.store)
+                        .join(target.file_name()),
+                )
+                .unwrap();
+                app.env
+                    .place
+                    .listing_omissions
+                    .lock()
+                    .unwrap()
+                    .extend([vec![newest, independent], vec![newest, independent]]);
+                if take {
+                    let place = Arc::clone(&app.env.place);
+                    *app.env.place.after_listing.lock().unwrap() = Some(Box::pin(async move {
+                        place
+                            .fail_listing
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }));
+                }
+                resume.send(()).unwrap();
+                newest
+            }
+        );
+        assert_eq!(r.error(), Code::Conflict, "{}", r.json);
+        assert_eq!(r.json["error"]["reason"], "snapshot_gone");
+        let after = app.record().await;
+        assert_eq!(after.user_id, app.successor);
+        assert_eq!(after.newest, Some(newest.into()));
+        assert_eq!(after.kept_bytes, before.kept_bytes);
+        assert_eq!(
+            after
+                .marks
+                .iter()
+                .filter(|m| !m.keepers.is_empty())
+                .collect::<Vec<_>>(),
+            before
+                .marks
+                .iter()
+                .filter(|m| !m.keepers.is_empty())
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            app.env
+                .stores
+                .snapshot_text(app.store, target)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(app.env.place.listing_omissions.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_keep_survives_a_one_listing_omission_after_hand_over() {
+    for take in [false, true] {
+        let app = SharedApp::new(None).await;
+        let target = app.save_memory("still present").await;
+        let path = format!("snapshots/{target}");
+        let (reached, resume) = app.pause_at(PauseAt::AfterEvent(AppAction::SnapshotKept));
+        let (r, admitted) = tokio::join!(
+            async {
+                if take {
+                    app.request(Method::POST, "snapshots", json!({ "keep": true }))
+                        .await
+                } else {
+                    app.selected(Method::PATCH, &path, json!({ "kept": true }))
+                        .await
+                }
+            },
+            async {
+                wait_for_write(reached).await;
+                let admitted = app.record().await;
+                assert!(admitted.kept_bytes > 0);
+                let newest = app.save_memory("unrelated newest").await;
+                app.transfer().await;
+                app.env
+                    .place
+                    .listing_omissions
+                    .lock()
+                    .unwrap()
+                    .extend([vec![target, newest], vec![newest]]);
+                resume.send(()).unwrap();
+                admitted
+            }
+        );
+        assert_eq!(
+            r.status,
+            if take {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            },
+            "{}",
+            r.json
+        );
+        assert_eq!(r.json["id"], target.to_string());
+        assert_eq!(r.json["kept"], true);
+        let after = app.record().await;
+        assert_eq!(after.kept_bytes, admitted.kept_bytes);
+        assert_eq!(after.marks, admitted.marks);
+        assert_eq!(after.user_id, app.successor);
+        assert!(app.env.place.listing_omissions.lock().unwrap().is_empty());
+        let events = app.members().events(app.store, 20, None).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|e| e.action != AppAction::SnapshotReleased)
+        );
+    }
 }
 
 #[tokio::test]
@@ -1301,6 +1602,35 @@ async fn snapshot_now_and_release_refresh_a_listing_after_the_record_advances() 
             .counted_bytes,
         303
     );
+}
+
+#[tokio::test]
+async fn keeping_an_existing_point_refreshes_a_listing_after_the_record_advances() {
+    let env = Arc::new(EdgeEnv::clocked(|c| c.stored_bytes_per_user = Some(710)).await);
+    let (middle, tip) = short_chain_for_keep(&env).await;
+    record_chain_file(&env, tip, 102, 303).await;
+    let e = env.clone();
+    *env.place.after_listing.lock().unwrap() = Some(Box::pin(async move {
+        let next = SnapshotFile {
+            name: SnapshotName::new(2, 1).unwrap(),
+            prev: None,
+        };
+        record_chain_file(&e, next, 406, 406).await;
+    }));
+    let r = patch(&env, &tip.name.to_string(), json!({"kept": true})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["id"], tip.name.to_string());
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!((record.used_bytes(), record.kept_bytes), (709, 303));
+    assert_eq!(
+        record
+            .marks
+            .iter()
+            .map(|m| (m.name, m.counted_bytes))
+            .collect::<Vec<_>>(),
+        [(middle.name.into(), 201), (tip.name.into(), 102)]
+    );
+    assert_eq!(env.place.saves.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

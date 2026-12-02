@@ -336,6 +336,7 @@ where
                 writes.extend([
                     Write::delete(keys::sub(&user_marks.sub_hash), ONE, Cond::Any),
                     Write::delete(keys::USERS, user.to_string(), Cond::Any),
+                    Write::delete(keys::user(user), keys::OWNER_ALLOWANCE, Cond::Any),
                     Write::delete(keys::user(user), ONE, Cond::Version(user_item.version)),
                 ]);
                 match db.write(writes).await {

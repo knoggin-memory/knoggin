@@ -114,6 +114,7 @@ struct Shared {
     fault: watch::Sender<Fault>,
     seen: Mutex<Vec<SeenRequest>>,
     lists: Mutex<Vec<String>>,
+    omit_once: Mutex<Option<(String, String)>>,
     addr: SocketAddr,
     weakness: Mutex<Option<Weakness>>,
 }
@@ -168,6 +169,7 @@ impl MemoryStorage {
             fault: watch::Sender::new(Fault::None),
             seen: Mutex::new(Vec::new()),
             lists: Mutex::new(Vec::new()),
+            omit_once: Mutex::new(None),
             addr: listener.local_addr()?,
             weakness: Mutex::new(None),
         });
@@ -262,6 +264,11 @@ impl MemoryStorage {
         lock(&self.shared.lists).clone()
     }
 
+    /// Omits `key` from the next listing of exactly `prefix`.
+    pub fn omit_from_next_listing(&self, prefix: &str, key: &str) {
+        *lock(&self.shared.omit_once) = Some((prefix.to_owned(), key.to_owned()));
+    }
+
     async fn admit(&self) -> Result<(), StorageError> {
         let mut rx = self.shared.fault.subscribe();
         let fault = *rx
@@ -349,9 +356,13 @@ impl ObjectStorage for MemoryStorage {
         if self.shared.weak(Weakness::StaleListing) {
             return Ok(Vec::new());
         }
+        let omitted = lock(&self.shared.omit_once)
+            .take_if(|(requested, _)| requested == prefix)
+            .map(|(_, key)| key);
         Ok(lock(&self.shared.objects)
             .range(prefix.to_owned()..)
             .take_while(|(k, _)| k.starts_with(prefix))
+            .filter(|(k, _)| omitted.as_ref() != Some(*k))
             .map(|(k, s)| ObjectInfo {
                 key: k.clone(),
                 size: s.bytes.len() as u64,

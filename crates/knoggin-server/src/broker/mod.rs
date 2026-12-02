@@ -348,12 +348,15 @@ fn storage_failed(_: StorageError) -> BrokerError {
 /// The broker's routes. The router mounts them on its internal listener (after
 /// `serve_tls`, which puts [`PeerAddr`] in every request); every other path is 404.
 /// Fails only when the HTTP client for the blob route cannot be built.
-pub fn broker_router(config: BrokerConfig) -> Result<Router, LinkError> {
+pub fn broker_router(mut config: BrokerConfig) -> Result<Router, LinkError> {
     let bucket = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(crate::link::CONNECT_TIMEOUT)
         .build()
         .map_err(|_| LinkError::Tls)?;
+    config.stores = config
+        .stores
+        .with_owner_allowance(config.stored_bytes_per_user.is_some());
     let broker = Arc::new(Broker {
         calls: CallLimits::new(config.clock.clone()),
         uploads: HourlyBytes::new(config.clock.clone(), config.upload_bytes_per_hour),
@@ -615,7 +618,13 @@ async fn open(
     // land, what this open writes is its own (never part of an abandoned range), and a
     // restore this open loads notes where its uploads begin.
     let mut next = record.value.clone();
-    next.drop_missing_delete_marks(&listed, listed_at_ms);
+    let mut missing = Vec::new();
+    for name in next.missing_delete_marks(&listed, listed_at_ms) {
+        if let Ok(false) = names::snapshot_exists(&*broker.config.storage, store_id, name).await {
+            missing.push(name);
+        }
+    }
+    next.drop_confirmed_delete_marks(&missing, listed_at_ms);
     next.holder = Some(me);
     if let Some(why) = dropped {
         next.drop_restore(why, Some(now_ms));

@@ -638,6 +638,11 @@ pub struct Mark {
 }
 
 impl Mark {
+    fn past_delete_grace(&self, listed_at_ms: i64) -> bool {
+        self.delete_due_ms
+            .is_some_and(|due| listed_at_ms > due.saturating_add(HOUR_MS))
+    }
+
     /// Whether someone keeps the snapshot at `now_ms`.
     pub fn kept_at(&self, now_ms: i64) -> bool {
         self.keepers.iter().any(|k| k.live_at(now_ms))
@@ -2052,15 +2057,33 @@ impl StoreRecord {
             .any(|m| m.name == name && m.delete_due_ms.is_some_and(|due| due <= now_ms))
     }
 
-    /// Clears old removal markers once a snapshot listing confirms the file is gone.
+    /// Old removal markers whose files can be checked for absence. A listed successor
+    /// naming the file still needs it, even if the listing skipped the file itself.
     /// `listed_at_ms` is the time before the listing was requested.
-    pub fn drop_missing_delete_marks(&mut self, objects: &[SnapshotObject], listed_at_ms: i64) {
+    pub fn missing_delete_marks(
+        &self,
+        objects: &[SnapshotObject],
+        listed_at_ms: i64,
+    ) -> Vec<SnapshotName> {
+        self.marks
+            .iter()
+            .filter_map(|m| {
+                let name = m.name.name()?;
+                (m.past_delete_grace(listed_at_ms)
+                    && !objects
+                        .iter()
+                        .any(|o| o.name == name || o.prev == Some(name)))
+                .then_some(name)
+            })
+            .collect()
+    }
+
+    /// Clears markers for the exact names confirmed absent in a follow-up lookup.
+    pub fn drop_confirmed_delete_marks(&mut self, missing: &[SnapshotName], listed_at_ms: i64) {
         let mut freed = 0u64;
         self.marks.retain(|m| {
-            let gone = m.delete_due_ms.is_some_and(|due| {
-                listed_at_ms > due.saturating_add(HOUR_MS)
-                    && !objects.iter().any(|o| Newest::from(o.name) == m.name)
-            });
+            let gone = m.past_delete_grace(listed_at_ms)
+                && m.name.name().is_some_and(|name| missing.contains(&name));
             if gone {
                 freed = freed.saturating_add(m.counted_bytes);
             }

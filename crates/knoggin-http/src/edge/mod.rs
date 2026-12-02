@@ -345,7 +345,8 @@ impl EdgeState {
             fields: parts.field_keys.clone(),
             oauth,
             public,
-            stores: Stores::new(parts.db.clone(), parts.field_keys.clone()),
+            stores: Stores::new(parts.db.clone(), parts.field_keys.clone())
+                .with_owner_allowance(config.stored_bytes_per_user.is_some()),
             api_keys: ApiKeys::new(parts.db.clone(), parts.field_keys.clone()),
             sessions: Sessions::new(parts.db.clone(), parts.field_keys.clone()),
             leases: Leases::new(parts.db.clone()),

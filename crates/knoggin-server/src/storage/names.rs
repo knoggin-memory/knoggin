@@ -67,6 +67,19 @@ pub(crate) fn listed(prefix: &str, object: &ObjectInfo) -> Option<SnapshotObject
     })
 }
 
+/// Checks both key shapes with a narrow lookup independent of the store-wide listing.
+pub(crate) async fn snapshot_exists(
+    storage: &dyn super::ObjectStorage,
+    store: StoreId,
+    name: SnapshotName,
+) -> Result<bool, super::StorageError> {
+    let prefix = snapshot_prefix(store);
+    let objects = storage.list(&format!("{prefix}{name}.")).await?;
+    Ok(objects
+        .iter()
+        .any(|o| name_in(&prefix, &o.key).is_some_and(|file| file.name == name)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

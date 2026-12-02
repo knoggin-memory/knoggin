@@ -84,7 +84,8 @@ const fn meta(sk: &'static str, holds: &'static str, action: Action) -> Row {
 /// Every kind of item. A record type added later gets its row here; the dry pass refuses
 /// any item without one.
 const TABLE: &[Row] = &[
-    row("user", "User", Action::Reseal(User::SEALED)),
+    at("user", ONE, "User", Action::Reseal(User::SEALED)),
+    at("user", keys::OWNER_ALLOWANCE, "{}", Action::Rewrite),
     row("users", "{}", Action::Rewrite),
     row("sub", "UserRef", Action::Rename),
     row("user-emails", "UserRef", Action::Rename),
@@ -383,6 +384,7 @@ mod tests {
     fn each_item_finds_its_row_by_partition_and_sort_key() {
         let at = |pk: &str, sk: &str| row_of(&Item::new(pk, sk, json!({}))).map(|r| r.holds);
         assert_eq!(at("user#1", "-"), Some("User"));
+        assert_eq!(at("user#1", keys::OWNER_ALLOWANCE), Some("{}"));
         assert_eq!(at("users", "1"), Some("{}"));
         assert_eq!(at("user-stores#1", "2"), Some("StoreRecord"));
         assert_eq!(

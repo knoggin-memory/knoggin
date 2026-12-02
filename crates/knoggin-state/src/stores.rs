@@ -6,13 +6,14 @@ use std::sync::Arc;
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{Sensitive, StoreId, UserId};
 
-use crate::db::{Cond, StateDb, StateError, Write};
+use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::Leases;
 use crate::members::Members;
 use crate::record::{
     Account, AppEvent, Holder, Lease, LeaseState, Member, Newest, ParkReason, Slot, SnapshotGrant,
-    SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef, Versioned, decode,
+    SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef, Versioned,
+    decode,
 };
 use crate::seal::FieldKeys;
 use crate::typed::{RETRIES, after_put, put, read, read_all, write_update};
@@ -29,12 +30,24 @@ pub const MAX_APP_NAME_CHARS: usize = 64;
 pub struct Stores {
     db: Arc<dyn StateDb>,
     keys: Arc<FieldKeys>,
+    owner_allowance: bool,
 }
 
 impl Stores {
     /// Over `db`, sealing with `keys`.
     pub fn new(db: Arc<dyn StateDb>, keys: Arc<FieldKeys>) -> Self {
-        Self { db, keys }
+        Self {
+            db,
+            keys,
+            owner_allowance: false,
+        }
+    }
+
+    /// Enlists quota-relevant growth in the Owner allowance transaction, including
+    /// producers that perform their own reservation and rollback checks.
+    pub fn with_owner_allowance(mut self, capped: bool) -> Self {
+        self.owner_allowance = capped;
+        self
     }
 
     /// A store by ID through its ID index. Retry if it moved while being read.
@@ -400,9 +413,8 @@ impl Stores {
         Err(StateError::Unavailable("the record kept changing".into()).into())
     }
 
-    /// An owner's stores share an allowance. Read its directory item before summing
-    /// usage and advance its version in the same write as any increase. Another store
-    /// that grows between the read and write forces a retry.
+    /// Read the owner's fence before summing usage. Positive growth and admission
+    /// advance it atomically with the store, so sibling growth forces a retry.
     async fn owner_growth_guard(
         &self,
         old: &StoreRecord,
@@ -412,20 +424,25 @@ impl Stores {
         let Account::Owner(owner) = new.account() else {
             return Ok(None);
         };
-        if !checking_allowance
-            && old.account() == new.account()
-            && new.used_bytes() <= old.used_bytes()
-        {
+        let credited_before = if old.account() == new.account() {
+            old.used_bytes()
+        } else {
+            0
+        };
+        if !checking_allowance && (!self.owner_allowance || new.used_bytes() <= credited_before) {
             return Ok(None);
         }
-        match self.db.get(keys::USERS, &owner.to_string()).await? {
-            Some(item) => {
-                let cond = Cond::Version(item.version);
-                Ok(Some(Write::put(item, cond)))
-            }
-            None if checking_allowance => Err(StateError::NotFound),
-            None => Ok(None),
-        }
+        let pk = keys::user(owner);
+        let sk = keys::OWNER_ALLOWANCE;
+        let cond = self
+            .db
+            .get(&pk, sk)
+            .await?
+            .map_or(Cond::Absent, |item| Cond::Version(item.version));
+        Ok(Some(Write::put(
+            Item::new(pk, sk, serde_json::json!({})),
+            cond,
+        )))
     }
 
     /// Marks the store deleted at `at`, keeping an earlier mark, and gives back the room

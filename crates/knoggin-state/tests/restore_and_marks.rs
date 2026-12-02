@@ -215,12 +215,7 @@ fn kept_paths_charge_each_file_once_and_transfers_released_charges() {
     use knoggin_core::snapshot::SnapshotObject;
 
     let mut r = record();
-    let keeper = Keeper {
-        by: KeeperId::Local,
-        operator: false,
-        at_ms: T0,
-        until_ms: None,
-    };
+    let keeper = keeper(KeeperId::Local);
     let names = [n(1, 1), n(1, 2), n(2, 1)];
     let objects: Vec<_> = names
         .iter()
@@ -486,19 +481,29 @@ fn marks_that_protect_nothing_are_dropped() {
     );
     // The grace hour protects an in-flight delete. A file on a retained path still
     // needs its marker after that hour, even though it no longer represents a point.
-    r.drop_missing_delete_marks(&[], T0 + DAY + HOUR);
+    assert!(r.missing_delete_marks(&[], T0 + DAY + HOUR).is_empty());
+    let name = n(1, 6).name().unwrap();
+    r.drop_confirmed_delete_marks(&[name], T0 + DAY + HOUR);
     r.drop_spent_marks(T0 + DAY + HOUR);
     assert_eq!(r.marks.len(), 1);
     r.drop_spent_marks(T0 + DAY + HOUR + 1);
     let file = knoggin_core::snapshot::SnapshotObject {
-        name: n(1, 6).name().unwrap(),
+        name,
         prev: Some(n(1, 5).name().unwrap()),
         last_modified: knoggin_core::Timestamp::from_millis(T0),
         size_bytes: 1,
     };
-    r.drop_missing_delete_marks(&[file], T0 + DAY + HOUR + 1);
-    assert!(r.snapshot_removed(n(1, 6), T0 + DAY + HOUR + 1));
-    r.drop_missing_delete_marks(&[], T0 + DAY + HOUR + 1);
+    let later = T0 + DAY + HOUR + 1;
+    assert!(r.missing_delete_marks(&[file], later).is_empty());
+    let successor = knoggin_core::snapshot::SnapshotObject {
+        name: n(1, 7).name().unwrap(),
+        prev: Some(name),
+        ..file
+    };
+    assert!(r.missing_delete_marks(&[successor], later).is_empty());
+    assert!(r.snapshot_removed(n(1, 6), later));
+    assert_eq!(r.missing_delete_marks(&[], later), [name]);
+    r.drop_confirmed_delete_marks(&[name], later);
     assert!(r.marks.is_empty());
 }
 
