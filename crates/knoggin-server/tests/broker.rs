@@ -2066,7 +2066,14 @@ async fn a_full_copy_proof_requires_both_the_committed_base_and_its_object() {
         })
         .await
         .unwrap();
-    let prove = |sequence| {
+    let fields = knoggin_state::testing::test_field_keys();
+    let admin = knoggin_server::admin::Admin::new(
+        rig.db.clone(),
+        std::sync::Arc::new(fields),
+        rig.storage.clone(),
+        rig.clock.clock(),
+    );
+    let prove = |request, sequence| {
         let rig = &rig;
         async move {
             rig.broker_call(id, a.slot(), Method::POST, &paths::full_copy(a.store),
@@ -2074,12 +2081,12 @@ async fn a_full_copy_proof_requires_both_the_committed_base_and_its_object() {
         }
     };
     put(&rig, a.store, g, 2, b"orphan");
-    assert_eq!(prove(2).await, StatusCode::CONFLICT);
+    assert_eq!(prove(request, 2).await, StatusCode::CONFLICT);
     let key = names::snapshot_key(a.store, SnapshotName::new(g, 1).unwrap());
     rig.storage.omit_from_next_listing(&key, &key);
-    assert_eq!(prove(1).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(prove(request, 1).await, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
-        record_of(&rig, a).await.full_copy_request.unwrap().result,
+        admin.full_copy_result(a.store, request).await.unwrap(),
         None
     );
 
@@ -2108,15 +2115,24 @@ async fn a_full_copy_proof_requires_both_the_committed_base_and_its_object() {
         verified: true,
     });
     assert_eq!(
-        record_of(&rig, a).await.full_copy_request.unwrap().result,
+        admin.full_copy_result(a.store, request).await.unwrap(),
         expected
     );
-    assert_eq!(prove(1).await, StatusCode::OK);
+    assert_eq!(prove(request, 1).await, StatusCode::OK);
     assert_eq!(record_of(&rig, a).await.newest, Some(at(g, 1)));
     assert_eq!(
-        record_of(&rig, a).await.full_copy_request.unwrap().result,
+        admin.full_copy_result(a.store, request).await.unwrap(),
         expected
     );
+    let next = admin.request_full_copies(Some(a.store)).await.unwrap()[0].1;
+    assert_ne!(next, request);
+    assert_eq!(
+        admin.full_copy_result(a.store, request).await.unwrap(),
+        expected
+    );
+    assert_eq!(prove(request, 1).await, StatusCode::OK);
+    assert_eq!(prove(request, 2).await, StatusCode::BAD_REQUEST);
+    assert_eq!(admin.full_copy_result(a.store, next).await.unwrap(), None);
 }
 
 /// Every commit ends by dropping the marks that protect nothing, and keeps the others.

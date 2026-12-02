@@ -359,6 +359,7 @@ pub(crate) struct ForgetFields<'a> {
     pub(crate) pending: &'a [PendingPurge],
     pub(crate) floor_again: Option<PendingPurge>,
     pub(crate) abandoned: &'a [AbandonedRange],
+    pub(crate) refused: &'a BTreeSet<Newest>,
 }
 
 impl ForgetFields<'_> {
@@ -376,6 +377,7 @@ impl ForgetFields<'_> {
             .iter()
             .filter_map(AbandonedRange::rejected_change)
             .chain(writer.and_then(|w| w.rejected_change))
+            .chain(self.refused.iter().copied())
             .filter_map(Newest::name)
             .collect();
         if rejected.is_empty() {
@@ -1186,6 +1188,9 @@ pub struct StoreRecord {
     /// The operator's most recent explicit full-copy request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_copy_request: Option<FullCopyRequest>,
+    // Projection of exact refusals in the store's snapshot partition.
+    #[serde(skip)]
+    pub(crate) refused_snapshots: BTreeSet<Newest>,
 }
 
 /// Whose storage allowance a store counts toward.
@@ -1237,6 +1242,7 @@ impl StoreRecord {
             rebase: None,
             cleanup_alerted_ms: None,
             full_copy_request: None,
+            refused_snapshots: BTreeSet::new(),
         }
     }
 
@@ -1448,6 +1454,7 @@ impl StoreRecord {
             pending: &self.pending_purges,
             floor_again: self.floor_again,
             abandoned: &self.abandoned,
+            refused: &self.refused_snapshots,
         }
     }
 
@@ -1459,7 +1466,7 @@ impl StoreRecord {
 
     /// Exact uploads definitively refused at commit, including the current writer's
     /// marker from records written before refusals were carried across opens.
-    pub fn rejected_changes(&self) -> impl Iterator<Item = Newest> + '_ {
+    fn rejected_changes(&self) -> impl Iterator<Item = Newest> + '_ {
         self.abandoned
             .iter()
             .filter_map(AbandonedRange::rejected_change)
@@ -1472,40 +1479,35 @@ impl StoreRecord {
 
     /// Whether an otherwise complete path includes a terminally refused upload.
     pub fn snapshot_path_rejected(&self, names: impl IntoIterator<Item = SnapshotName>) -> bool {
-        names
-            .into_iter()
-            .any(|name| self.rejected_changes().any(|r| r == name.into()))
+        names.into_iter().any(|name| {
+            let point = name.into();
+            self.refused_snapshots.contains(&point)
+                || self.rejected_changes().any(|rejected| rejected == point)
+        })
     }
 
-    /// Fences one refused change through writer changes and until lifecycle removes it.
-    pub fn remember_rejected_change(&mut self, point: Newest, now_ms: i64) {
-        // Broker writes start at sequence one. Endpoints are record bounds and can
-        // exceed the largest sequence a file name can encode.
-        let (Some(before), Some(after)) =
-            (point.sequence.checked_sub(1), point.sequence.checked_add(1))
-        else {
-            return;
-        };
-        let range = AbandonedRange {
-            from: Newest {
-                sequence: before,
-                ..point
-            },
-            to: Some(Newest {
-                sequence: after,
-                ..point
-            }),
-            target: point,
-            evicted: true,
-            evicted_ms: Some(now_ms),
-        };
-        if !self
+    /// Enlists an exact terminal refusal in the store update. A bucket restore
+    /// can bring back the object after its active copy was removed.
+    pub fn remember_rejected_change(&mut self, point: Newest) {
+        self.refused_snapshots.insert(point);
+    }
+
+    /// Carries the current legacy writer's refusal and a batch of legacy ranges
+    /// to the side rows before replacing the writer.
+    pub fn separate_rejected_changes(&mut self) {
+        self.refused_snapshots.extend(
+            self.snapshot_writer
+                .as_ref()
+                .and_then(|w| w.rejected_change),
+        );
+        let batch: Vec<_> = self
             .abandoned
             .iter()
-            .any(|a| a.rejected_change() == Some(point))
-        {
-            self.abandoned.push(range);
-        }
+            .filter_map(AbandonedRange::rejected_change)
+            .filter(|point| !self.refused_snapshots.contains(point))
+            .take(16)
+            .collect();
+        self.refused_snapshots.extend(batch);
     }
 
     /// What `name` holds for the forget rules: the target of the restore that may have
@@ -1529,6 +1531,9 @@ impl StoreRecord {
     /// Thinning's rule that keeps the highest name comes first, except for an abandoned
     /// upload.
     pub fn remove_at(&self, name: Newest, now_ms: i64) -> Option<i64> {
+        if self.refused_snapshots.contains(&name) {
+            return Some(now_ms);
+        }
         self.fields().remove_at(name, now_ms)
     }
 
@@ -1870,6 +1875,9 @@ impl StoreRecord {
     pub fn drop_evicted(&mut self, listed: &[SnapshotName], now_ms: i64, link_ttl_ms: i64) {
         let wait = link_ttl_ms.saturating_add(EVICTED_UPLOAD_MARGIN_MS);
         self.abandoned.retain_mut(|a| {
+            if let Some(point) = a.rejected_change() {
+                return !self.refused_snapshots.contains(&point);
+            }
             if !a.evicted {
                 return true;
             }

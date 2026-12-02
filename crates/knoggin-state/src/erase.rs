@@ -108,6 +108,8 @@ pub struct ThinTarget {
     grants: Vec<SnapshotGrant>,
     #[serde(default)]
     snapshot_writer: Option<SnapshotWriter>,
+    #[serde(skip)]
+    refused_snapshots: std::collections::BTreeSet<Newest>,
     deleted_at_ms: Option<i64>,
 }
 
@@ -129,6 +131,7 @@ impl ThinTarget {
             pending: &self.pending_purges,
             floor_again: self.floor_again,
             abandoned: &self.abandoned,
+            refused: &self.refused_snapshots,
         }
     }
 
@@ -182,6 +185,7 @@ impl ThinTarget {
                 && current.holder == self.holder
                 && current.grants == self.grants
                 && current.snapshot_writer == self.snapshot_writer
+                && current.refused_snapshots == self.refused_snapshots
         }))
     }
 
@@ -195,11 +199,15 @@ impl ThinTarget {
             return Ok(None);
         };
         let mut target: Self = marks(&item)?;
+        if target.deleted_at_ms.is_some() {
+            return Ok(None);
+        }
+        target.refused_snapshots = crate::cleanup::rejected_changes(db, target.store).await?;
         if let Some((holder, writer)) = target.holder.zip(target.snapshot_writer.as_ref()) {
             target.grants = read_snapshot_grants(db, target.store, holder, writer.first).await?;
         }
 
-        Ok(target.deleted_at_ms.is_none().then_some(target))
+        Ok(Some(target))
     }
 }
 

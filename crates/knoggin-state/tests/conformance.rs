@@ -58,6 +58,136 @@ async fn the_walk_on_a_state_file() {
 }
 
 #[tokio::test]
+async fn snapshot_cleanup_survives_reseal_and_keeps_only_live_polling_history() {
+    use knoggin_core::time::MILLIS_PER_DAY;
+    use knoggin_core::{Sensitive, StoreId, UserId};
+    use knoggin_state::cleanup::CopyRequest;
+    use knoggin_state::record::{CleanupReason, FullCopyRequest, FullCopyResult, Newest};
+    use knoggin_state::testing::numbered_field_keys;
+    use knoggin_state::{Meta, NewStore, NewUser, Stores, Users, reseal};
+    use uuid::Uuid;
+
+    let clock = TestClock::new();
+    let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
+    let meta = Meta::new(db.clone());
+    meta.check_schema().await.unwrap();
+    meta.field_keys(&test_provider()).await.unwrap();
+    let now = clock.now();
+    let old = numbered_field_keys(1);
+    let new = numbered_field_keys(2);
+    let store = StoreId::from_uuid(Uuid::now_v7());
+    let user = UserId::from_uuid(Uuid::now_v7());
+    Users::new(db.clone(), old.clone())
+        .create(
+            NewUser {
+                id: user,
+                issuer: "https://issuer.example".into(),
+                subject: Sensitive::new("cleanup".into()),
+                email: None,
+                email_verified: false,
+                name: None,
+            },
+            NewStore {
+                id: store,
+                name: Sensitive::new("Personal".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let stores = Stores::new(db.clone(), old.clone());
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    let point = Newest {
+        generation: 1,
+        sequence: 1,
+    };
+    let refused = Newest {
+        sequence: 2,
+        ..point
+    };
+    let expected = FullCopyResult::Done {
+        committed: Some(point),
+        verified: true,
+    };
+    stores
+        .update(user, store, |r| {
+            r.newest = Some(point);
+            r.remember_rejected_change(refused);
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    for id in [first, second] {
+        stores
+            .update_current_cleanup(store, |r, cleanup| {
+                if id == first {
+                    r.note_forget(point, 1, now, false);
+                    let notice = cleanup.notice_mut(r.forget_epoch, now);
+                    notice.alerted_ms = Some(now);
+                    notice.reason = Some(CleanupReason::UploadBudget);
+                }
+                let mut entry = CopyRequest {
+                    request: FullCopyRequest { id, result: None },
+                    retain_until_ms: now,
+                };
+                if id == first {
+                    entry.finish(expected, now);
+                }
+                cleanup.full_copy = Some(entry);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    reseal::run(&*db, &old, &new).await.unwrap();
+    let stores = Stores::new(db, new);
+    let record = stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(
+        stores.completed_full_copy(store, first).await.unwrap(),
+        Some(expected)
+    );
+    assert_eq!(
+        stores
+            .snapshot_cleanup(&record)
+            .await
+            .unwrap()
+            .full_copy
+            .unwrap()
+            .request
+            .id,
+        second
+    );
+    assert!(record.snapshot_path_rejected([refused.name().unwrap()]));
+    assert!(stores.snapshot_texts(store).await.unwrap().is_empty());
+    let mut later_epoch = record.clone();
+    later_epoch.note_forget(point, 2, now, false);
+    let cleanup = stores.snapshot_cleanup(&record).await.unwrap();
+    assert_eq!(cleanup.notice(&record).unwrap().alerted_ms, Some(now));
+    assert!(cleanup.notice(&later_epoch).is_none());
+    let mut later_wait = record;
+    later_wait.rebase.as_mut().unwrap().since_ms += 1;
+    assert!(cleanup.notice(&later_wait).is_none());
+    clock.advance(MILLIS_PER_DAY);
+    assert!(
+        stores
+            .completed_full_copy(store, first)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        stores
+            .get(store)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .snapshot_path_rejected([refused.name().unwrap()])
+    );
+}
+
+#[tokio::test]
 async fn an_allowance_checks_owner_stores_together_and_a_shared_app_alone() {
     use knoggin_core::{Sensitive, StoreId, UserId};
     use knoggin_state::record::Account;

@@ -265,7 +265,7 @@ mod tests {
             candidates: Vec::new(),
             rejected_change: Some(rejected.into()),
         });
-        record.remember_rejected_change(rejected.into(), 0);
+        record.remember_rejected_change(rejected.into());
         let grants: Vec<_> = objects[1..].iter().copied().map(file).map(grant).collect();
         let listing = Listing::new(&objects);
         let (path, candidates) = listing.normal(&record, &grants, None, 0).unwrap();

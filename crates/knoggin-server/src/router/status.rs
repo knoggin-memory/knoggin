@@ -98,7 +98,8 @@ async fn store_status(
     view["restore"] = last_restore_json(&s.edge, &record.value)
         .await?
         .unwrap_or(Value::Null);
-    view["forgetCleanup"] = json!(forget_cleanup(&record.value, s.fleet.now(), live, locked));
+    view["forgetCleanup"] =
+        json!(forget_cleanup(&s.edge, &record.value, s.fleet.now(), live, locked).await?);
     ok(&view)
 }
 

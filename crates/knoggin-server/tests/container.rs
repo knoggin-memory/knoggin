@@ -1834,7 +1834,6 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
     use knoggin_server::router::place::RouterPlace;
     use knoggin_server::settings::RetentionSettings;
     use knoggin_state::StateError;
-    use knoggin_state::record::Newest;
     use serde_json::json;
 
     let limit = 8 << 20;
@@ -2102,13 +2101,8 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
         assert_eq!(fenced.pending_purges, before.pending_purges);
         assert_eq!(fenced.memory_count, before.memory_count);
         assert_eq!(fenced.counted_bytes(), before.snapshot_bytes);
-        assert_eq!(
-            fenced.snapshot_writer.unwrap().rejected_change,
-            Some(Newest {
-                generation,
-                sequence: 2
-            })
-        );
+        assert!(fenced.snapshot_path_rejected([rejected]));
+        assert!(!fenced.snapshot_path_rejected([base]));
         assert!(rig.commits.lock().unwrap().last().unwrap()["prev"].is_null());
         commit_full.send(()).unwrap();
     };
@@ -2194,6 +2188,8 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{picked}");
 
+    let rejected_body = rig.storage.get(&rejected_key).unwrap();
+    let dependent_body = rig.storage.get(&dependent_key).unwrap();
     let lifecycle = Lifecycle {
         db: rig.db.clone(),
         postgres: None,
@@ -2227,7 +2223,65 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let swept = rig.stores.get(a.store).await.unwrap().unwrap().value;
     assert_eq!(swept.newest, saved.newest);
-    assert!(!swept.snapshot_path_rejected([rejected]));
+    assert!(swept.snapshot_path_rejected([rejected]));
+
+    // Model a bucket recovery late in the supported 30-day versioning window.
+    // A different, approved full copy is restored from its prior bytes too.
+    rig.clock.advance(29 * knoggin_core::time::MILLIS_PER_DAY);
+    let now = Timestamp::from_millis(rig.clock.now());
+    let approved = saved.newest.unwrap().name().unwrap();
+    let approved_body = rig.storage.get(&saved_key).unwrap();
+    rig.storage.remove(&saved_key);
+    assert!(rig.storage.get(&saved_key).is_none());
+    rig.storage.insert(&saved_key, approved_body, now);
+    rig.storage.insert(&rejected_key, rejected_body, now);
+    rig.storage.insert(&dependent_key, dependent_body, now);
+    let (status, list) = select(Method::GET, &snapshots_at, json!(null)).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let points = list["items"].as_array().unwrap();
+    assert!(
+        points
+            .iter()
+            .any(|point| point["id"] == approved.to_string())
+    );
+    let inventory = admin.snapshots(a.store, 30).await.unwrap();
+    for name in [rejected, dependent] {
+        assert!(!points.iter().any(|point| point["id"] == name.to_string()));
+        let row = inventory["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|point| point["name"] == name.to_string())
+            .unwrap();
+        assert_eq!(row["removeBecause"], "commit_refused");
+        let (status, picked) = select(
+            Method::POST,
+            &restore_at,
+            json!({"snapshot": name.to_string(), "dryRun": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{picked}");
+        assert!(matches!(
+            admin.restore(a.store, name, RestoreFlags { undo_forgets: true, below_floor: true },
+                Duration::ZERO).await,
+            Err(AdminError::Refused(error)) if error.contains("has no snapshot")
+        ));
+    }
+    assert_eq!(admin.pick_at(a.store, now, 30).await.unwrap(), approved);
+    let (status, picked) = select(
+        Method::POST,
+        &restore_at,
+        json!({"at": now.to_rfc3339(), "dryRun": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{picked}");
+    assert_eq!(picked["target"]["snapshot"], approved.to_string());
+    assert!(
+        admin
+            .restore(a.store, approved, RestoreFlags::default(), Duration::ZERO)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]

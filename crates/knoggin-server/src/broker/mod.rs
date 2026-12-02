@@ -633,26 +633,8 @@ async fn open(
     if let Some(why) = dropped {
         next.drop_restore(why, Some(now_ms));
     }
-    // Preserve the last refusal from records that only carried it on the old writer.
-    if let Some(rejected) = next
-        .snapshot_writer
-        .as_ref()
-        .and_then(|w| w.rejected_change)
-    {
-        next.remember_rejected_change(rejected, now_ms);
-    }
-    let mut names: Vec<SnapshotName> = listed.iter().map(|o| o.name).collect();
-    for rejected in next.rejected_changes().filter_map(Newest::name) {
-        if !names.contains(&rejected)
-            && (listed.iter().any(|o| o.prev == Some(rejected))
-                || !matches!(
-                    names::snapshot_exists(&*broker.config.storage, store_id, rejected).await,
-                    Ok(false)
-                ))
-        {
-            names.push(rejected);
-        }
-    }
+    next.separate_rejected_changes();
+    let names: Vec<SnapshotName> = listed.iter().map(|o| o.name).collect();
     let link_ttl_ms = i64::try_from(broker.config.link_ttl.as_millis()).unwrap_or(i64::MAX);
     next.drop_evicted(&names, now_ms, link_ttl_ms);
     next.note_open(
@@ -1132,12 +1114,14 @@ async fn note_rebase_refusal(broker: &Broker, record: &StoreRecord, reason: Clea
     if let Err(e) = broker
         .config
         .stores
-        .update(record.user_id, record.id, |r| {
+        .update_cleanup(record.user_id, record.id, |r, cleanup| {
             if r.holder == record.holder
+                && r.snapshot_writer.as_ref().map(|w| w.first)
+                    == record.snapshot_writer.as_ref().map(|w| w.first)
                 && r.forget_epoch == record.forget_epoch
-                && let Some(current) = r.rebase.as_mut().filter(|w| w.since_ms == waiting.since_ms)
+                && r.rebase.is_some_and(|w| w.since_ms == waiting.since_ms)
             {
-                current.reason = Some(reason);
+                cleanup.notice_mut(r.forget_epoch, waiting.since_ms).reason = Some(reason);
             }
             Ok::<_, StateError>(())
         })
@@ -1332,33 +1316,64 @@ async fn full_copy(
     let checked = check(&broker, peer, &parts.headers).await?;
     let record = held_store(&broker, &checked, &store).await?;
     let proof: api::FullCopyProof = body(request_body).await?;
+    if record.value.slot() != checked.me().slot {
+        return Err(commit_failed(CommitError::NotHolder));
+    }
+    let writer = record
+        .value
+        .snapshot_writer
+        .as_ref()
+        .map(|writer| writer.first);
     let name = SnapshotName::try_from(proof.name).map_err(|_| BrokerError::invalid())?;
+    let point = Newest::from(name);
+    let result = FullCopyResult::Done {
+        committed: Some(point),
+        verified: true,
+    };
+    let stores = &broker.config.stores;
+    let cleanup = stores.snapshot_cleanup(&record.value).await?;
+    match cleanup
+        .full_copy
+        .filter(|copy| copy.request.id == proof.request)
+    {
+        Some(copy) if copy.request.result.is_none() => {}
+        Some(copy) if copy.request.result == Some(result) => return Ok(StatusCode::OK),
+        None if stores
+            .completed_full_copy(record.value.id, proof.request)
+            .await?
+            == Some(result) =>
+        {
+            return Ok(StatusCode::OK);
+        }
+        _ => return Err(BrokerError::invalid()),
+    }
     let file = SnapshotFile { name, prev: None };
     let Some(bytes) = listed_size(&broker, record.value.id, file).await? else {
         return Err(BrokerError::unavailable());
     };
-    let point = Newest::from(name);
-    broker
-        .config
-        .stores
-        .update(record.value.user_id, record.value.id, |r| {
+    let now = (broker.config.clock)();
+    stores
+        .update_cleanup(record.value.user_id, record.value.id, |r, cleanup| {
             if r.deleted_at_ms.is_some() {
                 return Err(CommitError::Deleted);
             }
-            if r.holder != Some(checked.me()) || r.slot() != checked.me().slot {
+            if r.holder != Some(checked.me())
+                || r.slot() != checked.me().slot
+                || r.snapshot_writer.as_ref().map(|w| w.first) != writer
+            {
                 return Err(CommitError::NotHolder);
             }
-            let Some(request) = r.full_copy_request.filter(|p| p.id == proof.request) else {
+            let Some(request) = cleanup
+                .full_copy
+                .as_mut()
+                .filter(|p| p.request.id == proof.request)
+            else {
                 return Err(CommitError::Rejected(BrokerError::invalid()));
             };
-            let result = FullCopyResult::Done {
-                committed: Some(point),
-                verified: true,
-            };
-            if request.result == Some(result) {
+            if request.request.result == Some(result) {
                 return Ok(());
             }
-            if request.result.is_some() {
+            if request.request.result.is_some() {
                 return Err(CommitError::Rejected(BrokerError::invalid()));
             }
             // An exact full object is insufficient on its own: a crashed upload can
@@ -1369,9 +1384,7 @@ async fn full_copy(
             {
                 return Err(CommitError::Rejected(named_conflict(REBASE_REQUIRED)));
             }
-            if let Some(pending) = &mut r.full_copy_request {
-                pending.result = Some(result);
-            }
+            request.finish(result, now);
             Ok(())
         })
         .await
@@ -1571,12 +1584,8 @@ async fn commit(
                         None => r.counted_bytes(),
                     };
                     if limit.is_some() && path_bytes > spared {
-                        if raised
-                            && file.prev.is_some()
-                            && let Some(writer) = &mut r.snapshot_writer
-                        {
-                            writer.rejected_change = Some(point);
-                            r.remember_rejected_change(point, now_ms);
+                        if raised && file.prev.is_some() && r.snapshot_writer.is_some() {
+                            r.remember_rejected_change(point);
                             return Ok(Committed::QuotaRejected);
                         }
                         return Err(CommitError::Grew(path_bytes));

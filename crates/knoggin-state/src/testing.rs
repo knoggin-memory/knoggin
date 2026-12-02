@@ -2562,7 +2562,37 @@ async fn erasing_a_store_removes_members_events_and_snapshot_text(
     );
     let opened = stores.get_of(owner, app).await.unwrap().unwrap().value;
     assert_eq!(stores.snapshot_grants(&opened).await.unwrap(), [grant]);
+    stores
+        .update(owner, app, |r| {
+            r.remember_rejected_change(name);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let request = retain_cleanup(&stores, owner, app, now).await;
     stores.mark_deleted(owner, app, now).await.unwrap();
+    assert!(matches!(
+        stores
+            .update_cleanup(owner, app, |_, cleanup| {
+                cleanup.full_copy = None;
+                Ok::<_, StateError>(())
+            })
+            .await,
+        Err(StateError::StoreDeleted)
+    ));
+    let deleted = stores.get(app).await.unwrap().unwrap().value;
+    assert_eq!(
+        stores
+            .snapshot_cleanup(&deleted)
+            .await
+            .unwrap()
+            .full_copy
+            .unwrap()
+            .request
+            .id,
+        request
+    );
+    assert!(deleted.snapshot_path_rejected([name.name().unwrap()]));
     erase(db.clone(), past_undo(now), 7, |_| async {
         Ok::<(), ()>(())
     })
@@ -3925,6 +3955,30 @@ async fn a_transfer_moves_the_store_and_swaps_the_roles(
     let members = Members::new(db.clone(), keys.clone());
     let now = clock.now();
     let (owner, app, ana) = shared_app(db, keys, now, "transfer").await;
+    let request = retain_cleanup(&stores, owner, app, now).await;
+    let refused = SnapshotName::new(1, 2).unwrap();
+    stores
+        .update(owner, app, |r| {
+            r.remember_rejected_change(refused.into());
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    // A typed write without knowledge of side fields rewrites the store.
+    let pk = keys::user_stores(owner);
+    let sk = app.to_string();
+    let item = db.get(&pk, &sk).await.unwrap().unwrap();
+    let mut doc = item.doc;
+    assert!(doc.get("full_copy_request").is_none());
+    assert!(doc.get("cleanup_alerted_ms").is_none());
+    assert!(doc.get("refused_snapshots").is_none());
+    doc["memory_count"] = json!(8);
+    db.write(vec![Write::put(
+        Item::new(pk, sk, doc),
+        Cond::Version(item.version),
+    )])
+    .await
+    .unwrap();
     let added = member_of(app, ana, MemberRole::Admin, owner, now);
     members
         .add(&added, &app_event(AppAction::MemberAdded, owner, ana, now))
@@ -3950,6 +4004,7 @@ async fn a_transfer_moves_the_store_and_swaps_the_roles(
         .await
         .unwrap();
     assert_eq!(after.value.user_id, ana);
+    assert_eq!(after.value.memory_count, 8);
     // The record, its ID index and its name moved.
     assert!(stores.get_of(owner, app).await.unwrap().is_none());
     assert_eq!(
@@ -3957,6 +4012,21 @@ async fn a_transfer_moves_the_store_and_swaps_the_roles(
         after.value
     );
     assert_eq!(stores.get(app).await.unwrap().unwrap().value.user_id, ana);
+    let cleanup = stores.snapshot_cleanup(&after.value).await.unwrap();
+    assert_eq!(cleanup.full_copy.unwrap().request.id, request);
+    assert_eq!(cleanup.notice(&after.value).unwrap().alerted_ms, Some(now));
+    assert_eq!(
+        cleanup.wait(&after.value).unwrap().reason,
+        Some(crate::record::CleanupReason::UploadBudget)
+    );
+    assert!(after.value.snapshot_path_rejected([refused]));
+    assert!(stores.snapshot_texts(app).await.unwrap().is_empty());
+    assert!(matches!(
+        stores
+            .update_cleanup(owner, app, |_, _| Ok::<_, StateError>(()))
+            .await,
+        Err(StateError::NotFound)
+    ));
     let sealed = raw(&**db, &keys::user_stores(ana), &app.to_string()).await;
     assert!(
         !sealed["name"].as_str().unwrap().contains("marker-app"),
@@ -3980,6 +4050,39 @@ async fn a_transfer_moves_the_store_and_swaps_the_roles(
         stores.create_app(ana, clash, now).await,
         Err(StateError::AlreadyExists)
     ));
+}
+
+async fn retain_cleanup(stores: &Stores, owner: UserId, store: StoreId, now: i64) -> Uuid {
+    use crate::cleanup::CopyRequest;
+    use crate::record::{CleanupReason, FullCopyRequest};
+
+    let request = Uuid::now_v7();
+    stores
+        .update_cleanup(owner, store, |record, cleanup| {
+            record.note_forget(
+                Newest {
+                    generation: 1,
+                    sequence: 1,
+                },
+                1,
+                now,
+                false,
+            );
+            cleanup.full_copy = Some(CopyRequest {
+                request: FullCopyRequest {
+                    id: request,
+                    result: None,
+                },
+                retain_until_ms: now + MILLIS_PER_DAY,
+            });
+            let notice = cleanup.notice_mut(record.forget_epoch, now);
+            notice.alerted_ms = Some(now);
+            notice.reason = Some(CleanupReason::UploadBudget);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    request
 }
 
 async fn a_transfer_refuses_a_taken_name(

@@ -405,7 +405,17 @@ impl Fleet {
                     continue;
                 }
             };
-            let manual = target.full_copy_request.filter(|r| r.result.is_none());
+            let cleanup = match self.stores.snapshot_cleanup(&target).await {
+                Ok(cleanup) => cleanup,
+                Err(e) => {
+                    step_failed("full_copy_record", &e);
+                    continue;
+                }
+            };
+            let manual = cleanup
+                .full_copy
+                .map(|copy| copy.request)
+                .filter(|r| r.result.is_none());
             let automatic = due && target.rebase.is_some_and(|r| r.job_due(now));
             let late = target.rebase.filter(|r| r.overdue(now));
             if late.is_none() && manual.is_none() && !automatic {
@@ -418,32 +428,37 @@ impl Fleet {
                     (true, false)
                 }
             };
-            if late.is_some() {
+            if let Some(late) = late {
                 overdue += 1;
-                if target
-                    .cleanup_alerted_ms
+                if cleanup
+                    .notice(&target)
+                    .and_then(|note| note.alerted_ms)
                     .is_none_or(|t| now.saturating_sub(t) >= HOUR_MS)
                 {
                     let outcome = self
                         .stores
-                        .update_current(id, |r| {
-                            let reason = r
-                                .rebase
+                        .update_current_cleanup(id, |r, cleanup| {
+                            let waiting = cleanup
+                                .wait(r)
                                 .filter(|w| w.overdue(now))
-                                .filter(|_| {
+                                .filter(|w| {
                                     r.deleted_at_ms.is_none()
+                                        && target.forget_epoch == r.forget_epoch
+                                        && late.since_ms == w.since_ms
                                         && target.holder == r.holder
                                         && target.slot() == r.slot()
                                 })
                                 .filter(|_| {
-                                    r.cleanup_alerted_ms
+                                    cleanup
+                                        .notice(r)
+                                        .and_then(|n| n.alerted_ms)
                                         .is_none_or(|t| now.saturating_sub(t) >= HOUR_MS)
-                                })
-                                .map(|w| w.cleanup_reason(live, locked));
-                            if reason.is_some() {
-                                r.cleanup_alerted_ms = Some(now);
+                                });
+                            if let Some(wait) = waiting {
+                                cleanup.notice_mut(r.forget_epoch, wait.since_ms).alerted_ms =
+                                    Some(now);
                             }
-                            Ok(reason)
+                            Ok(waiting.map(|w| w.cleanup_reason(live, locked)))
                         })
                         .await;
                     match outcome {
@@ -486,9 +501,11 @@ impl Fleet {
         if r.deleted_at_ms.is_some() {
             return Ok(());
         }
+        let cleanup = self.stores.snapshot_cleanup(&r).await?;
         let manual = request.is_some_and(|id| {
-            r.full_copy_request
-                .is_some_and(|p| p.id == id && p.result.is_none())
+            cleanup
+                .full_copy
+                .is_some_and(|p| p.request.id == id && p.request.result.is_none())
         });
         if !manual {
             if !automatic || !r.rebase.is_some_and(|w| w.job_due(now)) {
@@ -537,8 +554,8 @@ impl Fleet {
         let now = self.now();
         let outcome = self
             .stores
-            .update_current(id, |current| {
-                if current.deleted_at_ms.is_some() {
+            .update_current_cleanup(id, |current, cleanup| {
+                if current.deleted_at_ms.is_some() || current.slot() != r.slot() {
                     return Ok("skipped");
                 }
                 let same_wait = current
@@ -548,28 +565,32 @@ impl Fleet {
                     && current.forget_epoch == r.forget_epoch;
                 if let Some(reason) = failure
                     && same_wait
-                    && let Some(wait) = current.rebase.as_mut()
+                    && let Some(wait) = cleanup.wait(current)
                 {
+                    let notice = cleanup.notice_mut(current.forget_epoch, wait.since_ms);
                     let reason = if reason == CleanupReason::Unknown {
                         wait.reason.unwrap_or(reason)
                     } else {
                         reason
                     };
-                    wait.back_off(now, reason);
+                    notice.reason = Some(reason);
+                    if let Some(current_wait) = current.rebase.as_mut() {
+                        current_wait.back_off(now, reason);
+                    }
                 }
-                if let Some(p) = current
-                    .full_copy_request
+                if let Some(p) = cleanup
+                    .full_copy
                     .as_mut()
-                    .filter(|p| request == Some(p.id))
+                    .filter(|p| request == Some(p.request.id))
                 {
                     // Only the broker proof can succeed an explicit request. An older
                     // worker can answer Open without making a full copy.
-                    if p.result.is_none()
+                    if p.request.result.is_none()
                         && let Some(reason) = failure
                     {
-                        p.result = Some(FullCopyResult::Failed(reason));
+                        p.finish(FullCopyResult::Failed(reason), now);
                     }
-                    return Ok(match p.result {
+                    return Ok(match p.request.result {
                         Some(FullCopyResult::Done {
                             committed: Some(_),
                             verified: true,

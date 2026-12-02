@@ -203,7 +203,13 @@ pub struct ForgetCleanup {
     reason: Option<&'static str>,
 }
 
-pub fn forget_cleanup(record: &StoreRecord, now: i64, live: bool, locked: bool) -> ForgetCleanup {
+pub async fn forget_cleanup(
+    edge: &EdgeState,
+    record: &StoreRecord,
+    now: i64,
+    live: bool,
+    locked: bool,
+) -> Result<ForgetCleanup, ApiError> {
     let mut pending = false;
     let mut armed_at = None;
     for purge in record.pending_purges.iter().filter(|p| !p.due_by(now)) {
@@ -212,15 +218,24 @@ pub fn forget_cleanup(record: &StoreRecord, now: i64, live: bool, locked: bool) 
             armed_at = Some(armed_at.map_or(at, |current: i64| current.min(at)));
         }
     }
-    let wait = record.rebase.filter(|w| w.overdue(now));
-    ForgetCleanup {
+    let wait = if record.rebase.is_some_and(|w| w.overdue(now)) {
+        edge.inner()
+            .stores
+            .snapshot_cleanup(record)
+            .await
+            .map_err(state_error)?
+            .wait(record)
+    } else {
+        None
+    };
+    Ok(ForgetCleanup {
         pending,
         removes_older_at: armed_at
             .filter(|_| record.rebase.is_none())
             .map(Timestamp::from_millis),
         overdue: wait.is_some(),
         reason: wait.map(|w| w.cleanup_reason(live, locked).as_str()),
-    }
+    })
 }
 
 /// A count of folded points.
@@ -1795,7 +1810,7 @@ async fn list(edge: &EdgeState, c: &Caller, id: StoreId, mut q: QueryMap) -> Ans
     };
     let mut list = Listing::new(edge, record, &files, &texts, &a)
         .await
-        .list(hour, forget_cleanup(record, now, live, locked));
+        .list(hour, forget_cleanup(edge, record, now, live, locked).await?);
     if record.shared && a.person && hour.is_none() {
         let members = edge
             .inner()

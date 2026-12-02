@@ -1437,7 +1437,8 @@ async fn an_hourly_job_opens_a_cold_app_in_its_warm_owner_slot() {
     pass.unwrap();
     let moved = stores.get(moving.value.id).await.unwrap().unwrap().value;
     assert_eq!(moved.user_id, successor.value.id);
-    assert_eq!(moved.cleanup_alerted_ms, Some(time.now()));
+    let cleanup = stores.snapshot_cleanup(&moved).await.unwrap();
+    assert_eq!(cleanup.notice(&moved).unwrap().alerted_ms, Some(time.now()));
 
     let record = stores.get(shared).await.unwrap().unwrap().value;
     assert_eq!(record.rebase, None, "{record:?}");

@@ -16,6 +16,7 @@ use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
+use knoggin_state::cleanup::CopyRequest;
 use knoggin_state::record::{
     Actor, AppAction, AppEvent, BeginRefused, CleanupReason, ContainerState, FullCopyRequest,
     FullCopyResult, LeaseState, Newest, ParkReason, RestoreAsk, RestoreRefused, RestoreState,
@@ -41,6 +42,12 @@ pub const RETIRE_POLL: Duration = Duration::from_secs(2);
 
 /// How long `retire-before --stop-all` waits for the stopped user containers to go.
 pub const STOP_ALL_WAIT: Duration = Duration::from_secs(150);
+
+/// The CLI polls through a bounded wait for each batch of admitted full-copy jobs.
+pub fn full_copy_poll_seconds(count: usize) -> u64 {
+    let batches = u64::try_from(count.div_ceil(crate::lease::SYSTEM_JOBS)).unwrap_or(u64::MAX);
+    batches.max(1).saturating_mul(180).saturating_add(30)
+}
 
 /// The refusal of a second restore.
 pub const RESTORE_WAITING: &str =
@@ -263,6 +270,11 @@ impl Admin {
             Some(id) => vec![id],
             None => knoggin_state::erase::maintenance_store_ids(&*self.db).await?,
         };
+        let retention = full_copy_poll_seconds(ids.len()).saturating_mul(1000);
+        let retain_until_ms = self
+            .now()
+            .saturating_add(i64::try_from(retention).unwrap_or(i64::MAX))
+            .saturating_add(MILLIS_PER_DAY);
         let mut requests = Vec::new();
         for id in ids {
             let next = FullCopyRequest {
@@ -271,14 +283,20 @@ impl Admin {
             };
             let request = self
                 .stores
-                .update_current(id, |r| {
+                .update_current_cleanup(id, |r, cleanup| {
                     if r.deleted_at_ms.is_some() {
                         return Ok(None);
                     }
-                    let pending = r.full_copy_request.filter(|p| p.result.is_none());
-                    let request = pending.unwrap_or(next);
-                    r.full_copy_request = Some(request);
-                    Ok(Some(request.id))
+                    let mut request = cleanup
+                        .full_copy
+                        .filter(|p| p.request.result.is_none())
+                        .unwrap_or(CopyRequest {
+                            request: next,
+                            retain_until_ms,
+                        });
+                    request.retain_until_ms = request.retain_until_ms.max(retain_until_ms);
+                    cleanup.full_copy = Some(request);
+                    Ok(Some(request.request.id))
                 })
                 .await?;
             match request {
@@ -305,13 +323,21 @@ impl Admin {
         if r.deleted_at_ms.is_some() {
             return Err(AdminError::Refused(RESTORE_DELETED.into()));
         }
-        let pending = r
-            .full_copy_request
-            .filter(|p| p.id == request)
-            .ok_or_else(|| {
-                AdminError::Refused(format!("a newer full copy was requested for {store}"))
-            })?;
-        Ok(match pending.result {
+        let cleanup = self.stores.snapshot_cleanup(&r).await?;
+        let result = match cleanup.full_copy.filter(|p| p.request.id == request) {
+            Some(current) => current.request.result,
+            None => Some(
+                self.stores
+                    .completed_full_copy(store, request)
+                    .await?
+                    .ok_or_else(|| {
+                        AdminError::Refused(format!(
+                            "there is no retained result for request {request} of {store}"
+                        ))
+                    })?,
+            ),
+        };
+        Ok(match result {
             Some(
                 FullCopyResult::Done {
                     verified: false, ..
@@ -868,10 +894,17 @@ pub async fn snapshot_list(
     let items: Vec<Value> = labelled.into_iter()
         .map(|(o, retained)| {
             let name = Newest::from(o.name);
+            let chain = path(&files, o.name);
+            let refused = record.snapshot_path_rejected([o.name])
+                || chain.as_ref().is_some_and(|files| {
+                    record.snapshot_path_rejected(files.iter().map(|file| file.name))
+                });
             // Below a due floor it goes at the next lifecycle pass; below a forget that is
             // not due, when that purge falls due. The highest name never goes. An upload of
             // an abandoned restore counts as that restore's target.
-            let remove_at = if retained == Some(RetainedBecause::Newest) {
+            let remove_at = if refused {
+                Some(now_ms)
+            } else if retained == Some(RetainedBecause::Newest) {
                 None
             } else {
                 record.remove_at(name, now_ms)
@@ -881,7 +914,7 @@ pub async fn snapshot_list(
                 "generation": o.name.generation(),
                 "sequence": o.name.sequence(),
                 "path": names::file_key(record.id, SnapshotFile { name: o.name, prev: o.prev }),
-                "chain": path(&files, o.name).map(|files| {
+                "chain": chain.map(|files| {
                     files.into_iter().map(|file| names::file_key(record.id, file)).collect::<Vec<_>>()
                 }),
                 "storage": if o.prev.is_some() { "changes" } else { "full" },
@@ -890,7 +923,7 @@ pub async fn snapshot_list(
                 "lastModified": o.last_modified.to_rfc3339(),
                 "retainedBecause": retained,
                 "removeAt": remove_at.and_then(|t| Timestamp::from_millis(t).to_rfc3339()),
-                "removeBecause": remove_at.map(|_| "forget"),
+                "removeBecause": remove_at.map(|_| if refused { "commit_refused" } else { "forget" }),
                 "holdsForgotten": record.holds_forgotten(name),
             })
         })

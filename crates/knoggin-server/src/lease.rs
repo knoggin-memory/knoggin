@@ -1527,11 +1527,6 @@ impl Fleet {
             if record.user_id != owner
                 || record.slot() != slot
                 || record.deleted_at_ms.is_some()
-                || request.is_some_and(|req| {
-                    record
-                        .full_copy_request
-                        .is_none_or(|pending| pending.id != req || pending.result.is_some())
-                })
                 || (cold
                     && self
                         .observe_store(&record, false)
@@ -1539,6 +1534,17 @@ impl Fleet {
                         .map_err(db_error)?
                         .context(store)
                         .0)
+            {
+                return Err(busy().into());
+            }
+            if let Some(req) = request
+                && self
+                    .stores
+                    .snapshot_cleanup(&record)
+                    .await
+                    .map_err(db_error)?
+                    .full_copy
+                    .is_none_or(|copy| copy.request.id != req || copy.request.result.is_some())
             {
                 return Err(busy().into());
             }

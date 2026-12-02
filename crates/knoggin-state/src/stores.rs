@@ -5,15 +5,17 @@ use std::sync::Arc;
 
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{Sensitive, StoreId, UserId};
+use uuid::Uuid;
 
+use crate::cleanup::{self, SnapshotCleanup};
 use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::Leases;
 use crate::members::Members;
 use crate::record::{
-    Account, AppEvent, Holder, Lease, LeaseState, Member, Newest, ParkReason, Slot, SnapshotGrant,
-    SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef, Versioned,
-    decode,
+    Account, AppEvent, FullCopyResult, Holder, Lease, LeaseState, Member, Newest, ParkReason, Slot,
+    SnapshotGrant, SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef,
+    Versioned, decode,
 };
 use crate::seal::FieldKeys;
 use crate::typed::{RETRIES, after_put, put, read, read_all, write_update};
@@ -99,19 +101,23 @@ impl Stores {
         }))
     }
 
-    /// A store of a known user (one read).
+    /// A store of a known user, with any exact snapshot refusals.
     pub async fn get_of(
         &self,
         user: UserId,
         id: StoreId,
     ) -> Result<Option<Versioned<StoreRecord>>, StateError> {
-        read(
+        let mut store: Option<Versioned<StoreRecord>> = read(
             &*self.db,
             Some(&self.keys),
             &keys::user_stores(user),
             &id.to_string(),
         )
-        .await
+        .await?;
+        if let Some(store) = &mut store {
+            store.value.refused_snapshots = cleanup::rejected_changes(&*self.db, id).await?;
+        }
+        Ok(store)
     }
 
     /// The upload receipts belonging to this exact store open.
@@ -355,6 +361,103 @@ impl Stores {
         Err(StateError::Unavailable("the app kept moving".into()))
     }
 
+    /// Maintenance state for this store, with legacy fields read until the first
+    /// maintenance write separates them from the store document.
+    pub async fn snapshot_cleanup(
+        &self,
+        record: &StoreRecord,
+    ) -> Result<SnapshotCleanup, StateError> {
+        let side = cleanup::read_cleanup(&*self.db, record.id).await?;
+        Ok(SnapshotCleanup::from_store(record, side.as_ref()))
+    }
+
+    /// The result of an earlier, completed request while its polling window is open.
+    pub async fn completed_full_copy(
+        &self,
+        store: StoreId,
+        request: Uuid,
+    ) -> Result<Option<FullCopyResult>, StateError> {
+        cleanup::read_result(&*self.db, store, request).await
+    }
+
+    /// Updates maintenance state and the matching store under one owner and store
+    /// version guard. The callback checks the request, holder or wait it is settling.
+    pub async fn update_cleanup<R, E: From<StateError>>(
+        &self,
+        user: UserId,
+        id: StoreId,
+        mut decide: impl FnMut(&mut StoreRecord, &mut SnapshotCleanup) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let pk = keys::user_stores(user);
+        let sk = id.to_string();
+        for _ in 0..RETRIES {
+            let index = self.owned_index(user, id).await?;
+            let current = self.get_of(user, id).await?.ok_or(StateError::NotFound)?;
+            let prior = cleanup::read_cleanup(&*self.db, id).await?;
+            let old = SnapshotCleanup::from_store(&current.value, prior.as_ref());
+            let mut next = old.clone();
+            let mut store = current.value.clone();
+            let result = decide(&mut store, &mut next)?;
+            if store == current.value && old == next {
+                return Ok(result);
+            }
+            if store.deleted_at_ms.is_some() || current.value.deleted_at_ms.is_some() {
+                return Err(StateError::StoreDeleted.into());
+            }
+            let mut writes = cleanup::writes(id, prior.as_ref(), &old, &next)?;
+            store.full_copy_request = None;
+            store.cleanup_alerted_ms = None;
+            if let Some(wait) = &mut store.rebase {
+                wait.reason = None;
+            }
+            writes.push(Write::check(keys::store(id), ONE, index.cond()));
+            match write_update(
+                &*self.db,
+                Some(&self.keys),
+                (&pk, &sk),
+                &current,
+                store,
+                writes,
+            )
+            .await
+            {
+                Ok(_) => return Ok(result),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StateError::Unavailable("the cleanup record kept changing".into()).into())
+    }
+
+    /// Updates a maintenance target through its current owner after a transfer.
+    pub async fn update_current_cleanup<R>(
+        &self,
+        id: StoreId,
+        mut decide: impl FnMut(&mut StoreRecord, &mut SnapshotCleanup) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        for _ in 0..RETRIES {
+            let Some(before) = self.index(id).await? else {
+                return Ok(None);
+            };
+            match self
+                .update_cleanup(before.value.user_id, id, &mut decide)
+                .await
+            {
+                Ok(result) => return Ok(Some(result)),
+                Err(e @ (StateError::NotFound | StateError::Unavailable(_))) => {
+                    let Some(after) = self.index(id).await? else {
+                        return Ok(None);
+                    };
+                    if before.version == after.version {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable("the app kept moving".into()))
+    }
+
     /// [`Self::update`], with the writes `extra` makes from the record as read (with its
     /// version, which the write is made over) and as decided (an entry of a shared app's
     /// changes) in the same write. An error of `extra` ends the update.
@@ -400,6 +503,7 @@ impl Stores {
             }
             let allowance = allowance(old, &new);
             let mut writes = extra(&current, &new)?;
+            writes.extend(cleanup::rejection_writes(old, &new)?);
             writes.push(Write::check(keys::store(id), ONE, index.cond()));
             writes.extend(
                 self.owner_growth_guard(old, &new, allowance.is_some())

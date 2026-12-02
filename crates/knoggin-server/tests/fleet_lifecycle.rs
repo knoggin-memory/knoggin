@@ -592,7 +592,7 @@ async fn system_jobs_stay_bounded_through_leader_handoff_and_worker_loss() {
 
 #[tokio::test]
 async fn an_old_open_reply_cannot_complete_a_full_copy_request() {
-    use knoggin_state::record::{CleanupReason, FullCopyResult};
+    use knoggin_state::record::{CleanupReason, FullCopyRequest, FullCopyResult};
 
     let d = Deployment::new(false).await;
     let control = Arc::new(StubControl::default());
@@ -629,26 +629,34 @@ async fn an_old_open_reply_cannot_complete_a_full_copy_request() {
     );
 
     // An earlier build wrote the same result for a reported change or a proved copy.
+    let legacy_store = job_target(&d, user).await;
     d.stores()
         .await
-        .update(user, store, |r| {
-            r.full_copy_request.as_mut().unwrap().result = Some(
-                serde_json::from_value(json!({
-                    "Done": {"committed": {"generation": 1, "sequence": 2}}
-                }))
-                .unwrap(),
-            );
+        .update(user, legacy_store, |r| {
+            r.full_copy_request = Some(FullCopyRequest {
+                id: request,
+                result: Some(
+                    serde_json::from_value(json!({
+                        "Done": {"committed": {"generation": 1, "sequence": 2}}
+                    }))
+                    .unwrap(),
+                ),
+            });
             Ok::<_, knoggin_state::StateError>(())
         })
         .await
         .unwrap();
     assert_eq!(
-        admin.full_copy_result(store, request).await.unwrap(),
+        admin.full_copy_result(legacy_store, request).await.unwrap(),
         Some(FullCopyResult::Failed(CleanupReason::Unknown))
     );
     assert_ne!(
-        admin.request_full_copies(Some(store)).await.unwrap()[0].1,
+        admin.request_full_copies(Some(legacy_store)).await.unwrap()[0].1,
         request
+    );
+    assert_eq!(
+        admin.full_copy_result(legacy_store, request).await.unwrap(),
+        Some(FullCopyResult::Failed(CleanupReason::Unknown))
     );
 }
 
@@ -914,11 +922,16 @@ async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries(
             .render()
             .contains("knoggin_forget_cleanup_overdue 1")
     );
-    let alerted = record_of(&d, user, id).await.cleanup_alerted_ms;
+    let stores = d.stores().await;
+    let record = record_of(&d, user, id).await;
+    let cleanup = stores.snapshot_cleanup(&record).await.unwrap();
+    let alerted = cleanup.notice(&record).unwrap().alerted_ms;
     assert_eq!(alerted, Some(time.now()));
     time.advance(30_000);
     fleet.pass(&mut Reconciler::default()).await.unwrap();
-    assert_eq!(record_of(&d, user, id).await.cleanup_alerted_ms, alerted);
+    let record = record_of(&d, user, id).await;
+    let cleanup = stores.snapshot_cleanup(&record).await.unwrap();
+    assert_eq!(cleanup.notice(&record).unwrap().alerted_ms, alerted);
     for path in [
         format!("/v1/stores/{id}/status"),
         format!("/v1/stores/{id}/snapshots"),
@@ -954,7 +967,13 @@ async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries(
     let failed = record_of(&d, user, id).await;
     assert_eq!(failed.newest, waiting.newest);
     assert_eq!(
-        failed.rebase.unwrap().reason,
+        stores
+            .snapshot_cleanup(&failed)
+            .await
+            .unwrap()
+            .wait(&failed)
+            .unwrap()
+            .reason,
         Some(CleanupReason::StorageUnavailable)
     );
     d.storage.set_fault(Fault::None).await.unwrap();

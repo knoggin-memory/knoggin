@@ -276,11 +276,13 @@ pub(crate) async fn store_status(
     let mut view = StoreStatusView::new(&status, Some(s.host.model_state()));
     view.restore = crate::edge::snapshots::last_restore(&s.edge, &record.value).await?;
     view.forget_cleanup = crate::edge::snapshots::forget_cleanup(
+        &s.edge,
         &record.value,
         s.edge.now(),
         status.state != crate::host::StoreState::Parked,
         matches!(status.state, crate::host::StoreState::Locked(_)),
-    );
+    )
+    .await?;
     ok(&view)
 }
 

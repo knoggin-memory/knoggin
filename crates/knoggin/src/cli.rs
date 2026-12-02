@@ -832,9 +832,10 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
             let requests = admin
                 .request_full_copies(store.as_deref().map(store_id).transpose()?)
                 .await?;
-            let batches = requests.len().div_ceil(knoggin_server::lease::SYSTEM_JOBS) as u64;
-            let deadline =
-                tokio::time::Instant::now() + Duration::from_secs(180 * batches.max(1) + 30);
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(knoggin_server::admin::full_copy_poll_seconds(
+                    requests.len(),
+                ));
             let mut items = Vec::new();
             let mut failed = false;
             for (id, request) in requests {
