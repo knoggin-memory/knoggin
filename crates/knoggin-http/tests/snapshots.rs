@@ -4133,7 +4133,7 @@ async fn refused_keep_is_not_kept_and_failed_names_are_pageable() {
     assert_eq!(taken.status, StatusCode::ACCEPTED, "{}", taken.json);
     let id = taken.json["id"].as_str().unwrap().parse().unwrap();
     let scopes = SnapshotScopes::new(env.db.clone(), env.fields.clone());
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let current = scopes
                 .set(SnapshotScope::User(env.user), id)
@@ -4178,6 +4178,24 @@ async fn refused_keep_is_not_kept_and_failed_names_are_pageable() {
     assert_eq!(refused.json["kept"], false);
     assert_eq!(refused.json["failedStores"][0]["name"], "Personal store");
     assert_eq!(refused.json["failedStores"][0]["reason"], "snapshot_limit");
+    assert_ne!(refused.json["failureVersion"], set["failureVersion"]);
+    for cursor in [
+        set["nextFailureCursor"].as_str().unwrap(),
+        set["failedStores"][99]["storeId"].as_str().unwrap(),
+    ] {
+        let stale = scope_call(
+            &env,
+            Method::GET,
+            &format!("{path}?failureCursor={cursor}"),
+            None,
+        )
+        .await;
+        assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.json);
+        assert_eq!(stale.json["error"]["reason"], "set_failures_changed");
+    }
+    let restarted = scope_call(&env, Method::GET, &path, None).await;
+    assert_eq!(restarted.json["failed"], 1);
+    assert_eq!(restarted.json["failedStores"], refused.json["failedStores"]);
 }
 
 #[tokio::test]

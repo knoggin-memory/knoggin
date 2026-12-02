@@ -26,7 +26,12 @@
   let selectedJob = $state<string | null>(null);
   let cursor = $state<string | null>(null);
   let error = $state('');
-  let failurePages = $state<Record<string, { failedStores: SnapshotSet['failedStores']; nextFailureCursor: string | null }>>({});
+  type FailurePage = Pick<SnapshotSet, 'failureVersion' | 'failed' | 'failedStores' | 'nextFailureCursor'>;
+  let failurePages = $state<Record<string, FailurePage>>({});
+  const failuresFor = (set: SnapshotSet) => {
+    const saved = failurePages[set.id];
+    return saved && saved.failureVersion === set.failureVersion ? saved : set;
+  };
   let busy = $state(false);
 
   const list = createQuery(() => ({
@@ -147,11 +152,19 @@
 
   function moreFailures(set: SnapshotSet, failureCursor: string) {
     void action(async () => {
-      const next = await get<SnapshotSet>(`${base}/snapshots/${set.id}`, { query: { failureCursor } });
-      failurePages[set.id] = {
-        failedStores: [...(failurePages[set.id]?.failedStores ?? set.failedStores), ...next.failedStores],
-        nextFailureCursor: next.nextFailureCursor,
-      };
+      const prior = failuresFor(set);
+      try {
+        const next = await get<SnapshotSet>(`${base}/snapshots/${set.id}`, { query: { failureCursor } });
+        const failedStores = [...prior.failedStores, ...next.failedStores];
+        const complete = next.nextFailureCursor ? failedStores.length < next.failed : failedStores.length === next.failed;
+        if (!next.failureVersion || next.failureVersion !== prior.failureVersion || next.failed !== prior.failed || !complete) {
+          throw new ApiError(409, 'conflict', 'The failed stores changed. Load the snapshot set again.', 'set_failures_changed');
+        }
+        failurePages[set.id] = { failureVersion: next.failureVersion, failed: next.failed, failedStores, nextFailureCursor: next.nextFailureCursor };
+      } catch (e) {
+        if (!(e instanceof ApiError) || e.reason !== 'set_failures_changed') throw e;
+        delete failurePages[set.id];
+      }
     });
   }
 </script>
@@ -212,7 +225,7 @@
   <section class="card scope-card" aria-label="Snapshots of all stores">
     <h2 class="card-title">Snapshots of all stores</h2>
     {#each sets as set (set.id)}
-      {@const failures = failurePages[set.id] ?? set}
+      {@const failures = failuresFor(set)}
       <div class="scope-row">
         <div><strong>{setName(set)}</strong>{#if set.note}<p>{set.note}</p>{/if}</div>
         <span>{set.state === 'running' ? 'Taking snapshots…' : set.state === 'editing' ? 'Changing keeps…' : set.state === 'removing' ? 'Removing…' : set.state === 'interrupted' ? 'Interrupted' : countText(set.stores)}</span>

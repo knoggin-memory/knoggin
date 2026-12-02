@@ -1900,22 +1900,44 @@ async fn complete_set_outcome(
     mut set: Value,
 ) -> anyhow::Result<Value> {
     while let Some(after) = set["nextFailureCursor"].as_str() {
+        anyhow::ensure!(
+            set["failureVersion"].is_string(),
+            "Update the daemon to read all failed stores from the same snapshot set outcome."
+        );
         let page = client
             .json(Method::GET, &format!("{path}?failureCursor={after}"), None)
             .await?;
-        let failed = set["failedStores"]
-            .as_array_mut()
-            .context("Missing failed stores")?;
-        failed.extend(
-            page["failedStores"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .cloned(),
-        );
-        set["nextFailureCursor"] = page["nextFailureCursor"].clone();
+        merge_set_failure_page(&mut set, page)?;
     }
     Ok(set)
+}
+
+fn merge_set_failure_page(set: &mut Value, page: Value) -> anyhow::Result<()> {
+    let changed = "The failed stores changed. Load the snapshot set again.";
+    anyhow::ensure!(
+        set["failureVersion"] == page["failureVersion"] && set["failed"] == page["failed"],
+        changed
+    );
+    let reported = set["failed"].as_u64().context("Missing failure count")?;
+    let next = page["failedStores"]
+        .as_array()
+        .context("Missing failed stores")?;
+    let failed = set["failedStores"]
+        .as_array_mut()
+        .context("Missing failed stores")?;
+    let received = (failed.len() + next.len()) as u64;
+    anyhow::ensure!(
+        !next.is_empty()
+            && if page["nextFailureCursor"].is_null() {
+                received == reported
+            } else {
+                received < reported
+            },
+        changed
+    );
+    failed.extend(next.iter().cloned());
+    set["nextFailureCursor"] = page["nextFailureCursor"].clone();
+    Ok(())
 }
 
 fn set_outcome_text(set: &Value, offset: i64) -> String {
@@ -2775,6 +2797,39 @@ async fn healthcheck(ctx: &Ctx<'_>, url: Option<String>) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    #[test]
+    fn snapshot_set_pages_keep_one_outcome_and_its_full_count() {
+        use serde_json::json;
+
+        use super::merge_set_failure_page;
+
+        let mut first = json!({
+            "failureVersion": "old", "failed": 2, "nextFailureCursor": "next",
+            "failedStores": [{"name": "First store", "reason": "quota"}],
+        });
+        let different = json!({
+            "failureVersion": "new", "failed": 2, "nextFailureCursor": null,
+            "failedStores": [{"name": "Other store", "reason": "snapshot_limit"}],
+        });
+        let original = first.clone();
+        assert!(merge_set_failure_page(&mut first, different).is_err());
+        assert_eq!(first, original);
+        assert!(merge_set_failure_page(&mut first, json!({
+            "failureVersion": "old", "failed": 2, "nextFailureCursor": null, "failedStores": [],
+        })).is_err());
+        merge_set_failure_page(
+            &mut first,
+            json!({
+                "failureVersion": "old", "failed": 2, "nextFailureCursor": null,
+                "failedStores": [{"name": "Second store", "reason": "quota"}],
+            }),
+        )
+        .unwrap();
+        assert_eq!(first["failedStores"].as_array().unwrap().len(), 2);
+        assert_eq!(first["failedStores"][1]["name"], "Second store");
+        assert!(first["nextFailureCursor"].is_null());
+    }
 
     #[test]
     fn admin_scope_snapshot_text_names_shared_and_deleted_store_skips() {

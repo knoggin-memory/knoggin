@@ -340,7 +340,7 @@ test('the server scope waits for its preview and requires the exact host name', 
     nextCursor: null,
   };
   const sets = [{ id: set, scope: job.scope, name: 'Before cleanup', nameIsDefault: false, note: null,
-    takenAt, createdBy: job.requestedBy, kept: true, state: 'done', stores: 1, failed: 0, failedStores: [], nextFailureCursor: null, pendingKeep: null, staysUntil: null }];
+    takenAt, createdBy: job.requestedBy, kept: true, state: 'done', stores: 1, failed: 0, failedStores: [], failureVersion: 'initial', nextFailureCursor: null, pendingKeep: null, staysUntil: null }];
   let applied: unknown;
   await page.route('**/v1/session', async (route) => {
     const response = await route.fetch();
@@ -389,4 +389,44 @@ test('the server scope waits for its preview and requires the exact host name', 
   await submit.click();
   await expect(dialog).toBeHidden();
   expect(applied).toEqual({ set, preview });
+});
+
+test('failed store pages restart when another Keep changes the outcome', async ({ page }) => {
+  const id = 'a60810f5-36be-418c-9e4f-c6b6c97a4e4f';
+  const first = { storeId: A, name: 'Failed first', reason: 'quota' };
+  const second = { storeId: 'c62175f3-d4b7-43e4-a978-4e7d563107a2', name: 'Failed second', reason: 'quota' };
+  const replaced = { storeId: A, name: 'Failed in the new Keep', reason: 'snapshot_limit' };
+  const set = {
+    id, scope: { kind: 'user', id: A }, name: 'Before cleanup', nameIsDefault: false, note: null,
+    takenAt: new Date().toISOString(), createdBy: { kind: 'local', name: null }, kept: false,
+    state: 'done', stores: 1, failed: 3, failedStores: [first], failureVersion: 'first', nextFailureCursor: 'first-page',
+    pendingKeep: null, staysUntil: null,
+  };
+  let changed = false;
+  await page.route('**/v1/account/snapshots', (route) => route.fulfill({
+    json: {
+      items: [changed ? { ...set, failed: 1, failedStores: [replaced], failureVersion: 'second', nextFailureCursor: null } : set],
+      restores: [],
+      stores: [],
+    },
+  }));
+  await page.route(`**/v1/account/snapshots/${id}?failureCursor=*`, async (route) => {
+    if (new URL(route.request().url()).searchParams.get('failureCursor') === 'first-page') {
+      await route.fulfill({ json: { ...set, failedStores: [second], nextFailureCursor: 'second-page' } });
+    } else {
+      changed = true;
+      await route.fulfill({ status: 409, json: { error: { code: 'conflict', reason: 'set_failures_changed', message: 'The failed stores changed. Load the snapshot set again.' } } });
+    }
+  });
+  await open(page, '/snapshots?scope=account');
+  const names = page.getByRole('list', { name: 'Stores that failed' });
+  const more = page.getByRole('button', { name: 'More failed stores' });
+  await expect(names.getByRole('link', { name: first.name })).toBeVisible();
+  await more.click();
+  await expect(names.getByRole('link', { name: second.name })).toBeVisible();
+  await more.click();
+  await expect(names.getByRole('link', { name: replaced.name })).toBeVisible();
+  await expect(page.getByText('1 failed', { exact: true })).toBeVisible();
+  await expect(names.getByRole('link')).toHaveCount(1);
+  await expect(more).toHaveCount(0);
 });

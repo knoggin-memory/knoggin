@@ -429,7 +429,7 @@ pub(crate) async fn account_new(
 }
 
 #[utoipa::path(get, path = "/v1/account/snapshots/{setId}", tag = "snapshots",
-    params(("setId" = Uuid, Path), ("failureCursor" = Option<Uuid>, Query)),
+    params(("setId" = Uuid, Path), ("failureCursor" = Option<String>, Query, description = "The next cursor from the same set outcome")),
     responses((status = 200, body = sets::SetView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
 pub(crate) async fn account_set(
     State(edge): Edge,
@@ -437,10 +437,7 @@ pub(crate) async fn account_set(
     Path(id): Path<String>,
     mut q: QueryMap,
 ) -> Answer {
-    let cursor = q
-        .text("failureCursor")?
-        .map(|id| parse_id("failureCursor", &id).map(StoreId::from_uuid))
-        .transpose()?;
+    let cursor = q.text("failureCursor")?;
     q.finish()?;
     let scope = SnapshotScope::User(c.user.value.id);
     let access = ScopeAccess::new(&edge, c, scope, false)?;
@@ -563,7 +560,7 @@ pub(crate) async fn user_new(
 }
 
 #[utoipa::path(get, path = "/v1/users/{user}/snapshots/{setId}", tag = "snapshots",
-    params(("user" = Uuid, Path), ("setId" = Uuid, Path), ("failureCursor" = Option<Uuid>, Query)),
+    params(("user" = Uuid, Path), ("setId" = Uuid, Path), ("failureCursor" = Option<String>, Query, description = "The next cursor from the same set outcome")),
     responses((status = 200, body = sets::SetView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
 pub(crate) async fn user_set(
     State(edge): Edge,
@@ -571,10 +568,7 @@ pub(crate) async fn user_set(
     Path((user, id)): Path<(String, String)>,
     mut q: QueryMap,
 ) -> Answer {
-    let cursor = q
-        .text("failureCursor")?
-        .map(|id| parse_id("failureCursor", &id).map(StoreId::from_uuid))
-        .transpose()?;
+    let cursor = q.text("failureCursor")?;
     q.finish()?;
     let scope = SnapshotScope::User(UserId::from_uuid(parse_id("user", &user)?));
     let access = ScopeAccess::new(&edge, c, scope, true)?;
@@ -695,7 +689,7 @@ pub(crate) async fn server_new(
 }
 
 #[utoipa::path(get, path = "/v1/admin/snapshots/{setId}", tag = "snapshots",
-    params(("setId" = Uuid, Path), ("failureCursor" = Option<Uuid>, Query)),
+    params(("setId" = Uuid, Path), ("failureCursor" = Option<String>, Query, description = "The next cursor from the same set outcome")),
     responses((status = 200, body = sets::SetView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
 pub(crate) async fn server_set(
     State(edge): Edge,
@@ -703,10 +697,7 @@ pub(crate) async fn server_set(
     Path(id): Path<String>,
     mut q: QueryMap,
 ) -> Answer {
-    let cursor = q
-        .text("failureCursor")?
-        .map(|id| parse_id("failureCursor", &id).map(StoreId::from_uuid))
-        .transpose()?;
+    let cursor = q.text("failureCursor")?;
     q.finish()?;
     let scope = SnapshotScope::Server;
     let access = ScopeAccess::new(&edge, c, scope, true)?;

@@ -362,10 +362,10 @@
           {
             "name": "failureCursor",
             "in": "query",
+            "description": "The next cursor from the same set outcome",
             "required": false,
             "schema": {
-              "type": "string",
-              "format": "uuid"
+              "type": "string"
             }
           }
         ],
@@ -704,10 +704,10 @@
           {
             "name": "failureCursor",
             "in": "query",
+            "description": "The next cursor from the same set outcome",
             "required": false,
             "schema": {
-              "type": "string",
-              "format": "uuid"
+              "type": "string"
             }
           }
         ],
@@ -5306,10 +5306,10 @@
           {
             "name": "failureCursor",
             "in": "query",
+            "description": "The next cursor from the same set outcome",
             "required": false,
             "schema": {
-              "type": "string",
-              "format": "uuid"
+              "type": "string"
             }
           }
         ],
@@ -10597,7 +10597,8 @@
           "state",
           "stores",
           "failed",
-          "failedStores"
+          "failedStores",
+          "failureVersion"
         ],
         "properties": {
           "createdBy": {
@@ -10614,6 +10615,10 @@
               "$ref": "#/components/schemas/SetFailedStore"
             }
           },
+          "failureVersion": {
+            "type": "string",
+            "description": "Identifies the failure rows and count represented by this response."
+          },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -10628,14 +10633,11 @@
             "type": "boolean"
           },
           "nextFailureCursor": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/StoreId"
-              },
-              {
-                "type": "null"
-              }
-            ]
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Opaque cursor for the next page of this outcome."
           },
           "note": {
             "type": [

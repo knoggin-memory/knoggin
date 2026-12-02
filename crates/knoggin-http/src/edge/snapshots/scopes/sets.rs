@@ -21,7 +21,10 @@ pub(crate) struct SetView {
     stores: u64,
     failed: u64,
     failed_stores: Vec<SetFailedStore>,
-    next_failure_cursor: Option<StoreId>,
+    /// Identifies the failure rows and count represented by this response.
+    failure_version: String,
+    /// Opaque cursor for the next page of this outcome.
+    next_failure_cursor: Option<String>,
     pending_keep: Option<bool>,
     stays_until: Option<Timestamp>,
 }
@@ -71,23 +74,55 @@ pub(super) fn who(edge: &EdgeState, access: &ScopeAccess, by: Actor) -> WhoView 
     WhoView { kind, name: None }
 }
 
+fn failure_version(set: &SnapshotSet) -> String {
+    let run = set
+        .failure_run
+        .map_or_else(|| "legacy".into(), |run| run.to_string());
+    format!("{}.{run}.{}", set.id, set.failed_count)
+}
+
+fn failures_changed() -> ApiError {
+    conflict("The failed stores changed. Load the snapshot set again.")
+        .with_reason("set_failures_changed")
+}
+
 pub(super) async fn view(
     edge: &EdgeState,
     access: &ScopeAccess,
     set: SnapshotSet,
-    cursor: Option<StoreId>,
+    cursor: Option<&str>,
 ) -> Result<SetView, ApiError> {
+    let version = failure_version(&set);
+    let after = cursor
+        .map(|cursor| {
+            let (generation, store) = cursor.rsplit_once('.').ok_or_else(failures_changed)?;
+            if generation != version {
+                return Err(failures_changed());
+            }
+            parse_id("failureCursor", store).map(StoreId::from_uuid)
+        })
+        .transpose()?;
     let mut failures = if set.failed_count != 0 {
-        db(edge)
-            .set_failures(&set, cursor, PAGE + 1)
+        let db = db(edge);
+        let rows = db
+            .set_failures(&set, after, PAGE + 1)
             .await
-            .map_err(state_error)?
+            .map_err(state_error)?;
+        // An edit can retire rows while this page is being read. Use a fresh header
+        // to reject a page whose generation or count changed during the query.
+        let current = db.set(set.scope, set.id).await.map_err(state_error)?;
+        if !current.is_some_and(|now| failure_version(&now.value) == version) {
+            return Err(failures_changed());
+        }
+        rows
     } else {
         Vec::new()
     };
     let next_failure_cursor = if failures.len() > PAGE {
         failures.truncate(PAGE);
-        failures.last().map(|fail| fail.store)
+        failures
+            .last()
+            .map(|fail| format!("{version}.{}", fail.store))
     } else {
         None
     };
@@ -132,6 +167,7 @@ pub(super) async fn view(
             .buffered(BATCH)
             .collect()
             .await,
+        failure_version: version,
         next_failure_cursor,
         pending_keep: set.pending_keep.filter(|_| set.state == SetState::Editing),
         stays_until: (!set.kept).then(|| Timestamp::from_millis(set.until_ms)),
@@ -154,7 +190,7 @@ pub(super) async fn get_set(
     edge: EdgeState,
     access: ScopeAccess,
     id: Uuid,
-    cursor: Option<StoreId>,
+    cursor: Option<String>,
 ) -> Answer {
     edge.place()?;
     json(
@@ -163,7 +199,7 @@ pub(super) async fn get_set(
             &edge,
             &access,
             load(&edge, &access, id).await?.value,
-            cursor,
+            cursor.as_deref(),
         )
         .await?,
     )
