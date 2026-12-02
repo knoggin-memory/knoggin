@@ -135,7 +135,7 @@ let end: ServeEnd = container::serve_on(listener, ServeConfig {
     checks: StartChecks::default(), // main: StartChecks::kubernetes(..) when KUBERNETES_SERVICE_HOST is set
     memory_max: None,          // main: container::memory_max(text of /sys/fs/cgroup/memory.max)
 }, stop_signal).await;         // `serve(addr, ..)` binds first; main uses `container::runtime()`
-// end.exit_code: 0 after a park or an unclaimed stop, 1 after lease_lost or a failed start;
+// end.exit_code: 0 after a park or an unclaimed stop, 1 after lease loss or failure.
 // end.reason: EndReason::{Parked, Stopped, LeaseLost, Failed}.
 ```
 
@@ -149,6 +149,11 @@ remembers for that store, so a restore of a store locked as `snapshot_unreadable
 `out_of_memory` loads its target) behind the router token, and any
 other path as a forwarded store request (`RequestContext::write_internal_headers` plus
 `write_router_call`). While parking it answers 503 with `Knoggin-Internal-Status: parking`.
+
+On a process stop, ready stores save and retry independently while admitted maintenance
+settles. The role takes a final pass for stores that finished loading and reports `parked`
+only after maintenance and saves settle. Draining, saving and reporting share a 110-second
+deadline. An ordinary park resumes service when maintenance outlasts its drain wait.
 
 **Mount the broker** on the router's internal listener (the router does this in
 `router::broker` and `router::run`):
@@ -182,6 +187,8 @@ serve_tls(listener, tls, router, move |peer| {
 - `PeerLimits::clear(ip)` when a new container is recorded at an address.
 - The broker's bodies are `broker::api` (`OpenAnswer`, `UploadLink`, `CommitRequest`, ...);
   errors are `{"error":{"code","message","reason"?}}` with `BrokerCode` (`lease_lost` = 409).
+- A marked commit-time quota refusal excludes the exact uploaded change and paths that use
+  it from open and restore selection across writer changes. Lifecycle can thin those paths.
 - Every commit carries `forgetEpoch`: `StoreRecord::note_forget` schedules the purge of older
   snapshots. `open` checks a waiting restore with `StoreRecord::restore_to_load` and drops one
   that may not happen (log kind `restore_dropped`; `StoreRecord::drop_restore` with reason
@@ -245,7 +252,7 @@ serve_tls(listener, tls, router, move |peer| {
 | `container` | `knoggin serve` role (takes `ContainerEnv`, `BuildInfo`, `test_mode`, listen address, optional local address); the middleware; `hello`/`claim`/`park`/`status` handlers with `link::api`; `RouterBackend` (a `StoreBackend` over the broker); the park sequence |
 | `broker` | the internal listener's routes (`open`, `room`, `snapshots`, `commit`, `restore-failed`, `parked`, the one-host blob route) with their bodies, limits and per-address counts; the blob route checks the raw path with `names::parse_snapshot_key` and rebuilds the query from the signed parameters (`MemoryStorage` uses S3's names, `x-id` included) |
 | `router` | `knoggin router` wiring (edge layer, forwarder, filter, internal listener, start-up order, peer checks with `Cidr`); `router::place::RouterPlace::new(fleet)`, the edge's `SnapshotPlace` on a server (the bucket listing; `unsaved` from the container's `status`; the store call through `Fleet::store_call`; a `close` also goes to the old holder's slot while a slot change has left that lease warm under the holder's generation; a `close` answered `Parking` asks for no park and is done once the park ends; an `open` first sends `close` to those slots again, every 250 ms while the container parks, up to 150 s, so that a container whose park failed and that serves again closes the store itself and a save it refuses for the storage allowance or the upload budget comes back as that refusal; a `close` the container answers itself, whatever it answers (closed, locked or any refusal), takes back a standing `Restore` park request (`Fleet::withdraw_restore_park`), and so does `restore_ended` on every slot the store may be open in; a `save` answered `Parking` waits up to 20 s for the park); `router::status::mode_routes(edge, fleet, users, StatusInfo)` (the store status, with the store's last restore as `restore`, `null` when it has none, and without the restore's file times when the bucket listing fails; and the admin status) |
-| `lease` | lease state machine, claim, Mark gone, wait loop; `Fleet::store_call(slot, owner, store, verb)` (to the slot's warm container within `StoreVerb::limit`, 10 s or 150 s; none there: `save`/`close` answer `closed`, `open`/`compact` claim one as a system job, at most `SYSTEM_JOBS` (4) per router, not refused by the owner's app-container bounds but charged to the owner, so what the container serves afterwards counts; a `close` with no answer asks the park, and a `save`/`close` answered by a parking container is also `StoreCallFailed::Parking`; a `save`/`close` whose save the container refused for the storage allowance (507, reason `quota`) or the upload budget (429 with `Retry-After`) is `Refused` with that code, reason and message; any other failed save or a lost lease is `Refused` `unavailable`) |
+| `lease` | lease state machine, claim, Mark gone, wait loop; `Fleet::store_call(slot, owner, store, verb)` (to the slot's warm container within `StoreVerb::limit`, 10 s or 150 s; none there: `save`/`close` answer `closed`, `open`/`compact` claim one as a system job, at most `SYSTEM_JOBS` (4) across the deployment, not refused by the owner's app-container bounds but charged to the owner, so what the container serves afterwards counts; a `close` with no answer asks the park, and a `save`/`close` answered by a parking container is also `StoreCallFailed::Parking`; a `save`/`close` whose save the container refused for the storage allowance (507, reason `quota`) or the upload budget (429 with `Retry-After`) is `Refused` with that code, reason and message; any other failed save or a lost lease is `Refused` `unavailable`) |
 | `pool` | launching (`Launcher::launch`, `describe`, `hello`), pool size |
 | `reconcile` | leader lock and the 30-second loop, rollout (`BuildInfo::compare`) |
 | `testing` | a `Launcher` that runs the container role in process on `127.0.0.x` |

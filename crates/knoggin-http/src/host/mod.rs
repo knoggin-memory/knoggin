@@ -1479,15 +1479,38 @@ impl StoreHost {
     pub async fn save_all(&self) -> Vec<(StoreId, BackendError)> {
         let mut failed = Vec::new();
         for open in self.open_list() {
-            match schedule::final_snapshot(self, &open).await {
-                Ok(()) => {}
-                Err(BackendError::OverQuota) if self.only_bookkeeping_unsaved(&open) => {
-                    self.drop_open(&open);
-                }
-                Err(e) => failed.push((open.id, e)),
+            if let Err(e) = self.save_for_exit(&open).await {
+                failed.push((open.id, e));
             }
         }
         failed
+    }
+
+    /// Saves the stores already open, independently retrying each failed save with
+    /// backoff. The caller bounds the time available and can take another pass for
+    /// stores that were still loading.
+    pub async fn save_all_retrying(&self) {
+        futures_util::future::join_all(self.open_list().into_iter().map(|open| async move {
+            let mut pause = Duration::from_secs(1);
+            while !matches!(
+                self.save_for_exit(&open).await,
+                Ok(()) | Err(BackendError::Deleted)
+            ) {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(60));
+            }
+        }))
+        .await;
+    }
+
+    async fn save_for_exit(&self, open: &Arc<OpenStore>) -> Result<(), BackendError> {
+        match schedule::final_snapshot(self, open).await {
+            Err(BackendError::OverQuota) if self.only_bookkeeping_unsaved(open) => {
+                self.drop_open(open);
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     /// Stops taking requests and stops every task the host started. Call `save_all`

@@ -302,6 +302,126 @@ async fn a_lost_job_reply_and_receipt_recover_on_the_same_warm_worker() {
     );
 }
 
+#[tokio::test]
+async fn a_worker_stop_saves_the_warm_sibling_with_a_cold_job_still_loading() {
+    use knoggin_server::launcher::Launcher;
+    use knoggin_server::link::api::{ContainerPhase, StoreVerb, paths};
+    use knoggin_state::{meta::SystemJob, testing::TestClock};
+
+    let clock = TestClock::new();
+    clock.advance(knoggin_state::system_clock()() - clock.now());
+    let d = Deployment::with_clock(false, "0.1.0", clock.clock()).await;
+    let r = d.router("0.1.0").await;
+    assert_eq!(save(&r, None, "buffered at stop").await.0, 201);
+    let (user, personal) = local_user(&d).await;
+    let slot = Slot::User(user);
+    let worker = d.lease(user).await.container_id.unwrap();
+    let handle = d.launcher.handle_of(worker).unwrap();
+    let at = peer(&d.containers().get(worker).await.unwrap().unwrap().value);
+    let target = job_target(&d, user).await;
+    let fifth = job_target(&d, user).await;
+    let endpoint = format!("https://{}", r.internal);
+    let fleet = d.fleet("0.1.1", true, &endpoint).await;
+    d.lead(&fleet).await;
+    let (started, allow_start) = d.flaky.pause_after_item("meta", "system-jobs", Some(3));
+    let call = {
+        let fleet = fleet.clone();
+        tokio::spawn(async move { fleet.store_call(slot, user, target, StoreVerb::Open).await })
+    };
+    tokio::time::timeout(LIMIT, started).await.unwrap().unwrap();
+    let (loading, load) = d
+        .flaky
+        .pause_after_item(format!("store#{target}"), "-", None);
+    allow_start.send(()).unwrap();
+    tokio::time::timeout(LIMIT, loading).await.unwrap().unwrap();
+    let meta = Meta::new(d.db.clone());
+    let read = meta.system_jobs().await.unwrap().unwrap();
+    let job = read.value.jobs[0];
+    assert_eq!(
+        (job.container, job.store, job.started),
+        (Some(worker), target, true)
+    );
+    let mut occupied = read.value.clone();
+    for _ in 1..SYSTEM_JOBS {
+        occupied.jobs.push(SystemJob {
+            id: Uuid::now_v7(),
+            store: job_target(&d, user).await,
+            container: None,
+            until_ms: job.until_ms + 60_000,
+            started: false,
+            reaping: false,
+        });
+    }
+    meta.put_system_jobs(&occupied, read.cond()).await.unwrap();
+    let stores = d.stores().await;
+    assert_eq!(
+        stores.get(personal).await.unwrap().unwrap().value.newest,
+        None
+    );
+    let stop = {
+        let launcher = d.launcher.clone();
+        tokio::spawn(async move { launcher.stop(&handle, "test stop").await.unwrap() })
+    };
+
+    assert!(
+        eventually(LIMIT, || async {
+            let record = stores.get(personal).await.unwrap().unwrap().value;
+            record.memory_count == 1
+                && record.newest.is_some_and(|name| {
+                    let key = names::file_key(
+                        personal,
+                        knoggin_core::snapshot::SnapshotFile {
+                            name: name.name().unwrap(),
+                            prev: None,
+                        },
+                    );
+                    d.storage.get(&key).is_some()
+                })
+        })
+        .await
+    );
+    let status = fleet.status(worker, at, None, LIMIT).await.unwrap();
+    assert_eq!(status.state, ContainerPhase::Parking);
+    assert!(status.opening.contains(&target));
+    assert_eq!(status.idle_seconds, 0);
+    assert!(!stop.is_finished());
+    assert_eq!(d.lease(user).await.state, LeaseState::Warm);
+    assert_eq!(
+        worker_call(
+            &d,
+            worker,
+            http::Method::POST,
+            paths::STORE,
+            json!({"storeId": fifth, "verb": "open"}).to_string()
+        )
+        .await,
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+
+    clock.advance(job.until_ms - clock.now() + 1);
+    assert!(
+        fleet
+            .store_call(slot, user, fifth, StoreVerb::Open)
+            .await
+            .is_err()
+    );
+    let held = meta.system_jobs().await.unwrap().unwrap().value.jobs;
+    assert_eq!(held.len(), SYSTEM_JOBS);
+    assert!(
+        held.iter()
+            .any(|j| j.id == job.id && j.started && j.reaping)
+    );
+
+    load.send(()).unwrap();
+    call.await.unwrap().unwrap();
+    tokio::time::timeout(LIMIT, stop).await.unwrap().unwrap();
+    assert_eq!(d.lease(user).await.state, LeaseState::Parked);
+    assert_eq!(
+        meta.system_jobs().await.unwrap().unwrap().value.jobs,
+        occupied.jobs[1..]
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_router_retires_its_overdue_gauge_when_a_newer_leader_takes_over() {
     use knoggin_state::{StateError, testing::TestClock};

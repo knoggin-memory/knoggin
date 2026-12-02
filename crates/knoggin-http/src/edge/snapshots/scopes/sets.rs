@@ -445,7 +445,7 @@ async fn change(
             if floor.is_some_and(|f| name < f) {
                 return Err(snapshot_gone().into());
             }
-            if !complete_restore_point(&restore_files(files), name, floor) {
+            if !complete_restore_point(r, &restore_files(files), name, now) {
                 return Err(MarkRefused::StaleListing);
             }
             if matches!(op, Change::Keep(_))

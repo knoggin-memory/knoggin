@@ -2,6 +2,7 @@
 //! Every record of the state database, field for field, and how a record becomes a sealed
 //! document. Field names are the JSON keys, in `snake_case`; a field that is not set is `null`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -312,6 +313,19 @@ impl AbandonedRange {
     fn holds(&self, name: Newest) -> bool {
         self.from < name && self.to.is_none_or(|to| name < to)
     }
+
+    /// A commit refusal uses a closed-off, evicted interval containing just its own
+    /// name. A restore's interval starts after the target it loaded.
+    fn rejected_change(&self) -> Option<Newest> {
+        (self.evicted
+            && self.from.generation == self.target.generation
+            && self.from.sequence.checked_add(1) == Some(self.target.sequence)
+            && self.to.is_some_and(|to| {
+                to.generation == self.target.generation
+                    && self.target.sequence.checked_add(1) == Some(to.sequence)
+            }))
+        .then_some(self.target)
+    }
 }
 
 /// At most this many ranges in `StoreRecord::left_behind`; past it the two oldest merge.
@@ -349,6 +363,58 @@ pub(crate) struct ForgetFields<'a> {
 
 impl ForgetFields<'_> {
     pub(crate) fn thin_snapshots(
+        &self,
+        marks: &[Mark],
+        writer: Option<&SnapshotWriter>,
+        grants: &[SnapshotGrant],
+        objects: &[SnapshotObject],
+        retention_days: u32,
+        now: Timestamp,
+    ) -> Vec<Option<RetainedBecause>> {
+        let mut rejected: BTreeSet<_> = self
+            .abandoned
+            .iter()
+            .filter_map(AbandonedRange::rejected_change)
+            .chain(writer.and_then(|w| w.rejected_change))
+            .filter_map(Newest::name)
+            .collect();
+        if rejected.is_empty() {
+            return self.thin_eligible(marks, writer, grants, objects, retention_days, now);
+        }
+        // Propagate even from an absent parent, so a listing that skipped it does not
+        // promote a dependent file to a waiting point. Independent branches still thin
+        // normally, including branches with names on either side of a refusal.
+        let mut linked: Vec<_> = objects
+            .iter()
+            .filter_map(|o| Some((o.name, o.prev?)))
+            .collect();
+        linked.sort_unstable();
+        for (name, prev) in linked {
+            if prev < name && rejected.contains(&prev) {
+                rejected.insert(name);
+            }
+        }
+        let eligible: Vec<_> = objects
+            .iter()
+            .copied()
+            .filter(|o| !rejected.contains(&o.name))
+            .collect();
+        let mut labels = self
+            .thin_eligible(marks, writer, grants, &eligible, retention_days, now)
+            .into_iter();
+        objects
+            .iter()
+            .map(|o| {
+                if rejected.contains(&o.name) {
+                    None
+                } else {
+                    labels.next().flatten()
+                }
+            })
+            .collect()
+    }
+
+    fn thin_eligible(
         &self,
         marks: &[Mark],
         writer: Option<&SnapshotWriter>,
@@ -865,8 +931,8 @@ pub struct SnapshotWriter {
     /// Other completed uploads seen at open, eligible for bounded corruption fallback.
     #[serde(default)]
     pub candidates: Vec<SnapshotGrant>,
-    /// Uploaded changes through this name cannot be committed or recovered after a
-    /// commit-time quota refusal. A standalone copy takes a later sequence.
+    /// The last exact change this writer refused at commit. A durable abandoned marker
+    /// also fences each refused name across opens. A standalone copy takes a later sequence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejected_change: Option<Newest>,
 }
@@ -1339,6 +1405,10 @@ impl StoreRecord {
         let target = self.restore.map(|r| r.target);
         let left_behind = &self.left_behind;
         self.abandoned.retain(|a| {
+            // A lowered floor or a later commit must not make a refused upload readable.
+            if a.rejected_change().is_some() {
+                return true;
+            }
             let Some(to) = a.to else {
                 return true;
             };
@@ -1385,6 +1455,57 @@ impl StoreRecord {
     /// uploaded it.
     pub fn abandoned(&self, name: Newest) -> bool {
         self.abandoned.iter().any(|a| a.holds(name))
+    }
+
+    /// Exact uploads definitively refused at commit, including the current writer's
+    /// marker from records written before refusals were carried across opens.
+    pub fn rejected_changes(&self) -> impl Iterator<Item = Newest> + '_ {
+        self.abandoned
+            .iter()
+            .filter_map(AbandonedRange::rejected_change)
+            .chain(
+                self.snapshot_writer
+                    .as_ref()
+                    .and_then(|w| w.rejected_change),
+            )
+    }
+
+    /// Whether an otherwise complete path includes a terminally refused upload.
+    pub fn snapshot_path_rejected(&self, names: impl IntoIterator<Item = SnapshotName>) -> bool {
+        names
+            .into_iter()
+            .any(|name| self.rejected_changes().any(|r| r == name.into()))
+    }
+
+    /// Fences one refused change through writer changes and until lifecycle removes it.
+    pub fn remember_rejected_change(&mut self, point: Newest, now_ms: i64) {
+        // Broker writes start at sequence one. Endpoints are record bounds and can
+        // exceed the largest sequence a file name can encode.
+        let (Some(before), Some(after)) =
+            (point.sequence.checked_sub(1), point.sequence.checked_add(1))
+        else {
+            return;
+        };
+        let range = AbandonedRange {
+            from: Newest {
+                sequence: before,
+                ..point
+            },
+            to: Some(Newest {
+                sequence: after,
+                ..point
+            }),
+            target: point,
+            evicted: true,
+            evicted_ms: Some(now_ms),
+        };
+        if !self
+            .abandoned
+            .iter()
+            .any(|a| a.rejected_change() == Some(point))
+        {
+            self.abandoned.push(range);
+        }
     }
 
     /// What `name` holds for the forget rules: the target of the restore that may have
@@ -1620,6 +1741,7 @@ impl StoreRecord {
                     ..w.first
                 })
                 .chain(w.candidates.iter().map(|g| g.name))
+                .chain(w.rejected_change)
             }))
             .filter(|x| x.generation == generation)
             .map(|x| x.sequence);

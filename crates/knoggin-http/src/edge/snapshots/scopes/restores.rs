@@ -694,7 +694,7 @@ impl ScopeSelection {
                     let name = m.name.name()?;
                     (floor.is_none_or(|f| name >= f)
                         && !record.snapshot_removed(m.name, now)
-                        && complete_restore_point(&restore_files(files), name, floor))
+                        && complete_restore_point(record, &restore_files(files), name, now))
                     .then_some((name, *held_by))
                 }) else {
                     return skipped(id, "not_in_set");
@@ -1106,17 +1106,15 @@ impl ScopedStore<'_> {
                 return Ok(());
             }
             let files = self.place.files(self.id).await?;
-            let floor = a
-                .store
-                .value
-                .floor_at(self.edge.now())
-                .and_then(Newest::name);
+            let record = &a.store.value;
+            let now = self.edge.now();
+            let floor = record.floor_at(now).and_then(Newest::name);
             let target = pick
                 .point
                 .and_then(Newest::name)
                 .ok_or_else(snapshot_gone)?;
             if floor.is_some_and(|f| target < f)
-                || !complete_restore_point(&restore_files(&files), target, floor)
+                || !complete_restore_point(record, &restore_files(&files), target, now)
             {
                 return Err(snapshot_gone());
             }

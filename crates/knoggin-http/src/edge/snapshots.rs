@@ -1182,17 +1182,16 @@ async fn check_kept_path(
     admitted: &[SnapshotObject],
 ) -> Result<(), ApiError> {
     let now = edge.now();
-    let floor = after.floor_at(now).and_then(Newest::name);
     let first = place.files(after.id).await;
     if first
         .as_ref()
-        .is_ok_and(|files| complete_restore_point(&restore_files(files), name, floor))
+        .is_ok_and(|files| complete_restore_point(after, &restore_files(files), name, now))
     {
         return Ok(());
     }
     let current = place.files(after.id).await;
     let paths = restore_files(current.as_deref().unwrap_or_default());
-    if complete_restore_point(&paths, name, floor) {
+    if complete_restore_point(after, &paths, name, now) {
         return Ok(());
     }
     if let Some(error) = current.as_ref().err().or_else(|| first.as_ref().err()) {
@@ -1227,7 +1226,7 @@ async fn check_kept_path(
             after.id,
             |old, new| mark_events(edge, None, name, old, new),
             |r| {
-                if complete_restore_point(&paths, name, r.floor_at(now).and_then(Newest::name)) {
+                if complete_restore_point(r, &paths, name, now) {
                     return Ok(true);
                 }
                 if r.marks
@@ -1588,13 +1587,12 @@ impl<'a> Listing<'a> {
                 .saturating_mul(HOUR_MS)
         };
         let files = restore_files(self.files);
-        let floor = self.record.floor_at(self.now).and_then(Newest::name);
         order.retain(|&i| {
             let name = self.files[i].name;
             // A waiting entry stays visible while its path is incomplete. Restore
             // selection still requires a complete path.
             (self.labels[i] == Some(RetainedBecause::Waiting)
-                || complete_restore_point(&files, name, floor))
+                || complete_restore_point(self.record, &files, name, self.now))
                 && !self.record.snapshot_removed(name.into(), self.now)
         });
         let folded = |i: &usize| self.labels[*i] == Some(RetainedBecause::Chain);
@@ -2133,11 +2131,7 @@ async fn change_marks(
     if kept.is_none() && deleted.is_none() {
         let files = place.files(record.id).await?;
         if record.snapshot_removed(name.into(), edge.now())
-            || !complete_restore_point(
-                &restore_files(&files),
-                name,
-                record.floor_at(edge.now()).and_then(Newest::name),
-            )
+            || !complete_restore_point(record, &restore_files(&files), name, edge.now())
         {
             return Err(no_snapshot());
         }
@@ -2156,11 +2150,7 @@ async fn change_marks(
         |old, new| mark_events(edge, Some(a), name, old, new),
         &[],
         |r, files| {
-            if !complete_restore_point(
-                &restore_files(files),
-                name,
-                r.floor_at(now).and_then(Newest::name),
-            ) {
+            if !complete_restore_point(r, &restore_files(files), name, now) {
                 return Err(no_snapshot().into());
             }
             if r.snapshot_removed(at, now) && (kept == Some(true) || deleted == Some(false)) {
@@ -2314,8 +2304,7 @@ async fn restore_to(
             let name: SnapshotName = s
                 .parse()
                 .map_err(|_| ApiError::invalid_argument("snapshot", "not a snapshot ID"))?;
-            let floor = record.floor_at(edge.now()).and_then(Newest::name);
-            (complete_restore_point(&restore_files(&files), name, floor)
+            (complete_restore_point(record, &restore_files(&files), name, edge.now())
                 && !record.snapshot_removed(name.into(), edge.now()))
             .then_some(name)
             .ok_or_else(no_snapshot)?
@@ -2356,12 +2345,16 @@ fn restore_files(files: &[SnapshotObject]) -> Vec<SnapshotFile> {
 /// A retained file may still be waiting for part of its path. Leave the checks on
 /// targets below the forget floor to the restore record.
 fn complete_restore_point(
+    record: &StoreRecord,
     files: &[SnapshotFile],
     target: SnapshotName,
-    floor: Option<SnapshotName>,
+    now: i64,
 ) -> bool {
-    path(files, target)
-        .is_some_and(|path| floor.is_none_or(|floor| target < floor || path[0].name >= floor))
+    let floor = record.floor_at(now).and_then(Newest::name);
+    path(files, target).is_some_and(|path| {
+        floor.is_none_or(|floor| target < floor || path[0].name >= floor)
+            && !record.snapshot_path_rejected(path.iter().map(|file| file.name))
+    })
 }
 
 /// The newest point at or before `at`.
@@ -2374,7 +2367,6 @@ fn pick_at(
 ) -> Result<SnapshotName, ApiError> {
     let labels = labels(record, files, retention_days, now);
     let paths = restore_files(files);
-    let floor = record.floor_at(now).and_then(Newest::name);
     let mut retained: Vec<&SnapshotObject> = files
         .iter()
         .zip(&labels)
@@ -2383,7 +2375,7 @@ fn pick_at(
         .collect();
     retained.sort_unstable_by_key(|o| (o.last_modified, o.name));
     let (before, after) = retained.split_at(retained.partition_point(|o| o.last_modified <= at));
-    let complete = |o: &&SnapshotObject| complete_restore_point(&paths, o.name, floor);
+    let complete = |o: &&SnapshotObject| complete_restore_point(record, &paths, o.name, now);
     if let Some(o) = before.iter().copied().rev().find(complete) {
         return Ok(o.name);
     }
@@ -2512,8 +2504,7 @@ async fn begin(
     };
     // Written first, then the listing: a removal that raced the request is seen here.
     let files = place.files(record.id).await?;
-    let floor = after.value.floor_at(now).and_then(Newest::name);
-    if !complete_restore_point(&restore_files(&files), target, floor) {
+    if !complete_restore_point(&after.value, &restore_files(&files), target, now) {
         return end(snapshot_gone()).await;
     }
     if undo_forgets && after.value.holds_forgotten(target.into()) {
@@ -2854,8 +2845,7 @@ async fn undo(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Undo
         .and_then(Newest::name)
         .ok_or_else(|| conflict("Only the store's last finished restore can be undone."))?;
     let files = place.files(record.id).await?;
-    let floor = record.floor_at(edge.now()).and_then(Newest::name);
-    if !complete_restore_point(&restore_files(&files), before, floor) {
+    if !complete_restore_point(record, &restore_files(&files), before, edge.now()) {
         return Err(snapshot_gone());
     }
     begin(

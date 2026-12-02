@@ -33,7 +33,8 @@ Some(idleSeconds)`, `embed_allowance: Some(30 min)`, `web_url`, and `limits` fro
 Fill the `OnceCell` before sending `ModelStatus::Ready`.
 
 Lifecycle: `close(store)` (save, then drop; stays open if the save fails), `drop_store(store)`
-(deleted: no save), `save_all()` (park, shutdown; returns the failures, the role retries),
+(deleted: no save), `save_all()` (returns the failures), `save_all_retrying()` (independently
+retries saves of stores that are already open, within the caller's shutdown deadline),
 `shutdown()` (stop tasks, refuse requests), `lease_lost()` (a watch the container waits on),
 `end_event_streams()` (ends every event stream at once and answers new ones 204; call it
 first on a stop and when a park starts, before waiting for requests in flight).

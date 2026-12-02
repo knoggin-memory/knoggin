@@ -159,6 +159,7 @@ pub struct Rig {
     /// Refuse the next commit after its upload, as an account over quota would.
     pub quota_commit: Arc<std::sync::atomic::AtomicBool>,
     before_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
+    after_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
     /// Serve the previous standalone-snapshot open wire instead of the broker's open.
     pub standalone_open: Arc<std::sync::atomic::AtomicBool>,
     /// The body of every commit that reached the broker, in order.
@@ -320,6 +321,8 @@ impl Rig {
         let quota = quota_commit.clone();
         let before_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
         let commit_hook = before_commit.clone();
+        let after_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
+        let answer_hook = after_commit.clone();
         let standalone_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let standalone = standalone_open.clone();
         let bucket = storage.clone();
@@ -344,6 +347,7 @@ impl Rig {
                             .is_ok();
                     let committed = committed.clone();
                     let hook = path.ends_with("/commit").then(|| commit_hook.lock().unwrap().take()).flatten();
+                    let answer_hook = path.ends_with("/commit").then(|| answer_hook.lock().unwrap().take()).flatten();
                     let lost = path.ends_with("/full-copy")
                         && losing.swap(false, std::sync::atomic::Ordering::SeqCst);
                     let over_quota = path.ends_with("/commit") && quota.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -402,8 +406,11 @@ impl Rig {
                         if let Some(hook) = hook {
                             hook.await;
                         }
-                        next.run(Request::from_parts(parts, Body::from(bytes)))
-                            .await
+                        let response = next.run(Request::from_parts(parts, Body::from(bytes))).await;
+                        if let Some(hook) = answer_hook {
+                            hook.await;
+                        }
+                        response
                     }
                 },
             ));
@@ -437,6 +444,7 @@ impl Rig {
             fail_commits,
             quota_commit,
             before_commit,
+            after_commit,
             standalone_open,
             commits,
             holder_before_download,
@@ -447,9 +455,20 @@ impl Rig {
 
     /// Holds the next commit on the wire before sending it to the real broker.
     pub fn pause_next_commit(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::pause_commit(&self.before_commit)
+    }
+
+    /// Holds the next real commit answer before the container can act on it.
+    pub fn pause_next_commit_answer(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::pause_commit(&self.after_commit)
+    }
+
+    fn pause_commit(
+        hook: &Mutex<Option<BoxFuture<'static, ()>>>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, reached) = oneshot::channel();
         let (release, resume) = oneshot::channel();
-        *self.before_commit.lock().unwrap() = Some(Box::pin(async move {
+        *hook.lock().unwrap() = Some(Box::pin(async move {
             let _ = arrived.send(());
             let _ = resume.await;
         }));
@@ -929,6 +948,7 @@ pub fn quick() -> ServeTimings {
     ServeTimings {
         drain: Duration::from_millis(500),
         park_retry: Duration::from_millis(300),
+        ..ServeTimings::default()
     }
 }
 

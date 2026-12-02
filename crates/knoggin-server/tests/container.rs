@@ -58,12 +58,12 @@ fn ndjson(req: &mut http::Request<Body>) {
     );
 }
 
-fn gateway(rig: &Rig) -> Router {
+fn fixture_fleet(rig: &Rig) -> Arc<Fleet> {
     let launcher = FakeLauncher::new(
         stub_runner("0.1.0", true, Arc::default()),
         rig.clock.clock(),
     );
-    let fleet = Fleet::new(
+    Fleet::new(
         FleetConfig {
             router_id: uuid::Uuid::now_v7(),
             build: BuildInfo::new("0.1.0"),
@@ -89,8 +89,15 @@ fn gateway(rig: &Rig) -> Router {
         Arc::new(rig.storage.without_delete()),
         rig.clock.clock(),
     )
-    .unwrap();
-    forwarder(fleet, Duration::from_secs(30), Timing::default())
+    .unwrap()
+}
+
+fn gateway(rig: &Rig) -> Router {
+    forwarder(
+        fixture_fleet(rig),
+        Duration::from_secs(30),
+        Timing::default(),
+    )
 }
 
 async fn through_gateway(
@@ -830,6 +837,7 @@ async fn a_park_refuses_new_requests_ends_streams_and_cuts_what_outlives_the_wai
         .container(ServeTimings {
             drain: Duration::from_millis(800),
             park_retry: Duration::from_millis(300),
+            ..ServeTimings::default()
         })
         .await;
     let g = rig.generation();
@@ -1814,10 +1822,20 @@ async fn a_standalone_container_cannot_reopen_but_can_save_and_park_its_loaded_s
 
 #[tokio::test]
 async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
-    use knoggin_server::broker::api::{COMMIT_REJECTED, paths as broker_paths};
+    use knoggin_core::Timestamp;
+    use knoggin_core::snapshot::SnapshotFile;
+    use knoggin_http::edge::{
+        Arrival, AuthMode, ClientAddr, EdgeConfig, EdgeParts, EdgeState, Role, edge_layer,
+    };
+    use knoggin_server::admin::{Admin, AdminError, RestoreFlags};
+    use knoggin_server::broker::api::{COMMIT_REJECTED, OpenAnswer, paths as broker_paths};
     use knoggin_server::broker::hard_line;
+    use knoggin_server::lifecycle::Lifecycle;
+    use knoggin_server::router::place::RouterPlace;
+    use knoggin_server::settings::RetentionSettings;
     use knoggin_state::StateError;
     use knoggin_state::record::Newest;
+    use serde_json::json;
 
     let limit = 8 << 20;
     let rig = Rig::start(Options {
@@ -1825,7 +1843,67 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
         ..Options::default()
     })
     .await;
-    let a = rig.account().await;
+    let user = knoggin_http::local::ensure_local_user(&rig.users, rig.clock.now())
+        .await
+        .unwrap();
+    let a = Account {
+        user,
+        store: rig
+            .users
+            .get(user)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .personal_store_id,
+    };
+    let mut config = EdgeConfig::local(None, "0.1.0".into());
+    config.role = Role::Server;
+    config.auth_mode = AuthMode::None;
+    config.public_url = Some("http://127.0.0.1:1".into());
+    let edge = EdgeState::new(
+        config,
+        EdgeParts {
+            db: rig.db.clone(),
+            field_keys: Arc::new(test_field_keys()),
+            clock: rig.clock.clock(),
+            host: None,
+            local: None,
+        },
+    )
+    .await
+    .unwrap();
+    edge.set_snapshot_place(Arc::new(RouterPlace::new(fixture_fleet(&rig))));
+    let router = edge_layer(edge, Router::new(), Router::new());
+    let admin = Admin::new(
+        rig.db.clone(),
+        Arc::new(test_field_keys()),
+        rig.storage.clone(),
+        rig.clock.clock(),
+    );
+    let snapshots_at = format!("/v1/stores/{}/snapshots", a.store);
+    let restore_at = format!("/v1/stores/{}/restore", a.store);
+    let select = |method, path: &str, body: serde_json::Value| {
+        let router = router.clone();
+        let req = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(Arrival::Public)
+            .extension(ClientAddr("127.0.0.1".parse().unwrap()))
+            .header(http::header::HOST, "127.0.0.1:1")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        async move {
+            let response = router.oneshot(req).await.unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
     let sibling = rig.app(a.user, "other store").await;
     let c = rig.container(quick()).await;
     let generation = rig.generation();
@@ -1853,7 +1931,26 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
     let before = rig.stores.get(a.store).await.unwrap().unwrap().value;
     assert_eq!(before.memory_count, 12);
     assert_eq!(before.newest.unwrap().sequence, 1);
+    let base = before.newest.unwrap().name().unwrap();
+    let rejected = SnapshotName::new(generation, 2).unwrap();
+    let dependent = SnapshotName::new(generation, 4).unwrap();
+    let rejected_key = names::file_key(
+        a.store,
+        SnapshotFile {
+            name: rejected,
+            prev: Some(base),
+        },
+    );
+    let dependent_key = names::file_key(
+        a.store,
+        SnapshotFile {
+            name: dependent,
+            prev: Some(rejected),
+        },
+    );
+    let (refused, answer_change) = rig.pause_next_commit_answer();
     let (change, commit_change) = rig.pause_next_commit();
+    rig.clock.advance(1000);
     let hit_quota = async {
         tokio::time::timeout(SECONDS, change)
             .await
@@ -1884,6 +1981,61 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
 
         let (full, commit_full) = rig.pause_next_commit();
         commit_change.send(()).unwrap();
+        tokio::time::timeout(SECONDS, refused)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rig.storage.get(&rejected_key).is_some());
+        // Exercise path eligibility as well as the refused tip. The payload is never
+        // read: the object names are what the real catalog and broker walk.
+        rig.storage.insert(
+            &dependent_key,
+            Bytes::from_static(b"dependent"),
+            Timestamp::from_millis(rig.clock.now()),
+        );
+        let (status, list) = select(Method::GET, &snapshots_at, json!(null)).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["id"], base.to_string());
+        assert_eq!(list["folded"], json!([]));
+        let at = Timestamp::from_millis(rig.clock.now())
+            .to_rfc3339()
+            .unwrap();
+        let (status, picked) =
+            select(Method::POST, &restore_at, json!({"at": at, "dryRun": true})).await;
+        assert_eq!(status, StatusCode::OK, "{picked}");
+        assert_eq!(picked["target"]["snapshot"], base.to_string());
+        assert_eq!(
+            admin
+                .pick_at(a.store, Timestamp::from_millis(rig.clock.now()), 7)
+                .await
+                .unwrap(),
+            base
+        );
+        for name in [rejected, dependent] {
+            let (status, picked) = select(
+                Method::POST,
+                &restore_at,
+                json!({"snapshot": name.to_string(), "dryRun": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{picked}");
+            assert!(matches!(
+                admin
+                    .restore(
+                        a.store,
+                        name,
+                        RestoreFlags {
+                            undo_forgets: true,
+                            below_floor: true
+                        },
+                        Duration::ZERO
+                    )
+                    .await,
+                Err(AdminError::Refused(_))
+            ));
+        }
+        answer_change.send(()).unwrap();
         tokio::time::timeout(SECONDS, full).await.unwrap().unwrap();
         let fenced = rig.stores.get(a.store).await.unwrap().unwrap().value;
         assert_eq!(fenced.newest, before.newest);
@@ -1936,6 +2088,88 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
             .count(),
         1
     );
+
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.ask_restore(dependent.into(), true, false, rig.clock.now())
+                .unwrap();
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    rig.clock.advance(5000);
+    let successor = rig.container(quick()).await;
+    rig.lease(a.slot(), &successor, rig.generation()).await;
+    let (status, _, body) = rig
+        .broker_call(
+            successor.id,
+            a.slot(),
+            Method::POST,
+            &broker_paths::open(a.store),
+            json!({"chainOpen": true}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
+    assert!(answer.restore.is_none());
+    assert_eq!(answer.chain.len(), 1);
+    let after = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(
+        after.last_restore.as_ref().unwrap().reason.as_deref(),
+        Some("snapshot_missing")
+    );
+    assert_eq!(
+        after.snapshot_writer.as_ref().unwrap().head.unwrap().tip,
+        saved.newest.unwrap()
+    );
+    assert_eq!(
+        after.snapshot_writer.as_ref().unwrap().rejected_change,
+        None
+    );
+    assert!(after.snapshot_path_rejected([rejected]));
+    assert!(rig.storage.get(&rejected_key).is_some());
+    let (status, picked) = select(
+        Method::POST,
+        &restore_at,
+        json!({"snapshot": dependent.to_string(), "dryRun": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{picked}");
+
+    let lifecycle = Lifecycle {
+        db: rig.db.clone(),
+        postgres: None,
+        storage: rig.storage.clone(),
+        retention: RetentionSettings::default(),
+    };
+    lifecycle
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(rig.storage.get(&rejected_key).is_none());
+    assert!(rig.storage.get(&dependent_key).is_none());
+    let saved_key = names::file_key(
+        a.store,
+        SnapshotFile {
+            name: saved.newest.unwrap().name().unwrap(),
+            prev: None,
+        },
+    );
+    assert!(rig.storage.get(&saved_key).is_some());
+    rig.clock.advance(6 * 60_000 + 1);
+    let (status, _, body) = rig
+        .broker_call(
+            successor.id,
+            a.slot(),
+            Method::POST,
+            &broker_paths::open(a.store),
+            json!({"chainOpen": true}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let swept = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(swept.newest, saved.newest);
+    assert!(!swept.snapshot_path_rejected([rejected]));
 }
 
 #[tokio::test]

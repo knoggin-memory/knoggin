@@ -583,7 +583,7 @@ async fn open(
     let floor = record.value.floor_at(now_ms).and_then(Newest::name);
     let restore_path = |n: Newest| {
         listing
-            .path(n.name()?)
+            .eligible_path(&record.value, n.name()?)
             .filter(|path| floor.is_none_or(|f| path[0].name >= f))
     };
     let is_listed = |n: Newest| restore_path(n).is_some();
@@ -633,7 +633,26 @@ async fn open(
     if let Some(why) = dropped {
         next.drop_restore(why, Some(now_ms));
     }
-    let names: Vec<SnapshotName> = listed.iter().map(|o| o.name).collect();
+    // Preserve the last refusal from records that only carried it on the old writer.
+    if let Some(rejected) = next
+        .snapshot_writer
+        .as_ref()
+        .and_then(|w| w.rejected_change)
+    {
+        next.remember_rejected_change(rejected, now_ms);
+    }
+    let mut names: Vec<SnapshotName> = listed.iter().map(|o| o.name).collect();
+    for rejected in next.rejected_changes().filter_map(Newest::name) {
+        if !names.contains(&rejected)
+            && (listed.iter().any(|o| o.prev == Some(rejected))
+                || !matches!(
+                    names::snapshot_exists(&*broker.config.storage, store_id, rejected).await,
+                    Ok(false)
+                ))
+        {
+            names.push(rejected);
+        }
+    }
     let link_ttl_ms = i64::try_from(broker.config.link_ttl.as_millis()).unwrap_or(i64::MAX);
     next.drop_evicted(&names, now_ms, link_ttl_ms);
     next.note_open(
@@ -688,7 +707,7 @@ async fn open(
         .value
         .newest
         .and_then(name_of)
-        .and_then(|n| listing.path(n));
+        .and_then(|n| listing.eligible_path(&record.value, n));
     let committed_bytes = committed
         .as_deref()
         .map_or(record.value.snapshot_bytes, chain::bytes);
@@ -906,7 +925,7 @@ async fn refresh(
         .filter_map(|o| names::listed(&prefix, o))
         .collect();
     let path = chain::Listing::new(&objects)
-        .path(tip)
+        .eligible_path(&record.value, tip)
         .ok_or_else(BrokerError::unavailable)?;
     if chain::figures(&path) != writer.head {
         return Err(BrokerError::unavailable());
@@ -1159,13 +1178,7 @@ async fn snapshots(
             .map_err(|_| BrokerError::invalid())?,
     };
     let prefix = names::snapshot_prefix(record.value.id);
-    if record
-        .value
-        .snapshot_writer
-        .as_ref()
-        .and_then(|w| w.rejected_change)
-        == Some(name.into())
-    {
+    if record.value.snapshot_path_rejected([name]) {
         return Err(named_conflict(NAME_TAKEN));
     }
     let names = match broker
@@ -1483,21 +1496,20 @@ async fn commit(
                 if r.holder != Some(me) {
                     return Err(CommitError::NotHolder);
                 }
-                // What a restore cleared without its commit uploaded is never the store's, even
-                // for a later restore of the same target.
-                if r.abandoned(Newest::from(name)) {
-                    return Err(CommitError::RestoreChanged);
-                }
                 let point = Newest::from(name);
-                let rejected = r.snapshot_writer.as_ref().and_then(|w| w.rejected_change);
-                let replay = r.newest.and_then(name_of).is_some_and(|n| n >= name);
-                if rejected.is_some_and(|n| point == n || (!replay && point < n)) {
+                if r.snapshot_path_rejected([name]) {
                     return if file.prev.is_some() {
                         Ok(Committed::QuotaRejected)
                     } else {
                         Err(CommitError::Rejected(named_conflict(NAME_TAKEN)))
                     };
                 }
+                // What a restore cleared without its commit uploaded is never the store's, even
+                // for a later restore of the same target.
+                if r.abandoned(point) {
+                    return Err(CommitError::RestoreChanged);
+                }
+                let replay = r.newest.and_then(name_of).is_some_and(|n| n >= name);
                 if !present
                     && restored.is_none()
                     && (limit.is_some()
@@ -1564,6 +1576,7 @@ async fn commit(
                             && let Some(writer) = &mut r.snapshot_writer
                         {
                             writer.rejected_change = Some(point);
+                            r.remember_rejected_change(point, now_ms);
                             return Ok(Committed::QuotaRejected);
                         }
                         return Err(CommitError::Grew(path_bytes));

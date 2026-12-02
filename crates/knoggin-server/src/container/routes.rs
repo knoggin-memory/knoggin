@@ -196,6 +196,11 @@ async fn claim(State(s): S, body: Body) -> Response {
         idle,
         body_bytes: settings.limits.body_bytes,
     });
+    let mut phase = lock(&s.phase);
+    if *phase == Phase::Parking {
+        claim.host.shutdown();
+        return parking();
+    }
     if let Err(extra) = s.claim.set(claim) {
         // Another claim won the race.
         extra.host.shutdown();
@@ -205,7 +210,7 @@ async fn claim(State(s): S, body: Body) -> Response {
     // that waited in the pool longer than `idleSeconds` must not park before the request
     // it was claimed for arrives.
     crate::lock(&s.activity).last = tokio::time::Instant::now();
-    s.set_phase(Phase::Claimed);
+    *phase = Phase::Claimed;
     s.wake.notify_one();
     tracing::info!(
         container_id = %s.env.container_id,
@@ -271,15 +276,28 @@ async fn store_call(State(s): S, Query(query): Query<StoreCallQuery>, body: Body
     let host = &claim.host;
     let id = call.store_id;
     let (saved, state) = match call.verb {
-        StoreVerb::Save => {
-            let state = if host.is_open(id) {
-                StoreCallState::Open
-            } else {
-                StoreCallState::Closed
-            };
-            (host.save(id).await, state)
+        StoreVerb::Save | StoreVerb::Close => {
+            let _guard = s.begin();
+            if s.phase() == Phase::Parking {
+                return parking();
+            }
+            let mut cut = s.cut.subscribe();
+            tokio::select! {
+                biased;
+                _ = cut.wait_for(|c| *c) => return parking(),
+                result = async {
+                    if call.verb == StoreVerb::Close {
+                        return (host.close(id).await, StoreCallState::Closed);
+                    }
+                    let state = if host.is_open(id) {
+                        StoreCallState::Open
+                    } else {
+                        StoreCallState::Closed
+                    };
+                    (host.save(id).await, state)
+                } => result,
+            }
         }
-        StoreVerb::Close => (host.close(id).await, StoreCallState::Closed),
         StoreVerb::Open | StoreVerb::Compact => {
             let Some(guard) = s.begin_maintenance(query.job, id) else {
                 return ApiError::unavailable(2).into_response();
@@ -383,6 +401,7 @@ async fn status(State(s): S, Query(query): Query<StatusQuery>) -> Response {
     let claim = s.claim.get();
     if let (Some(claim), Some(id)) = (claim, query.store)
         && let Ok(id) = Uuid::parse_str(&id)
+        && *lock(&s.phase) != Phase::Parking
     {
         // Retries a stale lock in the background; not waited for.
         claim.host.store_status(StoreId::from_uuid(id));

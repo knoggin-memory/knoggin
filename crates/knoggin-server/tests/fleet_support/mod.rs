@@ -51,6 +51,7 @@ pub fn timings() -> ServeTimings {
     ServeTimings {
         drain: Duration::from_millis(500),
         park_retry: Duration::from_millis(500),
+        ..ServeTimings::default()
     }
 }
 

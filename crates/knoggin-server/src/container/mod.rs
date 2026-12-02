@@ -14,7 +14,6 @@ mod routes;
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::pin::pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -44,8 +43,6 @@ pub const BODY_BYTES_IN_FLIGHT: u32 = 64 * 1024 * 1024;
 const EMBED_ALLOWANCE: Duration = Duration::from_secs(30 * 60);
 /// How often an idle container whose park waits for the embedding queue looks again.
 const IDLE_RECHECK: Duration = Duration::from_secs(60);
-/// The longest pause between two tries of the final snapshots after a stop signal.
-const MAX_SAVE_PAUSE: Duration = Duration::from_secs(60);
 /// The cloud metadata address a fenced container must not reach.
 const METADATA: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80);
 /// How long one connect of the reach check may take; a timeout counts as blocked.
@@ -128,6 +125,9 @@ pub struct ServeTimings {
     pub drain: Duration,
     /// How often a failed park is tried again while a router's park request stands (60 s).
     pub park_retry: Duration,
+    /// Time after a stop signal for draining, saving and reporting parked. The default
+    /// leaves time for the listener and runtime to exit within the launcher's 120 s grace.
+    pub stop_wait: Duration,
 }
 
 impl Default for ServeTimings {
@@ -135,6 +135,7 @@ impl Default for ServeTimings {
         Self {
             drain: Duration::from_secs(30),
             park_retry: Duration::from_secs(60),
+            stop_wait: Duration::from_secs(110),
         }
     }
 }
@@ -217,7 +218,7 @@ pub enum EndReason {
     Stopped,
     /// The broker answered `lease_lost`: it stopped at once and wrote nothing more.
     LeaseLost,
-    /// It could not start: no certificate, no TLS config, no client.
+    /// It could not start or could not finish saving before its stop deadline.
     Failed,
 }
 
@@ -457,7 +458,7 @@ pub fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
 
 /// Runs the container role on `listen` (`0.0.0.0:8443` in the binary) until it parks,
 /// loses its lease, or, unclaimed, gets `stop`. `stop` is the stop signal: a claimed
-/// container then saves until it succeeds or the process is killed.
+/// container then saves within its stop deadline.
 pub async fn serve(
     listen: SocketAddr,
     config: ServeConfig,
@@ -613,26 +614,77 @@ async fn reach_check(targets: &[(&'static str, SocketAddr)]) -> Vec<&'static str
 /// (1) end the event streams and wait for the requests in flight, cutting off the rest;
 /// (2) save every store; (3) report `parked`; (4) if a save failed, serve again.
 async fn drive(s: &Arc<Shared>, stop: impl Future<Output = ()> + Send) -> ServeEnd {
-    let mut stop = pin!(stop);
     let mut lost = s.link.lost.subscribe();
-    let mut stopping = false;
+    let deadline = tokio::select! {
+        biased;
+        _ = lost.wait_for(|l| *l) => return ServeEnd::of(EndReason::LeaseLost),
+        () = stop => {
+            let deadline = Instant::now() + s.timings.stop_wait;
+            s.set_phase(Phase::Parking);
+            Some(deadline)
+        },
+        reason = park_requested(s) => {
+            if reason == EndReason::Stopped {
+                return ServeEnd::of(reason);
+            }
+            None
+        }
+    };
+    let Some(claim) = s.claim.get() else {
+        return ServeEnd::of(EndReason::Stopped);
+    };
+    if let Some(deadline) = deadline {
+        claim.host.end_event_streams();
+        tokio::select! {
+            biased;
+            _ = lost.wait_for(|l| *l) => return ServeEnd::of(EndReason::LeaseLost),
+            saved = tokio::time::timeout_at(deadline, save_before_stop(s, claim, deadline)) => {
+                if saved.is_err() {
+                    tracing::warn!(container_id = %s.env.container_id, "the container did not finish parking before its stop deadline");
+                    return ServeEnd::of(EndReason::Failed);
+                }
+            }
+        }
+    }
+    let reported = async {
+        let call = s.link.parked(claim.slot);
+        match deadline {
+            Some(deadline) => tokio::time::timeout_at(deadline, call)
+                .await
+                .unwrap_or(false),
+            None => call.await,
+        }
+    };
+    let reported = tokio::select! {
+        biased;
+        _ = lost.wait_for(|l| *l) => return ServeEnd::of(EndReason::LeaseLost),
+        reported = reported => reported,
+    };
+    if !reported {
+        tracing::warn!(container_id = %s.env.container_id, "parked could not be reported");
+    }
+    if s.lease_lost() {
+        return ServeEnd::of(EndReason::LeaseLost);
+    }
+    ServeEnd::of(EndReason::Parked)
+}
+
+async fn park_requested(s: &Arc<Shared>) -> EndReason {
     let mut failed_at: Option<Instant> = None;
     loop {
         let wake_at = s.next_check(failed_at);
         tokio::select! {
-            () = &mut stop, if !stopping => stopping = true,
-            _ = lost.wait_for(|l| *l) => return ServeEnd::of(EndReason::LeaseLost),
             () = s.wake.notified() => {}
             () = tokio::time::sleep_until(wake_at) => {}
         }
         let Some(claim) = s.claim.get().cloned() else {
             // A pool container holds nothing: it leaves at once.
-            if stopping || lock(&s.park_reason).is_some() {
-                return ServeEnd::of(EndReason::Stopped);
+            if lock(&s.park_reason).is_some() {
+                return EndReason::Stopped;
             }
             continue;
         };
-        if !(stopping || s.requested_due(failed_at) || s.idle_due(&claim, failed_at)) {
+        if !(s.requested_due(failed_at) || s.idle_due(&claim, failed_at)) {
             continue;
         }
         tracing::info!(container_id = %s.env.container_id, slot = %claim.slot, "parking");
@@ -640,29 +692,14 @@ async fn drive(s: &Arc<Shared>, stop: impl Future<Output = ()> + Send) -> ServeE
         claim.host.end_event_streams();
         // A move leaves the store live. Let admitted requests finish under their own
         // time limits. The lease and shutdown deadlines still govern the container.
-        while !stopping
-            && matches!(claim.slot, Slot::Store(_))
+        while matches!(claim.slot, Slot::Store(_))
             && *lock(&s.park_reason) == Some(knoggin_state::record::ParkReason::Moved)
             && s.activity().0 > 0
         {
-            tokio::select! {
-                () = &mut stop => stopping = true,
-                _ = lost.wait_for(|l| *l) => return ServeEnd::of(EndReason::LeaseLost),
-                () = s.wake.notified() => {}
-            }
+            s.wake.notified().await;
         }
-        let parked = tokio::select! {
-            ok = park(s, &claim, stopping) => ok,
-            _ = lost.wait_for(|l| *l) => return ServeEnd::of(EndReason::LeaseLost),
-        };
-        if parked {
-            if !s.link.parked(claim.slot).await {
-                tracing::warn!(container_id = %s.env.container_id, "parked could not be reported");
-            }
-            if s.lease_lost() {
-                return ServeEnd::of(EndReason::LeaseLost);
-            }
-            return ServeEnd::of(EndReason::Parked);
+        if park(s, &claim).await {
+            return EndReason::Parked;
         }
         // Step 4: serve again, and try again at the next idle moment or every minute
         // while a router's park request stands.
@@ -673,9 +710,8 @@ async fn drive(s: &Arc<Shared>, stop: impl Future<Output = ()> + Send) -> ServeE
     }
 }
 
-/// Steps 1 and 2 of the park sequence; true when every store was saved. After a stop
-/// signal the snapshots are tried again until they succeed or the process is killed.
-async fn park(s: &Arc<Shared>, claim: &Claim, stopping: bool) -> bool {
+/// Steps 1 and 2 of an ordinary park. Resume service when maintenance is still active.
+async fn park(s: &Arc<Shared>, claim: &Claim) -> bool {
     let deadline = Instant::now() + s.timings.drain;
     while s.activity().0 > 0 && Instant::now() < deadline {
         tokio::select! {
@@ -685,34 +721,48 @@ async fn park(s: &Arc<Shared>, claim: &Claim, stopping: bool) -> bool {
     }
     // Maintenance can be waiting for an open that survives its HTTP request. Save
     // only after that load and any copy have settled, or resume service and try again.
-    if !stopping && lock(&s.activity).maintenance > 0 {
+    if lock(&s.activity).maintenance > 0 {
         return false;
     }
     if s.activity().0 > 0 {
         s.cut.send_replace(true);
     }
-    while lock(&s.activity).maintenance > 0 {
-        s.wake.notified().await;
-    }
-    let mut pause = Duration::from_secs(1);
-    loop {
-        // A store the broker reports deleted was dropped; that is not a failed snapshot.
-        let failed = claim
-            .host
-            .save_all()
-            .await
-            .into_iter()
-            .filter(|(_, e)| *e != BackendError::Deleted)
-            .count();
-        if failed == 0 {
-            return true;
+    claim
+        .host
+        .save_all()
+        .await
+        .into_iter()
+        .all(|(_, e)| e == BackendError::Deleted)
+}
+
+async fn save_before_stop(s: &Shared, claim: &Claim, deadline: Instant) {
+    let requests = || {
+        let activity = lock(&s.activity);
+        activity.in_flight > activity.maintenance
+    };
+    let drain_until = (Instant::now() + s.timings.drain).min(deadline);
+    while requests() && Instant::now() < drain_until {
+        tokio::select! {
+            () = s.wake.notified() => {}
+            () = tokio::time::sleep_until(drain_until) => {}
         }
-        if !stopping || s.lease_lost() {
-            return false;
-        }
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(MAX_SAVE_PAUSE);
     }
+    if requests() {
+        s.cut.send_replace(true);
+    }
+    if lock(&s.activity).maintenance == 0 {
+        claim.host.save_all_retrying().await;
+        return;
+    }
+    // Opening entries are absent from the first pass. An open or copy keeps its guard
+    // and admission until it settles, while ready siblings can save on their own.
+    tokio::join!(claim.host.save_all_retrying(), async {
+        while lock(&s.activity).maintenance > 0 {
+            s.wake.notified().await;
+        }
+        // Catch the stores that finished loading after the first pass started.
+        claim.host.save_all_retrying().await;
+    });
 }
 
 #[cfg(test)]

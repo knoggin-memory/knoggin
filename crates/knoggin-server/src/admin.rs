@@ -390,8 +390,10 @@ impl Admin {
             .into_iter()
             .filter(|(o, label)| {
                 label.is_some()
-                    && path(&files, o.name)
-                        .is_some_and(|chain| floor.is_none_or(|f| chain[0].name >= f))
+                    && path(&files, o.name).is_some_and(|chain| {
+                        floor.is_none_or(|f| chain[0].name >= f)
+                            && !record.snapshot_path_rejected(chain.iter().map(|file| file.name))
+                    })
                     && !record.snapshot_removed(o.name.into(), self.now())
             })
             .map(|(o, _)| o)
@@ -469,6 +471,11 @@ impl Admin {
             record.user_id,
             store,
             |r| {
+                if r.snapshot_path_rejected(chain.iter().map(|file| file.name)) {
+                    return Err(AdminError::Refused(format!(
+                        "the store {store} has no snapshot {snapshot}"
+                    )));
+                }
                 restore_checks(r, &ask, now)?;
                 if ask.below_floor && ask.undo_forgets {
                     r.lower_floor(base, now);
