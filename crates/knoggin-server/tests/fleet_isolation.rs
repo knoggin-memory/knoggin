@@ -1412,6 +1412,7 @@ async fn an_hourly_job_opens_a_cold_app_in_its_warm_owner_slot() {
         .await
         .unwrap()
         .unwrap();
+    let moving = stores.get(moving.value.id).await.unwrap().unwrap();
     let owner_row = users.get(owner).await.unwrap().unwrap();
     let (listed, resume) = d.flaky.pause_after_query(format!("user-stores#{owner}"));
     let transfer = async {
