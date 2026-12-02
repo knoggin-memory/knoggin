@@ -3252,6 +3252,205 @@ async fn a_commit_held_while_the_counted_size_falls_is_still_checked() {
     assert_eq!((r.newest.is_none(), r.counted_bytes()), (true, 10));
 }
 
+#[tokio::test]
+async fn change_receipts_reserve_refusal_capacity_across_writers() {
+    use knoggin_server::broker::api::{COMMIT_REJECTED, REBASE_REQUIRED};
+    use knoggin_server::broker::hard_line;
+    use knoggin_state::cleanup::CHANGE_REFUSAL_BUDGET;
+    use serde_json::json;
+
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let sibling = rig.app(a.user, "sibling").await;
+    let g = rig.generation();
+    let writer = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, writer, a, "").await.0, StatusCode::OK);
+    let payload = vec![0; 2 * knoggin_core::snapshot::PER_FILE_BYTES as usize];
+    put_sealed(&rig, a.store, g, 1, payload.clone()).await;
+    assert_eq!(
+        commit_sized(&rig, writer, a.slot(), a.store, (g, 1), None, MIB, 0)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let base_bytes = record_of(&rig, a).await.snapshot_bytes;
+    let names = (1..=CHANGE_REFUSAL_BUDGET as u64 - 2).collect::<Vec<_>>();
+    for batch in names.chunks(16) {
+        rig.stores
+            .update(a.user, a.store, |r| {
+                for seq in batch {
+                    r.remember_rejected_change(at(g - 1, *seq));
+                }
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+    let link = |worker, sequence, parent: Newest| {
+        let rig = &rig;
+        async move {
+            let (status, _, bytes) = rig
+                .broker_call(
+                    worker,
+                    a.slot(),
+                    Method::POST,
+                    &paths::snapshots(a.store),
+                    json!({"sequence": sequence, "sizeBytes": 8, "prev": parent}).to_string(),
+                )
+                .await;
+            (status, bytes)
+        }
+    };
+    let check_rebase = |answer: (StatusCode, Bytes)| {
+        assert_eq!(answer.0, StatusCode::CONFLICT, "{:?}", answer.1);
+        assert_eq!(code(&answer.1).1.as_deref(), Some(REBASE_REQUIRED));
+    };
+    let parent = at(g, 1);
+    let first = link(writer, 2, parent).await;
+    assert_eq!(first.0, StatusCode::OK, "{:?}", first.1);
+    let offers = tokio::join!(link(writer, 3, parent), link(writer, 4, parent));
+    let last = if offers.0.0 == StatusCode::OK {
+        check_rebase(offers.1);
+        3
+    } else {
+        assert_eq!(offers.1.0, StatusCode::OK, "{:?}", offers.1.1);
+        check_rebase(offers.0);
+        4
+    };
+    // No delivery is necessary to occupy the slot. Link renewal and a full-copy
+    // receipt must both leave the two previously granted change receipts intact.
+    rig.clock.advance(6 * 60_000);
+    assert_eq!(link(writer, 2, parent).await.0, StatusCode::OK);
+    check_rebase(link(writer, 5, parent).await);
+    assert_eq!(
+        link_as(&rig, writer, a.slot(), a.store, 6, 2048).await.0,
+        StatusCode::OK
+    );
+    sizes(&rig, a.store, base_bytes, 0).await;
+    sizes(&rig, sibling, hard_line(MIB) - base_bytes, 0).await;
+    for sequence in [2, last] {
+        let point = at(g, sequence);
+        let file = SnapshotFile {
+            name: point.name().unwrap(),
+            prev: parent.name(),
+        };
+        rig.storage.insert(
+            &names::file_key(a.store, file),
+            Bytes::from_static(b"uploaded"),
+            Timestamp::from_millis(rig.clock.now()),
+        );
+        let body = json!({"sizeBytes": 8, "memoryCount": 0, "namespaceCount": 0, "prev": parent})
+            .to_string();
+        // Replay the exact request to exercise a terminal result whose reply was lost.
+        for _ in 0..2 {
+            let path = paths::commit(a.store, sequence);
+            let commit = rig.broker_call(writer, a.slot(), Method::POST, &path, body.clone());
+            let ((status, headers, answer), denied) = tokio::join!(commit, link(writer, 7, parent));
+            check_rebase(denied);
+            assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{answer:?}");
+            assert_eq!(headers[COMMIT_REJECTED], "quota");
+        }
+        assert!(record_of(&rig, a).await.snapshot_path_rejected([file.name]));
+    }
+    assert_eq!(record_of(&rig, a).await.newest, Some(parent));
+    sizes(&rig, sibling, 0, 0).await;
+
+    let mut newest = parent;
+    for _ in 0..3 {
+        rig.clock.advance(1000);
+        let generation = rig.generation();
+        let successor = warm_lease(&rig, a.slot(), generation).await;
+        let (status, answer) = open(&rig, successor, a, "").await;
+        assert_eq!(status, StatusCode::OK, "{answer:?}");
+        assert!(
+            !opened(&answer).rebase,
+            "the new writer has a usable parent"
+        );
+        check_rebase(link(successor, 1, newest).await);
+        assert_eq!(
+            link_as(&rig, successor, a.slot(), a.store, 2, MIB).await.0,
+            StatusCode::OK
+        );
+        put_sealed(&rig, a.store, generation, 2, payload.clone()).await;
+        assert_eq!(
+            commit_sized(
+                &rig,
+                successor,
+                a.slot(),
+                a.store,
+                (generation, 2),
+                None,
+                MIB,
+                0
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        newest = at(generation, 2);
+        let r = record_of(&rig, a).await;
+        assert_eq!(r.newest, Some(newest));
+        for sequence in [2, last] {
+            assert!(r.snapshot_path_rejected([at(g, sequence).name().unwrap()]));
+        }
+    }
+    let rows = rig
+        .db
+        .query(
+            &format!("snapshots#{}", a.store),
+            "cleanup-refused#",
+            CHANGE_REFUSAL_BUDGET + 1,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), CHANGE_REFUSAL_BUDGET);
+}
+
+#[tokio::test]
+async fn an_open_preserves_a_legacy_refusal_after_the_version_returns() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let writer = warm_lease(&rig, a.slot(), g).await;
+    let refused = at(g, 3);
+    let legacy = AbandonedRange {
+        from: at(g, 2),
+        to: Some(at(g, 4)),
+        target: refused,
+        evicted: true,
+        evicted_ms: Some(rig.clock.now()),
+    };
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.abandoned.push(legacy);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, body) = open(&rig, writer, a, "").await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(opened(&body).next_sequence > refused.sequence);
+    let r = record_of(&rig, a).await;
+    assert!(!r.abandoned(refused));
+    assert!(r.snapshot_path_rejected([refused.name().unwrap()]));
+    rig.clock.advance(29 * knoggin_core::time::MILLIS_PER_DAY);
+    let file = SnapshotFile {
+        name: refused.name().unwrap(),
+        prev: at(g, 1).name(),
+    };
+    rig.storage.insert(
+        &names::file_key(a.store, file),
+        Bytes::from_static(b"recovered old object"),
+        Timestamp::from_millis(rig.clock.now()),
+    );
+    let successor = warm_lease(&rig, a.slot(), rig.generation()).await;
+    let (status, body) = open(&rig, successor, a, "").await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(opened(&body).chain.is_empty());
+    assert!(record_of(&rig, a).await.snapshot_path_rejected([file.name]));
+}
+
 /// An upload granted while the store counted more and never committed: opening the store
 /// again would make it the store's data after other stores took the room. Handing it out is
 /// checked against the hard line like a larger link.

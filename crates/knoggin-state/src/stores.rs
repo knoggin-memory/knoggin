@@ -7,7 +7,7 @@ use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use uuid::Uuid;
 
-use crate::cleanup::{self, SnapshotCleanup};
+use crate::cleanup::{self, CHANGE_REFUSAL_BUDGET, RECENT_SNAPSHOT_GRANTS, SnapshotCleanup};
 use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::Leases;
@@ -15,7 +15,7 @@ use crate::members::Members;
 use crate::record::{
     Account, AppEvent, FullCopyResult, Holder, Lease, LeaseState, Member, Newest, ParkReason, Slot,
     SnapshotGrant, SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef,
-    Versioned, decode,
+    Versioned, cond_of, decode,
 };
 use crate::seal::FieldKeys;
 use crate::typed::{RETRIES, after_put, put, read, read_all, write_update};
@@ -26,6 +26,17 @@ pub const MAX_APPS: usize = 1000;
 
 /// Maximum number of characters in an app name.
 pub const MAX_APP_NAME_CHARS: usize = 64;
+
+/// Admission for an exact snapshot upload link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotGrantResult {
+    /// The receipt is registered.
+    Granted,
+    /// The name already identifies a different or refused upload.
+    NameTaken,
+    /// A full copy can be issued without spending change-refusal capacity.
+    NeedsFullCopy,
+}
 
 /// Typed access to stores.
 #[derive(Debug, Clone)]
@@ -54,6 +65,18 @@ impl Stores {
 
     /// A store by ID through its ID index. Retry if it moved while being read.
     pub async fn get(&self, id: StoreId) -> Result<Option<Versioned<StoreRecord>>, StateError> {
+        let mut store = self.get_for_access(id).await?;
+        if let Some(store) = &mut store {
+            self.load_snapshot_refusals(&mut store.value).await?;
+        }
+        Ok(store)
+    }
+
+    /// The store document by ID for authorization, which only needs its owner and marks.
+    pub async fn get_for_access(
+        &self,
+        id: StoreId,
+    ) -> Result<Option<Versioned<StoreRecord>>, StateError> {
         Ok(self.get_with_index(id).await?.map(|(store, _)| store))
     }
 
@@ -65,7 +88,7 @@ impl Stores {
             return Ok(None);
         };
         for _ in 0..RETRIES {
-            if let Some(store) = self.get_of(index.value.user_id, id).await? {
+            if let Some(store) = self.get_of_for_access(index.value.user_id, id).await? {
                 return Ok(Some((store, index)));
             }
             match self.index(id).await? {
@@ -107,17 +130,32 @@ impl Stores {
         user: UserId,
         id: StoreId,
     ) -> Result<Option<Versioned<StoreRecord>>, StateError> {
-        let mut store: Option<Versioned<StoreRecord>> = read(
+        let mut store = self.get_of_for_access(user, id).await?;
+        if let Some(store) = &mut store {
+            self.load_snapshot_refusals(&mut store.value).await?;
+        }
+        Ok(store)
+    }
+
+    /// The store document for authorization when its owner is known.
+    pub async fn get_of_for_access(
+        &self,
+        user: UserId,
+        id: StoreId,
+    ) -> Result<Option<Versioned<StoreRecord>>, StateError> {
+        read(
             &*self.db,
             Some(&self.keys),
             &keys::user_stores(user),
             &id.to_string(),
         )
-        .await?;
-        if let Some(store) = &mut store {
-            store.value.refused_snapshots = cleanup::rejected_changes(&*self.db, id).await?;
-        }
-        Ok(store)
+        .await
+    }
+
+    /// Loads exact refusals after access was authorized using only the store document.
+    pub async fn load_snapshot_refusals(&self, record: &mut StoreRecord) -> Result<(), StateError> {
+        record.refused_snapshots = cleanup::rejected_changes(&*self.db, record.id).await?;
+        Ok(())
     }
 
     /// The upload receipts belonging to this exact store open.
@@ -131,16 +169,32 @@ impl Stores {
         read_snapshot_grants(&*self.db, record.id, holder, writer.first).await
     }
 
-    /// Registers an exact object before its link is returned. A name already granted
-    /// with a different predecessor returns false. An older open cannot replace a
-    /// newer open's receipts, and the ID-index condition fences erasure and moves.
+    /// The grants and their condition for an open that may replace the writer.
+    pub async fn guarded_snapshot_grants(
+        &self,
+        record: &StoreRecord,
+    ) -> Result<(Vec<SnapshotGrant>, Option<Write>), StateError> {
+        let Some((holder, writer)) = record.holder.zip(record.snapshot_writer.as_ref()) else {
+            return Ok((Vec::new(), None));
+        };
+        let pk = keys::store(record.id);
+        let read = read::<SnapshotGrants>(&*self.db, None, &pk, keys::SNAPSHOT_GRANTS).await?;
+        let check = Write::check(pk, keys::SNAPSHOT_GRANTS, cond_of(read.as_ref()));
+        let grants = read
+            .filter(|r| r.value.holder == holder && r.value.first == writer.first)
+            .map_or_else(Vec::new, |r| r.value.into_grants());
+        Ok((grants, Some(check)))
+    }
+
+    /// Registers an exact object before its link is returned. Change receipts that
+    /// could still commit reserve a refusal slot until the writer or newest advances.
     pub async fn register_snapshot_grant(
         &self,
         store: StoreId,
         holder: Holder,
         first: Newest,
         grant: SnapshotGrant,
-    ) -> Result<bool, StateError> {
+    ) -> Result<SnapshotGrantResult, StateError> {
         let pk = keys::store(store);
         let sk = keys::SNAPSHOT_GRANTS;
         for _ in 0..RETRIES {
@@ -175,19 +229,51 @@ impl Stores {
                         holder,
                         first,
                         grants: Vec::new(),
+                        fallback_full: None,
                     },
                     |r| r.value.clone(),
                 );
-            if let Some(old) = next.grants.iter().find(|g| g.name == grant.name) {
-                return Ok(*old == grant);
+            let record = &current.value;
+            if record.snapshot_rejected(grant.name) {
+                return Ok(SnapshotGrantResult::NameTaken);
             }
-            // A host saves one snapshot at a time. Keep a few additional grants while
-            // broker calls are in flight, with a bounded record on disk.
-            const RECENT: usize = 8;
-            if next.grants.len() == RECENT {
-                next.grants.remove(0);
+            if let Some(old) = next
+                .grants
+                .iter()
+                .chain(next.fallback_full.iter())
+                .find(|g| g.name == grant.name)
+            {
+                return Ok(if *old == grant {
+                    SnapshotGrantResult::Granted
+                } else {
+                    SnapshotGrantResult::NameTaken
+                });
             }
-            next.grants.push(grant);
+            next.grants.retain(|g| {
+                g.prev.is_none()
+                    || (record.newest.is_none_or(|n| g.name > n)
+                        && !record.snapshot_rejected(g.name))
+            });
+            let changes = next.grants.iter().filter(|g| g.prev.is_some()).count();
+            if grant.prev.is_some()
+                && (changes >= RECENT_SNAPSHOT_GRANTS - 1
+                    || record.refused_change_count() + changes >= CHANGE_REFUSAL_BUDGET)
+            {
+                return Ok(SnapshotGrantResult::NeedsFullCopy);
+            }
+            if changes == RECENT_SNAPSHOT_GRANTS {
+                // A pre-existing writer may already have all eight change receipts.
+                // Keep them and still let it issue a recoverable standalone upload.
+                next.fallback_full = Some(grant);
+            } else {
+                next.grants.extend(next.fallback_full.take());
+                if next.grants.len() >= RECENT_SNAPSHOT_GRANTS
+                    && let Some(oldest) = next.grants.iter().position(|g| g.prev.is_none())
+                {
+                    next.grants.remove(oldest);
+                }
+                next.grants.push(grant);
+            }
             let cond = before.as_ref().map_or(Cond::Absent, Versioned::cond);
             let write = put(
                 None,
@@ -200,10 +286,18 @@ impl Stores {
             )?;
             match self
                 .db
-                .write(vec![Write::check(&pk, ONE, index.cond()), write])
+                .write(vec![
+                    Write::check(&pk, ONE, index.cond()),
+                    Write::check(
+                        keys::user_stores(current.value.user_id),
+                        store.to_string(),
+                        current.cond(),
+                    ),
+                    write,
+                ])
                 .await
             {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(SnapshotGrantResult::Granted),
                 Err(StateError::Conflict) => {}
                 Err(error) => return Err(error),
             }
@@ -906,6 +1000,6 @@ pub(crate) async fn read_snapshot_grants(
         read::<SnapshotGrants>(db, None, &keys::store(store), keys::SNAPSHOT_GRANTS)
             .await?
             .filter(|r| r.value.holder == holder && r.value.first == first)
-            .map_or_else(Vec::new, |r| r.value.grants),
+            .map_or_else(Vec::new, |r| r.value.into_grants()),
     )
 }

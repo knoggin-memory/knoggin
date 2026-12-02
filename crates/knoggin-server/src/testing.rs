@@ -900,7 +900,7 @@ pub fn body_of(n: usize) -> Body {
 #[derive(Debug)]
 pub struct FlakyDb {
     inner: Arc<dyn StateDb>,
-    /// The partition prefix whose writes fail, if any.
+    /// The partition prefix whose mutations fail, if any.
     pub fail: Mutex<Option<&'static str>>,
     /// How many queries (listings) were made.
     pub queries: AtomicUsize,
@@ -1016,7 +1016,9 @@ impl StateDb for FlakyDb {
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
         let fail = *self.fail.lock().unwrap();
         if let Some(prefix) = fail
-            && writes.iter().any(|w| w.key().0.starts_with(prefix))
+            && writes
+                .iter()
+                .any(|w| !matches!(w, Write::Check { .. }) && w.key().0.starts_with(prefix))
         {
             return Err(StateError::Unavailable("a test's fault".into()));
         }

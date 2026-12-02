@@ -730,7 +730,7 @@ impl EdgeState {
             Act::Look => StoreRole::Viewer,
             Act::Take | Act::Manage => StoreRole::Admin,
         };
-        let (store, role, operator) = self.access_as(c, id, least).await?;
+        let (mut store, role, operator) = self.access_as(c, id, least).await?;
         if act != Act::Look {
             owner_only(self, c)?;
         }
@@ -742,6 +742,11 @@ impl EdgeState {
             _ if local => (KeeperId::Local, Actor::Local, true),
             _ => (KeeperId::User(user), Actor::User(user), true),
         };
+        self.inner()
+            .stores
+            .load_snapshot_refusals(&mut store.value)
+            .await
+            .map_err(state_error)?;
         Ok(Acting {
             operator,
             store,

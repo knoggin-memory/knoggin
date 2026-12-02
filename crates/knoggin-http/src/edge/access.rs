@@ -256,7 +256,7 @@ impl EdgeState {
             None if admin => (
                 inner
                     .stores
-                    .get(id)
+                    .get_for_access(id)
                     .await
                     .map_err(state_error)?
                     .ok_or_else(no_store)?,
@@ -284,7 +284,12 @@ impl EdgeState {
     ) -> Result<Option<(Versioned<StoreRecord>, StoreRole)>, ApiError> {
         let inner = self.inner();
         let user = caller.user.value.id;
-        if let Some(store) = inner.stores.get_of(user, id).await.map_err(state_error)? {
+        if let Some(store) = inner
+            .stores
+            .get_of_for_access(user, id)
+            .await
+            .map_err(state_error)?
+        {
             return Ok(Some((store, StoreRole::Owner)));
         }
         let Some(member) = inner.members.get(id, user).await.map_err(state_error)? else {
@@ -292,7 +297,7 @@ impl EdgeState {
         };
         Ok(inner
             .stores
-            .get(id)
+            .get_for_access(id)
             .await
             .map_err(state_error)?
             .filter(|s| s.value.shared)

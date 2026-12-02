@@ -2285,6 +2285,95 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
 }
 
 #[tokio::test]
+async fn a_store_at_its_refusal_budget_saves_an_ordinary_write_as_a_full_copy() {
+    use knoggin_server::broker::api::paths as broker_paths;
+    use knoggin_state::StateError;
+    use knoggin_state::cleanup::CHANGE_REFUSAL_BUDGET;
+    use knoggin_state::record::Newest;
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let c = rig.container(quick()).await;
+    let generation = rig.generation();
+    rig.lease(a.slot(), &c, generation).await;
+    assert_eq!(
+        c.claim(a.slot(), generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let mut memory = String::new();
+    for i in 0..12 {
+        let (status, body) = save_big(&c, a.user, a.store, i).await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+        memory = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    assert_eq!(
+        c.call(
+            Method::POST,
+            paths::STORE,
+            serde_json::json!({"storeId": a.store, "verb": "save"}).to_string(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let before = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(before.newest.unwrap().sequence, 1);
+    let points = (1..=CHANGE_REFUSAL_BUDGET as u64).collect::<Vec<_>>();
+    for batch in points.chunks(16) {
+        rig.stores
+            .update(a.user, a.store, |r| {
+                for seq in batch {
+                    r.remember_rejected_change(Newest {
+                        generation: generation - 1,
+                        sequence: *seq,
+                    });
+                }
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    rig.clock.advance(1000);
+    let (status, _, body) = c
+        .forward(
+            a.user,
+            a.store,
+            Method::DELETE,
+            &format!("/v1/memories/{memory}"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let after = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(after.memory_count, before.memory_count - 1);
+    assert_eq!(after.forget_epoch, before.forget_epoch + 1);
+    assert_eq!(after.rebase, None);
+    assert_eq!(after.chain.unwrap().change_files, 0);
+    assert!(after.newest > before.newest);
+    assert!(
+        rig.broker_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| **path == broker_paths::snapshots(a.store))
+            .count()
+            >= 3,
+        "the broker receives both the change and fallback link requests"
+    );
+    assert!(
+        snapshots(&rig, a.store)
+            .iter()
+            .all(|object| object.ends_with(".kgs"))
+    );
+}
+
+#[tokio::test]
 async fn a_reopened_store_saves_after_an_earlier_commit_was_refused() {
     let rig = Rig::start(Options::default()).await;
     let a = rig.account().await;

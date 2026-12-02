@@ -910,9 +910,19 @@ pub(crate) struct SnapshotGrants {
     pub holder: Holder,
     pub first: Newest,
     pub grants: Vec<SnapshotGrant>,
+    /// Standalone upload when a pre-existing writer still has eight live changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_full: Option<SnapshotGrant>,
 }
 
 impl Record for SnapshotGrants {}
+
+impl SnapshotGrants {
+    pub(crate) fn into_grants(mut self) -> Vec<SnapshotGrant> {
+        self.grants.extend(self.fallback_full);
+        self.grants
+    }
+}
 
 /// The broker's bounded write and recovery state. No key or signed address is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1464,9 +1474,8 @@ impl StoreRecord {
         self.abandoned.iter().any(|a| a.holds(name))
     }
 
-    /// Exact uploads definitively refused at commit, including the current writer's
-    /// marker from records written before refusals were carried across opens.
-    fn rejected_changes(&self) -> impl Iterator<Item = Newest> + '_ {
+    /// Exact legacy refusals on the store document and writer.
+    fn legacy_refusals(&self) -> impl Iterator<Item = Newest> + '_ {
         self.abandoned
             .iter()
             .filter_map(AbandonedRange::rejected_change)
@@ -1479,11 +1488,19 @@ impl StoreRecord {
 
     /// Whether an otherwise complete path includes a terminally refused upload.
     pub fn snapshot_path_rejected(&self, names: impl IntoIterator<Item = SnapshotName>) -> bool {
-        names.into_iter().any(|name| {
-            let point = name.into();
-            self.refused_snapshots.contains(&point)
-                || self.rejected_changes().any(|rejected| rejected == point)
-        })
+        names
+            .into_iter()
+            .any(|name| self.snapshot_rejected(name.into()))
+    }
+
+    pub(crate) fn snapshot_rejected(&self, point: Newest) -> bool {
+        self.refused_snapshots.contains(&point)
+            || self.legacy_refusals().any(|rejected| rejected == point)
+    }
+
+    pub(crate) fn refused_change_count(&self) -> usize {
+        let inline: BTreeSet<_> = self.legacy_refusals().collect();
+        self.refused_snapshots.union(&inline).count()
     }
 
     /// Enlists an exact terminal refusal in the store update. A bucket restore
@@ -1500,12 +1517,14 @@ impl StoreRecord {
                 .as_ref()
                 .and_then(|w| w.rejected_change),
         );
+        let room =
+            crate::cleanup::MAX_REJECTED_CHANGES.saturating_sub(self.refused_snapshots.len());
         let batch: Vec<_> = self
             .abandoned
             .iter()
             .filter_map(AbandonedRange::rejected_change)
             .filter(|point| !self.refused_snapshots.contains(point))
-            .take(16)
+            .take(16.min(room))
             .collect();
         self.refused_snapshots.extend(batch);
     }
@@ -1748,6 +1767,7 @@ impl StoreRecord {
                 .chain(w.candidates.iter().map(|g| g.name))
                 .chain(w.rejected_change)
             }))
+            .chain(self.refused_snapshots.iter().copied())
             .filter(|x| x.generation == generation)
             .map(|x| x.sequence);
         listed.into_iter().chain(named).max().map_or(1, |s| s + 1)

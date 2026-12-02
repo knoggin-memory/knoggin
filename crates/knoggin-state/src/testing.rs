@@ -120,6 +120,7 @@ pub async fn conformance(db: Arc<dyn StateDb>, clock: &TestClock) {
     a_store_record_names_its_slot(&db, &keys, clock).await;
     marks_restores_and_chain_figures_round_trip(&db, &keys, clock).await;
     a_snapshot_name_and_note_are_sealed(&db, &keys, clock).await;
+    a_full_copy_preserves_the_eight_change_receipts_from_an_older_writer(&db, &keys, clock).await;
     leader_and_rollout(&db, clock).await;
     // Before the shared-app cases: its erase runs count every store that is due.
     erase_cases(&db, &keys, clock).await;
@@ -2537,14 +2538,15 @@ async fn erasing_a_store_removes_members_events_and_snapshot_text(
         .await
         .unwrap();
     let grant = SnapshotGrant { name, prev: None };
-    assert!(
+    assert_eq!(
         stores
             .register_snapshot_grant(app, holder, name, grant)
             .await
-            .unwrap()
+            .unwrap(),
+        crate::stores::SnapshotGrantResult::Granted
     );
-    assert!(
-        !stores
+    assert_eq!(
+        stores
             .register_snapshot_grant(
                 app,
                 holder,
@@ -2558,7 +2560,8 @@ async fn erasing_a_store_removes_members_events_and_snapshot_text(
                 }
             )
             .await
-            .unwrap()
+            .unwrap(),
+        crate::stores::SnapshotGrantResult::NameTaken
     );
     let opened = stores.get_of(owner, app).await.unwrap().unwrap().value;
     assert_eq!(stores.snapshot_grants(&opened).await.unwrap(), [grant]);
@@ -4083,6 +4086,146 @@ async fn retain_cleanup(stores: &Stores, owner: UserId, store: StoreId, now: i64
         .await
         .unwrap();
     request
+}
+
+async fn a_full_copy_preserves_the_eight_change_receipts_from_an_older_writer(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    use crate::cleanup::{CHANGE_REFUSAL_BUDGET, MAX_REJECTED_CHANGES, RECENT_SNAPSHOT_GRANTS};
+    use crate::record::{Holder, SnapshotGrant, SnapshotWriter};
+    use crate::stores::SnapshotGrantResult;
+
+    let users = Users::new(db.clone(), keys.clone());
+    let stores = Stores::new(db.clone(), keys.clone());
+    let user = make_user(
+        &users,
+        "https://issuer.example",
+        "older-grants",
+        clock.now(),
+    )
+    .await
+    .value;
+    let id = user.personal_store_id;
+    let holder = Holder {
+        slot: Slot::User(user.id),
+        generation: 2,
+    };
+    let base = Newest {
+        generation: 2,
+        sequence: 1,
+    };
+    stores
+        .update(user.id, id, |r| {
+            r.holder = Some(holder);
+            r.newest = Some(base);
+            r.snapshot_writer = Some(SnapshotWriter {
+                first: base,
+                head: None,
+                previous: None,
+                must_full: false,
+                recovered: None,
+                recovered_verified: false,
+                candidates: Vec::new(),
+                rejected_change: None,
+            });
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let change = |sequence| SnapshotGrant {
+        name: Newest { sequence, ..base },
+        prev: Some(base),
+    };
+    let old: Vec<_> = (2..=RECENT_SNAPSHOT_GRANTS as u64 + 1)
+        .map(change)
+        .collect();
+    let pk = keys::store(id);
+    db.write(vec![Write::put(
+        Item::new(
+            pk.clone(),
+            keys::SNAPSHOT_GRANTS,
+            json!({ "holder": holder, "first": base, "grants": old }),
+        ),
+        Cond::Absent,
+    )])
+    .await
+    .unwrap();
+    let existing: Vec<_> = (1..=CHANGE_REFUSAL_BUDGET as u64).collect();
+    for batch in existing.chunks(16) {
+        stores
+            .update(user.id, id, |r| {
+                for &sequence in batch {
+                    r.remember_rejected_change(Newest {
+                        sequence,
+                        generation: 1,
+                    });
+                }
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+    let full = SnapshotGrant {
+        name: Newest {
+            sequence: 10,
+            ..base
+        },
+        prev: None,
+    };
+    for (grant, expected) in [
+        (change(11), SnapshotGrantResult::NeedsFullCopy),
+        (old[0], SnapshotGrantResult::Granted),
+        (full, SnapshotGrantResult::Granted),
+    ] {
+        assert_eq!(
+            stores
+                .register_snapshot_grant(id, holder, base, grant)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let raw = db
+        .get(&pk, keys::SNAPSHOT_GRANTS)
+        .await
+        .unwrap()
+        .unwrap()
+        .doc;
+    assert_eq!(
+        raw["grants"],
+        json!(old),
+        "the old typed vector stays at eight"
+    );
+    assert_eq!(raw["fallback_full"], json!(full));
+    let record = stores.get(id).await.unwrap().unwrap().value;
+    assert_eq!(
+        stores.snapshot_grants(&record).await.unwrap(),
+        [old.as_slice(), &[full]].concat()
+    );
+
+    for grant in &old {
+        stores
+            .update(user.id, id, |r| {
+                r.remember_rejected_change(grant.name);
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+    let record = stores.get(id).await.unwrap().unwrap().value;
+    assert_eq!(record.refused_change_count(), MAX_REJECTED_CHANGES);
+    assert!(matches!(
+        stores
+            .update(user.id, id, |r| {
+                r.remember_rejected_change(change(11).name);
+                Ok::<_, StateError>(())
+            })
+            .await,
+        Err(StateError::Corrupt(_))
+    ));
+    assert_eq!(stores.get(id).await.unwrap().unwrap().value, record);
 }
 
 async fn a_transfer_refuses_a_taken_name(

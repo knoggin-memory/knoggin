@@ -16,10 +16,21 @@ use crate::record::{
     CleanupReason, FullCopyRequest, FullCopyResult, Newest, RebaseDue, Record, StoreRecord,
     Versioned,
 };
-use crate::typed::{put, read, read_all};
+use crate::typed::{put, read};
 
 const CLEANUP: &str = "cleanup";
 const REFUSED: &str = "cleanup-refused#";
+
+/// Store-life budget shared by exact refusals and eligible change uploads.
+pub const CHANGE_REFUSAL_BUDGET: usize = 32;
+
+/// Receipt vector size understood by earlier writers. New change grants leave
+/// room for a standalone copy.
+pub(crate) const RECENT_SNAPSHOT_GRANTS: usize = 8;
+
+// A writer opened before admission accounted for refusals may already hold eight
+// links at the budget. Honour those exact receipts before switching to full copies.
+pub(crate) const MAX_REJECTED_CHANGES: usize = CHANGE_REFUSAL_BUDGET + RECENT_SNAPSHOT_GRANTS;
 
 /// Cleanup state that survives ordinary store writes, a writer change or a transfer.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,9 +85,18 @@ pub(crate) async fn rejected_changes(
     db: &dyn StateDb,
     store: StoreId,
 ) -> Result<BTreeSet<Newest>, StateError> {
-    read_all(db, &keys::snapshot_texts(store), REFUSED)
-        .await?
-        .into_iter()
+    let rows = db
+        .query(
+            &keys::snapshot_texts(store),
+            REFUSED,
+            MAX_REJECTED_CHANGES + 1,
+            None,
+        )
+        .await?;
+    if rows.len() > MAX_REJECTED_CHANGES {
+        return Err(StateError::Corrupt("a store has too many refused changes"));
+    }
+    rows.into_iter()
         .map(|item| crate::record::decode::<RefusedChange>(None, item).map(|r| r.value.point))
         .collect()
 }
@@ -85,6 +105,9 @@ pub(crate) fn rejection_writes(
     old: &StoreRecord,
     new: &StoreRecord,
 ) -> Result<Vec<Write>, StateError> {
+    if new.refused_snapshots.len() > MAX_REJECTED_CHANGES {
+        return Err(StateError::Corrupt("a store has too many refused changes"));
+    }
     new.refused_snapshots
         .difference(&old.refused_snapshots)
         .map(|&point| {
