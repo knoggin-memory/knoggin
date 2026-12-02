@@ -49,7 +49,7 @@ def live() -> Iterator[Live]:
         pytest.skip("no knoggin binary: run `cargo build -p knoggin`, or set KNOGGIN_BIN or KNOGGIN_TEST_URL")
     d = Daemon(exe)
     try:
-        store_id, _, key = d.app_key("sdk-contract")
+        store_id, _, key = d.app_key("sdk-contract", ["memory:read", "memory:write", "snapshots:manage"])
         yield Live(d, d.base_url, key, store_id)
     finally:
         d.remove()

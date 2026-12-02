@@ -80,6 +80,12 @@ def read_only(request: pytest.FixtureRequest) -> Iterator[tuple[Client, str]]:
 
 def test_a_read_only_credential_saves_nothing_and_still_recalls(read_only: tuple[Client, str]) -> None:
     client, seeded = read_only
+    assert client.session().permissions == ["memory:read"]
+    assert not client.session().can_write
+    assert isinstance(client.snapshots.list(), list)
+    assert client.snapshots.restore_status() is None
+    with pytest.raises(PermissionDeniedError):
+        client.snapshots.create()
     with pytest.raises(PermissionDeniedError):
         client.memories.store("Maya is vegetarian")
     recall_memories, store_memory = client.tools()

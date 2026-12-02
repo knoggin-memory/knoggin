@@ -4,8 +4,9 @@
 It is written from the public API (`docs/openapi.json`, the docs, and what a server answers), not from
 the server's source. It keeps what a client can see: the shapes, the codes, the documented limits,
 namespaces that match whatever the letter case, idempotent writes, the namespace check of by-ID calls,
-read-only keys, the list's pages and the export file format. What it cannot copy, it keeps simple:
-recall and `similar` rank by shared words, not by meaning; every memory stays `full` and nothing fades.
+read-only keys, the list's pages and the export file format. Restore points hold copies of the fake's
+store and restores finish immediately. Recall and `similar` rank by shared words. Every memory stays
+`full` and nothing fades.
 """
 
 from __future__ import annotations
@@ -15,12 +16,14 @@ import re
 import threading
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 import httpx
 
 Json = dict[str, Any]
+_StoreImage = tuple[dict[str, Json], dict[str, Json], list[Json]]
 
 DEFAULT_POLICY: Json = {
     "initialStability": 3.7145,
@@ -186,17 +189,41 @@ class FakeServer:
 
     def __init__(self, *, read_only: bool = False) -> None:
         self.read_only = read_only
+        self.store_id = str(uuid.uuid4())
+        self.user_id = str(uuid.uuid4())
+        self.expiry = (datetime.now(UTC) + timedelta(days=30)).isoformat()
         self.lock = threading.Lock()
         self.namespaces: dict[str, Json] = {}  # by lower-cased name
         self.memories: dict[str, Json] = {}  # the Memory shape, plus "_seq" and "_history"
         self.edges: list[Json] = []  # the export file's edge lines
         self.replies: dict[str, tuple[bytes, httpx.Response]] = {}  # idempotency key -> request, answer
         self.failures: list[Refused] = []
+        self.snapshots: dict[str, tuple[Json, _StoreImage]] = {}
+        self.key_snapshots: set[str] = set()
+        self.snapshot_sets: dict[str, tuple[Json, str]] = {}
+        self.scope_restores: dict[str, tuple[Json, str | None]] = {}
+        self.last_restore: Json | None = None
+        self.forgotten: set[str] = set()
+        self.snapshot_seq = 0
         self.seq = 0
         self.on_store: list[Callable[[Json], None]] = []
         self.on_recall: list[Callable[[Json, str, str], None]] = []
         self.add_namespace("default")
         self.routes: list[tuple[str, re.Pattern[str], Callable[..., Any], bool]] = [
+            ("GET", re.compile("/v1/session"), self.session, False),
+            ("GET", re.compile("/v1/snapshots"), self.snapshots_list, False),
+            ("POST", re.compile("/v1/snapshots"), self.snapshot_create, True),
+            ("PATCH", re.compile(f"/v1/snapshots/{MEMORY_ID}"), self.snapshot_update, True),
+            ("DELETE", re.compile(f"/v1/snapshots/{MEMORY_ID}"), self.snapshot_delete, True),
+            ("GET", re.compile("/v1/restore"), self.restore_status, False),
+            ("POST", re.compile("/v1/restore"), self.restore_start, True),
+            ("POST", re.compile("/v1/restore/undo"), self.restore_undo, True),
+            ("DELETE", re.compile("/v1/restore"), self.restore_cancel, True),
+            ("GET", re.compile("/v1/account/snapshots"), self.account_list, False),
+            ("POST", re.compile("/v1/account/snapshots"), self.account_create, True),
+            ("POST", re.compile("/v1/account/restores"), self.account_restore, True),
+            ("GET", re.compile(f"/v1/account/restores/{MEMORY_ID}"), self.account_status, False),
+            ("POST", re.compile(f"/v1/account/restores/{MEMORY_ID}/undo"), self.account_undo, True),
             ("GET", re.compile("/v1/context"), self.context, False),
             ("POST", re.compile("/v1/memories"), self.store, True),
             ("POST", re.compile("/v1/memories/batch"), self.store_many, True),
@@ -263,7 +290,9 @@ class FakeServer:
                     raise Refused("idempotency_conflict", "The idempotency key was used with a different request")
                 return answer
             status, body = handler(Request(request), *m.groups())
-            if isinstance(body, bytes):
+            if status == 204:
+                answer = httpx.Response(status, headers=headers)
+            elif isinstance(body, bytes):
                 answer = httpx.Response(
                     status, content=body, headers={**headers, "Content-Type": "application/x-ndjson"}
                 )
@@ -316,6 +345,306 @@ class FakeServer:
     def remove(self, memory_id: str) -> None:
         del self.memories[memory_id]
         self.edges = [e for e in self.edges if memory_id not in (e["source"], e["target"])]
+
+    # --- Sessions and snapshots -----------------------------------------------------------------------
+
+    def session(self, r: Request) -> tuple[int, Json]:
+        permissions = ["memory:read"] if self.read_only else ["memory:read", "memory:write"]
+        credential: Json = {"kind": "local", "permissions": permissions, "storeId": None}
+        if r.has_key or self.read_only:
+            credential.update(kind="api_key", storeId=self.store_id, expiresAt=self.expiry, app=None, makerLeft=False)
+        return 200, {"mode": "local", "credential": credential, "personalStoreId": self.store_id}
+
+    def snapshots_list(self, r: Request) -> tuple[int, Json]:
+        return 200, {"items": [row for row, _ in reversed(self.snapshots.values())]}
+
+    def _image(self) -> _StoreImage:
+        return deepcopy((self.namespaces, self.memories, self.edges))
+
+    def _capture(self, kind: str, body: Json, *, by_key: bool = False) -> Json:
+        image = self._image()
+        latest = next(reversed(self.snapshots.values()), None)
+        if latest is not None and latest[1] == image:
+            previous = latest[0]
+            if kind == "manual" and previous["kind"] == "manual":
+                if body.get("keep"):
+                    self._keep(previous, True)
+                return {**previous, "created": False}
+        self.snapshot_seq += 1
+        point_id = f"0000000001-{self.snapshot_seq:010d}"
+        taken = now()
+        size = len(json.dumps(image).encode())
+        row: Json = {
+            "id": point_id,
+            "storeId": self.store_id,
+            "name": body.get("name") or f"Snapshot {taken}",
+            "nameIsDefault": not body.get("name"),
+            "note": body.get("note"),
+            "kind": kind,
+            "takenAt": taken,
+            "restoreBytes": size,
+            "kept": False,
+            "canReleaseKeep": False,
+            "releaseRemoves": False,
+            "setIds": [],
+            "stays": "latest",
+            "holdsForgotten": False,
+            "retainedBecause": [],
+            "storage": {"kind": "full", "sizeBytes": size},
+        }
+        if body.get("keep"):
+            self._keep(row, True)
+        if kind == "manual":
+            manual = [s for s, _ in self.snapshots.values() if s["kind"] == "manual" and not s["kept"]]
+            key_made = [s for s in manual if s["id"] in self.key_snapshots]
+            if by_key and len(key_made) >= 5:
+                oldest = key_made[0]
+                oldest["kind"] = "automatic"
+                self.key_snapshots.remove(oldest["id"])
+            elif len(manual) >= 20:
+                raise Refused(
+                    "resource_exhausted", "This store already has 20 manual snapshots.", reason="snapshot_limit"
+                )
+            if by_key:
+                self.key_snapshots.add(point_id)
+            row.update(markedAt=taken, createdBy={"kind": "key" if by_key else "local"})
+        self.snapshots[point_id] = row, image
+        return {**row, "created": True}
+
+    def _point(self, id: str) -> Json:
+        if id not in self.snapshots:
+            raise Refused("not_found", "No such snapshot")
+        return self.snapshots[id][0]
+
+    def _may_manage(self, r: Request) -> None:
+        if r.has_key or self.read_only:
+            raise Refused("permission_denied", "This credential cannot change snapshots or restore.")
+
+    def _keep(self, row: Json, kept: bool) -> None:
+        if kept and not row["kept"] and sum(s["kept"] for s, _ in self.snapshots.values()) >= 10:
+            raise Refused("resource_exhausted", "This store already keeps 10 snapshots.", reason="snapshot_limit")
+        row.update(
+            kept=kept,
+            canReleaseKeep=kept,
+            keptAt=now() if kept else None,
+            keptBy={"kind": "local"} if kept else None,
+            stays="kept" if kept else "latest",
+        )
+
+    def snapshot_create(self, r: Request) -> tuple[int, Json]:
+        body = r.json()
+        if body.get("keep"):
+            self._may_manage(r)
+        row = self._capture("manual", body, by_key=r.has_key)
+        return (201 if row["created"] else 200), row
+
+    def snapshot_update(self, r: Request, id: str) -> tuple[int, Json]:
+        self._may_manage(r)
+        row, body = self._point(id), r.json()
+        if "name" in body:
+            row.update(name=body["name"] or f"Snapshot {row['takenAt']}", nameIsDefault=body["name"] is None)
+        if "note" in body:
+            row["note"] = body["note"]
+        if body.get("deleted") is False and row.get("removeBecause") == "deleted":
+            row.update(removeBecause=None, staysUntil=None, stays="latest")
+        answer = dict(row)
+        if "kept" in body:
+            previously_kept = row["kept"]
+            self._keep(row, body["kept"])
+            answer = dict(row)
+            if not body["kept"]:
+                answer["releasedKeep"] = previously_kept
+        return 200, answer
+
+    def snapshot_delete(self, r: Request, id: str) -> tuple[int, None]:
+        self._may_manage(r)
+        row = self._point(id)
+        if id == next(reversed(self.snapshots)) or row["kept"]:
+            raise Refused("conflict", "The newest or a kept snapshot cannot be deleted.")
+        row.update(
+            removeBecause="deleted", stays="removing", staysUntil=(datetime.now(UTC) + timedelta(days=1)).isoformat()
+        )
+        return 204, None
+
+    def restore_status(self, r: Request) -> tuple[int, Json]:
+        if self.last_restore is None:
+            raise Refused("not_found", "The store has no restore yet")
+        return 200, self.last_restore
+
+    def _pick(self, point_id: str | None, at: str | None, field: str) -> Json:
+        if (point_id is None) == (at is None):
+            raise invalid(f"send either {field} or at", field)
+        if at is not None:
+            point_id = next(
+                (s["id"] for s, _ in reversed(self.snapshots.values()) if parse_time(s["takenAt"]) <= parse_time(at)),
+                None,
+            )
+        if point_id is None:
+            raise Refused("not_found", "No snapshot at that time")
+        return self._point(point_id)
+
+    def _restore(
+        self, row: Json, *, dry_run: bool = False, undo_forgets: bool = False, undoes: str | None = None
+    ) -> Json:
+        point_id = row["id"]
+        image = self.snapshots[point_id][1]
+        at = now()
+        forgotten = self.forgotten.intersection(image[1])
+        before = None
+        if not dry_run:
+            if forgotten and not undo_forgets:
+                raise Refused("conflict", "This restore would bring back forgotten memories.", reason="below_floor")
+            before = self._capture("before_restore", {})["id"]
+            self.namespaces, self.memories, self.edges = deepcopy(image)
+            if undo_forgets:
+                self.forgotten.difference_update(forgotten)
+        return {
+            "id": None if dry_run else str(uuid.uuid4()),
+            "scope": {"kind": "store", "id": self.store_id},
+            "target": {"snapshot": point_id},
+            "dryRun": dry_run,
+            "state": "waiting" if dry_run else "done",
+            "requestedBy": {"kind": "local"},
+            "requestedAt": at,
+            "finishedAt": None if dry_run else now(),
+            "before": before,
+            "undoes": undoes,
+            "bringsBackForgotten": bool(forgotten),
+            "totals": {
+                "stores": 1,
+                "restored": int(not dry_run),
+                "waiting": int(dry_run),
+                "unchanged": 0,
+                "skipped": 0,
+                "failed": 0,
+            },
+            "stores": [
+                {
+                    "storeId": self.store_id,
+                    "name": "Personal store",
+                    "snapshot": {"id": point_id, "takenAt": row["takenAt"]},
+                    "state": "waiting" if dry_run else "done",
+                }
+            ],
+        }
+
+    def restore_start(self, r: Request) -> tuple[int, Json]:
+        body = r.json()
+        if r.has_key and body.get("undoForgets"):
+            raise Refused(
+                "permission_denied",
+                "To bring back forgotten memories, sign in to the web UI or use knoggin restore --undo-forgets as the local owner.",
+            )
+        self._may_manage(r)
+        row = self._pick(body.get("snapshot"), body.get("at"), "snapshot")
+        dry_run = body.get("dryRun", False)
+        result = self._restore(row, dry_run=dry_run, undo_forgets=body.get("undoForgets", False))
+        if not dry_run:
+            self.last_restore = result
+        return (200 if dry_run else 202), result
+
+    def restore_undo(self, r: Request) -> tuple[int, Json]:
+        self._may_manage(r)
+        last = self.last_restore
+        if last is None or last["id"] != r.json().get("restore") or last["state"] != "done":
+            raise Refused("conflict", "Only the store's last finished restore can be undone.")
+        self.last_restore = self._restore(self._point(last["before"]), undoes=last["id"])
+        return 202, self.last_restore
+
+    def restore_cancel(self, r: Request) -> tuple[int, None]:
+        self._may_manage(r)
+        raise Refused("conflict", "No restore of this store is waiting or running.")
+
+    def account_list(self, r: Request) -> tuple[int, Json]:
+        self._may_manage(r)
+        return 200, {"restores": [job for job, _ in reversed(self.scope_restores.values()) if not job["dryRun"]]}
+
+    def account_create(self, r: Request) -> tuple[int, Json]:
+        self._may_manage(r)
+        body = r.json()
+        row = self._capture("automatic", body)
+        set_id = str(uuid.uuid4())
+        set_: Json = {
+            "id": set_id,
+            "scope": {"kind": "user", "id": self.user_id},
+            "name": row["name"],
+            "nameIsDefault": row["nameIsDefault"],
+            "note": row["note"],
+            "takenAt": row["takenAt"],
+            "createdBy": {"kind": "local"},
+            "kept": row["kept"],
+            "state": "done",
+            "stores": 1,
+            "failed": 0,
+            "failedStores": [],
+            "failureVersion": set_id,
+        }
+        self.snapshot_sets[set_id] = set_, row["id"]
+        return 202, set_
+
+    def _scope_result(
+        self, single: Json, target: Json, *, preview: str | None = None, undo_forgets: bool = False
+    ) -> Json:
+        result: Json = {
+            **{k: v for k, v in single.items() if k != "before"},
+            "preview": preview,
+            "bringsBackForgotten": undo_forgets,
+            "id": str(uuid.uuid4()),
+            "state": "done",
+            "scope": {"kind": "user", "id": self.user_id},
+            "target": target,
+            "totals": {**single["totals"], "ready": int(single["dryRun"]), "waiting": 0, "skippedByReason": {}},
+            "stores": [
+                {
+                    **s,
+                    "bringsBackForgotten": single["bringsBackForgotten"],
+                    "state": "ready" if single["dryRun"] else "done",
+                }
+                for s in single["stores"]
+            ],
+        }
+        self.scope_restores[result["id"]] = result, single["before"]
+        return result
+
+    def account_restore(self, r: Request) -> tuple[int, Json]:
+        self._may_manage(r)
+        body = r.json()
+        target: Json = {k: body[k] for k in ("set", "at") if k in body}
+        set_id = target.get("set")
+        if set_id is not None and set_id not in self.snapshot_sets:
+            raise Refused("not_found", "No such snapshot set")
+        dry_run = body.get("dryRun", False)
+        undo_forgets = body.get("undoForgets", False)
+        preview = body.get("preview")
+        if dry_run:
+            row = self._pick(self.snapshot_sets[set_id][1] if set_id else None, target.get("at"), "set")
+            single = self._restore(row, dry_run=True)
+        else:
+            saved = self.scope_restores.get(preview) if isinstance(preview, str) else None
+            source = saved[0] if saved is not None else None
+            if (
+                source is None
+                or not source["dryRun"]
+                or source["target"] != target
+                or source["bringsBackForgotten"] != undo_forgets
+            ):
+                raise invalid("use a completed preview for this restore", "preview")
+            single = self._restore(self._point(source["stores"][0]["snapshot"]["id"]), undo_forgets=undo_forgets)
+        return (200 if dry_run else 202), self._scope_result(single, target, preview=preview, undo_forgets=undo_forgets)
+
+    def account_status(self, r: Request, id: str) -> tuple[int, Json]:
+        self._may_manage(r)
+        if id not in self.scope_restores:
+            raise Refused("not_found", "No such restore")
+        return 200, self.scope_restores[id][0]
+
+    def account_undo(self, r: Request, id: str) -> tuple[int, Json]:
+        _, prior = self.account_status(r, id)
+        _, before = self.scope_restores[id]
+        if prior["dryRun"] or prior["state"] != "done" or before is None:
+            raise Refused("conflict", "This restore cannot be undone yet.")
+        single = self._restore(self._point(before), undoes=id)
+        return 202, self._scope_result(single, prior["target"])
 
     def new_memory(self, item: Json, namespace: str, *, create: bool = False) -> Json:
         """Checks an item and saves it; nothing is saved when a check fails. With `create`
@@ -506,6 +835,7 @@ class FakeServer:
         except Refused:
             return 200, {"id": memory_id, "deleted": False}
         self.remove(memory_id)
+        self.forgotten.add(memory_id)
         return 200, {"id": memory_id, "deleted": True}
 
     def ids(self, body: Json) -> list[str]:
@@ -524,6 +854,7 @@ class FakeServer:
             )
             if there and not body.get("dryRun"):
                 self.remove(memory_id)
+                self.forgotten.add(memory_id)
             results.append({"index": i, "id": memory_id, "deleted": there})
         return 200, {"results": results, "deleted": sum(x["deleted"] for x in results)}
 
@@ -842,6 +1173,7 @@ class Request:
         self.content = request.content
         self.default_namespace = request.headers.get("Knoggin-Namespace") or "default"
         self.create_namespace = request.headers.get("Knoggin-Create-Namespace") == "true"
+        self.has_key = "Authorization" in request.headers
 
     def query(self, name: str) -> str | None:
         value: str | None = self._r.url.params.get(name)

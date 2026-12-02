@@ -209,6 +209,8 @@ def _unnamed_reach(op: Op[Any], target: Target) -> bool:
     names its namespace is the caller's choice, which beats the scope."""
     if op.path == "/v1/memories/move":
         return not op.namespaces
+    if op.path.startswith(("/v1/snapshots", "/v1/restore", "/v1/account/")):
+        return True
     if op.method == "DELETE" and op.path.startswith("/v1/namespaces/"):
         return any(is_user_namespace(n) and n.lower() != target.namespace.lower() for n in op.namespaces)
     return False

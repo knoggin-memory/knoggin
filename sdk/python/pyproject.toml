@@ -111,3 +111,4 @@ exclude = ['^src/knoggin/(pydantic_ai|openai_agents|langchain|litellm|google_adk
 # `uv run --locked --group <framework> pytest tests/adapters/<framework>`.
 [tool.pytest.ini_options]
 testpaths = ["tests/unit", "tests/contract", "tests/test_openapi.py"]
+markers = ["snapshot: exercises snapshot and restore routes"]

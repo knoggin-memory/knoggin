@@ -46,6 +46,7 @@ BACKOFF_START = 0.5
 # Replaced in tests, so that retries do not wait.
 sleep: Callable[[float], None] = time.sleep
 async_sleep: Callable[[float], Any] = asyncio.sleep
+monotonic: Callable[[], float] = time.monotonic
 
 
 @dataclass
@@ -72,6 +73,17 @@ class Op(Generic[T]):
     """A read's answer for a namespace that does not exist yet."""
     empty_op: Callable[[str], Op[Any]] | None = None
     """Or the request to send instead, for an answer the client cannot make up alone."""
+    deadline: float | None = None
+    """A deadline shared with the operation waiting for this read."""
+
+
+def remaining(deadline: float | None) -> float:
+    if deadline is None:
+        return float("inf")
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise KnogginTimeoutError("Timed out waiting for the restore")
+    return seconds
 
 
 def query(**values: Any) -> httpx.QueryParams:

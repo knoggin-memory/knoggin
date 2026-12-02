@@ -42,6 +42,7 @@ PAIRS: list[tuple[Callable[[Any], Any], str]] = [
     (lambda c: c.memories, "memories"),
     (lambda c: c.namespaces, "namespaces"),
     (lambda c: c.tags, "tags"),
+    (lambda c: c.snapshots, "snapshots"),
 ]
 
 

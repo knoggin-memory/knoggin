@@ -147,9 +147,32 @@ The model is called once. It is shown the conversation as data, never as instruc
 
 `client.ingest(...)` takes the same arguments and saves each memory at once, `supersede` for a replacement and `store` otherwise, and returns the saved memories. With `conversation_id`, each save's idempotency key comes from that ID, the number of messages, the memory's place in the answer and the namespace it lands in, so ingesting the same conversation at the same length again within 24 hours saves nothing new: a memory worded the same is answered as before, and one worded differently is skipped as already ingested. Without it every call saves again. A read-only key raises `PermissionDeniedError`.
 
+## Snapshots and credentials
+
+`client.session()` returns the connection's mode, store ID, and permissions. Use `session.can_write`
+to check for `memory:write`. For an API key, `session.app` and `session.shared` describe its app,
+`session.key_expires_at` gives its expiry, and `session.maker_left` tells you whether its maker can
+still manage keys for the shared app.
+
+`client.snapshots` opens the store selected by the credential. Any key can `list()` snapshots or
+read `restore_status()`. A write key can `create()` a snapshot, which returns `created=False` when
+the same manual snapshot already represents the store. To edit, keep, release, delete, undelete,
+restore, undo, or cancel, a key needs `snapshots:manage`.
+
+`restore(id)` and `restore(at=...)` wait for the result by default. Use `dry_run=True` to see the
+chosen snapshot, or `wait=False` to return after submitting a restore. The wait raises
+`RestoreFailed` with the server's reason if the restore fails, expires, or is cancelled, and
+`KnogginTimeoutError` if it is still in progress when the timeout expires.
+
+On the local owner's socket, `create`, `restore`, and `undo_restore` accept `scope="account"` for
+the account's private stores. Account creation starts a snapshot set and returns its ID and
+state. Account restore accepts a set ID or time, previews the selection, and returns the
+scope job and its store outcomes. Only the local owner can use `undo_forgets=True` through the
+SDK.
+
 ## Errors and retries
 
-Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError` (with the narrower `StorageFull` and `SnapshotLimit`, picked by `reason`), `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.
+Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError`, `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`. For `resource_exhausted`, reason `quota` raises `StorageFull` and reason `snapshot_limit` raises `SnapshotLimit`. Both inherit from `StoreUnavailableError`.
 
 When a forget answers, it has been saved. If saving fails, the forget answers `unavailable`; send it again with the same idempotency key, which the client's own retries do. This covers `forget`, `forget_many`, `namespaces.delete` and `forget_user`.
 

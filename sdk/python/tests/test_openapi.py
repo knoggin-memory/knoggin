@@ -32,6 +32,8 @@ SDK_FIELDS = {
 }
 # Fields the server always sends that a model may leave out, and why: `Recalled()` is an empty answer.
 OPTIONAL_HERE = {"Recalled": {"memories", "count"}}
+# The SDK exposes the connection's mode and credential, with personalStoreId as a fallback.
+PROJECTED_FIELDS = {"Session": {"mode", "credential", "personalStoreId"}}
 
 MODELS = [
     cls
@@ -69,6 +71,9 @@ def test_fields_match_the_schema(model: type[BaseModel]) -> None:
     model_required = {a for a, f in fields.items() if f.is_required()} | OPTIONAL_HERE.get(model.__name__, set())
     for schema_name in OTHER_NAMES.get(model.__name__, [model.__name__]):
         props, required = properties(SCHEMAS[schema_name])
+        if projected := PROJECTED_FIELDS.get(model.__name__):
+            props = {k: v for k, v in props.items() if k in projected}
+            required &= projected
         assert set(fields) == set(props), f"{model.__name__} vs {schema_name}"
         # What the model requires, the server always sends; what the server always sends and is never null, the model requires.
         assert model_required <= required, f"{model.__name__}: required here only"

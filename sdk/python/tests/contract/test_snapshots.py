@@ -1,0 +1,289 @@
+# SPDX-License-Identifier: Apache-2.0
+from __future__ import annotations
+
+import asyncio
+import os
+import time
+import uuid
+from datetime import datetime
+
+import pytest
+
+from knoggin import (
+    Client,
+    ConfigurationError,
+    ConflictError,
+    PermissionDeniedError,
+    Restore,
+    RestoreFailed,
+    ScopeRestore,
+    Snapshot,
+    SnapshotLimit,
+    SnapshotSet,
+    StorageFull,
+    StoreUnavailableError,
+)
+
+from ..daemon import Daemon, binary
+from .conftest import Live, Target, socket_client
+from .test_memories import wait_embedded
+
+pytestmark = pytest.mark.snapshot
+
+
+def test_session_names_the_connection_and_store(target: Target, via: str, request: pytest.FixtureRequest) -> None:
+    with target.client() as client:
+        session = client.session()
+        assert session.can_write
+        assert session.store_id
+        assert set(session.permissions) >= {"memory:read", "memory:write"}
+        if via != "url":
+            assert session.mode == "local"
+            assert (session.app, session.shared, session.key_expires_at, session.maker_left) == (None,) * 4
+            return
+        live: Live = request.getfixturevalue("live")
+        if live.daemon is not None:
+            assert session.mode == "local"
+            assert session.store_id == live.store_id
+            assert session.app == "sdk-contract"
+            assert session.shared is False
+            assert session.maker_left is False
+            assert session.key_expires_at is not None
+        else:
+            assert session.mode == "server"
+            if app := os.environ.get("KNOGGIN_TEST_SHARED_APP"):
+                assert session.app == app
+                assert session.shared is True
+                assert session.maker_left is True
+                assert session.key_expires_at == datetime.fromisoformat(os.environ["KNOGGIN_TEST_KEY_EXPIRES_AT"])
+                assert "snapshots:manage" in session.permissions
+            elif session.key_expires_at is None:
+                assert (session.app, session.shared, session.key_expires_at, session.maker_left) == (None,) * 4
+
+
+def test_snapshots_preview_restore_and_undo_preserve_the_right_memories(client: Client) -> None:
+    session = client.session()
+    snapshots = client.snapshots
+    original = client.memories.store("The first entry at the snapshot point")
+    wait_embedded(client, original.id)
+    point = snapshots.create("Before updating", "First entry")
+    assert isinstance(point, Snapshot)
+    assert point.created is True
+    assert point.kind == "manual" and point.store_id == session.store_id
+    assert point.name == "Before updating" and point.note == "First entry"
+    assert point.restore_bytes > 0 and point.storage.size_bytes > 0
+    same = snapshots.create()
+    assert isinstance(same, Snapshot)
+    assert same.id == point.id and same.created is False
+    assert any(s.id == point.id for s in snapshots.list())
+
+    if session.key_expires_at is not None:
+        for scoped_action in (
+            lambda: snapshots.create(scope="account"),
+            lambda: snapshots.restore(point.id, scope="account"),
+            lambda: snapshots.undo_restore(scope="account"),
+        ):
+            with pytest.raises(PermissionDeniedError):
+                scoped_action()
+    if session.credential is not None and session.credential.kind in ("api_key", "oauth"):
+        with pytest.raises(PermissionDeniedError) as refused:
+            snapshots.restore(point.id, undo_forgets=True)
+        assert "web UI" in refused.value.message and "knoggin restore --undo-forgets" in refused.value.message
+
+    if (
+        session.credential is not None
+        and session.credential.kind in ("api_key", "oauth")
+        and "snapshots:manage" not in session.permissions
+    ):
+        # An access token or a plain write key can create a snapshot and read its status.
+        for action in (
+            lambda: snapshots.update(point.id, name="Denied"),
+            lambda: snapshots.keep(point.id),
+            lambda: snapshots.release(point.id),
+            lambda: snapshots.delete(point.id),
+            lambda: snapshots.undelete(point.id),
+            lambda: snapshots.restore(point.id),
+            lambda: snapshots.cancel_restore(),
+        ):
+            with pytest.raises(PermissionDeniedError):
+                action()
+        return
+
+    with pytest.raises(ConfigurationError):
+        client.for_user("alice").snapshots.list()
+
+    edited = snapshots.update(point.id, name="First entry")
+    assert edited.name == "First entry" and edited.note == point.note
+    reset = snapshots.update(point.id, name=None, note=None)
+    assert reset.name_is_default and reset.note is None
+    kept = snapshots.keep(point.id)
+    assert kept.kept and kept.can_release_keep
+    released = snapshots.release(point.id)
+    assert not released.kept and released.released_keep
+
+    current = client.memories.store("The second entry after the snapshot point")
+    wait_embedded(client, current.id)
+    preview = snapshots.restore(at=point.taken_at, dry_run=True)
+    assert isinstance(preview, Restore)
+    assert preview.dry_run and preview.id is None and preview.target.snapshot == point.id
+    assert {m.id for m in client.memories.list()} == {current.id, original.id}
+
+    result = snapshots.restore(point.id)
+    assert isinstance(result, Restore)
+    assert result.state == "done" and result.before and result.id
+    assert result.totals.restored == 1
+    assert snapshots.restore_status() == result
+    assert [m.id for m in client.memories.list()] == [original.id]
+
+    undone = snapshots.undo_restore()
+    assert isinstance(undone, Restore)
+    assert undone.state == "done" and undone.undoes == result.id
+    assert {m.id for m in client.memories.list()} == {current.id, original.id}
+    assert snapshots.delete(point.id) is None
+    assert next(s for s in snapshots.list() if s.id == point.id).remove_because == "deleted"
+    assert snapshots.undelete(point.id).remove_because is None
+    with pytest.raises(ConflictError):
+        snapshots.cancel_restore()
+
+
+def test_async_client_checks_snapshot_read_and_session_contract(target: Target) -> None:
+    async def run() -> None:
+        async with target.async_client() as c:
+            assert (await c.session()).can_write
+            assert all(isinstance(s, Snapshot) for s in await c.snapshots.list())
+            existing = await c.snapshots.restore_status()
+            assert existing is None or isinstance(existing, Restore)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("backend", ["daemon", "fake"])
+def test_account_restore_previews_the_set_then_applies_and_undoes_it(
+    backend: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from knoggin.testing import fake
+
+    def exercise(c: Client, d: Daemon | None) -> None:
+        ns = f"ct-scope-{uuid.uuid4().hex[:10]}"
+        with c.with_options(namespace=ns) as scoped:
+            scoped.namespaces.create(ns)
+            first = scoped.memories.store("Access to the first account snapshot")
+            wait_embedded(scoped, first.id)
+            created = scoped.snapshots.create("My private stores", keep=True, scope="account")
+            assert isinstance(created, SnapshotSet)
+            assert created.scope.kind == "user" and created.name == "My private stores"
+            if d is not None:
+                for _ in range(100):
+                    report = d.control("GET", f"/v1/account/snapshots/{created.id}")
+                    assert report.status_code == 200, report.text
+                    if report.json()["state"] != "running":
+                        assert report.json()["state"] == "done", report.text
+                        assert report.json()["failed"] == 0, report.text
+                        break
+                    time.sleep(0.1)
+                else:
+                    pytest.fail(f"Account snapshot {created.id} never finished")
+
+            second = scoped.memories.store("Access added after the snapshot")
+            wait_embedded(scoped, second.id)
+            preview = scoped.snapshots.restore(created.id, dry_run=True, scope="account")
+            assert isinstance(preview, ScopeRestore)
+            assert preview.state == "done" and preview.dry_run and preview.target.set == created.id
+            assert {m.id for m in scoped.memories.list()} == {first.id, second.id}
+            result = scoped.snapshots.restore(created.id, scope="account")
+            assert isinstance(result, ScopeRestore)
+            assert result.state == "done" and result.preview and result.target.set == created.id
+            assert [m.id for m in scoped.memories.list()] == [first.id]
+            undone = scoped.snapshots.undo_restore(scope="account")
+            assert isinstance(undone, ScopeRestore)
+            assert undone.state == "done" and undone.undoes == result.id
+            assert {m.id for m in scoped.memories.list()} == {first.id, second.id}
+
+    if backend == "fake":
+        with fake() as f:
+            exercise(f.client, None)
+    else:
+        daemon: Daemon = request.getfixturevalue("daemon")
+        exe = binary()
+        assert exe is not None and daemon.proc.poll() is None
+        isolated = Daemon(exe)
+        try:
+            with socket_client(isolated, monkeypatch) as c:
+                exercise(c, isolated)
+        finally:
+            isolated.remove()
+
+
+def test_daemon_maps_snapshot_and_storage_caps_to_sdk_errors(daemon: Daemon, monkeypatch: pytest.MonkeyPatch) -> None:
+    exe = binary()
+    assert exe is not None and daemon.proc.poll() is None
+    limited = Daemon(exe, limits={"stored_bytes_per_user": "1048576", "kept_snapshots_per_store": "0"})
+    try:
+        with socket_client(limited, monkeypatch) as c:
+            m = c.memories.store("The snapshot that cannot be kept")
+            wait_embedded(c, m.id)
+            point = c.snapshots.create()
+            assert isinstance(point, Snapshot)
+            with pytest.raises(SnapshotLimit) as constrained:
+                c.snapshots.keep(point.id)
+            assert isinstance(constrained.value, StoreUnavailableError)
+            assert (constrained.value.status, constrained.value.reason) == (507, "snapshot_limit")
+
+            with pytest.raises(StorageFull) as full:
+                for i in range(200):
+                    c.memories.store(f"Storage allowance item {i}", full_text="x" * 60_000)
+            assert isinstance(full.value, StoreUnavailableError)
+            assert (full.value.status, full.value.reason) == (507, "quota")
+    finally:
+        limited.remove()
+
+
+def test_a_daemon_restore_of_an_unreadable_snapshot_raises_with_its_reason(
+    daemon: Daemon, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = binary()
+    assert exe is not None and daemon.proc.poll() is None
+    isolated = Daemon(exe)
+    try:
+        with socket_client(isolated, monkeypatch) as c:
+            old = c.memories.store("An earlier entry")
+            wait_embedded(c, old.id)
+            point = c.snapshots.create()
+            assert isinstance(point, Snapshot)
+            current = c.memories.store("An entry that a failed restore leaves in place")
+            wait_embedded(c, current.id)
+            # Break a payload while leaving its metadata and its file in the listing.
+            (file,) = (isolated.home / "data" / "stores" / point.store_id).glob(f"{point.id}.*")
+            with file.open("r+b") as contents:
+                contents.seek(-1, os.SEEK_END)
+                byte = contents.read(1)[0]
+                contents.seek(-1, os.SEEK_END)
+                contents.write(bytes([byte ^ 1]))
+            with pytest.raises(RestoreFailed) as failed:
+                c.snapshots.restore(point.id, timeout=10)
+            assert failed.value.reason == "snapshot_unreadable"
+            status = c.snapshots.restore_status()
+            assert status is not None and status.state == "failed" and status.reason == failed.value.reason
+            assert {m.id for m in c.memories.list()} == {old.id, current.id}
+    finally:
+        isolated.remove()
+
+
+def test_the_local_owner_can_restore_a_forgotten_memory(daemon: Daemon, monkeypatch: pytest.MonkeyPatch) -> None:
+    exe = binary()
+    assert exe is not None and daemon.proc.poll() is None
+    isolated = Daemon(exe)
+    try:
+        with socket_client(isolated, monkeypatch) as c:
+            memory = c.memories.store("A memory the owner may bring back")
+            wait_embedded(c, memory.id)
+            point = c.snapshots.create()
+            assert c.memories.forget(memory.id).deleted
+            assert not list(c.memories.list())
+            preview = c.snapshots.restore(point.id, dry_run=True, undo_forgets=True)
+            assert preview.brings_back_forgotten
+            result = c.snapshots.restore(point.id, undo_forgets=True)
+            assert result.state == "done" and result.brings_back_forgotten
+            assert [m.id for m in c.memories.list()] == [memory.id]
+    finally:
+        isolated.remove()

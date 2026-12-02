@@ -11,7 +11,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.alias_generators import to_camel
 
 from . import _render
@@ -48,7 +48,12 @@ __all__ = [
     "Recalled",
     "Reinforced",
     "Related",
+    "Restore",
+    "ScopeRestore",
+    "Session",
     "SimilarHit",
+    "Snapshot",
+    "SnapshotSet",
     "StoredMemory",
     "TagCount",
     "WouldChange",
@@ -60,6 +65,216 @@ EmbeddingState = Literal["ready", "pending", "failed", "none"]
 
 class _Model(BaseModel):
     model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True, frozen=True)
+
+
+class SessionApp(_Model):
+    name: str
+    shared: bool
+
+
+class SessionCredential(_Model):
+    kind: str
+    permissions: list[str]
+    store_id: str | None = None
+    expires_at: datetime | None = None
+    app: SessionApp | None = None
+    maker_left: bool | None = None
+
+
+class Session(_Model):
+    """The current connection's store and credential."""
+
+    mode: Literal["local", "server"]
+    credential: SessionCredential | None = None
+    personal_store_id: str | None = Field(default=None, exclude=True, repr=False)
+
+    @property
+    def store_id(self) -> str | None:
+        if self.credential is None:
+            return None
+        return self.credential.store_id or self.personal_store_id
+
+    @property
+    def app(self) -> str | None:
+        return self.credential.app.name if self.credential and self.credential.app else None
+
+    @property
+    def shared(self) -> bool | None:
+        if self.credential is None or "app" not in self.credential.model_fields_set:
+            return None
+        return self.credential.app.shared if self.credential.app is not None else False
+
+    @property
+    def permissions(self) -> list[str]:
+        return self.credential.permissions if self.credential else []
+
+    @property
+    def can_write(self) -> bool:
+        return "memory:write" in self.permissions
+
+    @property
+    def key_expires_at(self) -> datetime | None:
+        return self.credential.expires_at if self.credential else None
+
+    @property
+    def maker_left(self) -> bool | None:
+        return self.credential.maker_left if self.credential else None
+
+
+class WhoView(_Model):
+    kind: str
+    name: str | None = None
+
+
+class StorageView(_Model):
+    kind: str
+    size_bytes: int
+    based_on: str | None = None
+
+
+class Snapshot(_Model):
+    """A restore point for one store."""
+
+    id: str
+    store_id: str
+    name: str
+    name_is_default: bool
+    note: str | None = None
+    kind: str
+    taken_at: datetime
+    marked_at: datetime | None = None
+    restore_bytes: int
+    kept: bool
+    kept_by: WhoView | None = None
+    kept_at: datetime | None = None
+    can_release_keep: bool
+    release_removes: bool
+    released_keep: bool | None = None
+    created_by: WhoView | None = None
+    set_ids: list[str]
+    stays: str
+    stays_until: datetime | None = None
+    remove_because: str | None = None
+    holds_forgotten: bool
+    retained_because: list[str]
+    created: bool | None = None
+    storage: StorageView
+
+
+class ScopeView(_Model):
+    kind: str
+    id: str
+
+
+class SnapshotScopeView(_Model):
+    kind: str
+    id: str | None = None
+
+
+class SetFailedStore(_Model):
+    store_id: str
+    name: str
+    reason: str
+
+
+class SnapshotSet(_Model):
+    """The job that captures a set of restore points across an account."""
+
+    id: str
+    scope: SnapshotScopeView
+    name: str
+    name_is_default: bool
+    note: str | None = None
+    taken_at: datetime
+    created_by: WhoView
+    kept: bool
+    state: str
+    stores: int
+    failed: int
+    failed_stores: list[SetFailedStore]
+    failure_version: str
+    next_failure_cursor: str | None = None
+    pending_keep: bool | None = None
+    stays_until: datetime | None = None
+
+
+class RestorePick(_Model):
+    id: str
+    taken_at: datetime | None = None
+
+
+class RestoreTarget(_Model):
+    snapshot: str
+
+
+class RestoreTotals(_Model):
+    stores: int
+    restored: int
+    waiting: int
+    unchanged: int
+    skipped: int
+    failed: int
+
+
+class RestoreStore(_Model):
+    store_id: str
+    name: str
+    snapshot: RestorePick
+    state: str
+    reason: str | None = None
+
+
+class _RestoreJob(_Model):
+    state: str
+    dry_run: bool
+    reason: str | None = None
+    requested_by: WhoView
+    requested_at: datetime
+    finished_at: datetime | None = None
+    undoes: str | None = None
+    brings_back_forgotten: bool
+
+
+class Restore(_RestoreJob):
+    """The result of restoring a single store."""
+
+    id: str | None = None
+    scope: ScopeView
+    target: RestoreTarget
+    before: str | None = None
+    totals: RestoreTotals
+    stores: list[RestoreStore]
+
+
+class ScopeRestoreTarget(_Model):
+    set: str | None = None
+    at: datetime | None = None
+
+
+class ScopeRestoreTotals(RestoreTotals):
+    ready: int
+    skipped_by_reason: dict[str, int]
+
+
+class ScopeRestoreStore(_Model):
+    store_id: str
+    name: str
+    snapshot: RestorePick | None = None
+    state: str
+    reason: str | None = None
+    brings_back_forgotten: bool
+
+
+class ScopeRestore(_RestoreJob):
+    """The result of restoring an account, including each store's outcome."""
+
+    id: str
+    scope: SnapshotScopeView
+    target: ScopeRestoreTarget
+    preview: str | None = None
+    totals: ScopeRestoreTotals
+    stores: list[ScopeRestoreStore]
+    next_cursor: str | None = None
 
 
 class AccessEvent(_Model):

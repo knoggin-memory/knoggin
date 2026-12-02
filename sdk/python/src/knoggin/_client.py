@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
-from typing import Any, Concatenate, Literal, ParamSpec, Self, TypeVar, cast
+from typing import Any, Concatenate, Literal, ParamSpec, Self, TypeVar, cast, overload
 
 import httpx
 from pydantic import BaseModel
@@ -46,7 +46,18 @@ from ._transport import (
     wire,
 )
 from .errors import ConfigurationError, NotFoundError, WriteOutcomeUnknown
-from .models import ExtractedMemory, ImportResult, Memory, NamespaceDeleted, StoredMemory, TagCount
+from .models import (
+    ExtractedMemory,
+    ImportResult,
+    Memory,
+    NamespaceDeleted,
+    Restore,
+    ScopeRestore,
+    Snapshot,
+    SnapshotSet,
+    StoredMemory,
+    TagCount,
+)
 
 P = ParamSpec("P")
 T = TypeVar("T")
@@ -172,6 +183,95 @@ class Tags(_Part):
         return pages()
 
 
+class Snapshots(_Part):
+    """Capture, manage and restore points in time."""
+
+    list = _call(_ops.snapshots_list)
+    update = _call(_ops.snapshot_update)
+    keep = _call(_ops.snapshot_keep)
+    release = _call(_ops.snapshot_release)
+    delete = _call(_ops.snapshot_delete)
+    undelete = _call(_ops.snapshot_undelete)
+    cancel_restore = _call(_ops.restore_cancel)
+
+    @overload
+    def create(
+        self, name: str | None = None, note: str | None = None, *, keep: bool = False, scope: None = None
+    ) -> Snapshot: ...
+
+    @overload
+    def create(
+        self, name: str | None = None, note: str | None = None, *, keep: bool = False, scope: Literal["account"]
+    ) -> SnapshotSet: ...
+
+    def create(
+        self, name: str | None = None, note: str | None = None, *, keep: bool = False, scope: _ops.SnapshotScope = None
+    ) -> Snapshot | SnapshotSet:
+        """Captures a restore point, or starts a snapshot set for the account."""
+        return self._run(_ops.snapshot_create(name, note, keep=keep, scope=scope))
+
+    @overload
+    def restore(
+        self,
+        id: str | None = None,
+        *,
+        at: datetime | None = None,
+        dry_run: bool = False,
+        undo_forgets: bool = False,
+        wait: bool = True,
+        timeout: float = 180.0,
+        scope: None = None,
+    ) -> Restore: ...
+
+    @overload
+    def restore(
+        self,
+        id: str | None = None,
+        *,
+        at: datetime | None = None,
+        dry_run: bool = False,
+        undo_forgets: bool = False,
+        wait: bool = True,
+        timeout: float = 180.0,
+        scope: Literal["account"],
+    ) -> ScopeRestore: ...
+
+    def restore(
+        self,
+        id: str | None = None,
+        *,
+        at: datetime | None = None,
+        dry_run: bool = False,
+        undo_forgets: bool = False,
+        wait: bool = True,
+        timeout: float = 180.0,
+        scope: _ops.SnapshotScope = None,
+    ) -> Restore | ScopeRestore:
+        """Restores a snapshot, or the point at or before `at`. For an account, the ID names a snapshot set."""
+        return _flows.run(
+            self._client,
+            _flows.restore(
+                id, at=at, dry_run=dry_run, undo_forgets=undo_forgets, wait=wait, timeout=timeout, scope=scope
+            ),
+        )
+
+    @overload
+    def undo_restore(self, *, wait: bool = True, timeout: float = 180.0, scope: None = None) -> Restore: ...
+
+    @overload
+    def undo_restore(self, *, wait: bool = True, timeout: float = 180.0, scope: Literal["account"]) -> ScopeRestore: ...
+
+    def undo_restore(
+        self, *, wait: bool = True, timeout: float = 180.0, scope: _ops.SnapshotScope = None
+    ) -> Restore | ScopeRestore:
+        """Undoes the latest restore, identified by its ID."""
+        return _flows.run(self._client, _flows.undo_restore(wait=wait, timeout=timeout, scope=scope))
+
+    def restore_status(self) -> Restore | None:
+        """Reads this store's last restore, if there is one."""
+        return _flows.run(self._client, _flows.restore_status())
+
+
 class Client(_Runner):
     """A Knoggin client. Without `base_url` it talks to the local daemon over its Unix socket.
 
@@ -217,6 +317,7 @@ class Client(_Runner):
         self.memories = Memories(self)
         self.namespaces = Namespaces(self)
         self.tags = Tags(self)
+        self.snapshots = Snapshots(self)
 
     def with_options(
         self,
@@ -234,6 +335,7 @@ class Client(_Runner):
         return copy
 
     context = _call(_ops.context)
+    session = _call(_ops.session)
 
     def for_user(self, id: str) -> Self:
         """The same client, pinned to one end user's memory: namespace `knoggin.user_namespace(id)`.
@@ -420,9 +522,10 @@ class Client(_Runner):
         while True:
             self._wire.check(self._settings)
             headers = {**request_headers(self._settings), **extra, **attempt.request_headers()}
+            timeout = min(self._settings.timeout, _transport.remaining(op.deadline))
             try:
                 r = self._http.request(
-                    op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=self._settings.timeout
+                    op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=timeout
                 )
             except httpx.TransportError as e:
                 again, wait = attempt.outcome(None, no_answer(e, self._settings))
@@ -432,4 +535,4 @@ class Client(_Runner):
                 again, wait = attempt.outcome(r, None)
             if not again:
                 raise attempt.failure()
-            _transport.sleep(wait)
+            _transport.sleep(min(wait, _transport.remaining(op.deadline)))
