@@ -53,6 +53,8 @@ use uuid::Uuid;
 /// How the rig's broker is set up.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
+    /// The broker uses the shipped mixed-mode rules.
+    pub mixed: bool,
     /// Links point at the blob route.
     pub one_host: bool,
     /// Load a master key set that can unwrap old files and wraps with a new key.
@@ -72,6 +74,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            mixed: false,
             one_host: true,
             rotated_keys: false,
             upload_bytes_per_hour: u64::MAX,
@@ -292,7 +295,11 @@ impl Rig {
         };
         let peers = PeerLimits::new(clock.clock());
         let config = BrokerConfig {
-            maintenance: knoggin_server::testing::hosted_maintenance(),
+            maintenance: if options.mixed {
+                Default::default()
+            } else {
+                knoggin_server::testing::hosted_maintenance()
+            },
             secret: secret.clone(),
             leases: leases.clone(),
             meta: knoggin_state::Meta::new(db.clone()),

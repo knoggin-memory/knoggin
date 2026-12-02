@@ -270,7 +270,7 @@ impl SnapshotPlace for RouterPlace {
             StoreVerb::Save => self.save(&record, record.slot()).await,
             StoreVerb::Compact => Err(ApiError::invalid_argument(
                 "full",
-                "On a server, use knoggin admin full-copy.",
+                knoggin_http::edge::snapshots::HOSTED_FULL_COPY_UNAVAILABLE,
             )),
             // In the middle of a slot change the old holder may still have the store open:
             // it is closed there too, as the broker lets nobody open the store before. A

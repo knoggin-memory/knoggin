@@ -788,6 +788,7 @@ impl StoreBackend for RouterBackend {
 
     async fn save(&self, store: StoreId, snapshot: SealedSnapshot) -> Result<(), BackendError> {
         self.may_ask(store)?;
+        let deferred_forget = self.deferred_forget(store);
         let leftover = self.pending().get(&store).cloned();
         if let Some(pending) = leftover {
             let same_name = pending.name == snapshot.name;
@@ -885,7 +886,7 @@ impl StoreBackend for RouterBackend {
             Ok(_) => Err(BackendError::Unavailable),
             Err(e) => Err(e),
         };
-        if prev.is_none() && matches!(written, Err(BackendError::Unavailable)) {
+        if deferred_forget && prev.is_none() && matches!(written, Err(BackendError::Unavailable)) {
             // A direct bucket PUT bypasses the broker. Tell it why the outstanding
             // cleanup failed, without replacing the original save error.
             if self

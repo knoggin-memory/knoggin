@@ -276,7 +276,7 @@ impl Admin {
     ) -> Result<Vec<(StoreId, Uuid)>, AdminError> {
         if !self.maintenance.enabled() {
             return Err(AdminError::Refused(
-                "Hosted full copy is unavailable while older writers are eligible.".into(),
+                knoggin_http::edge::snapshots::HOSTED_FULL_COPY_UNAVAILABLE.into(),
             ));
         }
         let ids = match store {

@@ -462,6 +462,62 @@ async fn links_point_straight_at_the_bucket_without_one_host() {
 }
 
 #[tokio::test]
+async fn refused_standalone_uploads_report_to_the_broker_only_with_maintenance_enabled() {
+    for mixed in [true, false] {
+        let rig = Rig::start(Options {
+            mixed,
+            one_host: false,
+            ..Options::default()
+        })
+        .await;
+        let a = rig.account().await;
+        let c = rig.container(quick()).await;
+        let g = rig.generation();
+        rig.lease(a.slot(), &c, g).await;
+        c.claim(a.slot(), g, settings(600, GIB)).await;
+        let (status, _, saved) = c
+            .forward(
+                a.user,
+                a.store,
+                Method::POST,
+                "/v1/memories",
+                r#"{"summary":"to forget"}"#,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let memory = saved["id"].as_str().unwrap();
+        rig.storage.set_fault(Fault::Answer(503)).await.unwrap();
+        let (status, headers, body) = c
+            .forward(
+                a.user,
+                a.store,
+                Method::DELETE,
+                &format!("/v1/memories/{memory}"),
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers["retry-after"], "1");
+        assert_eq!(reason(&body), ("unavailable".into(), "not_saved".into()));
+        assert!(snapshots(&rig, a.store).is_empty());
+        let record = rig.stores.get(a.store).await.unwrap().unwrap().value;
+        assert!(record.newest.is_none());
+        assert_eq!(record.forget_epoch, 0);
+        assert!(record.rebase.is_none());
+        assert!(
+            knoggin_state::Meta::new(rig.db.clone())
+                .system_jobs()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let path = knoggin_server::broker::api::paths::full_copy_write_failed(a.store);
+        assert_eq!(rig.broker_calls.lock().unwrap().contains(&path), !mixed);
+    }
+}
+
+#[tokio::test]
 async fn an_unreadable_newest_upload_falls_back_and_a_missing_newest_locks() {
     let rig = Rig::start(Options::default()).await;
     let a = rig.account().await;
@@ -1362,6 +1418,87 @@ async fn store_call(
     .unwrap();
     let (status, _, body) = c.call(Method::POST, paths::STORE, body, None).await;
     (status, body)
+}
+
+#[tokio::test]
+async fn ordinary_park_retries_until_a_queryless_mixed_restore_finishes() {
+    use knoggin_server::link::api::StoreVerb;
+    use knoggin_state::record::RestoreState;
+
+    let rig = Rig::start(Options {
+        mixed: true,
+        ..Options::default()
+    })
+    .await;
+    let sibling = rig.account().await;
+    let target = Account {
+        user: sibling.user,
+        store: rig.app(sibling.user, "Restore target").await,
+    };
+    let mut c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(sibling.slot(), &c, g).await;
+    c.claim(sibling.slot(), g, settings(600, GIB)).await;
+    assert_eq!(c.save(target, "restore me").await, StatusCode::CREATED);
+    assert_eq!(
+        store_call(&c, target.store, StoreVerb::Close).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(c.save(sibling, "warm sibling").await, StatusCode::CREATED);
+    rig.stores
+        .update(target.user, target.store, |r| {
+            r.ask_restore(r.newest.unwrap(), false, false, rig.clock.now())
+                .unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+
+    rig.storage.set_fault(Fault::Stall).await.unwrap();
+    {
+        let opening = store_call(&c, target.store, StoreVerb::Open);
+        tokio::pin!(opening);
+        tokio::select! {
+            result = &mut opening => panic!("the held open answered: {result:?}"),
+            held = eventually(SECONDS, || async {
+                rig.storage.stalled() > 0 && c.status().await.opening.contains(&target.store)
+            }) => assert!(held),
+        }
+        // Let the request disappear while its background load is still in flight.
+    }
+    assert_eq!(c.status().await.idle_seconds, 0);
+    assert_eq!(
+        c.save(sibling, "served during the restore").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(c.park(ParkReason::Drain).await, StatusCode::ACCEPTED);
+    assert!(
+        eventually(SECONDS, || async {
+            c.status().await.state == ContainerPhase::Parking
+        })
+        .await
+    );
+    assert!(
+        eventually(SECONDS, || async {
+            c.status().await.state == ContainerPhase::Claimed
+        })
+        .await
+    );
+    assert!(!c.ended());
+    rig.storage.set_fault(Fault::None).await.unwrap();
+    assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
+
+    let record = rig.stores.get(target.store).await.unwrap().unwrap().value;
+    assert_eq!(record.last_restore.unwrap().state, RestoreState::Done);
+    let record = rig.stores.get(sibling.store).await.unwrap().unwrap().value;
+    assert_eq!(record.memory_count, 2);
+    assert!(
+        knoggin_state::Meta::new(rig.db.clone())
+            .system_jobs()
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// A store locked because its newest snapshot does not fit the memory budget is restored to

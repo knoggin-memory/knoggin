@@ -76,6 +76,10 @@ pub enum StoreVerb {
     Compact,
 }
 
+/// Why a hosted deployment in mixed mode refuses explicit full copies.
+pub const HOSTED_FULL_COPY_UNAVAILABLE: &str =
+    "Hosted full copy is unavailable while older writers are eligible.";
+
 /// Where a mode keeps a store's snapshots, and how it saves, closes and opens one store.
 #[async_trait]
 pub trait SnapshotPlace: Send + Sync {
@@ -97,7 +101,7 @@ pub trait SnapshotPlace: Send + Sync {
     async fn compact(&self, _store: StoreId) -> Result<SnapshotName, ApiError> {
         Err(ApiError::invalid_argument(
             "full",
-            "On a server, use knoggin admin full-copy.",
+            HOSTED_FULL_COPY_UNAVAILABLE,
         ))
     }
 
@@ -444,7 +448,7 @@ fn snapshot_verb(edge: &EdgeState, full: Option<bool>) -> Result<StoreVerb, ApiE
     if edge.inner().config.role != Role::Local {
         return Err(ApiError::invalid_argument(
             "full",
-            "On a server, use knoggin admin full-copy.",
+            HOSTED_FULL_COPY_UNAVAILABLE,
         ));
     }
     Ok(StoreVerb::Compact)

@@ -299,17 +299,14 @@ async fn store_call(State(s): S, Query(query): Query<StoreCallQuery>, body: Body
             }
         }
         StoreVerb::Open | StoreVerb::Compact => {
-            if query.job.is_none() {
-                if query.request.is_some() || query.cold {
-                    return ApiError::unavailable(2).into_response();
-                }
-                // A mixed router uses the predecessor's request-scoped open.
-                return open_or_compact(&s, &claim, call, query).await;
+            if query.job.is_none() && (query.request.is_some() || query.cold) {
+                return ApiError::unavailable(2).into_response();
             }
             let Some(guard) = s.begin_maintenance(query.job, id) else {
                 return ApiError::unavailable(2).into_response();
             };
-            // Register before checking the phase and before claiming the durable admission.
+            // Even an ordinary open can outlive its request. Count it before checking for
+            // parking. A job ID also requires an admission from the broker.
             if s.phase() == Phase::Parking {
                 return parking();
             }
