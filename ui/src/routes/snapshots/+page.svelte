@@ -6,7 +6,7 @@
   import { DropdownMenu } from 'bits-ui';
   import { createQuery } from '@tanstack/svelte-query';
   import { goto } from '$app/navigation';
-  import { page } from '$app/state';
+  import { navigating, page } from '$app/state';
   import Screen from '$lib/components/Screen.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
   import Banner from '$lib/components/Banner.svelte';
@@ -29,7 +29,7 @@
   const asked = $derived(page.url.searchParams.get('store'));
   const requested = $derived(asked === null ? store.id : isStoreId(asked) ? asked.toLowerCase() : null);
   let replacingStoreLink = $state<string | null>(null);
-  const id = $derived(asked !== null && asked === replacingStoreLink ? session.value?.personalStoreId ?? null : requested);
+  const id = $derived(replacingStoreLink === page.url.href ? session.value?.personalStoreId ?? null : requested);
   const stores = storesQuery(undefined, () => id);
   const current = $derived(stores.data?.find((s) => s.id === id));
   const storeName = $derived(current?.kind === 'personal' ? 'Personal store' : (current?.name ?? 'This store'));
@@ -58,27 +58,34 @@
   let lastShared: Store | undefined;
   let lastLost = store.lostStoreId;
   $effect(() => {
+    if (replacingStoreLink !== null || navigating.to) return;
     const newlyLost = store.lostStoreId !== lastLost;
     lastLost = store.lostStoreId;
-    if (replacingStoreLink !== null) return;
     // An operator may still reach snapshots of a store that is no longer in their switcher.
     if (asked !== null && newlyLost && lastLost && lastLost === requested && !session.isAdmin) {
       clearStoreLink();
       return;
     }
-    if (lastShared?.id !== id) lastShared = undefined;
+    const target = id;
+    if (lastShared?.id !== target) lastShared = undefined;
     if (current?.shared) lastShared = current;
-    const wasShared = lastShared?.id === id;
-    const removed = !session.isAdmin && wasShared && stores.isSuccess && !current;
-    if (!id || id === session.value?.personalStoreId || (!accessFailure && !removed)) return;
-    store.gone(removed || accessFailure?.code === 'not_found', id, current?.name ?? (wasShared ? lastShared?.name : undefined));
+    if (!target || target === session.value?.personalStoreId) return;
+    const removed = !session.isAdmin && !!lastShared && stores.isSuccess && !current;
+    // Only a store we knew by this ID can have lost access. A first 404 for an
+    // unknown link belongs to the normal Retry path, as does a transient error.
+    const known = target === store.id || !!current || !!lastShared || list.isRefetchError;
+    const lostAccess = accessFailure?.code === 'not_found' && known;
+    // Wait for a fresh result when revisiting a link whose cached request failed.
+    const confirmedFailure = list.isFetchedAfterMount && (lostAccess || accessFailure?.code === 'store_deleting');
+    if (!removed && !confirmedFailure) return;
+    const name = current?.name ?? lastShared?.name;
     if (asked !== null) clearStoreLink();
+    store.gone(removed || lostAccess, target, name);
   });
   function clearStoreLink() {
-    if (asked === null || replacingStoreLink === asked) return;
-    const old = asked;
+    const old = page.url.href;
     replacingStoreLink = old;
-    const url = new URL(page.url.href);
+    const url = new URL(old);
     url.searchParams.delete('store');
     void goto(url, { replace: true, reset: false, state: page.state }).finally(() => {
       if (replacingStoreLink === old) replacingStoreLink = null;
