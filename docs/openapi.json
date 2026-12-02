@@ -9255,7 +9255,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/Timestamp",
-                "description": "When the caller was added; `null` for the owner."
+                "description": "When the caller was directly added to the app, if applicable."
               },
               {
                 "type": "null"
@@ -9266,7 +9266,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/UserId",
-                "description": "Who added the caller to the app; `null` for the owner."
+                "description": "Who directly added the caller to the app, if anyone."
               },
               {
                 "type": "null"
@@ -9302,6 +9302,13 @@
                 "type": "null"
               }
             ]
+          },
+          "deletedWithOwner": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "This shared app was marked for deletion with its owner's account."
           },
           "id": {
             "$ref": "#/components/schemas/StoreId"
@@ -9495,7 +9502,7 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/Timestamp",
-                      "description": "When the caller was added; `null` for the owner."
+                      "description": "When the caller was directly added to the app, if applicable."
                     },
                     {
                       "type": "null"
@@ -9506,7 +9513,7 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/UserId",
-                      "description": "Who added the caller to the app; `null` for the owner."
+                      "description": "Who directly added the caller to the app, if anyone."
                     },
                     {
                       "type": "null"
@@ -9542,6 +9549,13 @@
                       "type": "null"
                     }
                   ]
+                },
+                "deletedWithOwner": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "This shared app was marked for deletion with its owner's account."
                 },
                 "id": {
                   "$ref": "#/components/schemas/StoreId"

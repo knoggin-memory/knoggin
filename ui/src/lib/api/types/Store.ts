@@ -13,6 +13,10 @@ import type { UserId } from "./UserId";
  */
 export type Store = { id: StoreId, kind: StoreKind, name: string, createdAt: string, memoryCount: number, lastWriteAt: string | null, lastWriteClient: string | null, namespaceCount: number, status: StoreLifecycle, deletedAt: string | null, deleteAfter: string | null, 
 /**
+ * This shared app was marked for deletion with its owner's account.
+ */
+deletedWithOwner?: boolean, 
+/**
  * Served by a container of its own on a server.
  */
 isolated: boolean, 
@@ -38,7 +42,7 @@ shared: boolean,
  */
 owner: StoreOwner, 
 /**
- * Who added the caller to the app; `null` for the owner.
+ * Who directly added the caller to the app, if anyone.
  */
 addedBy: UserId | null, 
 /**
@@ -46,7 +50,7 @@ addedBy: UserId | null,
  */
 addedByName?: string, 
 /**
- * When the caller was added; `null` for the owner.
+ * When the caller was directly added to the app, if applicable.
  */
 addedAt: string | null, 
 /**
