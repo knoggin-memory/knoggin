@@ -194,7 +194,9 @@ test('two people share an app, manage access and hand it over', async ({ browser
   await expect(bo).toHaveURL(/\/snapshots\?view=recent#points$/);
   expect(await bo.evaluate(() => history.length)).toBe(beforeRemoval);
   await expect(bo.getByRole('button', { name: /Personal.*Switch store/i })).toBeVisible();
-  await expect(bo.getByText('Personal store', { exact: true })).toBeVisible();
+  await expect(bo.locator('header').getByText('Personal store', { exact: true })).toBeVisible();
+  await expect(bo.getByRole('group', { name: 'Snapshot scope' })
+    .getByRole('button', { name: 'Personal store', exact: true, pressed: true })).toBeVisible();
   await expect.poll(() => readPersonalSnapshots).toBe(true);
   await expect(bo.getByRole('row', { name: /Before the second memory/ })).toHaveCount(0);
   await bo.getByRole('link', { name: 'Health', exact: true }).click();

@@ -3557,3 +3557,135 @@ async fn the_admin_snapshot_list_prints_the_restore_path() {
     let list = admin.snapshots(a.store, 7).await.unwrap();
     assert_eq!(list["items"][0]["chain"], serde_json::Value::Null);
 }
+
+#[tokio::test]
+async fn an_operator_can_restore_and_undo_one_users_scope_with_no_router() {
+    use knoggin_server::admin::ScopeOperation;
+    use knoggin_state::snapshots::SnapshotScope;
+
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let b = rig.account().await;
+    rig.clock.advance(2 * 3_600_000);
+    let now = rig.clock.now();
+    let older = SnapshotName::new(1, 1).unwrap();
+    let newest = SnapshotName::new(1, 2).unwrap();
+    for user in [a, b] {
+        for (name, at) in [(older, now - 3_600_000), (newest, now)] {
+            rig.storage.insert(
+                &names::snapshot_key(user.store, name),
+                vec![1; 10],
+                Timestamp::from_millis(at),
+            );
+        }
+        rig.stores
+            .update(user.user, user.store, |r| {
+                r.newest = Some(newest.into());
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+    let scope = SnapshotScope::User(a.user);
+    let list = admin.scope_snapshots(scope, 7).await.unwrap();
+    assert_eq!(list["stores"].as_array().unwrap().len(), 1);
+    assert_eq!(list["stores"][0]["storeId"], serde_json::json!(a.store));
+    assert_eq!(
+        list["stores"][0]["items"][0]["path"],
+        names::snapshot_key(a.store, newest)
+    );
+
+    let run = admin
+        .restore_scope(
+            scope,
+            ScopeOperation::At(Timestamp::from_millis(now - 1_800_000)),
+            NO_FLAGS,
+            7,
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["totals"]["waiting"], 1, "{run}");
+    let id = run["id"].as_str().unwrap().parse().unwrap();
+    let first = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    let second = rig.stores.get(b.store).await.unwrap().unwrap().value;
+    assert_eq!(target_of(&first), Some(older));
+    assert_eq!(first.last_restore.unwrap().scope_restore, Some(id));
+    assert!(second.last_restore.is_none());
+
+    let undo = admin
+        .restore_scope(scope, ScopeOperation::Undo(id), NO_FLAGS, 7)
+        .await
+        .unwrap();
+    assert_eq!(undo["stores"][0]["state"], "cancelled");
+    rig.clock.advance(3_600_001);
+    let replay = admin
+        .restore_scope(scope, ScopeOperation::Undo(id), NO_FLAGS, 7)
+        .await
+        .unwrap();
+    assert_eq!(replay["id"], undo["id"]);
+    assert_eq!(replay["stores"][0]["state"], "cancelled");
+    let r = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(r.last_restore.unwrap().state, RestoreState::Cancelled);
+}
+
+#[tokio::test]
+async fn an_offline_scope_forget_override_reports_the_online_path_without_a_child() {
+    use knoggin_server::admin::ScopeOperation;
+    use knoggin_state::record::PendingPurge;
+    use knoggin_state::snapshots::SnapshotScope;
+
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let account = rig.account().await;
+    rig.clock.advance(3_600_000);
+    let now = rig.clock.now();
+    let older = SnapshotName::new(1, 1).unwrap();
+    let newer = SnapshotName::new(1, 2).unwrap();
+    for (name, at) in [(older, now - 60_000), (newer, now)] {
+        rig.storage.insert(
+            &names::snapshot_key(account.store, name),
+            vec![1],
+            Timestamp::from_millis(at),
+        );
+    }
+    rig.stores
+        .update(account.user, account.store, |r| {
+            r.newest = Some(newer.into());
+            r.pending_purges.push(PendingPurge {
+                first: newer.into(),
+                below: newer.into(),
+                due_ms: Some(now + 60_000),
+                last_epoch: 1,
+            });
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let result = admin
+        .restore_scope(
+            SnapshotScope::User(account.user),
+            ScopeOperation::At(Timestamp::from_millis(now - 30_000)),
+            RestoreFlags {
+                undo_forgets: true,
+                below_floor: false,
+            },
+            7,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["totals"]["failed"], 1, "{result}");
+    assert_eq!(
+        result["stores"][0]["reason"],
+        "forget_override_requires_online_restore"
+    );
+    assert!(
+        result["stores"][0]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("running server")
+    );
+    let record = rig.stores.get(account.store).await.unwrap().unwrap().value;
+    assert!(record.last_restore.is_none());
+    assert!(record.restore.is_none());
+}

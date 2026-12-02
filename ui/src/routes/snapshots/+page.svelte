@@ -1,7 +1,5 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
-<!-- Snapshots of one store: the current store, or `?store=<id>`. Snapshot now, keep, rename,
-     notes, delete with its 24-hour undo, and restore with cancel and undo. Every action is
-     a control route; a restore polls the list until it ends. -->
+<!-- The selected store, a person's private stores, or the whole server. -->
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
   import { createQuery } from '@tanstack/svelte-query';
@@ -14,6 +12,7 @@
   import Icon from '$lib/components/Icon.svelte';
   import LoadFailed from '$lib/components/LoadFailed.svelte';
   import Loading from '$lib/components/Loading.svelte';
+  import SnapshotScopes from '$lib/components/SnapshotScopes.svelte';
   import { ApiError, del, get, patch, post } from '$lib/api/client';
   import type { Restore, Snapshot, SnapshotList, Store } from '$lib/api/shapes';
   import { queryClient } from '$lib/query';
@@ -27,6 +26,13 @@
 
   const DAY = 86_400_000;
   const asked = $derived(page.url.searchParams.get('store'));
+  const user = $derived(page.url.searchParams.get('user'));
+  const allStores = $derived(user === null && page.url.searchParams.get('scope') === 'account');
+  const server = $derived(user === null && page.url.searchParams.get('scope') === 'server');
+  const scoped = $derived(user !== null || allStores || server);
+  const scopeAllowed = $derived(allStores || (!session.local && session.isAdmin && (server || (user !== null && isStoreId(user)))));
+  const scopeBase = $derived(user !== null ? `/v1/users/${encodeURIComponent(user)}` : server ? '/v1/admin' : '/v1/account');
+  const maySeeAccount = $derived(session.local ? !session.remoteLocal : !!session.value?.signedIn);
   const requested = $derived(asked === null ? store.id : isStoreId(asked) ? asked.toLowerCase() : null);
   let replacingStoreLink = $state<string | null>(null);
   const id = $derived(replacingStoreLink === page.url.href ? session.value?.personalStoreId ?? null : requested);
@@ -44,7 +50,7 @@
     return {
       queryKey: ['snapshots', target],
       queryFn: () => get<SnapshotList>(`/v1/stores/${target}/snapshots`),
-      enabled: !!target,
+      enabled: !!target && !scoped,
       refetchInterval: (q: { state: { data?: SnapshotList } }) => (running(q.state.data?.restore) ? 1_000 : false),
     };
   });
@@ -54,11 +60,11 @@
       && (failure.code === 'not_found' || failure.code === 'store_deleting')
       && queryClient.getQueryState(['snapshots', id])?.error === failure ? failure : null;
   });
-  const canManage = $derived(!!id && can.manage && !accessFailure);
+  const canManage = $derived(!scoped && !!id && can.manage && !accessFailure);
   let lastShared: Store | undefined;
   let lastLost = store.lostStoreId;
   $effect(() => {
-    if (replacingStoreLink !== null || navigating.to) return;
+    if (scoped || replacingStoreLink !== null || navigating.to) return;
     const newlyLost = store.lostStoreId !== lastLost;
     lastLost = store.lostStoreId;
     // An operator may still reach snapshots of a store that is no longer in their switcher.
@@ -310,7 +316,7 @@
         {#if s.stays !== 'latest'}
           <button type="button" class="btn-secondary btn-small" disabled={busyId === s.id || running(restore)} onclick={() => show('restore', s)}>Restore</button>
         {/if}
-        {#if s.kept}
+        {#if s.canReleaseKeep}
           <button type="button" class="btn-secondary btn-small" disabled={busyId === s.id} onclick={() => release(s)}>Stop keeping</button>
         {:else}
           <button type="button" class="btn-secondary btn-small" disabled={busyId === s.id} onclick={() => keep(s)}>Keep</button>
@@ -340,6 +346,16 @@
 {/snippet}
 
 <Screen title="Snapshots">
+  {#if maySeeAccount || (session.isAdmin && !session.local)}
+    <div class="segmented scope-switch" role="group" aria-label="Snapshot scope">
+      <button type="button" aria-pressed={!scoped} onclick={() => void goto(asked ? `/snapshots?store=${encodeURIComponent(asked)}` : '/snapshots')}>{storeName}</button>
+      {#if maySeeAccount}<button type="button" aria-pressed={allStores && user === null} onclick={() => void goto('/snapshots?scope=account')}>All my stores</button>{/if}
+      {#if session.isAdmin && !session.local}<button type="button" aria-pressed={server && user === null} onclick={() => void goto('/snapshots?scope=server')}>Whole server</button>{/if}
+    </div>
+  {/if}
+  {#if scoped}
+    {#key scopeBase}<SnapshotScopes base={scopeBase} {server} {user} allowed={scopeAllowed} />{/key}
+  {:else}
   <PageHeader title="Snapshots" meta={storeName} />
   <div class="toolbar">
     <p class="lede">{SNAPSHOTS.intro(days(retention))}</p>
@@ -422,6 +438,7 @@
       </div>
     {/if}
   {/if}
+  {/if}
 </Screen>
 
 <Dialog bind:open={() => open && dialogAllowed, (next) => (open = next)} {title} alert={mode === 'delete' || mode === 'release'}>
@@ -496,6 +513,7 @@
 </Dialog>
 
 <style>
+  .scope-switch { margin-bottom: 1rem; }
   .name {
     display: block;
     font-weight: var(--weight-medium);

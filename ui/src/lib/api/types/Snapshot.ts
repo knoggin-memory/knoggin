@@ -27,7 +27,15 @@ restoreBytes: number,
 /**
  * Someone keeps it until they stop.
  */
-kept: boolean, keptBy: WhoView | null, keptAt: string | null, 
+kept: boolean, 
+/**
+ * The caller can release an independent keep. Set holds are managed through their set.
+ */
+canReleaseKeep: boolean, 
+/**
+ * Whether this release request removed an independent keep.
+ */
+releasedKeep?: boolean, keptBy: WhoView | null, keptAt: string | null, 
 /**
  * Kept, and once the caller stops keeping it nothing else holds it: it is then removed
  * 24 hours later.

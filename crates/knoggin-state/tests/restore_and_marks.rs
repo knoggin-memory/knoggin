@@ -464,10 +464,13 @@ fn marks_that_protect_nothing_are_dropped() {
     r.mark_of(n(1, 6), T0).unwrap().delete_due_ms = Some(T0 + DAY);
     r.keep(n(1, 4), keeper(user), 50, T0).unwrap();
     r.note_forget(n(1, 5), 1, T0);
-    assert_eq!(r.kept_bytes, 60);
+    assert_eq!(r.kept_bytes, 50);
+    let timed = r.marks.iter().find(|m| m.name == n(1, 2)).unwrap();
+    assert!(timed.kept_at(T0));
+    assert_eq!(timed.counted_bytes, 0);
     r.drop_spent_marks(T0 + MIN);
     assert_eq!(r.marks.len(), 4);
-    // An hour on the set's keep ends: its bytes go, and its mark with them.
+    // The timed keeper's mark goes without affecting the independently kept point.
     r.drop_spent_marks(T0 + HOUR);
     assert_eq!(r.kept_bytes, 50);
     assert!(r.marks.iter().all(|m| m.name != n(1, 2)));
@@ -533,7 +536,9 @@ fn a_keep_after_an_expired_keeper_counts_only_the_live_keep() {
         ..keeper(KeeperId::Set(Uuid::now_v7()))
     };
     r.keep(n(1, 4), set, 10, T0).unwrap();
-    assert_eq!(r.kept_bytes, 10);
+    assert_eq!(r.kept_bytes, 0);
+    assert!(r.marks[0].kept_at(T0));
+    assert!(!r.marks[0].counts_at(T0));
     // The set's time is over, and no writer dropped it yet.
     let user = KeeperId::User(UserId::from_uuid(Uuid::now_v7()));
     r.keep(n(1, 4), keeper(user), 50, T0 + 2 * HOUR).unwrap();

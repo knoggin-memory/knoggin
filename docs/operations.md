@@ -143,6 +143,14 @@ A restore takes effect when the store is next opened. Only one waits at a time; 
 
 A restore itself deletes nothing, so you can undo it: `admin restore --store <id> --undo <restore id>` (the ID of the store's last restore) restores what the store held before it, unless that brings a forget back into force. That is the snapshot the store was opened from or last saved, also an upload a stopped container never committed and the next open loaded. It is kept for `retention.days` after the restore (`retainedBecause` `before_restore`), for the three most recent restores of a store. If the chosen snapshot cannot be read (`snapshot_unreadable`), is too large for the container (`out_of_memory`), is from a newer build (`format_too_new`) or its master key is gone (`key_unavailable`), the restore fails with that reason and the store opens from its newest snapshot; pick another.
 
+## Snapshots and restores across stores
+
+**All my stores** covers your personal store and your private apps. Shared apps have links to their own Snapshots screens. An administrator can open a user's scope from **Users** or choose **Whole server** to include shared apps.
+
+A set saves each store within the seconds the pass takes. Before restoring a set or a time, review the preview's actual point for each store and confirm within an hour. The run skips any store whose pick changed after the preview. Closed stores normally wait until they next open. If the router stops during the restore or its undo, use **Resume** in **Restores**. A confirmed run can resume with the same plan after the preview's confirmation window closes.
+
+If the router is down, use `knoggin admin snapshots --user <id>` or `--all` to inspect the stored points and see which stores were skipped. `knoggin admin restore --user <id> --at <time>` and `knoggin admin restore --all --at <time>` schedule a restore for each eligible store. Use `--undo <restore id>` in place of `--at` to cancel waiting restores and undo completed ones that have had no later restore. The requests take effect when the stores next open. A scope restore that brings forgotten memories back needs to open the store immediately. The offline command reports those stores individually and directs you to the running server's Snapshots screen.
+
 ## Bring a deleted snapshot back from bucket versions
 
 Only on AWS with `undelete_days` above 0 ([Deploy on AWS](deploy-aws.md#restore)), and only for about that many days after the delete. Use operator credentials: the bucket policy keeps both Knoggin roles away from old versions.

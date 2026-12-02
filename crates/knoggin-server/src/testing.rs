@@ -469,6 +469,8 @@ pub struct StubControl {
     pub exit_on_park: AtomicBool,
     /// Never answer a `park` call.
     pub hang_park: AtomicBool,
+    /// Stores to report as open in the status response.
+    pub stores: Mutex<Vec<crate::link::api::StoreReport>>,
     /// Bytes of hostile `status` bodies handed to the connection so far.
     pub status_sent: Arc<AtomicUsize>,
     /// `park` calls with the router token, so far.
@@ -490,6 +492,7 @@ impl Default for StubControl {
             exit_on_park: AtomicBool::new(true),
             hang_park: AtomicBool::new(false),
             status_sent: Arc::new(AtomicUsize::new(0)),
+            stores: Mutex::new(Vec::new()),
             parks: AtomicUsize::new(0),
             warnings: Mutex::new(Vec::new()),
             parking: Mutex::new(None),
@@ -642,7 +645,7 @@ async fn status(State(s): State<Stub>, headers: HeaderMap) -> Response {
             build: s.build.clone(),
             idle_seconds: 0,
             model: model(),
-            stores: vec![],
+            stores: s.control.stores.lock().unwrap().clone(),
             opening: vec![],
             locks: vec![],
             snapshot_failures: 0,

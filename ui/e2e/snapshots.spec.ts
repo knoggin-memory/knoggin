@@ -142,6 +142,7 @@ const snap = (store: string, id: string, name: string, over: Record<string, unkn
   markedAt: null,
   restoreBytes: 2048,
   kept: false,
+  canReleaseKeep: false,
   keptBy: null,
   keptAt: null,
   releaseRemoves: false,
@@ -158,7 +159,7 @@ const snap = (store: string, id: string, name: string, over: Record<string, unkn
 const listOf = (store: string) => ({
   items: [
     snap(store, '0000000001-0000000050', `Latest of ${store}`, { stays: 'latest', retainedBecause: ['newest'] }),
-    snap(store, '0000000001-0000000040', `Kept of ${store}`, { kept: true, keptBy: { kind: 'local', name: null }, keptAt: '2026-11-30T14:31:00Z', stays: 'kept', releaseRemoves: true }),
+    snap(store, '0000000001-0000000040', `Kept of ${store}`, { kept: true, canReleaseKeep: true, keptBy: { kind: 'local', name: null }, keptAt: '2026-11-30T14:31:00Z', stays: 'kept', releaseRemoves: true }),
   ],
   folded: [{ hour: HOUR, count: 1 }],
   pendingForget: null,
@@ -244,4 +245,188 @@ test('a crafted store link builds no request, folds belong to their store, and s
   await expect(ask.getByText(/^Nothing else holds this snapshot\. It will be removed on /)).toBeVisible();
   await ask.getByRole('button', { name: 'Cancel' }).click();
   expect(asked.filter((p) => p.includes('/v1/stores/') && !p.startsWith(`/v1/stores/${A}`) && !p.startsWith(`/v1/stores/${B}`) && /\/snapshots|\/restore/.test(p))).toEqual([]);
+});
+
+test('a set-only hold shows its name and leaves the independent Keep action', async ({ page }) => {
+  await page.route(`**/v1/stores/${A}/snapshots`, (route) => route.fulfill({ json: {
+    ...listOf(A),
+    items: [snap(A, '0000000001-0000000050', 'Snapshot held by a set', {
+      kept: true, keptBy: { kind: 'set', name: 'Project archive' }, stays: 'latest',
+    })],
+    folded: [],
+  } }));
+  await open(page, `/snapshots?store=${A}`);
+  const row = page.getByRole('row', { name: 'Snapshot held by a set' });
+  await expect(row.getByText('Kept', { exact: true })).toHaveAttribute('title', 'Kept as part of Project archive');
+  await expect(row.getByRole('button', { name: 'Stop keeping' })).toHaveCount(0);
+  await expect(row.getByRole('button', { name: 'Keep', exact: true })).toBeVisible();
+});
+
+test('scope restore previews a set and requires the exact confirmation', async ({ page }) => {
+  test.setTimeout(120_000);
+  const d = daemon();
+  const appName = `Scope notes ${run}`;
+  const app = (await api<{ id: string }>(d, 'POST', '/v1/stores', { name: appName })).body.id;
+  const headers = { 'Knoggin-Store': app };
+  await api(d, 'POST', '/v1/memories', { summary: `Before the set ${run}` }, headers);
+  const newest = async () => (await api<List>(d, 'GET', `/v1/stores/${app}/snapshots`)).body.items[0]?.id;
+  await expect.poll(newest, { timeout: 20_000 }).toBeTruthy();
+  const before = await newest();
+  const after = `After the set ${run}`;
+
+  await open(page, `/snapshots?store=${app}`);
+  const scope = page.getByRole('group', { name: 'Snapshot scope' });
+  await expect(scope.getByRole('button', { name: 'Whole server' })).toHaveCount(0);
+  await scope.getByRole('button', { name: 'All my stores' }).click();
+  const stores = page.getByRole('region', { name: 'Stores' });
+  await expect(stores.getByRole('link', { name: appName })).toHaveAttribute('href', `/snapshots?store=${app}`);
+  await page.getByRole('button', { name: 'Snapshot now' }).click();
+  const take = page.getByRole('dialog', { name: 'Snapshot now' });
+  const setName = `Before the changes ${run}`;
+  await take.getByLabel('Name').fill(setName);
+  await take.getByRole('button', { name: 'Snapshot now' }).click();
+  await expect(take).toBeHidden();
+  const sets = page.getByRole('region', { name: 'Snapshots of all stores' });
+  await expect(sets.getByText(setName)).toBeVisible();
+  await expect(sets.getByText('Taking snapshots…')).toHaveCount(0);
+
+  await api(d, 'POST', '/v1/memories', { summary: after }, headers);
+  await expect.poll(newest, { timeout: 20_000 }).not.toBe(before);
+  await page.getByRole('button', { name: 'Restore to a time…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Restore to a time' });
+  const date = dialog.getByRole('textbox', { name: 'Date and time', exact: true });
+  await expect(date).toHaveAttribute('min', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+  await expect(date).toHaveAttribute('max', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+  await expect(dialog.getByRole('button', { name: 'Preview' })).toBeDisabled();
+  await dialog.getByLabel('Snapshot set').selectOption({ label: setName });
+  await dialog.getByRole('button', { name: 'Preview' }).click();
+  const preview = dialog.getByRole('table', { name: 'Restore preview' });
+  await expect(preview.getByRole('row', { name: new RegExp(appName) })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+
+  const confirmation = dialog.getByRole('textbox', { name: 'Type restore to confirm' });
+  const apply = dialog.getByRole('button', { name: 'Restore 1 store', exact: true });
+  await expect(apply).toBeDisabled();
+  await confirmation.fill('Restore');
+  await expect(apply).toBeDisabled();
+  await confirmation.fill('restore ');
+  await expect(apply).toBeDisabled();
+  await confirmation.fill('restore');
+  await expect(apply).toBeEnabled();
+  await apply.click();
+  await expect(dialog).toBeHidden();
+  const results = page.getByRole('region', { name: 'Restores' });
+  await expect(results.getByText(/1 restored · 0 waiting .* 0 failed/).last()).toBeVisible({ timeout: 25_000 });
+  const summaries = async () => (await api<Memories>(d, 'GET', '/v1/memories', undefined, headers)).body.items.map((m) => m.summary);
+  await expect.poll(summaries).not.toContain(after);
+  await results.getByRole('button', { name: 'Undo restore' }).click();
+  await page.getByRole('alertdialog', { name: 'Undo restore?' }).getByRole('button', { name: 'Undo restore' }).click();
+  await expect.poll(summaries, { timeout: 25_000 }).toContain(after);
+});
+
+test('the server scope waits for its preview and requires the exact host name', async ({ page }) => {
+  const hostname = 'knoggin.example.test';
+  const user = 'c62175f3-d4b7-43e4-a978-4e7d563107a2';
+  const set = 'a60810f5-36be-418c-9e4f-c6b6c97a4e4f';
+  const preview = '688de89e-c15d-4c0a-83cd-f5c54f2ad58d';
+  const execution = '06563a6b-169f-4078-b017-9780b7095640';
+  const takenAt = new Date().toISOString();
+  const totals = { stores: 1, restored: 0, waiting: 0, ready: 1, unchanged: 0, skipped: 0, skippedByReason: {}, failed: 0 };
+  const job = {
+    id: preview, scope: { kind: 'server', id: null }, target: { set }, dryRun: true, state: 'done',
+    reason: null, requestedBy: { kind: 'server_admin', name: null }, requestedAt: takenAt, finishedAt: takenAt,
+    undoes: null, preview: null, bringsBackForgotten: false, totals,
+    stores: [{ storeId: A, name: 'Shared notes', state: 'ready', reason: null, bringsBackForgotten: false, snapshot: { id: '0000000001-0000000001', takenAt } }],
+    nextCursor: null,
+  };
+  const sets = [{ id: set, scope: job.scope, name: 'Before cleanup', nameIsDefault: false, note: null,
+    takenAt, createdBy: job.requestedBy, kept: true, state: 'done', stores: 1, failed: 0, failedStores: [], failureVersion: 'initial', nextFailureCursor: null, pendingKeep: null, staysUntil: null }];
+  let applied: unknown;
+  await page.route('**/v1/session', async (route) => {
+    const response = await route.fetch();
+    const original = await response.json();
+    await route.fulfill({ response, json: {
+      ...original, mode: 'server', signedIn: true, publicUrl: `https://${hostname}:8443`,
+      user: { ...original.user, id: user, isAdmin: true },
+    } });
+  });
+  await page.route(`**/v1/users/${user}/snapshots`, (route) => route.fulfill({ json: {
+    items: [], restores: [], stores: [{ storeId: A, name: 'Shared notes', shared: true, deleted: false, latest: null, snapshots: 0, kept: 0 }],
+  } }));
+  await page.route('**/v1/users', (route) => route.fulfill({ json: { items: [], nextCursor: null } }));
+  await page.route('**/v1/admin/snapshots', (route) => route.fulfill({ json: { items: sets, restores: [], stores: [] } }));
+  await page.route('**/v1/admin/restores', async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.dryRun) {
+      await route.fulfill({ status: 202, json: { ...job, state: 'running', stores: [] } });
+    } else {
+      applied = body;
+      await route.fulfill({ status: 202, json: { ...job, id: execution, dryRun: false, preview } });
+    }
+  });
+  await page.route(`**/v1/admin/restores/${preview}`, (route) => route.fulfill({ json: job }));
+  await page.route(`**/v1/admin/restores/${execution}`, (route) => route.fulfill({ json: { ...job, id: execution, dryRun: false, preview } }));
+
+  await open(page, `/snapshots?user=${user}`);
+  const shared = page.getByRole('region', { name: 'Stores' });
+  await expect(shared.getByRole('link', { name: 'Shared notes' })).toHaveAttribute('href', `/snapshots?store=${A}`);
+  await expect(shared.getByText('Restore from the app’s own screen')).toBeVisible();
+  await page.getByRole('button', { name: 'Whole server' }).click();
+  await page.getByRole('button', { name: 'Restore to a time…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Restore to a time' });
+  await dialog.getByLabel('Snapshot set').selectOption({ label: 'Before cleanup' });
+  await dialog.getByRole('button', { name: 'Preview' }).click();
+  await expect(dialog.getByRole('table').getByText('Shared notes')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+  const typed = dialog.getByRole('textbox', { name: `Type ${hostname} to confirm` });
+  const submit = dialog.getByRole('button', { name: 'Restore 1 store', exact: true });
+  await typed.fill('restore');
+  await expect(submit).toBeDisabled();
+  await typed.fill(`${hostname}:8443`);
+  await expect(submit).toBeDisabled();
+  await typed.fill(hostname);
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(dialog).toBeHidden();
+  expect(applied).toEqual({ set, preview });
+});
+
+test('failed store pages restart when another Keep changes the outcome', async ({ page }) => {
+  const id = 'a60810f5-36be-418c-9e4f-c6b6c97a4e4f';
+  const first = { storeId: A, name: 'Failed first', reason: 'quota' };
+  const second = { storeId: 'c62175f3-d4b7-43e4-a978-4e7d563107a2', name: 'Failed second', reason: 'quota' };
+  const replaced = { storeId: A, name: 'Failed in the new Keep', reason: 'snapshot_limit' };
+  const set = {
+    id, scope: { kind: 'user', id: A }, name: 'Before cleanup', nameIsDefault: false, note: null,
+    takenAt: new Date().toISOString(), createdBy: { kind: 'local', name: null }, kept: false,
+    state: 'done', stores: 1, failed: 3, failedStores: [first], failureVersion: 'first', nextFailureCursor: 'first-page',
+    pendingKeep: null, staysUntil: null,
+  };
+  let changed = false;
+  await page.route('**/v1/account/snapshots', (route) => route.fulfill({
+    json: {
+      items: [changed ? { ...set, failed: 1, failedStores: [replaced], failureVersion: 'second', nextFailureCursor: null } : set],
+      restores: [],
+      stores: [],
+    },
+  }));
+  await page.route(`**/v1/account/snapshots/${id}?failureCursor=*`, async (route) => {
+    if (new URL(route.request().url()).searchParams.get('failureCursor') === 'first-page') {
+      await route.fulfill({ json: { ...set, failedStores: [second], nextFailureCursor: 'second-page' } });
+    } else {
+      changed = true;
+      await route.fulfill({ status: 409, json: { error: { code: 'conflict', reason: 'set_failures_changed', message: 'The failed stores changed. Load the snapshot set again.' } } });
+    }
+  });
+  await open(page, '/snapshots?scope=account');
+  const names = page.getByRole('list', { name: 'Stores that failed' });
+  const more = page.getByRole('button', { name: 'More failed stores' });
+  await expect(names.getByRole('link', { name: first.name })).toBeVisible();
+  await more.click();
+  await expect(names.getByRole('link', { name: second.name })).toBeVisible();
+  await more.click();
+  await expect(names.getByRole('link', { name: replaced.name })).toBeVisible();
+  await expect(page.getByText('1 failed', { exact: true })).toBeVisible();
+  await expect(names.getByRole('link')).toHaveCount(1);
+  await expect(more).toHaveCount(0);
 });

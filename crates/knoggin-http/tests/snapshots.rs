@@ -45,6 +45,19 @@ enum PauseAt {
     AfterOwnerUsage(UserId),
     BeforeEvent(AppAction),
     BeforeRestoreSettlement(Uuid),
+    BeforeScopedChild(StoreId),
+    ObserveScopedChild(StoreId, Arc<Mutex<ChildAttempt>>),
+    AfterScopedChild(StoreId),
+    LostScopedChildReply(StoreId),
+    BeforeSetProgress(Uuid),
+    LostSetProgressReply(Uuid),
+    FailSetStoreList(UserId),
+}
+
+#[derive(Debug, Default)]
+struct ChildAttempt {
+    id: Option<Uuid>,
+    committed: Option<bool>,
 }
 
 impl PauseAt {
@@ -61,7 +74,27 @@ impl PauseAt {
                     item.sk == store.to_string()
                         && item.doc["kept_bytes"].as_u64().is_some_and(|b| b > 0)
                 }
-                Self::AfterOwnerUsage(_) => false,
+                Self::AfterOwnerUsage(_) | Self::FailSetStoreList(_) => false,
+                Self::BeforeScopedChild(store)
+                | Self::ObserveScopedChild(store, _)
+                | Self::AfterScopedChild(store)
+                | Self::LostScopedChildReply(store) => {
+                    item.sk == store.to_string()
+                        && item.doc["last_restore"]["scope_restore"].is_string()
+                }
+                Self::BeforeSetProgress(set) => {
+                    item.sk == set.to_string()
+                        && item.pk.starts_with("snapshot-sets#")
+                        && item.doc["state"] == "editing"
+                }
+                Self::LostSetProgressReply(set) => {
+                    item.sk == set.to_string()
+                        && item.pk.starts_with("snapshot-sets#")
+                        && item.doc["state"] == "editing"
+                        && writes.iter().any(|w| {
+                            matches!(w, Write::Put { item, .. } if item.pk.starts_with("set-failures#"))
+                        })
+                }
                 Self::BeforeRestoreSettlement(previous) => {
                     item.doc["restore"].is_null()
                         && item.doc["last_restore"]["id"] == json!(previous)
@@ -120,14 +153,20 @@ impl StateDb for PausingDb {
     ) -> Result<Vec<Item>, StateError> {
         let result = self.inner.query(pk, sk_prefix, limit, after).await;
         let pause = self.pause.lock().unwrap().take_if(|p| {
-            matches!(p.at, PauseAt::AfterOwnerUsage(user) if pk == format!("user-stores#{user}"))
+            matches!(p.at, PauseAt::AfterOwnerUsage(user) | PauseAt::FailSetStoreList(user)
+                if pk == format!("user-stores#{user}"))
         });
         if let Some(WritePause {
-            reached, resume, ..
+            at,
+            reached,
+            resume,
         }) = pause
         {
             reached.send(()).unwrap();
             resume.await.unwrap();
+            if matches!(at, PauseAt::FailSetStoreList(_)) {
+                return Err(StateError::Unavailable("could not list the stores".into()));
+            }
         }
         result
     }
@@ -146,15 +185,41 @@ impl StateDb for PausingDb {
         else {
             return self.inner.write(writes).await;
         };
-        if matches!(at, PauseAt::AfterEvent(_)) {
+        if matches!(
+            at,
+            PauseAt::AfterEvent(_)
+                | PauseAt::AfterScopedChild(_)
+                | PauseAt::LostScopedChildReply(_)
+                | PauseAt::LostSetProgressReply(_)
+        ) {
             self.inner.write(writes).await?;
             reached.send(()).unwrap();
             resume.await.unwrap();
+            if matches!(
+                at,
+                PauseAt::LostScopedChildReply(_) | PauseAt::LostSetProgressReply(_)
+            ) {
+                return Err(StateError::Unavailable(
+                    "lost the reply after committing the write".into(),
+                ));
+            }
             Ok(())
         } else {
+            if let PauseAt::ObserveScopedChild(store, attempt) = &at {
+                attempt.lock().unwrap().id = writes.iter().find_map(|w| match w {
+                    Write::Put { item, .. } if item.sk == store.to_string() => {
+                        serde_json::from_value(item.doc["last_restore"]["id"].clone()).ok()
+                    }
+                    _ => None,
+                });
+            }
             reached.send(()).unwrap();
             resume.await.unwrap();
-            self.inner.write(writes).await
+            let result = self.inner.write(writes).await;
+            if let PauseAt::ObserveScopedChild(_, attempt) = &at {
+                attempt.lock().unwrap().committed = Some(result.is_ok());
+            }
+            result
         }
     }
 
@@ -164,6 +229,56 @@ impl StateDb for PausingDb {
         limit: usize,
     ) -> Result<Vec<Item>, StateError> {
         self.inner.scan(after, limit).await
+    }
+}
+
+#[derive(Debug, Default)]
+struct SerialWrites {
+    lock: tokio::sync::Mutex<()>,
+    running_headers: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug)]
+struct SerialWriteDb {
+    db: PausingDb,
+    writes: Arc<SerialWrites>,
+}
+
+#[async_trait::async_trait]
+impl StateDb for SerialWriteDb {
+    async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
+        self.db.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<Item>, StateError> {
+        self.db.query(pk, prefix, limit, after).await
+    }
+
+    async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
+        if writes.iter().any(|w| {
+            matches!(w, Write::Put { item, .. }
+            if item.pk.starts_with("restores#") && item.doc["state"] == "running")
+        }) {
+            self.writes
+                .running_headers
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _guard = self.writes.lock.lock().await;
+        self.db.write(writes).await
+    }
+
+    async fn scan(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Item>, StateError> {
+        self.db.scan(after, limit).await
     }
 }
 
@@ -3163,4 +3278,1276 @@ async fn each_key_permission_reaches_its_own_snapshot_actions() {
     assert_eq!(r.json["requestedBy"]["kind"], "key");
     let r = call(&read, Method::GET, "/v1/restore", None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+}
+
+async fn scope_call(env: &EdgeEnv, method: Method, path: &str, body: Option<Value>) -> Resp {
+    env.local(method, &format!("/v1/account/{path}"), body)
+        .await
+}
+
+async fn finished_scope(env: &EdgeEnv, collection: &str, id: &Value) -> Value {
+    let path = format!("{collection}/{}", id.as_str().unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let result = scope_call(env, Method::GET, &path, None).await;
+            assert_eq!(result.status, StatusCode::OK, "{}", result.json);
+            if result.json["state"] != "running" {
+                assert_eq!(result.json["state"], "done", "{}", result.json);
+                return result.json;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn take_set(env: &EdgeEnv, keep: bool) -> Value {
+    let r = scope_call(env, Method::POST, "snapshots", Some(json!({"keep": keep}))).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    finished_scope(env, "snapshots", &r.json["id"]).await
+}
+
+async fn set_preview(env: &EdgeEnv, set: &Value) -> Value {
+    let r = scope_call(
+        env,
+        Method::POST,
+        "restores",
+        Some(json!({"set": set, "dryRun": true})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["state"], "done");
+    r.json
+}
+
+#[tokio::test]
+async fn two_sets_on_an_idle_store_survive_deleting_one() {
+    let env = EdgeEnv::clocked(|c| c.kept_snapshots_per_store = 1).await;
+    remember(&env, "one").await;
+    let point = saved(&env).await;
+    let timed = take_set(&env, false).await;
+    assert_eq!(timed["stores"], 1, "{timed}");
+    assert_eq!(list(&env).await["limits"]["kept"], 0);
+    let record = || async { env.stores.get(env.personal).await.unwrap().unwrap().value };
+    assert_eq!(record().await.kept_bytes, 0);
+    assert_eq!(item(&env, &point).await.unwrap()["kept"], false);
+    env.clock.advance(MINUTE + 1);
+    let first = take_set(&env, true).await;
+    let charged = record().await.kept_bytes;
+    assert!(charged > 0);
+    env.clock.advance(MINUTE + 1);
+    let second = take_set(&env, true).await;
+    assert_eq!(first["stores"], 1);
+    assert_eq!(second["failed"], 0);
+    assert_eq!(second["stores"], 1);
+    assert_eq!(record().await.kept_bytes, charged);
+    assert_eq!(list(&env).await["limits"]["kept"], 1);
+    assert_eq!(
+        item(&env, &point).await.unwrap()["setIds"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    let remove = scope_call(
+        &env,
+        Method::DELETE,
+        &format!("snapshots/{}", first["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(remove.status, StatusCode::NO_CONTENT, "{}", remove.json);
+    let row = item(&env, &point).await.unwrap();
+    assert_eq!(row["setIds"], json!([timed["id"], second["id"]]));
+    assert_eq!(row["kept"], true);
+    assert_eq!(record().await.kept_bytes, charged);
+
+    assert_eq!(
+        patch(&env, &point, json!({"kept": true})).await.status,
+        StatusCode::OK
+    );
+    let remove = scope_call(
+        &env,
+        Method::DELETE,
+        &format!("snapshots/{}", second["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(remove.status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        record().await.kept_bytes,
+        charged,
+        "the independent keep remains charged"
+    );
+    assert_eq!(item(&env, &point).await.unwrap()["kept"], true);
+    let remove = scope_call(
+        &env,
+        Method::DELETE,
+        &format!("snapshots/{}", timed["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(remove.status, StatusCode::NO_CONTENT);
+    assert_eq!(record().await.kept_bytes, charged);
+}
+
+#[tokio::test]
+async fn a_run_without_a_preview_is_refused() {
+    let env = env().await;
+    let r = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({"at": "2026-01-01T12:00:00Z"})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.json);
+    assert_eq!(r.json["error"]["field"], "preview");
+}
+
+#[tokio::test]
+async fn a_changed_pick_is_skipped() {
+    let env = env().await;
+    remember(&env, "before").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    assert_eq!(preview["totals"]["unchanged"], 1);
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "after").await;
+    saved(&env).await;
+    let r = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({"set": set["id"], "preview": preview["id"]})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let done = finished_scope(&env, "restores", &r.json["id"]).await;
+    assert_eq!(
+        done["totals"]["skippedByReason"]["changed_since_preview"],
+        1
+    );
+    assert_eq!(summaries(&env).await, ["after", "before"]);
+}
+
+#[tokio::test]
+async fn a_scope_restore_skips_stores_that_would_undo_a_forget() {
+    let env = env().await;
+    let memory = remember(&env, "forgotten").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    let r = env
+        .local(Method::DELETE, &format!("/v1/memories/{memory}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["deleted"], true);
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    assert_eq!(
+        preview["totals"]["skippedByReason"]["would_undo_forget"], 1,
+        "{preview}"
+    );
+    assert_eq!(preview["stores"][0]["bringsBackForgotten"], true);
+}
+
+#[tokio::test]
+async fn rights_are_checked_per_store_at_run_time() {
+    let env = env().await;
+    let app = env.app("Team notes").await;
+    let write = env
+        .call(
+            Arrival::Socket,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({"summary":"before"})),
+            &[("Knoggin-Store", &app.to_string())],
+        )
+        .await;
+    assert_eq!(write.status, StatusCode::CREATED);
+    env.host.save(app).await.unwrap();
+    env.backend.flush_store(app).await.unwrap();
+    let set = take_set(&env, true).await;
+    assert_eq!(set["stores"], 1, "{set}");
+    env.clock.advance(MINUTE + 1);
+    let write = env
+        .call(
+            Arrival::Socket,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({"summary":"after"})),
+            &[("Knoggin-Store", &app.to_string())],
+        )
+        .await;
+    assert_eq!(write.status, StatusCode::CREATED);
+    env.host.save(app).await.unwrap();
+    env.backend.flush_store(app).await.unwrap();
+    let preview = set_preview(&env, &set["id"]).await;
+    assert_eq!(preview["totals"]["ready"], 1, "{preview}");
+    env.stores
+        .update(env.user, app, |r| {
+            r.shared = true;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let r = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({"set": set["id"], "preview": preview["id"]})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let done = finished_scope(&env, "restores", &r.json["id"]).await;
+    assert_eq!(
+        done["totals"]["skippedByReason"]["changed_since_preview"], 1,
+        "{done}"
+    );
+    assert!(
+        env.stores
+            .get(app)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .last_restore
+            .is_none()
+    );
+    let list = scope_call(&env, Method::GET, "snapshots", None).await;
+    assert!(
+        list.json["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["storeId"] == json!(app) && row["shared"] == true)
+    );
+}
+
+#[tokio::test]
+async fn scope_undo_leaves_a_store_restored_again_even_to_the_same_point() {
+    let env = env().await;
+    remember(&env, "early").await;
+    let point = saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "later").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    assert_eq!(preview["totals"]["ready"], 1, "{preview}");
+    let body = json!({"set": set["id"], "preview": preview["id"]});
+    let r = scope_call(&env, Method::POST, "restores", Some(body.clone())).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let done = finished_scope(&env, "restores", &r.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    let again = scope_call(&env, Method::POST, "restores", Some(body)).await;
+    assert_eq!(again.json["id"], done["id"]);
+    env.clock.advance(10 * MINUTE);
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({"snapshot": point})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let last = finished(&env).await;
+    let r = scope_call(
+        &env,
+        Method::POST,
+        &format!("restores/{}/undo", done["id"].as_str().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED);
+    let undo = finished_scope(&env, "restores", &r.json["id"]).await;
+    assert_eq!(
+        undo["totals"]["skippedByReason"]["restored_again"], 1,
+        "{undo}"
+    );
+    assert_eq!(finished(&env).await["id"], last["id"]);
+}
+
+#[tokio::test]
+async fn an_interrupted_scope_restore_reuses_its_committed_store_results() {
+    use knoggin_state::snapshots::{JobState, SnapshotScope, SnapshotScopes};
+
+    let env = env().await;
+    remember(&env, "older").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "newer").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    let body = json!({"set": set["id"], "preview": preview["id"]});
+    let first = scope_call(&env, Method::POST, "restores", Some(body.clone())).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED);
+    let done = finished_scope(&env, "restores", &first.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+
+    let scopes = SnapshotScopes::new(env.db.clone(), env.fields.clone());
+    let scope = SnapshotScope::User(env.user);
+    let id = done["id"].as_str().unwrap().parse().unwrap();
+    let stored = scopes.restore(scope, id).await.unwrap().unwrap();
+    let mut interrupted = stored.value.clone();
+    interrupted.state = JobState::Running;
+    interrupted.finished_ms = None;
+    interrupted.totals = Default::default();
+    scopes
+        .save_restore(&interrupted, Some(&stored))
+        .await
+        .unwrap();
+    env.clock.advance(MINUTE + 1);
+    let status = scope_call(&env, Method::GET, &format!("restores/{id}"), None).await;
+    assert_eq!(status.json["state"], "interrupted");
+    let child_before = finished(&env).await["id"].clone();
+
+    let resumed = scope_call(&env, Method::POST, "restores", Some(body)).await;
+    assert_eq!(resumed.status, StatusCode::ACCEPTED, "{}", resumed.json);
+    assert_eq!(resumed.json["id"], done["id"]);
+    let completed = finished_scope(&env, "restores", &resumed.json["id"]).await;
+    assert_eq!(completed["totals"]["restored"], 1);
+    assert_eq!(finished(&env).await["id"], child_before);
+}
+
+async fn paused_scope_env() -> (EdgeEnv, Arc<Mutex<Option<WritePause>>>) {
+    paused_scope_env_over(None).await
+}
+
+async fn paused_scope_env_over(
+    writes: Option<Arc<SerialWrites>>,
+) -> (EdgeEnv, Arc<Mutex<Option<WritePause>>>) {
+    let pause = Arc::new(Mutex::new(None));
+    let env = EdgeEnv::clocked_over(
+        |_| {},
+        |inner| {
+            let db = PausingDb {
+                inner,
+                pause: pause.clone(),
+            };
+            match writes {
+                Some(writes) => Arc::new(SerialWriteDb { db, writes }),
+                None => Arc::new(db),
+            }
+        },
+    )
+    .await;
+    (env, pause)
+}
+
+#[derive(Clone, Copy)]
+enum PendingRace {
+    Heartbeat,
+    Takeover,
+    LockedHeartbeat,
+}
+
+async fn pending_scope_child(undo: bool, race: PendingRace) {
+    use knoggin_state::snapshots::{SnapshotScope, SnapshotScopes};
+    use std::sync::atomic::Ordering;
+
+    let serial =
+        matches!(race, PendingRace::LockedHeartbeat).then(|| Arc::new(SerialWrites::default()));
+    let (env, pause) = paused_scope_env_over(serial.clone()).await;
+    remember(&env, "in the set").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "after the set").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    let body = json!({"set": set["id"], "preview": preview["id"]});
+    let (path, request, original_child) = if undo {
+        let run = scope_call(&env, Method::POST, "restores", Some(body)).await;
+        assert_eq!(run.status, StatusCode::ACCEPTED);
+        let done = finished_scope(&env, "restores", &run.json["id"]).await;
+        assert_eq!(done["totals"]["restored"], 1, "{done}");
+        (
+            format!("restores/{}/undo", done["id"].as_str().unwrap()),
+            None,
+            serde_json::from_value(finished(&env).await["id"].clone()).unwrap(),
+        )
+    } else {
+        ("restores".into(), Some(body), None)
+    };
+
+    let first = Arc::new(Mutex::new(ChildAttempt::default()));
+    let (reached, resume) = WritePause::arm(
+        &pause,
+        PauseAt::ObserveScopedChild(env.personal, first.clone()),
+    );
+    let reply = scope_call(&env, Method::POST, &path, request.clone()).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.json);
+    wait_for_write(reached).await;
+    let id = serde_json::from_value(reply.json["id"].clone()).unwrap();
+    let scopes = SnapshotScopes::new(env.db.clone(), env.fields.clone());
+    let scope = SnapshotScope::User(env.user);
+    let before = scopes.restore(scope, id).await.unwrap().unwrap();
+    let first_child = first.lock().unwrap().id.unwrap();
+
+    let child_id = if matches!(race, PendingRace::Takeover) {
+        let winner = Arc::new(Mutex::new(ChildAttempt::default()));
+        let (won, proceed) = WritePause::arm(
+            &pause,
+            PauseAt::ObserveScopedChild(env.personal, winner.clone()),
+        );
+        env.clock.advance(MINUTE + 1);
+        let retry = scope_call(&env, Method::POST, &path, request.clone()).await;
+        assert_eq!(retry.status, StatusCode::ACCEPTED, "{}", retry.json);
+        assert_eq!(retry.json["id"], reply.json["id"]);
+        wait_for_write(won).await;
+        let current = scopes.restore(scope, id).await.unwrap().unwrap();
+        assert_ne!(current.value.worker, before.value.worker);
+
+        resume.send(()).unwrap();
+        for _ in 0..50 {
+            if first.lock().unwrap().committed.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(first.lock().unwrap().committed, Some(false));
+        assert!(scopes.pick(id, env.personal).await.unwrap().is_none());
+        let winner_id = winner.lock().unwrap().id.unwrap();
+        assert_ne!(winner_id, first_child);
+        proceed.send(()).unwrap();
+        winner_id
+    } else {
+        tokio::time::pause();
+        let requested = || {
+            serial
+                .as_ref()
+                .unwrap()
+                .running_headers
+                .load(Ordering::SeqCst)
+        };
+        let writes_before = serial.as_ref().map(|_| requested());
+        env.clock.advance(11_000);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let mut beat = scopes.restore(scope, id).await.unwrap().unwrap();
+        for _ in 0..50 {
+            if writes_before.map_or(beat.version > before.version, |n| requested() > n) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            beat = scopes.restore(scope, id).await.unwrap().unwrap();
+        }
+        tokio::time::resume();
+        if let Some(n) = writes_before {
+            assert!(requested() > n, "the heartbeat is queued behind the child");
+            assert_eq!(beat.version, before.version);
+        } else {
+            assert!(beat.version > before.version);
+            assert!(beat.value.heartbeat_ms > before.value.heartbeat_ms);
+        }
+        assert_eq!(beat.value.worker, before.value.worker);
+        resume.send(()).unwrap();
+        first_child
+    };
+
+    let done = finished_scope(&env, "restores", &reply.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    let pick = scopes.pick(id, env.personal).await.unwrap().unwrap();
+    assert_eq!(pick.restore, Some(child_id));
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    let child = record.last_restore.unwrap();
+    assert_eq!(child.id, child_id);
+    assert_eq!(child.undoes, original_child);
+    assert_eq!(child.scope_restore, Some(id));
+    assert_eq!(child.state, RestoreState::Done);
+    let retry = scope_call(&env, Method::POST, &path, request).await;
+    assert_eq!(retry.json["id"], reply.json["id"]);
+    assert_eq!(finished(&env).await["id"], json!(child_id));
+}
+
+#[tokio::test]
+async fn a_heartbeat_does_not_fence_the_workers_own_execute_or_undo() {
+    pending_scope_child(false, PendingRace::Heartbeat).await;
+    pending_scope_child(true, PendingRace::Heartbeat).await;
+}
+
+#[tokio::test]
+async fn a_takeover_fences_the_old_pending_execute_or_undo() {
+    pending_scope_child(false, PendingRace::Takeover).await;
+    pending_scope_child(true, PendingRace::Takeover).await;
+}
+
+#[tokio::test]
+async fn a_heartbeat_keeps_polling_a_child_that_holds_the_state_write_lock() {
+    pending_scope_child(false, PendingRace::LockedHeartbeat).await;
+    pending_scope_child(true, PendingRace::LockedHeartbeat).await;
+}
+
+#[tokio::test]
+async fn a_set_keeper_removed_at_the_store_write_cannot_authorize_a_restore() {
+    let (env, pause) = paused_scope_env().await;
+    remember(&env, "kept in a set").await;
+    let old = saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "newer").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    assert_eq!(preview["totals"]["ready"], 1, "{preview}");
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::BeforeScopedChild(env.personal));
+    let run = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({
+            "set": set["id"], "preview": preview["id"]
+        })),
+    )
+    .await;
+    assert_eq!(run.status, StatusCode::ACCEPTED, "{}", run.json);
+    wait_for_write(reached).await;
+    let path = format!("snapshots/{}", set["id"].as_str().unwrap());
+    let removed = scope_call(&env, Method::DELETE, &path, None).await;
+    assert_eq!(removed.status, StatusCode::NO_CONTENT, "{}", removed.json);
+    assert!(
+        env.backend
+            .files(env.personal)
+            .await
+            .unwrap()
+            .iter()
+            .any(|row| row.name.to_string() == old)
+    );
+    resume.send(()).unwrap();
+    let done = finished_scope(&env, "restores", &run.json["id"]).await;
+    assert_eq!(
+        done["totals"]["skippedByReason"]["changed_since_preview"], 1,
+        "{done}"
+    );
+    assert!(
+        env.stores
+            .get(env.personal)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .last_restore
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn confirmed_forget_restore_resumes_the_same_eager_child_after_preview_expiry() {
+    let (env, pause) = paused_scope_env().await;
+    let memory = remember(&env, "forgotten").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    let r = env
+        .local(Method::DELETE, &format!("/v1/memories/{memory}"), None)
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+    saved(&env).await;
+    env.host.close(env.personal).await.unwrap();
+    let preview = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({
+            "set": set["id"], "dryRun": true, "undoForgets": true
+        })),
+    )
+    .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.json);
+    assert_eq!(preview.json["totals"]["ready"], 1);
+    assert_eq!(preview.json["stores"][0]["bringsBackForgotten"], true);
+    let other_preview = set_preview(&env, &set["id"]).await;
+    let stale_set = Uuid::now_v7();
+    let at = env.clock.now();
+    env.stores
+        .update(env.user, env.personal, |r| {
+            r.keep(
+                r.newest.unwrap(),
+                Keeper {
+                    by: KeeperId::Set(stale_set),
+                    operator: false,
+                    at_ms: at,
+                    until_ms: Some(at + 1),
+                    request_id: None,
+                },
+                0,
+                at,
+            )
+            .unwrap();
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let charge = env
+        .stores
+        .get(env.personal)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .kept_bytes;
+    env.clock.advance(1);
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::AfterScopedChild(env.personal));
+    let body = json!({"set": set["id"], "preview": preview.json["id"], "undoForgets": true});
+    let first = scope_call(&env, Method::POST, "restores", Some(body.clone())).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.json);
+    wait_for_write(reached).await;
+    let record = || async { env.stores.get(env.personal).await.unwrap().unwrap().value };
+    let admitted = record().await;
+    assert_eq!(admitted.kept_bytes, charge);
+    assert!(
+        !admitted
+            .marks
+            .iter()
+            .flat_map(|m| &m.keepers)
+            .any(|k| k.by == KeeperId::Set(stale_set))
+    );
+    let child = record().await.last_restore.unwrap();
+    assert_eq!(child.state, RestoreState::Waiting);
+    assert!(child.undo_forgets);
+    env.clock.advance(HOUR + 1);
+    let refused = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({
+            "set": set["id"], "preview": other_preview["id"]
+        })),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.json);
+    let altered = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({
+            "set": set["id"], "preview": preview.json["id"]
+        })),
+    )
+    .await;
+    assert_eq!(altered.error(), Code::InvalidArgument, "{}", altered.json);
+    let retry = scope_call(&env, Method::POST, "restores", Some(body)).await;
+    assert_eq!(retry.status, StatusCode::ACCEPTED, "{}", retry.json);
+    assert_eq!(retry.json["id"], first.json["id"]);
+    let done = finished_scope(&env, "restores", &retry.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    let finished_child = record().await.last_restore.unwrap();
+    assert_eq!(
+        (finished_child.id, finished_child.state),
+        (child.id, RestoreState::Done)
+    );
+    resume.send(()).unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_scope_undo_reuses_its_child_and_leaves_a_later_restore_alone() {
+    let (env, pause) = paused_scope_env().await;
+    remember(&env, "earlier").await;
+    let older = saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "later").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    let run = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({
+            "set": set["id"], "preview": preview["id"]
+        })),
+    )
+    .await;
+    let done = finished_scope(&env, "restores", &run.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1);
+    let path = format!("restores/{}/undo", done["id"].as_str().unwrap());
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::AfterScopedChild(env.personal));
+    let first = scope_call(&env, Method::POST, &path, None).await;
+    wait_for_write(reached).await;
+    let record = || async { env.stores.get(env.personal).await.unwrap().unwrap().value };
+    let child = record().await.last_restore.unwrap();
+    assert_eq!(child.state, RestoreState::Waiting);
+    assert!(child.undoes.is_some());
+    env.clock.advance(HOUR + 1);
+    let retry = scope_call(&env, Method::POST, &path, None).await;
+    assert_eq!(retry.status, StatusCode::ACCEPTED, "{}", retry.json);
+    assert_eq!(retry.json["id"], first.json["id"]);
+    let done = finished_scope(&env, "restores", &retry.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    let finished_child = record().await.last_restore.unwrap();
+    assert_eq!(
+        (finished_child.id, finished_child.state),
+        (child.id, RestoreState::Done)
+    );
+    resume.send(()).unwrap();
+    env.clock.advance(10 * MINUTE);
+    let r = env
+        .local(
+            Method::POST,
+            &restore_path(&env),
+            Some(json!({"snapshot": older})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.json);
+    let unrelated = finished(&env).await;
+    let again = scope_call(&env, Method::POST, &path, None).await;
+    assert_eq!(again.json["id"], first.json["id"]);
+    assert_eq!(finished(&env).await["id"], unrelated["id"]);
+}
+
+#[tokio::test]
+async fn a_metadata_edit_preserves_an_interrupted_set_promotion_for_release() {
+    use knoggin_state::snapshots::{SetState, SnapshotScope, SnapshotScopes};
+    let (env, pause) = paused_scope_env().await;
+    remember(&env, "set point").await;
+    saved(&env).await;
+    let set = take_set(&env, false).await;
+    let id: Uuid = set["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("/v1/account/snapshots/{id}");
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::BeforeSetProgress(id));
+    // Release the initial Editing header, then stop the next write after keeper promotion.
+    let (promote, ()) = tokio::join!(
+        env.local(Method::PATCH, &path, Some(json!({"kept": true}))),
+        async {
+            wait_for_write(reached).await;
+            let (reached, finish) = WritePause::arm(&pause, PauseAt::BeforeSetProgress(id));
+            resume.send(()).unwrap();
+            wait_for_write(reached).await;
+            let scopes = SnapshotScopes::new(env.db.clone(), env.fields.clone());
+            let scope = SnapshotScope::User(env.user);
+            let pending = scopes.set(scope, id).await.unwrap().unwrap();
+            assert_eq!(pending.value.state, SetState::Editing);
+            assert_eq!(pending.value.pending_keep, Some(true));
+            let r = env.stores.get(env.personal).await.unwrap().unwrap().value;
+            assert!(
+                r.marks
+                    .iter()
+                    .flat_map(|m| &m.keepers)
+                    .any(|k| k.by == KeeperId::Set(id) && k.until_ms.is_none())
+            );
+
+            env.clock.advance(5 * MINUTE + 1);
+            let edited = env
+                .local(
+                    Method::PATCH,
+                    &path,
+                    Some(json!({"name": "Renamed in recovery"})),
+                )
+                .await;
+            assert_eq!(edited.status, StatusCode::OK, "{}", edited.json);
+            assert_eq!(edited.json["state"], "interrupted");
+            assert_eq!(edited.json["pendingKeep"], true);
+            assert_eq!(edited.json["name"], "Renamed in recovery");
+            finish.send(()).unwrap();
+        },
+    );
+    assert_ne!(promote.status, StatusCode::OK);
+    env.clock.advance(8 * 24 * HOUR);
+    let kept_set = env.local(Method::GET, &path, None).await;
+    assert_eq!(kept_set.status, StatusCode::OK, "{}", kept_set.json);
+    let released = env
+        .local(Method::PATCH, &path, Some(json!({"kept": false})))
+        .await;
+    assert_eq!(released.status, StatusCode::OK, "{}", released.json);
+    assert_eq!(released.json["failed"], 0);
+    let r = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!(r.kept_bytes, 0);
+    assert!(
+        !r.marks
+            .iter()
+            .flat_map(|m| &m.keepers)
+            .any(|k| k.by == KeeperId::Set(id))
+    );
+}
+
+#[tokio::test]
+async fn a_set_only_keep_is_named_and_a_one_store_release_does_not_claim_it() {
+    let env = env().await;
+    remember(&env, "set point").await;
+    let point = saved(&env).await;
+    let set = scope_call(
+        &env,
+        Method::POST,
+        "snapshots",
+        Some(json!({
+            "name": "Project archive", "keep": true
+        })),
+    )
+    .await;
+    let _ = finished_scope(&env, "snapshots", &set.json["id"]).await;
+    let path = format!("/v1/stores/{}/snapshots/{point}", env.personal);
+    let release = env
+        .local(Method::PATCH, &path, Some(json!({"kept": false})))
+        .await;
+    assert_eq!(release.status, StatusCode::OK, "{}", release.json);
+    assert_eq!(release.json["kept"], true);
+    assert_eq!(
+        release.json["keptBy"],
+        json!({"kind": "set", "name": "Project archive"})
+    );
+    assert_eq!(release.json["canReleaseKeep"], false);
+    assert_eq!(release.json["releasedKeep"], false);
+    let set_id = set.json["id"].as_str().unwrap();
+    let charged_bytes = release.json["restoreBytes"].as_u64().unwrap();
+    assert!(charged_bytes > 0);
+    let independent = env
+        .local(Method::PATCH, &path, Some(json!({"kept": true})))
+        .await;
+    assert_eq!(independent.json["canReleaseKeep"], true);
+    let release = env
+        .local(Method::PATCH, &path, Some(json!({"kept": false})))
+        .await;
+    assert_eq!(release.json["kept"], true);
+    assert_eq!(release.json["canReleaseKeep"], false);
+    assert_eq!(release.json["releasedKeep"], true);
+    assert_eq!(release.json["releaseRemoves"], false);
+    assert_eq!(release.json["setIds"], json!([set_id]));
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!(record.kept_bytes, charged_bytes);
+    let keepers: Vec<_> = record.marks.iter().flat_map(|m| &m.keepers).collect();
+    assert_eq!(keepers.len(), 1);
+    assert_eq!(keepers[0].by, KeeperId::Set(set_id.parse().unwrap()));
+}
+
+#[tokio::test]
+async fn refused_keep_is_not_kept_and_failed_names_are_pageable() {
+    let env = EdgeEnv::clocked(|c| c.kept_snapshots_per_store = 0).await;
+    remember(&env, "set point").await;
+    saved(&env).await;
+    for n in 0..101 {
+        env.stores
+            .create_app(
+                env.user,
+                knoggin_state::NewStore {
+                    id: StoreId::from_uuid(Uuid::now_v7()),
+                    name: Sensitive::new(format!("Empty app {n}")),
+                },
+                env.clock.now(),
+            )
+            .await
+            .unwrap();
+    }
+    // Wait on the header before asking the API to resolve the names in its first page.
+    use knoggin_state::snapshots::{SetState, SnapshotScope, SnapshotScopes};
+    let taken = scope_call(
+        &env,
+        Method::POST,
+        "snapshots",
+        Some(json!({"keep": false})),
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::ACCEPTED, "{}", taken.json);
+    let id = taken.json["id"].as_str().unwrap().parse().unwrap();
+    let scopes = SnapshotScopes::new(env.db.clone(), env.fields.clone());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let current = scopes
+                .set(SnapshotScope::User(env.user), id)
+                .await
+                .unwrap()
+                .unwrap();
+            if current.value.state == SetState::Done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let set = finished_scope(&env, "snapshots", &taken.json["id"]).await;
+    assert_eq!(set["failed"], 101, "{set}");
+    assert_eq!(set["failedStores"].as_array().unwrap().len(), 100);
+    let path = format!("snapshots/{}", set["id"].as_str().unwrap());
+    let next = scope_call(
+        &env,
+        Method::GET,
+        &format!(
+            "{path}?failureCursor={}",
+            set["nextFailureCursor"].as_str().unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.json);
+    assert_eq!(next.json["failed"], 101);
+    assert_eq!(next.json["failedStores"].as_array().unwrap().len(), 1);
+    assert!(next.json["nextFailureCursor"].is_null());
+    assert!(
+        next.json["failedStores"][0]["name"]
+            .as_str()
+            .unwrap()
+            .starts_with("Empty app ")
+    );
+    let refused = scope_call(&env, Method::PATCH, &path, Some(json!({"kept": true}))).await;
+    assert_eq!(refused.status, StatusCode::OK, "{}", refused.json);
+    assert_eq!(refused.json["failed"], 1);
+    assert_eq!(refused.json["kept"], false);
+    assert_eq!(refused.json["failedStores"][0]["name"], "Personal store");
+    assert_eq!(refused.json["failedStores"][0]["reason"], "snapshot_limit");
+    assert_ne!(refused.json["failureVersion"], set["failureVersion"]);
+    for cursor in [
+        set["nextFailureCursor"].as_str().unwrap(),
+        set["failedStores"][99]["storeId"].as_str().unwrap(),
+    ] {
+        let stale = scope_call(
+            &env,
+            Method::GET,
+            &format!("{path}?failureCursor={cursor}"),
+            None,
+        )
+        .await;
+        assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.json);
+        assert_eq!(stale.json["error"]["reason"], "set_failures_changed");
+    }
+    let restarted = scope_call(&env, Method::GET, &path, None).await;
+    assert_eq!(restarted.json["failed"], 1);
+    assert_eq!(restarted.json["failedStores"], refused.json["failedStores"]);
+}
+
+#[tokio::test]
+async fn interrupted_set_edits_leave_only_the_current_failure_rows() {
+    let pause = Arc::new(Mutex::new(None));
+    let env = EdgeEnv::clocked_over(
+        |c| c.kept_snapshots_per_store = 0,
+        |inner| {
+            Arc::new(PausingDb {
+                inner,
+                pause: pause.clone(),
+            })
+        },
+    )
+    .await;
+    remember(&env, "set point").await;
+    saved(&env).await;
+    let set = take_set(&env, false).await;
+    let id = serde_json::from_value(set["id"].clone()).unwrap();
+    let path = format!("snapshots/{id}");
+    let failures = format!("set-failures#{}", env.user);
+    let rows = || env.db.query(&failures, "", 10, None);
+    let mut previous = None;
+    for stop in [
+        PauseAt::LostSetProgressReply(id),
+        PauseAt::FailSetStoreList(env.user),
+    ] {
+        let (reached, resume) = WritePause::arm(&pause, stop);
+        let (reply, ()) = tokio::join!(
+            scope_call(&env, Method::PATCH, &path, Some(json!({"kept": true}))),
+            async {
+                wait_for_write(reached).await;
+                let current = rows().await.unwrap();
+                assert_eq!(current.len(), 1, "{current:?}");
+                assert_eq!(
+                    previous.get_or_insert_with(|| current[0].sk.clone()),
+                    &current[0].sk
+                );
+                resume.send(()).unwrap();
+            },
+        );
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            reply.json
+        );
+        env.clock.advance(5 * MINUTE + 1);
+        let live = scope_call(&env, Method::GET, &path, None).await;
+        assert_eq!(live.json["state"], "interrupted");
+        assert_eq!(live.json["failed"], 1);
+        assert_eq!(live.json["failedStores"][0]["reason"], "snapshot_limit");
+    }
+    let done = scope_call(&env, Method::PATCH, &path, Some(json!({"kept": true}))).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.json);
+    assert_eq!(done.json["state"], "done");
+    assert_eq!(done.json["kept"], false);
+    assert_eq!(done.json["failed"], 1);
+    assert_eq!(done.json["failedStores"][0]["name"], "Personal store");
+    let current = rows().await.unwrap();
+    assert_eq!(current.len(), 1);
+    assert_ne!(previous.as_ref(), Some(&current[0].sk));
+    assert!(current[0].expires_ms.is_some());
+    env.clock.advance(8 * 24 * HOUR);
+    assert!(rows().await.unwrap().is_empty());
+    assert_eq!(
+        scope_call(&env, Method::GET, &path, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_kept_sets_failure_rows_remain_until_removal() {
+    let env = env().await;
+    remember(&env, "kept point").await;
+    saved(&env).await;
+    let app = env.app("Empty store").await;
+    let set = take_set(&env, true).await;
+    let path = format!("snapshots/{}", set["id"].as_str().unwrap());
+    assert_eq!(set["kept"], true);
+    assert_eq!(set["failed"], 1);
+    assert_eq!(set["failedStores"][0]["storeId"], json!(app));
+    env.clock.advance(8 * 24 * HOUR);
+    let later = scope_call(&env, Method::GET, &path, None).await;
+    assert_eq!(later.json["failedStores"], set["failedStores"]);
+    assert_eq!(
+        scope_call(&env, Method::DELETE, &path, None).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let rows = env
+        .db
+        .query(&format!("set-failures#{}", env.user), "", 10, None)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
+}
+
+#[tokio::test]
+async fn an_app_rename_prunes_expired_set_keepers_without_listing_or_recharging() {
+    let env = env().await;
+    let app = env.app("Before cleanup").await;
+    let now = env.clock.now();
+    env.stores
+        .update(env.user, app, |r| {
+            let point = SnapshotName::new(1, 1).unwrap().into();
+            r.keep(
+                point,
+                Keeper {
+                    by: KeeperId::Local,
+                    operator: false,
+                    at_ms: now,
+                    until_ms: None,
+                    request_id: None,
+                },
+                20,
+                now,
+            )
+            .unwrap();
+            for target in [point, SnapshotName::new(1, 2).unwrap().into()] {
+                r.keep(
+                    target,
+                    Keeper {
+                        by: KeeperId::Set(Uuid::now_v7()),
+                        operator: false,
+                        at_ms: now,
+                        until_ms: Some(now + 10),
+                        request_id: None,
+                    },
+                    0,
+                    now,
+                )
+                .unwrap();
+            }
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    env.clock.advance(10);
+    env.place
+        .fail_listing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let renamed = env
+        .local(
+            Method::PATCH,
+            &format!("/v1/stores/{app}"),
+            Some(json!({"name":"After cleanup"})),
+        )
+        .await;
+    assert_eq!(renamed.status, StatusCode::OK, "{}", renamed.json);
+    assert!(
+        env.place
+            .fail_listing
+            .load(std::sync::atomic::Ordering::SeqCst)
+    );
+    let record = env.stores.get(app).await.unwrap().unwrap().value;
+    assert_eq!(record.kept_bytes, 20);
+    assert_eq!(record.marks.len(), 1);
+    assert_eq!(record.marks[0].keepers.len(), 1);
+    assert_eq!(record.marks[0].keepers[0].by, KeeperId::Local);
+}
+
+#[tokio::test]
+async fn a_partial_set_keep_reports_the_refusal_and_preserves_the_success_on_retry() {
+    let env = EdgeEnv::clocked(|c| c.kept_snapshots_per_store = 1).await;
+    remember(&env, "independently kept").await;
+    let old = saved(&env).await;
+    let r = env
+        .local(
+            Method::PATCH,
+            &format!("/v1/stores/{}/snapshots/{old}", env.personal),
+            Some(json!({"kept": true})),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "newer point for the set").await;
+    saved(&env).await;
+    let app = env.app("Notes").await;
+    let r = env
+        .call(
+            Arrival::Socket,
+            Method::POST,
+            "/v1/memories",
+            Some(json!({"summary": "app point"})),
+            &[("Knoggin-Store", &app.to_string())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    env.host.save(app).await.unwrap();
+    env.backend.flush_store(app).await.unwrap();
+
+    let set = take_set(&env, false).await;
+    assert_eq!(set["stores"], 2, "{set}");
+    let set_id: Uuid = set["id"].as_str().unwrap().parse().unwrap();
+    let path = format!("snapshots/{set_id}");
+    let mut previous = None;
+    for _ in 0..2 {
+        let kept = scope_call(&env, Method::PATCH, &path, Some(json!({"kept": true}))).await;
+        assert_eq!(kept.status, StatusCode::OK, "{}", kept.json);
+        assert_eq!(kept.json["kept"], true);
+        assert_eq!(kept.json["failed"], 1);
+        assert_eq!(kept.json["failedStores"][0]["storeId"], json!(env.personal));
+        let record = env.stores.get(app).await.unwrap().unwrap().value;
+        let keeper = *record
+            .marks
+            .iter()
+            .flat_map(|m| &m.keepers)
+            .find(|k| k.by == KeeperId::Set(set_id))
+            .unwrap();
+        assert!(keeper.until_ms.is_none());
+        if let Some(preserved) = previous {
+            assert_eq!(keeper, preserved);
+        }
+        previous = Some(keeper);
+    }
+}
+
+#[tokio::test]
+async fn a_scope_restore_recovers_the_exact_child_after_a_lost_write_reply() {
+    let (env, pause) = paused_scope_env().await;
+    remember(&env, "earlier").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "later").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::LostScopedChildReply(env.personal));
+    let body = json!({"set": set["id"], "preview": preview["id"]});
+    let run = scope_call(&env, Method::POST, "restores", Some(body)).await;
+    assert_eq!(run.status, StatusCode::ACCEPTED);
+    wait_for_write(reached).await;
+    let waiting = env
+        .stores
+        .get(env.personal)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .last_restore
+        .unwrap();
+    assert_eq!(waiting.state, RestoreState::Waiting);
+    resume.send(()).unwrap();
+    let done = finished_scope(&env, "restores", &run.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    assert_eq!(finished(&env).await["id"], json!(waiting.id));
+}
+
+#[tokio::test]
+async fn retry_renews_a_still_readable_linked_legacy_preview() {
+    use knoggin_state::Cond;
+
+    let (env, pause) = paused_scope_env().await;
+    remember(&env, "earlier").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "later").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    let preview_id = preview["id"].as_str().unwrap();
+    let legacy_expiry = env.clock.now() + HOUR;
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::AfterScopedChild(env.personal));
+    let body = json!({"set": set["id"], "preview": preview_id});
+    let first = scope_call(&env, Method::POST, "restores", Some(body.clone())).await;
+    assert_eq!(first.status, StatusCode::ACCEPTED, "{}", first.json);
+    wait_for_write(reached).await;
+    let header = (format!("restores#{}", env.user), preview_id.to_owned());
+    let pick = (
+        format!("restore-picks#{preview_id}"),
+        env.personal.to_string(),
+    );
+    let mut writes = Vec::new();
+    for (pk, sk) in [&header, &pick] {
+        let row = env.db.get(pk, sk).await.unwrap().unwrap();
+        let condition = Cond::Version(row.version);
+        writes.push(Write::put(row.expiring(Some(legacy_expiry)), condition));
+    }
+    env.db.write(writes).await.unwrap();
+    let waiting = env
+        .stores
+        .get(env.personal)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .last_restore
+        .unwrap();
+    env.clock.advance(HOUR - MINUTE);
+    let retry = scope_call(&env, Method::POST, "restores", Some(body.clone())).await;
+    assert_eq!(retry.status, StatusCode::ACCEPTED, "{}", retry.json);
+    assert_eq!(retry.json["id"], first.json["id"]);
+    let done = finished_scope(&env, "restores", &retry.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    assert_eq!(finished(&env).await["id"], json!(waiting.id));
+    resume.send(()).unwrap();
+
+    env.clock.advance(MINUTE + 1);
+    for (pk, sk) in [&header, &pick] {
+        let renewed = env.db.get(pk, sk).await.unwrap().unwrap();
+        assert!(renewed.expires_ms.unwrap() > legacy_expiry);
+    }
+    let late_retry = scope_call(&env, Method::POST, "restores", Some(body)).await;
+    assert_eq!(
+        late_retry.status,
+        StatusCode::ACCEPTED,
+        "{}",
+        late_retry.json
+    );
+    assert_eq!(late_retry.json["id"], first.json["id"]);
+    assert_eq!(finished(&env).await["id"], json!(waiting.id));
+}
+
+#[tokio::test]
+async fn a_new_save_leaves_a_confirmed_set_pick_eligible_at_the_write() {
+    let (env, pause) = paused_scope_env().await;
+    remember(&env, "point in the set").await;
+    let older = saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "later point").await;
+    let later = saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    assert_eq!(preview["totals"]["ready"], 1, "{preview}");
+
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::BeforeScopedChild(env.personal));
+    let run = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({
+            "set": set["id"], "preview": preview["id"]
+        })),
+    )
+    .await;
+    assert_eq!(run.status, StatusCode::ACCEPTED);
+    wait_for_write(reached).await;
+    remember(&env, "saved while the write is fenced").await;
+    assert_ne!(saved(&env).await, later);
+    resume.send(()).unwrap();
+
+    let done = finished_scope(&env, "restores", &run.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    assert_eq!(done["stores"][0]["snapshot"]["id"], older);
 }

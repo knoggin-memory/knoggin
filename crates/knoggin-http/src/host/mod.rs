@@ -1367,8 +1367,21 @@ impl StoreHost {
 
     /// Whether a store is open with changes no snapshot holds yet.
     pub fn has_unsaved(&self, id: StoreId) -> bool {
-        let open = lock(&self.entries).get(&id).and_then(|e| e.open());
-        open.is_some_and(|o| o.unsaved())
+        self.observed_unsaved(id).unwrap_or(false)
+    }
+
+    /// The dirty state of a loaded store, or false for a closed store. While a load
+    /// is opening the store, its counters have yet to be established.
+    pub(crate) fn observed_unsaved(&self, id: StoreId) -> Option<bool> {
+        let entries = lock(&self.entries);
+        match entries.get(&id) {
+            None => Some(false),
+            Some(entry) => entry
+                .state
+                .borrow()
+                .as_ref()
+                .map(|loaded| loaded.as_ref().is_ok_and(|open| open.unsaved())),
+        }
     }
 
     /// Forgets why a store could not be opened, so that the next open tries at once: a

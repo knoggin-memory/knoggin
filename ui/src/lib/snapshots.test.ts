@@ -15,6 +15,7 @@ const snap = (over: Partial<Snapshot> = {}): Snapshot => ({
   markedAt: null,
   restoreBytes: 2048,
   kept: false,
+  canReleaseKeep: false,
   keptBy: null,
   keptAt: null,
   releaseRemoves: false,

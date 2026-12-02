@@ -191,7 +191,13 @@ impl SnapshotPlace for LocalPlace {
     }
 
     async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError> {
-        Ok(self.host.has_unsaved(store))
+        self.host
+            .observed_unsaved(store)
+            .ok_or_else(|| ApiError::unavailable(2))
+    }
+
+    async fn is_open(&self, store: StoreId) -> Result<bool, ApiError> {
+        Ok(self.host.is_open(store))
     }
 
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {

@@ -51,6 +51,7 @@ struct App {
     fields: Arc<knoggin_state::FieldKeys>,
     fleet: Arc<Fleet>,
     launcher: Arc<FakeLauncher>,
+    control: Arc<StubControl>,
     storage: Arc<MemoryStorage>,
     db: Arc<dyn StateDb>,
     user: UserId,
@@ -96,7 +97,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
     .await
     .unwrap();
     let control = Arc::new(StubControl::default());
-    let launcher = FakeLauncher::new(stub_runner("0.1.0", true, control), clock.clock());
+    let launcher = FakeLauncher::new(stub_runner("0.1.0", true, control.clone()), clock.clock());
     let storage = Arc::new(MemoryStorage::start(clock.clock()).await.unwrap());
     let fleet = Fleet::new(
         FleetConfig {
@@ -164,6 +165,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
         fields: fields.clone(),
         fleet,
         launcher,
+        control,
         storage,
         keys: ApiKeys::new(db.clone(), fields),
         db,
@@ -694,4 +696,384 @@ async fn every_store_route_states_a_role() {
     for pattern in SELECTED.iter().chain(SELECTED_HERE) {
         assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
     }
+}
+
+async fn scope_request(
+    a: &App,
+    method: Method,
+    path: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let r = call(
+        a,
+        CLIENT,
+        req(method, path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    (r.status(), self::json(r).await)
+}
+
+#[tokio::test]
+async fn a_server_preview_is_async_and_a_closed_store_restore_waits() {
+    use knoggin_core::snapshot::SnapshotName;
+    use knoggin_state::record::{Newest, RestoreState};
+    use knoggin_state::{StateError, Stores};
+    use serde_json::{Value, json};
+
+    async fn finish(a: &App, job: &Value) -> Value {
+        let path = format!("/v1/admin/restores/{}", job["id"].as_str().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, v) = scope_request(a, Method::GET, &path, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{v}");
+                if v["state"] == "done" {
+                    break v;
+                }
+                assert_eq!(v["state"], "running", "{v}");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let a = app(wide(), wide()).await;
+    let stores = Stores::new(a.db.clone(), a.fields.clone());
+    let now = a.clock.now();
+    let point = SnapshotName::new(1, 1).unwrap();
+    let newest = SnapshotName::new(1, 2).unwrap();
+    for (name, time) in [(point, now - 3_600_000), (newest, now)] {
+        a.storage.insert(
+            &names::snapshot_key(a.store, name),
+            vec![1u8; 10],
+            Timestamp::from_millis(time),
+        );
+    }
+    stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(Newest::from(newest));
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let at = Timestamp::from_millis(now - 1_800_000);
+    let (status, preview) = scope_request(
+        &a,
+        Method::POST,
+        "/v1/admin/restores",
+        json!({"at": at, "dryRun": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{preview}");
+    assert_eq!(preview["state"], "running");
+    let preview = finish(&a, &preview).await;
+    assert_eq!(preview["totals"]["ready"], 1);
+    assert_eq!(preview["stores"][0]["snapshot"]["id"], point.to_string());
+
+    let body = json!({"at": at, "preview": preview["id"]});
+    let (status, run) = scope_request(&a, Method::POST, "/v1/admin/restores", body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    let done = finish(&a, &run).await;
+    assert_eq!(done["totals"]["waiting"], 1, "{done}");
+    assert_eq!(a.launcher.handles().len(), 0);
+    let waiting = stores
+        .get(a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .last_restore
+        .unwrap();
+    assert_eq!(waiting.state, RestoreState::Waiting);
+    assert_eq!(waiting.target, Newest::from(point));
+    a.clock.advance(10 * 60_000);
+    knoggin_http::edge::snapshots::drive_waiting_restores(&a.edge).await;
+    assert_eq!(a.launcher.handles().len(), 0, "scope waits for a claim");
+    let (status, repeat) = scope_request(&a, Method::POST, "/v1/admin/restores", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(repeat["id"], run["id"]);
+
+    let (status, undo) = scope_request(
+        &a,
+        Method::POST,
+        &format!("/v1/admin/restores/{}/undo", run["id"].as_str().unwrap()),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{undo}");
+    let undo = finish(&a, &undo).await;
+    assert_eq!(undo["stores"][0]["state"], "cancelled");
+    assert_eq!(a.launcher.handles().len(), 0);
+    let record = stores.get(a.store).await.unwrap().unwrap().value;
+    assert!(record.restore.is_none());
+    assert_eq!(record.last_restore.unwrap().state, RestoreState::Cancelled);
+}
+
+#[tokio::test]
+async fn an_expired_set_leaves_a_kept_descendants_full_copy_charged() {
+    use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
+    use knoggin_core::time::MILLIS_PER_DAY;
+    use knoggin_server::lifecycle::Lifecycle;
+    use knoggin_server::settings::RetentionSettings;
+    use knoggin_state::record::{KeeperId, Newest};
+    use knoggin_state::{StateError, Stores};
+    use serde_json::{Value, json};
+
+    let a = app(wide(), wide()).await;
+    let stores = Stores::new(a.db.clone(), a.fields.clone());
+    let root = SnapshotName::new(1, 1).unwrap();
+    let child = SnapshotName::new(1, 2).unwrap();
+    let unrelated = SnapshotName::new(1, 3).unwrap();
+    let latest = SnapshotName::new(2, 1).unwrap();
+    let set_newest = |newest: SnapshotName| {
+        let stores = &stores;
+        let (user, store) = (a.user, a.store);
+        async move {
+            stores
+                .update(user, store, |r| {
+                    r.newest = Some(Newest::from(newest));
+                    Ok::<_, StateError>(())
+                })
+                .await
+                .unwrap();
+        }
+    };
+    let record = || async { stores.get(a.store).await.unwrap().unwrap().value };
+    let root_key = names::snapshot_key(a.store, root);
+    let child_key = names::file_key(
+        a.store,
+        SnapshotFile {
+            name: child,
+            prev: Some(root),
+        },
+    );
+    a.storage.insert(
+        &root_key,
+        vec![1; 11],
+        Timestamp::from_millis(a.clock.now()),
+    );
+    set_newest(root).await;
+    let (status, set) = scope_request(&a, Method::POST, "/v1/account/snapshots", json!({})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{set}");
+    let set_id = Uuid::parse_str(set["id"].as_str().unwrap()).unwrap();
+    let set_route = format!("/v1/account/snapshots/{set_id}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (status, set) = scope_request(&a, Method::GET, &set_route, Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{set}");
+            if set["state"] == "done" {
+                assert_eq!(set["stores"], 1, "{set}");
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(record().await.kept_bytes, 0, "timed set retention is free");
+
+    a.clock.advance(60_000);
+    a.storage.insert(
+        &child_key,
+        vec![1; 5],
+        Timestamp::from_millis(a.clock.now()),
+    );
+    set_newest(child).await;
+    let child_route = format!("/v1/stores/{}/snapshots/{child}", a.store);
+    let (status, row) = scope_request(&a, Method::PATCH, &child_route, json!({"kept": true})).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    assert_eq!(record().await.kept_bytes, 16);
+    let (status, set) = scope_request(&a, Method::PATCH, &set_route, json!({"kept": true})).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(set["failed"], 0, "{set}");
+    let both = record().await;
+    assert_eq!(both.kept_bytes, 16, "each file is counted once");
+    assert_eq!(
+        both.marks
+            .iter()
+            .find(|m| m.name == root.into())
+            .unwrap()
+            .counted_bytes,
+        11
+    );
+
+    let (status, set) = scope_request(&a, Method::PATCH, &set_route, json!({"kept": false})).await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(set["failed"], 0, "{set}");
+    let released = record().await;
+    assert_eq!(
+        released.kept_bytes, 16,
+        "the descendant still reaches the full copy"
+    );
+    assert_eq!(
+        released
+            .marks
+            .iter()
+            .find(|m| m.name == child.into())
+            .unwrap()
+            .counted_bytes,
+        16
+    );
+    assert_eq!(
+        released
+            .marks
+            .iter()
+            .find(|m| m.name == root.into())
+            .unwrap()
+            .counted_bytes,
+        0
+    );
+
+    a.clock.advance(60_000);
+    let unrelated_key = names::snapshot_key(a.store, unrelated);
+    a.storage.insert(
+        &unrelated_key,
+        vec![1; 9],
+        Timestamp::from_millis(a.clock.now()),
+    );
+    a.storage.insert(
+        &names::snapshot_key(a.store, latest),
+        vec![1; 13],
+        Timestamp::from_millis(a.clock.now()),
+    );
+    set_newest(latest).await;
+    a.clock.advance(8 * MILLIS_PER_DAY);
+    let (status, _) = scope_request(&a, Method::GET, &set_route, Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, row) = scope_request(&a, Method::PATCH, &child_route, json!({"kept": true})).await;
+    assert_eq!(status, StatusCode::OK, "{row}");
+    let expired = record().await;
+    assert!(
+        !expired
+            .marks
+            .iter()
+            .any(|m| m.keepers.iter().any(|k| k.by == KeeperId::Set(set_id)))
+    );
+    assert_eq!(expired.kept_bytes, 16);
+
+    let lifecycle = Lifecycle {
+        db: a.db.clone(),
+        postgres: None,
+        storage: a.storage.clone(),
+        retention: RetentionSettings::default(),
+    };
+    let report = lifecycle
+        .run_once(Timestamp::from_millis(a.clock.now()))
+        .await
+        .unwrap();
+    assert_eq!(report.stores_thinned, 1);
+    assert_eq!(report.snapshots_deleted, 1);
+    let keys = a.storage.keys();
+    assert!(keys.contains(&root_key));
+    assert!(keys.contains(&child_key));
+    assert!(!keys.contains(&unrelated_key));
+    assert_eq!(record().await.kept_bytes, 16);
+}
+
+#[tokio::test]
+async fn scope_preview_checks_the_valid_warm_holder_and_refuses_unavailable_status() {
+    use knoggin_core::snapshot::SnapshotName;
+    use knoggin_http::edge::snapshots::SnapshotPlace;
+    use knoggin_server::link::api::StoreReport;
+    use knoggin_state::record::{Holder, LeaseState};
+    use knoggin_state::{Leases, StateError, Stores};
+    use serde_json::{Value, json};
+
+    let a = app(wide(), wide()).await;
+    let response = call(
+        &a,
+        CLIENT,
+        req(Method::GET, "/v1/tags").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let slot = Slot::User(a.user);
+    let leases = Leases::new(a.db.clone());
+    let lease = leases.get(slot).await.unwrap().unwrap();
+    assert_eq!(lease.value.state, LeaseState::Warm);
+    let stores = Stores::new(a.db.clone(), a.fields.clone());
+    let store = stores
+        .create_app(
+            a.user,
+            NewStore {
+                id: StoreId::from_uuid(Uuid::now_v7()),
+                name: Sensitive::new("App moved to its own slot".into()),
+            },
+            a.clock.now(),
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    let newest = SnapshotName::new(1, 1).unwrap();
+    a.storage.insert(
+        &names::snapshot_key(store, newest),
+        vec![1],
+        Timestamp::from_millis(a.clock.now()),
+    );
+    stores
+        .update(a.user, store, |record| {
+            record.isolated = true;
+            record.newest = Some(newest.into());
+            record.holder = Some(Holder {
+                slot,
+                generation: lease.value.generation,
+            });
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let place = RouterPlace::new(a.fleet.clone());
+    let preview = || async {
+        let (status, accepted) = scope_request(
+            &a,
+            Method::POST,
+            "/v1/admin/restores",
+            json!({"at": Timestamp::from_millis(a.clock.now()), "dryRun": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        let path = format!("/v1/admin/restores/{}", accepted["id"].as_str().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, job) = scope_request(&a, Method::GET, &path, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{job}");
+                if job["state"] == "done" {
+                    break job["stores"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["storeId"] == json!(store))
+                        .unwrap()
+                        .clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(preview().await["state"], "unchanged");
+    *a.control.stores.lock().unwrap() = vec![StoreReport {
+        store_id: store,
+        memory_count: 1,
+        estimated_bytes: 1,
+        unsaved: true,
+        last_sequence: 1,
+        pending_embeddings: 0,
+        total_embeddable: 1,
+        full: false,
+    }];
+    assert!(place.unsaved(store).await.unwrap());
+    assert_eq!(preview().await["state"], "ready");
+    let mut broken = lease.value.clone();
+    broken.address = None;
+    leases.put(slot, &broken, lease.cond()).await.unwrap();
+    assert!(place.unsaved(store).await.is_err());
+    let unable = preview().await;
+    assert_eq!(unable["state"], "failed", "{unable}");
+    assert_eq!(unable["reason"], "unavailable");
 }

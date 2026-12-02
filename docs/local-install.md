@@ -138,6 +138,18 @@ knoggin restore --cancel             # a restore that is not finished
 
 **Forgets.** For a day after a forget, a snapshot from before it still holds the forgotten memory. Restoring one is refused unless you add `--undo-forgets`: then the forgotten memories come back. An API key can never do that. Forgets in the same hour share one clean-up, so the point a restore can go back to is from before the first of them. A restore is not a forget: a memory that newer snapshots hold and the restore dropped thins out with them on the normal schedule. To be sure a memory is gone, forget it. A memory that a restore dropped cannot be forgotten (the forget answers `not_found`); it stays in the before-restore snapshot for `retention.days`, where `knoggin restore --undo` brings it back.
 
+**All my stores.** In Snapshots, switch to **All my stores** and choose **Snapshot now** to make a set. The snapshots are saved within the seconds the pass takes. An ordinary set expires after `retention.days`. Keeping the set holds the points it could keep until you release it. The set lists which stores could not be kept. `knoggin snapshots keep <set id> --all` reports those stores and exits with a nonzero status when a keep is refused. Removing a set releases its own keeps, so any separate keeps stay.
+
+```sh
+knoggin snapshots now --all --name "Before cleanup"
+knoggin snapshots list --all
+knoggin restore <set id> --all --dry-run
+knoggin restore --at "2026-11-26 09:12" --all --yes
+knoggin restore --undo --all
+```
+
+The preview shows the point each store can go back to. Each store restores separately to its own point. A closed store may wait until its next open. Undo cancels restores still waiting and returns restored stores to the snapshots they left, as long as they have had no later restore.
+
 **When a restore does not go through**, the store opens from its newest snapshot, unchanged, and `restore` says why. The reason, as the API gives it:
 
 | Reason | What happened |

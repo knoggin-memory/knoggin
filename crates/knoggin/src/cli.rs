@@ -190,11 +190,15 @@ enum SnapshotsCommand {
     List {
         #[arg(long)]
         app: Option<String>,
+        #[arg(long, conflicts_with = "app")]
+        all: bool,
     },
     /// Save the store now if it changed, and mark its newest snapshot manual.
     Now {
         #[arg(long)]
         app: Option<String>,
+        #[arg(long, conflicts_with = "app")]
+        all: bool,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -208,18 +212,24 @@ enum SnapshotsCommand {
         id: String,
         #[arg(long)]
         app: Option<String>,
+        #[arg(long, conflicts_with = "app")]
+        all: bool,
     },
     /// Stop keeping a snapshot.
     Release {
         id: String,
         #[arg(long)]
         app: Option<String>,
+        #[arg(long, conflicts_with = "app")]
+        all: bool,
     },
     /// Set a snapshot's name or note; an empty name goes back to the default.
     Rename {
         id: String,
         #[arg(long)]
         app: Option<String>,
+        #[arg(long, conflicts_with = "app")]
+        all: bool,
         #[arg(long)]
         name: Option<String>,
         #[arg(long)]
@@ -230,6 +240,8 @@ enum SnapshotsCommand {
         id: String,
         #[arg(long)]
         app: Option<String>,
+        #[arg(long, conflicts_with = "app")]
+        all: bool,
     },
     Undelete {
         id: String,
@@ -258,6 +270,8 @@ struct RestoreArgs {
     cancel: bool,
     #[arg(long)]
     app: Option<String>,
+    #[arg(long, conflicts_with_all = ["app", "cancel"])]
+    all: bool,
     /// Show what would be restored, and restore nothing.
     #[arg(long, conflicts_with_all = ["undo", "cancel"])]
     dry_run: bool,
@@ -357,18 +371,28 @@ enum AdminCommand {
     /// Check the state database, the key provider and the bucket.
     Selftest,
     /// List a store's snapshots.
+    #[command(group = clap::ArgGroup::new("scope").required(true).args(["store", "user", "all"]))]
     Snapshots {
         #[arg(long)]
-        store: String,
+        store: Option<String>,
+        #[arg(long)]
+        user: Option<uuid::Uuid>,
+        #[arg(long)]
+        all: bool,
     },
     /// Restore a store from one of its snapshots, undo its last restore, or cancel a
     /// restore. Not held to the store's restore rate.
     #[command(group = clap::ArgGroup::new("what").required(true).args(["snapshot", "at", "undo", "cancel"]))]
+    #[command(group = clap::ArgGroup::new("scope").required(true).args(["store", "user", "all"]))]
     Restore {
         #[arg(long)]
-        store: String,
-        /// `<generation>-<sequence>`; shorter numbers are padded.
+        store: Option<String>,
         #[arg(long)]
+        user: Option<uuid::Uuid>,
+        #[arg(long)]
+        all: bool,
+        /// `<generation>-<sequence>`; shorter numbers are padded.
+        #[arg(long, requires = "store")]
         snapshot: Option<String>,
         /// The newest snapshot at or before this time: RFC 3339, or `YYYY-MM-DD HH:MM` in
         /// UTC.
@@ -377,13 +401,13 @@ enum AdminCommand {
         /// Undo the store's last restore, named by its ID: restore the snapshot it left.
         #[arg(long, value_name = "RESTORE_ID")]
         undo: Option<uuid::Uuid>,
-        #[arg(long)]
+        #[arg(long, requires = "store")]
         cancel: bool,
         /// Confirm that memories forgotten after the snapshot come back.
         #[arg(long, conflicts_with = "cancel")]
         undo_forgets: bool,
         /// Restore a snapshot older than the floor, brought back from bucket versions.
-        #[arg(long, requires = "undo_forgets")]
+        #[arg(long, requires_all = ["undo_forgets", "store"])]
         below_floor: bool,
     },
     /// Replace the master key, the state key and the field key, and seal every record again
@@ -794,9 +818,17 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     }
     let admin = Admin::new(db, fields, storage, clock);
     match c {
-        AdminCommand::Snapshots { store } => {
+        AdminCommand::Snapshots { store, user, all } => {
+            if let Some(scope) = operator_scope(user, all) {
+                let v = admin.scope_snapshots(scope, config.retention.days).await?;
+                ctx.print(&v, || admin_scope_snapshot_text(&v));
+                return Ok(0);
+            }
             let v = admin
-                .snapshots(store_id(&store)?, config.retention.days)
+                .snapshots(
+                    store_id(store.as_deref().unwrap_or_default())?,
+                    config.retention.days,
+                )
                 .await?;
             ctx.print(&v, || {
                 v["items"]
@@ -811,6 +843,8 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         }
         AdminCommand::Restore {
             store,
+            user,
+            all,
             snapshot,
             at,
             undo,
@@ -818,7 +852,42 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
             undo_forgets,
             below_floor,
         } => {
-            let store = store_id(&store)?;
+            let flags = admin::RestoreFlags {
+                undo_forgets,
+                below_floor,
+            };
+            if let Some(scope) = operator_scope(user, all) {
+                let operation = match (at, undo) {
+                    (Some(at), _) => admin::ScopeOperation::At(at),
+                    (_, Some(id)) => admin::ScopeOperation::Undo(id),
+                    _ => bail!("A scope restore needs --at or --undo."),
+                };
+                let result = admin
+                    .restore_scope(scope, operation, flags, config.retention.days)
+                    .await?;
+                ctx.print(&result, || {
+                    let mut text = format!(
+                        "Restore {}: {} waiting, {} unchanged, {} failed.",
+                        result["id"],
+                        result["totals"]["waiting"],
+                        result["totals"]["unchanged"],
+                        result["totals"]["failed"]
+                    );
+                    for row in result["stores"].as_array().into_iter().flatten() {
+                        if let Some(hint) = row["hint"].as_str() {
+                            text.push_str(&format!(
+                                "\nStore {}: {hint}",
+                                row["storeId"].as_str().unwrap_or_default()
+                            ));
+                        }
+                    }
+                    text
+                });
+                return Ok(u8::from(
+                    result["totals"]["failed"].as_u64().unwrap_or_default() > 0,
+                ));
+            }
+            let store = store_id(store.as_deref().unwrap_or_default())?;
             if cancel {
                 admin.cancel_restore(store).await?;
                 ctx.print(&json!({ "cancelled": true }), || {
@@ -826,10 +895,6 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                 });
                 return Ok(0);
             }
-            let flags = admin::RestoreFlags {
-                undo_forgets,
-                below_floor,
-            };
             let (name, outcome) = match (snapshot, at, undo) {
                 (_, _, Some(id)) => {
                     admin
@@ -1663,6 +1728,41 @@ fn local_time(api: &Value, offset: i64) -> String {
         .unwrap_or_else(|| "?".into())
 }
 
+fn operator_scope(
+    user: Option<uuid::Uuid>,
+    all: bool,
+) -> Option<knoggin_state::snapshots::SnapshotScope> {
+    use knoggin_state::snapshots::SnapshotScope;
+    if all {
+        Some(SnapshotScope::Server)
+    } else {
+        user.map(|id| SnapshotScope::User(knoggin_core::UserId::from_uuid(id)))
+    }
+}
+
+fn admin_scope_snapshot_text(v: &Value) -> String {
+    v["stores"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|s| {
+            let id = s["storeId"].as_str().unwrap_or_default();
+            let title = match s["reason"].as_str() {
+                Some(reason) => format!("Store {id} (skipped: {reason})"),
+                None => format!("Store {id}"),
+            };
+            let lines: Vec<_> = s["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(admin_snapshot_line)
+                .collect();
+            std::iter::once(title).chain(lines)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// One line of `admin snapshots`: the name, where it is (storage, the file it is built on,
 /// its path), its size and time, and why it stays.
 fn admin_snapshot_line(i: &Value) -> String {
@@ -1774,6 +1874,212 @@ async fn snapshot_store(client: &Client, app: Option<&str>) -> anyhow::Result<St
     }
 }
 
+async fn require_snapshot_daemon(client: &Client) -> anyhow::Result<()> {
+    snapshot_store(client, None).await.map(|_| ())
+}
+
+fn set_line(set: &Value, offset: i64) -> String {
+    let stamp = local_time(&set["takenAt"], offset);
+    let name = if set["nameIsDefault"] == true {
+        format!("All stores, {stamp}")
+    } else {
+        set["name"].as_str().unwrap_or_default().to_owned()
+    };
+    let kept = if set["kept"] == true { " · kept" } else { "" };
+    format!(
+        "{}  {name}  {} stores{kept}  {} failed",
+        set["id"].as_str().unwrap_or_default(),
+        set["stores"],
+        set["failed"]
+    )
+}
+
+async fn complete_set_outcome(
+    client: &Client,
+    path: &str,
+    mut set: Value,
+) -> anyhow::Result<Value> {
+    while let Some(after) = set["nextFailureCursor"].as_str() {
+        anyhow::ensure!(
+            set["failureVersion"].is_string(),
+            "Update the daemon to read all failed stores from the same snapshot set outcome."
+        );
+        let page = client
+            .json(Method::GET, &format!("{path}?failureCursor={after}"), None)
+            .await?;
+        merge_set_failure_page(&mut set, page)?;
+    }
+    Ok(set)
+}
+
+fn merge_set_failure_page(set: &mut Value, page: Value) -> anyhow::Result<()> {
+    let changed = "The failed stores changed. Load the snapshot set again.";
+    anyhow::ensure!(
+        set["failureVersion"] == page["failureVersion"] && set["failed"] == page["failed"],
+        changed
+    );
+    let reported = set["failed"].as_u64().context("Missing failure count")?;
+    let next = page["failedStores"]
+        .as_array()
+        .context("Missing failed stores")?;
+    let failed = set["failedStores"]
+        .as_array_mut()
+        .context("Missing failed stores")?;
+    let received = (failed.len() + next.len()) as u64;
+    anyhow::ensure!(
+        !next.is_empty()
+            && if page["nextFailureCursor"].is_null() {
+                received == reported
+            } else {
+                received < reported
+            },
+        changed
+    );
+    failed.extend(next.iter().cloned());
+    set["nextFailureCursor"] = page["nextFailureCursor"].clone();
+    Ok(())
+}
+
+fn set_outcome_text(set: &Value, offset: i64) -> String {
+    let mut text = set_line(set, offset);
+    for failure in set["failedStores"].as_array().into_iter().flatten() {
+        let name = failure["name"].as_str().unwrap_or_default();
+        let reason = failure["reason"].as_str().unwrap_or_default();
+        text.push_str(&format!("\n  {name}: {reason}"));
+    }
+    text
+}
+
+async fn wait_for_scope(client: &Client, path: &str, mut value: Value) -> anyhow::Result<Value> {
+    let id = value["id"].as_str().context("The operation has no ID")?;
+    let path = format!("{path}/{id}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(180);
+    while value["state"] == "running" {
+        if std::time::Instant::now() >= deadline {
+            bail!("The operation is still running. Its ID is {}.", value["id"]);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        value = client.json(Method::GET, &path, None).await?;
+    }
+    Ok(value)
+}
+
+fn scope_plan_text(plan: &Value, offset: i64) -> String {
+    plan["stores"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let result = match row["state"].as_str() {
+                Some("ready" | "done" | "waiting") => {
+                    local_time(&row["snapshot"]["takenAt"], offset)
+                }
+                Some("unchanged") => "no change".into(),
+                _ => row["reason"]
+                    .as_str()
+                    .unwrap_or("could not restore")
+                    .replace('_', " "),
+            };
+            format!("{}  {result}", row["name"].as_str().unwrap_or_default())
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+async fn restore_scope(
+    ctx: &Ctx<'_>,
+    client: &Client,
+    a: &RestoreArgs,
+    offset: i64,
+) -> anyhow::Result<u8> {
+    const PATH: &str = "/v1/account/restores";
+    let started = if a.undo {
+        let list = client
+            .json(Method::GET, "/v1/account/snapshots", None)
+            .await?;
+        let id = list["restores"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["state"] == "done")
+            .and_then(|r| r["id"].as_str())
+            .context("No completed restore to undo")?;
+        client
+            .json(Method::POST, &format!("{PATH}/{id}/undo"), Some(&json!({})))
+            .await?
+    } else {
+        let mut body = if let Some(id) = &a.id {
+            json!({ "set": id })
+        } else if let Some(at) = &a.at {
+            json!({ "at": parse_at(at, offset)? })
+        } else if let Some(ago) = &a.ago {
+            json!({ "at": parse_ago(ago, daemon::now_ms())? })
+        } else {
+            let list = client
+                .json(Method::GET, "/v1/account/snapshots", None)
+                .await?;
+            ctx.print(&list, || {
+                let mut lines = list["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|s| set_line(s, offset))
+                    .collect::<Vec<_>>();
+                lines.push("Pick a set ID, --at <time> or --ago <N>(m|h|d).".into());
+                lines.join("\n")
+            });
+            return Ok(0);
+        };
+        body["undoForgets"] = json!(a.undo_forgets);
+        body["dryRun"] = json!(true);
+        let plan = client.json(Method::POST, PATH, Some(&body)).await?;
+        let text = scope_plan_text(&plan, offset);
+        if a.dry_run {
+            ctx.print(&plan, || text);
+            return Ok(0);
+        }
+        if ctx.json && !a.yes {
+            return Err(Failure {
+                exit: 2,
+                message: "`restore --json` needs `--yes`".into(),
+            }
+            .into());
+        }
+        if plan["totals"]["skippedByReason"]["would_undo_forget"]
+            .as_u64()
+            .unwrap_or_default()
+            > 0
+            && !a.undo_forgets
+        {
+            return Err(Failure {
+                exit: 1,
+                message: UNDOES_FORGETS.into(),
+            }
+            .into());
+        }
+        if !a.yes {
+            println!("{text}");
+            print!("Restore? Type yes: ");
+            std::io::stdout().flush()?;
+            let mut answer = String::new();
+            std::io::stdin().lock().read_line(&mut answer)?;
+            if answer.trim_end_matches(['\r', '\n']) != "yes" {
+                println!("Nothing was restored.");
+                return Ok(1);
+            }
+        }
+        body["dryRun"] = json!(false);
+        body["preview"] = plan["id"].clone();
+        client.json(Method::POST, PATH, Some(&body)).await?
+    };
+    let job = wait_for_scope(client, PATH, started).await?;
+    ctx.print(&job, || format!("{} restored, {} waiting, {} unchanged, {} skipped, {} failed.\nTo undo: knoggin restore --undo --all",
+        job["totals"]["restored"], job["totals"]["waiting"], job["totals"]["unchanged"], job["totals"]["skipped"], job["totals"]["failed"]));
+    Ok(u8::from(
+        job["state"] != "done" || job["totals"]["failed"].as_u64().unwrap_or_default() > 0,
+    ))
+}
+
 /// One snapshot of `knoggin snapshots list`.
 fn snapshot_line(s: &Value, offset: i64) -> String {
     let until = !s["staysUntil"].is_null();
@@ -1826,19 +2132,24 @@ fn snapshot_line(s: &Value, offset: i64) -> String {
 async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
     let client = ctx.client();
     let offset = local_offset();
-    let app = match &c {
-        SnapshotsCommand::List { app }
-        | SnapshotsCommand::Now { app, .. }
-        | SnapshotsCommand::Keep { app, .. }
-        | SnapshotsCommand::Release { app, .. }
-        | SnapshotsCommand::Rename { app, .. }
-        | SnapshotsCommand::Delete { app, .. }
-        | SnapshotsCommand::Undelete { app, .. } => app.clone(),
+    let (app, all) = match &c {
+        SnapshotsCommand::List { app, all }
+        | SnapshotsCommand::Now { app, all, .. }
+        | SnapshotsCommand::Keep { app, all, .. }
+        | SnapshotsCommand::Release { app, all, .. }
+        | SnapshotsCommand::Rename { app, all, .. }
+        | SnapshotsCommand::Delete { app, all, .. } => (app.clone(), *all),
+        SnapshotsCommand::Undelete { app, .. } => (app.clone(), false),
     };
-    let base = format!(
-        "/v1/stores/{}/snapshots",
-        snapshot_store(&client, app.as_deref()).await?
-    );
+    let base = if all {
+        require_snapshot_daemon(&client).await?;
+        "/v1/account/snapshots".to_owned()
+    } else {
+        format!(
+            "/v1/stores/{}/snapshots",
+            snapshot_store(&client, app.as_deref()).await?
+        )
+    };
     let one = |id: &str| format!("{base}/{id}");
     let (v, text) = match c {
         SnapshotsCommand::List { .. } => {
@@ -1847,7 +2158,13 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .map(|s| snapshot_line(s, offset))
+                .map(|s| {
+                    if all {
+                        set_line(s, offset)
+                    } else {
+                        snapshot_line(s, offset)
+                    }
+                })
                 .collect();
             let text = if lines.is_empty() {
                 "No snapshots yet.".to_owned()
@@ -1861,6 +2178,16 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
         } => {
             let body = json!({ "name": name, "note": note, "keep": keep });
             let v = client.json(Method::POST, &base, Some(&body)).await?;
+            if all {
+                let v = wait_for_scope(&client, &base, v).await?;
+                let key = v["id"].as_str().context("The snapshot set has no ID")?;
+                let path = one(key);
+                let v = complete_set_outcome(&client, &path, v).await?;
+                let text = format!("Took a snapshot set: {}", set_outcome_text(&v, offset));
+                let failed = v["failed"].as_u64().unwrap_or_default() > 0;
+                ctx.print(&v, || text);
+                return Ok(u8::from(failed));
+            }
             let text = if v["created"] == false {
                 format!(
                     "Nothing has changed since {}. No new snapshot was made.",
@@ -1874,12 +2201,34 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
         SnapshotsCommand::Keep { id, .. } => {
             let body = json!({ "kept": true });
             let v = client.json(Method::PATCH, &one(&id), Some(&body)).await?;
+            if all {
+                let v = complete_set_outcome(&client, &one(&id), v).await?;
+                let kept = v["kept"] == true;
+                let text = set_outcome_text(&v, offset);
+                let failed = v["failed"].as_u64().unwrap_or_default() > 0;
+                ctx.print(&v, || {
+                    if kept {
+                        text
+                    } else {
+                        format!("No snapshots were kept. {text}")
+                    }
+                });
+                return Ok(u8::from(failed || !kept));
+            }
             (v, format!("Kept {id} until you release it."))
         }
         SnapshotsCommand::Release { id, .. } => {
             let body = json!({ "kept": false });
             let v = client.json(Method::PATCH, &one(&id), Some(&body)).await?;
-            let text = if v["stays"] == "removing" {
+            if all {
+                let v = complete_set_outcome(&client, &one(&id), v).await?;
+                let failed = v["failed"].as_u64().unwrap_or_default() > 0 || v["kept"] == true;
+                ctx.print(&v, || set_outcome_text(&v, offset));
+                return Ok(u8::from(failed));
+            }
+            let text = if v["releasedKeep"] == false {
+                format!("There was no independent keep to release for {id}.")
+            } else if v["stays"] == "removing" {
                 format!(
                     "Nothing else holds {id}. It will be removed on {}; you can keep it again until then.",
                     local_time(&v["staysUntil"], offset)
@@ -1913,7 +2262,13 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
             let v = json!({ "deleted": id });
             (
                 v,
-                format!("{id} is removed in 24 hours. Until then: knoggin snapshots undelete {id}"),
+                if all {
+                    format!("Removed snapshot set {id}.")
+                } else {
+                    format!(
+                        "{id} is removed in 24 hours. Until then: knoggin snapshots undelete {id}"
+                    )
+                },
             )
         }
         SnapshotsCommand::Undelete { id, .. } => {
@@ -1968,6 +2323,10 @@ fn restore_failure(r: &Value) -> String {
 async fn restore(ctx: &Ctx<'_>, a: RestoreArgs) -> anyhow::Result<u8> {
     let client = ctx.client();
     let offset = local_offset();
+    if a.all {
+        require_snapshot_daemon(&client).await?;
+        return restore_scope(ctx, &client, &a, offset).await;
+    }
     let path = format!(
         "/v1/stores/{}/restore",
         snapshot_store(&client, a.app.as_deref()).await?
@@ -2438,6 +2797,55 @@ async fn healthcheck(ctx: &Ctx<'_>, url: Option<String>) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    #[test]
+    fn snapshot_set_pages_keep_one_outcome_and_its_full_count() {
+        use serde_json::json;
+
+        use super::merge_set_failure_page;
+
+        let mut first = json!({
+            "failureVersion": "old", "failed": 2, "nextFailureCursor": "next",
+            "failedStores": [{"name": "First store", "reason": "quota"}],
+        });
+        let different = json!({
+            "failureVersion": "new", "failed": 2, "nextFailureCursor": null,
+            "failedStores": [{"name": "Other store", "reason": "snapshot_limit"}],
+        });
+        let original = first.clone();
+        assert!(merge_set_failure_page(&mut first, different).is_err());
+        assert_eq!(first, original);
+        assert!(merge_set_failure_page(&mut first, json!({
+            "failureVersion": "old", "failed": 2, "nextFailureCursor": null, "failedStores": [],
+        })).is_err());
+        merge_set_failure_page(
+            &mut first,
+            json!({
+                "failureVersion": "old", "failed": 2, "nextFailureCursor": null,
+                "failedStores": [{"name": "Second store", "reason": "quota"}],
+            }),
+        )
+        .unwrap();
+        assert_eq!(first["failedStores"].as_array().unwrap().len(), 2);
+        assert_eq!(first["failedStores"][1]["name"], "Second store");
+        assert!(first["nextFailureCursor"].is_null());
+    }
+
+    #[test]
+    fn admin_scope_snapshot_text_names_shared_and_deleted_store_skips() {
+        use serde_json::json;
+
+        use super::admin_scope_snapshot_text;
+
+        let text = admin_scope_snapshot_text(&json!({"stores": [
+            {"storeId":"a", "state":"skipped", "reason":"shared"},
+            {"storeId":"b", "state":"skipped", "reason":"deleted"},
+        ]}));
+        assert_eq!(
+            text,
+            "Store a (skipped: shared)\nStore b (skipped: deleted)"
+        );
+    }
 
     #[test]
     fn a_restore_is_dropped_when_the_last_restore_is_another_or_none() {

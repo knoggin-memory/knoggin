@@ -648,12 +648,11 @@ impl Mark {
         self.keepers.iter().any(|k| k.live_at(now_ms))
     }
 
-    /// Whether the snapshot counts toward its account's storage at `now_ms`: someone who is
-    /// not a server operator keeps it. An operator's keep counts against nobody.
+    /// Whether an indefinite, non-operator keep counts toward its account's storage.
     pub fn counts_at(&self, now_ms: i64) -> bool {
         self.keepers
             .iter()
-            .any(|k| !k.operator && k.live_at(now_ms))
+            .any(|k| !k.operator && k.until_ms.is_none() && k.live_at(now_ms))
     }
 
     /// Saves this actor's keeper and its charge so a failed replacement can restore them.
@@ -2090,6 +2089,20 @@ impl StoreRecord {
             !gone
         });
         self.kept_bytes = self.kept_bytes.saturating_sub(freed);
+    }
+
+    /// Prunes expired timed set keepers without affecting any permanent path charge.
+    pub fn drop_expired_set_keepers(&mut self, now_ms: i64) {
+        self.marks.retain_mut(|mark| {
+            let before = mark.keepers.len();
+            mark.keepers
+                .retain(|k| !matches!(k.by, KeeperId::Set(_)) || k.live_at(now_ms));
+            mark.keepers.len() == before
+                || !mark.keepers.is_empty()
+                || mark.counted_bytes != 0
+                || mark.delete_due_ms.is_some()
+                || mark.keep_until_ms.is_some_and(|until| until > now_ms)
+        });
     }
 
     /// Drops the marks that protect nothing at `now_ms`: below the floor, or kept by

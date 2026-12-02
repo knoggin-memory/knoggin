@@ -795,3 +795,104 @@ fn restore_brings_back_a_store_whose_newest_snapshot_cannot_be_read() {
     );
     assert_eq!(memories(&home, Some(&app)), ["first"]);
 }
+
+#[test]
+fn snapshot_sets_and_restore_all_from_the_command_line() {
+    let home = Home::new();
+    let _d = home.daemon();
+    let write = |summary: &str| {
+        let r = home.sock(
+            "POST",
+            "/v1/memories",
+            &[],
+            Some(&json!({ "summary": summary })),
+        );
+        assert_eq!(r.status, 201);
+    };
+    write("one");
+    let set = home.json(&["snapshots", "now", "--all", "--name", "Before cleanup"]);
+    let id = set["id"].as_str().unwrap();
+    assert_eq!(set["stores"], 1);
+    assert_eq!(set["kept"], false);
+    let list = home.json(&["snapshots", "list", "--all"]);
+    assert_eq!(list["items"][0]["name"], "Before cleanup");
+    assert_eq!(home.json(&["snapshots", "keep", id, "--all"])["kept"], true);
+    assert_eq!(
+        home.json(&["snapshots", "release", id, "--all"])["kept"],
+        false
+    );
+    assert_eq!(
+        home.json(&["snapshots", "rename", id, "--all", "--name", "Earlier"])["name"],
+        "Earlier"
+    );
+
+    write("two");
+    let dry = home.json(&["restore", id, "--all", "--dry-run"]);
+    assert_eq!(dry["target"]["set"], id);
+    assert_eq!(dry["totals"]["ready"], 1);
+    let refusal = home.run(&["restore", id, "--all"]);
+    assert_eq!(refusal.code, 1);
+    assert!(refusal.stdout.contains("Nothing was restored."));
+    let done = home.json(&["restore", id, "--all", "--yes"]);
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    let undo = home.json(&["restore", "--all", "--undo"]);
+    assert_eq!(undo["undoes"], done["id"]);
+    assert_eq!(undo["totals"]["restored"], 1, "{undo}");
+    assert_eq!(
+        home.json(&["snapshots", "delete", id, "--all"])["deleted"],
+        id
+    );
+    assert_eq!(
+        home.json(&["snapshots", "list", "--all"])["items"],
+        json!([])
+    );
+}
+
+#[test]
+fn a_snapshot_set_keep_that_is_refused_exits_nonzero_and_names_the_store() {
+    let home = Home::new().with("KNOGGIN_LIMITS__KEPT_SNAPSHOTS_PER_STORE", "0");
+    let _daemon = home.daemon();
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({"summary": "point to keep"})),
+    );
+    assert_eq!(r.status, 201);
+    let set = home.json(&["snapshots", "now", "--all"]);
+    let id = set["id"].as_str().unwrap();
+    let kept = home.run(&["snapshots", "keep", id, "--all"]);
+    assert_eq!(kept.code, 1, "{}{}", kept.stdout, kept.stderr);
+    assert!(kept.stdout.contains("No snapshots were kept."));
+    assert!(kept.stdout.contains("Personal store: snapshot_limit"));
+    let kept = home.run(&["snapshots", "keep", id, "--all", "--json"]);
+    assert_eq!(kept.code, 1);
+    let outcome = kept.json();
+    assert_eq!(outcome["kept"], false);
+    assert_eq!(outcome["failed"], 1);
+    assert_eq!(outcome["failedStores"][0]["name"], "Personal store");
+}
+
+#[test]
+fn a_one_store_cli_release_reports_when_only_a_set_keeps_the_point() {
+    let home = Home::new();
+    let _daemon = home.daemon();
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({"summary":"set point"})),
+    );
+    assert_eq!(r.status, 201);
+    home.json(&["snapshots", "now", "--all", "--keep"]);
+    let list = home.json(&["snapshots", "list"]);
+    let point = list["items"][0]["id"].as_str().unwrap();
+    let release = home.run(&["snapshots", "release", point]);
+    assert_eq!(release.code, 0, "{}", release.stderr);
+    assert!(
+        release
+            .stdout
+            .contains("There was no independent keep to release")
+    );
+    assert_eq!(home.json(&["snapshots", "list"])["items"][0]["kept"], true);
+}
