@@ -452,35 +452,22 @@ async fn run(
     let db = db(edge);
     let place = edge.place()?;
     let job = current.value.clone();
-    let mut ids = match work {
-        Work::Preview | Work::Execute(_) => access.stores(edge).await?,
-        Work::Undo(_) => Vec::new(),
-    };
-    if let Work::Execute(preview) | Work::Undo(preview) = work {
-        // A store that left the scope also gets an outcome. An undo visits only stores
-        // for which the original run recorded results.
-        let mut after = None;
-        loop {
-            let picks = db.picks(preview, after, PAGE).await.map_err(state_error)?;
-            let n = picks.len();
-            after = picks.last().map(|p| p.store);
-            ids.extend(
-                picks
-                    .into_iter()
-                    .filter(|p| !matches!(work, Work::Undo(_)) || p.restore.is_some())
-                    .map(|p| p.store),
-            );
-            if n < PAGE {
-                break;
-            }
-        }
-    }
-    ids.sort_unstable();
-    ids.dedup();
     let mut totals = ScopeTotals::default();
     let mut heartbeat = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS as u64));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
+    let enumeration = store_ids(edge, access, &db, &work);
+    tokio::pin!(enumeration);
+    let ids = loop {
+        tokio::select! {
+            ids = &mut enumeration => break ids?,
+            _ = heartbeat.tick() => {
+                // Keep the worker current even while it reads a large server scope.
+                let counts = current.value.totals.clone();
+                current = update(&db, edge, &current, &counts, &[]).await?;
+            }
+        }
+    };
     for batch in ids.chunks(BATCH) {
         let mut results = stream::iter(batch.iter().copied())
             .map(|id| {
@@ -522,6 +509,40 @@ async fn run(
     db.finish_restore(&done, &current)
         .await
         .map_err(state_error)
+}
+
+async fn store_ids(
+    edge: &EdgeState,
+    access: &ScopeAccess,
+    db: &SnapshotScopes,
+    work: &Work,
+) -> Result<Vec<StoreId>, ApiError> {
+    let mut ids = match work {
+        Work::Preview | Work::Execute(_) => access.stores(edge).await?,
+        Work::Undo(_) => Vec::new(),
+    };
+    if let Work::Execute(preview) | Work::Undo(preview) = work {
+        // A store that left the scope also gets an outcome. An undo visits only stores
+        // for which the original run recorded results.
+        let mut after = None;
+        loop {
+            let picks = db.picks(*preview, after, PAGE).await.map_err(state_error)?;
+            let n = picks.len();
+            after = picks.last().map(|p| p.store);
+            ids.extend(
+                picks
+                    .into_iter()
+                    .filter(|p| !matches!(work, Work::Undo(_)) || p.restore.is_some())
+                    .map(|p| p.store),
+            );
+            if n < PAGE {
+                break;
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 async fn update(
@@ -952,7 +973,8 @@ impl ScopedStore<'_> {
         .await;
         if let Err(e) = result {
             let reason = e.reason.unwrap_or_else(|| e.code.as_str());
-            self.edge
+            let settled = self
+                .edge
                 .finish_change(
                     self.id,
                     |_, _| Vec::new(),
@@ -961,16 +983,26 @@ impl ScopedStore<'_> {
                             .is_some_and(|(restore, _)| restore == id)
                         {
                             r.fail_restore(reason, Some(self.edge.now()));
+                            return true;
                         }
+                        false
                     },
                 )
-                .await?;
-            self.place.restore_ended(self.id).await;
-            pick.state = PickState::Failed;
-            pick.reason = Some(reason.into());
-        } else {
-            refresh_pick(self.edge, &mut pick).await;
+                .await;
+            match settled {
+                Ok(Some(true)) => {
+                    self.place.restore_ended(self.id).await;
+                    pick.state = PickState::Failed;
+                    pick.reason = Some(reason.into());
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(store_id = %self.id, error = ?e, "a scope restore could not write its outcome");
+                    pick.reason = Some(reason.into());
+                }
+            }
         }
+        refresh_pick(self.edge, &mut pick).await;
         Ok(pick)
     }
 }

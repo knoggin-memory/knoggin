@@ -19,13 +19,13 @@ pub enum ScopeOperation {
 impl Admin {
     async fn scope_stores(&self, scope: SnapshotScope) -> Result<Vec<StoreId>, AdminError> {
         match scope {
-            SnapshotScope::User(user) => Ok(self
-                .stores
-                .list(user)
-                .await?
-                .into_iter()
-                .map(|s| s.value.id)
-                .collect()),
+            SnapshotScope::User(user) => {
+                let records = self.stores.list(user).await?;
+                if records.is_empty() {
+                    return Err(AdminError::Refused(format!("There is no user {user}.")));
+                }
+                Ok(records.into_iter().map(|s| s.value.id).collect())
+            }
             SnapshotScope::Server => Ok(knoggin_state::thin_targets(&*self.db)
                 .await?
                 .into_iter()
@@ -263,7 +263,10 @@ impl Admin {
             restore_checks(r, &ask, now)
         })
         .await?;
-        self.park_for_restore(&record).await?;
+        if let Err(e) = self.park_for_restore(&record).await {
+            tracing::warn!(store_id = %id, error = %e, "the restore is scheduled but a park could not be requested");
+            pick.reason = Some("park_pending".into());
+        }
         Ok(Some(pick))
     }
 
