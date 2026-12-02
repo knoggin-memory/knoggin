@@ -3329,7 +3329,8 @@ async fn a_scope_restore_skips_stores_that_would_undo_a_forget() {
     let r = env
         .local(Method::DELETE, &format!("/v1/memories/{memory}"), None)
         .await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.json);
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["deleted"], true);
     saved(&env).await;
     let preview = set_preview(&env, &set["id"]).await;
     assert_eq!(

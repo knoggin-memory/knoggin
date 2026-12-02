@@ -305,3 +305,70 @@ test('scope restore previews a set and requires the exact confirmation', async (
   await page.getByRole('alertdialog', { name: 'Undo restore?' }).getByRole('button', { name: 'Undo restore' }).click();
   await expect.poll(summaries, { timeout: 25_000 }).toContain(after);
 });
+
+test('the server scope waits for its preview and requires the exact host name', async ({ page }) => {
+  const hostname = 'knoggin.example.test';
+  const user = 'c62175f3-d4b7-43e4-a978-4e7d563107a2';
+  const set = 'a60810f5-36be-418c-9e4f-c6b6c97a4e4f';
+  const preview = '688de89e-c15d-4c0a-83cd-f5c54f2ad58d';
+  const execution = '06563a6b-169f-4078-b017-9780b7095640';
+  const takenAt = new Date().toISOString();
+  const totals = { stores: 1, restored: 0, waiting: 0, ready: 1, unchanged: 0, skipped: 0, skippedByReason: {}, failed: 0 };
+  const job = {
+    id: preview, scope: { kind: 'server', id: null }, target: { set }, dryRun: true, state: 'done',
+    reason: null, requestedBy: { kind: 'server_admin', name: null }, requestedAt: takenAt, finishedAt: takenAt,
+    undoes: null, preview: null, bringsBackForgotten: false, totals,
+    stores: [{ storeId: A, name: 'Shared notes', state: 'ready', reason: null, bringsBackForgotten: false, snapshot: { id: '0000000001-0000000001', takenAt } }],
+    nextCursor: null,
+  };
+  const sets = [{ id: set, scope: job.scope, name: 'Before cleanup', nameIsDefault: false, note: null,
+    takenAt, createdBy: job.requestedBy, kept: true, state: 'done', stores: 1, failed: 0, failedStores: [], staysUntil: null }];
+  let applied: unknown;
+  await page.route('**/v1/session', async (route) => {
+    const response = await route.fetch();
+    const original = await response.json();
+    await route.fulfill({ response, json: {
+      ...original, mode: 'server', signedIn: true, publicUrl: `https://${hostname}:8443`,
+      user: { ...original.user, id: user, isAdmin: true },
+    } });
+  });
+  await page.route(`**/v1/users/${user}/snapshots`, (route) => route.fulfill({ json: {
+    items: [], restores: [], stores: [{ storeId: A, name: 'Shared notes', shared: true, deleted: false, latest: null, snapshots: 0, kept: 0 }],
+  } }));
+  await page.route('**/v1/users', (route) => route.fulfill({ json: { items: [], nextCursor: null } }));
+  await page.route('**/v1/admin/snapshots', (route) => route.fulfill({ json: { items: sets, restores: [], stores: [] } }));
+  await page.route('**/v1/admin/restores', async (route) => {
+    const body = route.request().postDataJSON();
+    if (body.dryRun) {
+      await route.fulfill({ status: 202, json: { ...job, state: 'running', stores: [] } });
+    } else {
+      applied = body;
+      await route.fulfill({ status: 202, json: { ...job, id: execution, dryRun: false, preview } });
+    }
+  });
+  await page.route(`**/v1/admin/restores/${preview}`, (route) => route.fulfill({ json: job }));
+  await page.route(`**/v1/admin/restores/${execution}`, (route) => route.fulfill({ json: { ...job, id: execution, dryRun: false, preview } }));
+
+  await open(page, `/snapshots?user=${user}`);
+  const shared = page.getByRole('region', { name: 'Stores' });
+  await expect(shared.getByRole('link', { name: 'Shared notes' })).toHaveAttribute('href', `/snapshots?store=${A}`);
+  await expect(shared.getByText('Restore from the app’s own screen')).toBeVisible();
+  await page.getByRole('button', { name: 'Whole server' }).click();
+  await page.getByRole('button', { name: 'Restore to a time…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Restore to a time' });
+  await dialog.getByLabel('Snapshot set').selectOption({ label: 'Before cleanup' });
+  await dialog.getByRole('button', { name: 'Preview' }).click();
+  await expect(dialog.getByRole('table').getByText('Shared notes')).toBeVisible();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+  const typed = dialog.getByRole('textbox', { name: `Type ${hostname} to confirm` });
+  const submit = dialog.getByRole('button', { name: 'Restore 1 store', exact: true });
+  await typed.fill('restore');
+  await expect(submit).toBeDisabled();
+  await typed.fill(`${hostname}:8443`);
+  await expect(submit).toBeDisabled();
+  await typed.fill(hostname);
+  await expect(submit).toBeEnabled();
+  await submit.click();
+  await expect(dialog).toBeHidden();
+  expect(applied).toEqual({ set, preview });
+});

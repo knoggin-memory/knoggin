@@ -27,8 +27,8 @@
   const DAY = 86_400_000;
   const asked = $derived(page.url.searchParams.get('store'));
   const user = $derived(page.url.searchParams.get('user'));
-  const allStores = $derived(page.url.searchParams.get('scope') === 'account');
-  const server = $derived(page.url.searchParams.get('scope') === 'server');
+  const allStores = $derived(user === null && page.url.searchParams.get('scope') === 'account');
+  const server = $derived(user === null && page.url.searchParams.get('scope') === 'server');
   const scoped = $derived(user !== null || allStores || server);
   const scopeAllowed = $derived(allStores || (!session.local && session.isAdmin && (server || (user !== null && isStoreId(user)))));
   const scopeBase = $derived(user !== null ? `/v1/users/${encodeURIComponent(user)}` : server ? '/v1/admin' : '/v1/account');

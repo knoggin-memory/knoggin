@@ -20,7 +20,7 @@
   const label = $derived(server ? 'Whole server' : user ? 'User snapshots' : 'All my stores');
   const manage = $derived(allowed && !session.remoteLocal);
   const mayName = $derived(!user || user === session.value?.user?.id);
-  const host = $derived(new URL(session.value?.publicUrl ?? page.url).hostname);
+  const host = $derived(new URL(session.value?.publicUrl ?? page.url.href).hostname);
   const retention = $derived(session.value?.retentionDays ?? 7);
   let restoreOpen = $state(false);
   let selectedJob = $state<string | null>(null);
@@ -173,7 +173,6 @@
             <span>{row.latest ? dayMonthTime(row.latest) : 'No snapshot yet'}</span>
             <span>{count(row.snapshots)} {row.snapshots === 1 ? 'snapshot' : 'snapshots'} · {count(row.kept)} kept</span>
           {/if}
-        {/div>
         </div>
       {:else}
         <p>No stores.</p>
