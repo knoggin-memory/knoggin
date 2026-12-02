@@ -904,6 +904,14 @@ pub struct FlakyDb {
     pub fail: Mutex<Option<&'static str>>,
     /// How many queries (listings) were made.
     pub queries: AtomicUsize,
+    pause_query: Mutex<Option<PausedQuery>>,
+}
+
+#[derive(Debug)]
+struct PausedQuery {
+    partition: String,
+    read: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
 }
 
 impl FlakyDb {
@@ -913,7 +921,23 @@ impl FlakyDb {
             inner,
             fail: Mutex::new(None),
             queries: AtomicUsize::new(0),
+            pause_query: Mutex::new(None),
         })
+    }
+
+    /// Pauses once after taking a particular partition listing.
+    pub fn pause_after_query(
+        &self,
+        partition: String,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (read, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.pause_query.lock().unwrap() = Some(PausedQuery {
+            partition,
+            read,
+            resume,
+        });
+        (reached, release)
     }
 }
 
@@ -931,7 +955,16 @@ impl StateDb for FlakyDb {
         after: Option<&str>,
     ) -> Result<Vec<Item>, StateError> {
         self.queries.fetch_add(1, Ordering::Relaxed);
-        self.inner.query(pk, sk_prefix, limit, after).await
+        let listed = self.inner.query(pk, sk_prefix, limit, after).await?;
+        let pause = {
+            let mut pause = self.pause_query.lock().unwrap();
+            pause.take_if(|p| p.partition == pk)
+        };
+        if let Some(pause) = pause {
+            let _ = pause.read.send(());
+            let _ = pause.resume.await;
+        }
+        Ok(listed)
     }
 
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {

@@ -230,6 +230,18 @@ pub async fn thin_targets(db: &dyn StateDb) -> Result<Vec<ThinTarget>, StateErro
     }
 }
 
+/// Store IDs to re-read through the current ownership index before maintenance.
+pub async fn maintenance_store_ids(db: &dyn StateDb) -> Result<Vec<StoreId>, StateError> {
+    let mut ids: Vec<_> = thin_targets(db)
+        .await?
+        .into_iter()
+        .map(|r| r.store)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
 #[derive(Deserialize)]
 struct KeyMarks {
     hash: String,

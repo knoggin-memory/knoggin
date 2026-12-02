@@ -65,6 +65,16 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
     /// locally linked under its name with the folder synced.
     async fn save(&self, store: StoreId, snapshot: SealedSnapshot) -> Result<(), BackendError>;
 
+    /// Proves the selected standalone point and completes the named hosted request.
+    async fn record_full_copy(
+        &self,
+        _store: StoreId,
+        _request: Uuid,
+        _name: SnapshotName,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unavailable)
+    }
+
     /// Reserves up to `bytes` more for `store` with whoever counts its account. Answers what
     /// was granted, which may be less or nothing. Called only for a store opened with a
     /// `quota_limit`.

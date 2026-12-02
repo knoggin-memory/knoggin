@@ -370,6 +370,9 @@ pub fn broker_router(mut config: BrokerConfig) -> Result<Router, LinkError> {
         .route(paths::OPENED, post(confirm_open))
         .route(paths::SNAPSHOTS, post(snapshots))
         .route(paths::COMMIT, post(commit))
+        .route(paths::FULL_COPY, post(full_copy))
+        .route(paths::FULL_COPY_WRITE_FAILED, post(full_copy_write_failed))
+        .route(paths::SYSTEM_JOB_FINISHED, post(system_job_finished))
         .route(paths::ROOM, post(room))
         .route(paths::RESTORE_FAILED, post(restore_failed))
         .route(paths::PARKED, post(parked));
@@ -1258,6 +1261,92 @@ async fn snapshots(
     }))
 }
 
+async fn system_job_finished(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path(job): Path<Uuid>,
+    req: Request,
+) -> Result<StatusCode, BrokerError> {
+    let checked = check_call(&broker, peer, req.headers(), false).await?;
+    broker
+        .config
+        .meta
+        .finish_system_job(job, checked.caller.container_id)
+        .await
+        .map_err(state_failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn full_copy(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path(store): Path<String>,
+    req: Request,
+) -> Result<StatusCode, BrokerError> {
+    use knoggin_state::record::FullCopyResult;
+
+    let (parts, request_body) = req.into_parts();
+    let checked = check(&broker, peer, &parts.headers).await?;
+    let record = held_store(&broker, &checked, &store).await?;
+    let proof: api::FullCopyProof = body(request_body).await?;
+    let name = SnapshotName::try_from(proof.name).map_err(|_| BrokerError::invalid())?;
+    let file = SnapshotFile { name, prev: None };
+    let Some(bytes) = listed_size(&broker, record.value.id, file).await? else {
+        return Err(BrokerError::unavailable());
+    };
+    let point = Newest::from(name);
+    broker
+        .config
+        .stores
+        .update(record.value.user_id, record.value.id, |r| {
+            if r.deleted_at_ms.is_some() {
+                return Err(CommitError::Deleted);
+            }
+            if r.holder != Some(checked.me()) || r.slot() != checked.me().slot {
+                return Err(CommitError::NotHolder);
+            }
+            let Some(request) = r.full_copy_request.filter(|p| p.id == proof.request) else {
+                return Err(CommitError::Rejected(BrokerError::invalid()));
+            };
+            let result = FullCopyResult::Done {
+                committed: Some(point),
+            };
+            if request.result == Some(result) {
+                return Ok(());
+            }
+            if request.result.is_some() {
+                return Err(CommitError::Rejected(BrokerError::invalid()));
+            }
+            // An exact full object is insufficient on its own: a crashed upload can
+            // leave an object that never became the committed base.
+            if r.chain
+                .is_none_or(|chain| chain.base != point || chain.base_bytes != bytes)
+                || r.rebase.is_some()
+            {
+                return Err(CommitError::Rejected(named_conflict(REBASE_REQUIRED)));
+            }
+            if let Some(pending) = &mut r.full_copy_request {
+                pending.result = Some(result);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(commit_failed)?;
+    Ok(StatusCode::OK)
+}
+
+async fn full_copy_write_failed(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path(store): Path<String>,
+    req: Request,
+) -> Result<StatusCode, BrokerError> {
+    let checked = check(&broker, peer, req.headers()).await?;
+    let record = held_store(&broker, &checked, &store).await?;
+    note_rebase_refusal(&broker, &record.value, CleanupReason::StorageUnavailable).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn commit(
     State(broker): State<Arc<Broker>>,
     Extension(peer): Extension<PeerAddr>,
@@ -1344,7 +1433,7 @@ async fn commit(
     // A change has a registered upload. Under a cap, a commit without its object
     // would never count it. A purge also needs proof of a durable object.
     let present = real.is_some();
-    if (limit.is_some() || file.prev.is_some()) && !present {
+    if (limit.is_some() || file.prev.is_some()) && restored.is_none() && !present {
         return Err(BrokerError::invalid());
     }
     let real = real.unwrap_or(0);
@@ -1355,7 +1444,7 @@ async fn commit(
     // then the record is written again. The update decides on the record it writes, so a
     // commit held open while the store's counted size falls is still checked.
     let mut raised = false;
-    let outcome = loop {
+    let (outcome, rebase) = loop {
         let updated = broker
             .config
             .stores
@@ -1372,15 +1461,18 @@ async fn commit(
                     return Err(CommitError::RestoreChanged);
                 }
                 if !present
-                    && (r.rebase.is_some()
-                        || (restored.is_none() && request.forget_epoch > r.forget_epoch))
+                    && restored.is_none()
+                    && (r.rebase.is_some() || request.forget_epoch > r.forget_epoch)
                 {
                     return Err(CommitError::Rejected(BrokerError::invalid()));
                 }
                 let outcome = 'commit: {
                     match restored {
                         Some((id, from)) => match r.restore_commit_check(id, from.into(), now_ms) {
-                            Ok(()) => {}
+                            Ok(()) if present => {}
+                            Ok(()) => {
+                                return Err(CommitError::Rejected(BrokerError::unavailable()));
+                            }
                             // Cancelled, ended or replaced since this open, even by a restore
                             // of the same target.
                             Err(NotCommitted::Changed) => return Err(CommitError::RestoreChanged),
@@ -1498,7 +1590,10 @@ async fn commit(
                 raise_counted(&broker, &record.value, me, needed, limit).await?;
                 raised = true;
             }
-            (updated, _) => break updated.map_err(commit_failed)?.0,
+            (updated, _) => {
+                let (outcome, after) = updated.map_err(commit_failed)?;
+                break (outcome, after.value.rebase.is_some());
+            }
         }
     };
     let undid = match outcome {
@@ -1531,7 +1626,12 @@ async fn commit(
             "a restore brought forgotten memories back"
         );
     }
-    Ok(StatusCode::OK.into_response())
+    let mut response = StatusCode::OK.into_response();
+    response.headers_mut().insert(
+        api::FORGET_REBASE,
+        HeaderValue::from_static(if rebase { "pending" } else { "clear" }),
+    );
+    Ok(response)
 }
 
 /// The size the bucket lists for one snapshot of a store, `None` when it is not there.
@@ -1652,6 +1752,13 @@ async fn room(
             limit_bytes: 0,
         }));
     };
+    if request.bytes == 0 {
+        return Ok(json(&RoomAnswer {
+            granted_bytes: 0,
+            used_bytes: broker.used(account).await?,
+            limit_bytes: limit,
+        }));
+    }
     let me = checked.me();
     let bytes = request.bytes;
     broker

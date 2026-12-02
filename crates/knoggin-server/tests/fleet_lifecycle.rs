@@ -36,6 +36,207 @@ use uuid::Uuid;
 
 const LIMIT: Duration = Duration::from_secs(20);
 
+#[tokio::test(start_paused = true)]
+async fn a_router_retires_its_overdue_gauge_when_a_newer_leader_takes_over() {
+    use knoggin_state::{StateError, testing::TestClock};
+
+    let clock = TestClock::new();
+    clock.advance(knoggin_state::system_clock()() - clock.now());
+    let d = Deployment::with_clock(false, "0.1.0", clock.clock()).await;
+    let users = d.users().await;
+    let user = knoggin_http::local::ensure_local_user(&users, clock.now())
+        .await
+        .unwrap();
+    let store = users
+        .get(user)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .personal_store_id;
+    d.stores()
+        .await
+        .update(user, store, |r| {
+            r.note_forget(
+                Newest {
+                    generation: 1,
+                    sequence: 2,
+                },
+                1,
+                clock.now() - 16 * 60_000,
+                false,
+            );
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let old = d.fleet("0.1.0", true, "https://127.0.0.1:1").await;
+    let new = d.fleet("0.1.1", true, "https://127.0.0.1:1").await;
+    let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+    let observed = recorder.handle();
+    let _guard = metrics::set_default_local_recorder(&recorder);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let driver = tokio::spawn(knoggin_server::reconcile::run(old, None, None, async {
+        let _ = stopped.await;
+    }));
+    assert!(
+        eventually(LIMIT, || async {
+            observed
+                .render()
+                .contains("knoggin_forget_cleanup_overdue 1")
+        })
+        .await
+    );
+    assert!(new.take_leadership().await.unwrap());
+    tokio::time::advance(knoggin_server::reconcile::RENEW_EVERY).await;
+    assert!(
+        eventually(LIMIT, || async {
+            observed
+                .render()
+                .contains("knoggin_forget_cleanup_overdue 0")
+        })
+        .await
+    );
+    stop.send(()).unwrap();
+    driver.await.unwrap();
+}
+
+#[tokio::test]
+async fn system_jobs_stay_bounded_through_leader_handoff_and_worker_loss() {
+    use knoggin_core::Sensitive;
+    use knoggin_server::lease::{SYSTEM_JOBS, StoreCallFailed};
+    use knoggin_server::link::api::StoreVerb;
+    use knoggin_server::testing::Behaviour;
+    use knoggin_state::{testing::TestClock, users::NewStore};
+
+    let clock = TestClock::new();
+    clock.advance(knoggin_state::system_clock()() - clock.now());
+    let d = Deployment::with_clock(false, "0.1.0", clock.clock()).await;
+    let control = Arc::new(StubControl::default());
+    d.launcher
+        .set_runner(stub_runner("0.1.0", true, control.clone()));
+    let r = d.router("0.1.0").await;
+    let (user, personal) = local_user(&d).await;
+    let endpoint = format!("https://{}", r.internal);
+    let a = d.fleet("0.1.0", true, &endpoint).await;
+    let b = d.fleet("0.1.1", true, &endpoint).await;
+    let slot = Slot::User(user);
+    let worker = a
+        .acquire(slot, user, LIMIT)
+        .await
+        .unwrap()
+        .value
+        .container_id
+        .unwrap();
+    let stores = d.stores().await;
+    let mut targets = Vec::new();
+    for n in 0..SYSTEM_JOBS {
+        let id = StoreId::from_uuid(Uuid::now_v7());
+        stores
+            .create_app(
+                user,
+                NewStore {
+                    id,
+                    name: Sensitive::new(format!("app {n}")),
+                },
+                clock.now(),
+            )
+            .await
+            .unwrap();
+        targets.push(id);
+    }
+    *control.behaviour.lock().unwrap() = Behaviour::Hang;
+    let mut callers = Vec::new();
+    for target in targets {
+        let a = a.clone();
+        callers.push(tokio::spawn(async move {
+            a.store_call(slot, user, target, StoreVerb::Open).await
+        }));
+    }
+    let meta = Meta::new(d.db.clone());
+    assert!(
+        eventually(LIMIT, || async {
+            meta.system_jobs().await.unwrap().is_some_and(|r| {
+                r.value.jobs.len() == SYSTEM_JOBS
+                    && r.value.jobs.iter().all(|j| j.container == Some(worker))
+            })
+        })
+        .await
+    );
+    for caller in callers {
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+    }
+    d.lead(&a).await;
+    assert!(b.take_leadership().await.unwrap());
+    let refused = b
+        .store_call(slot, user, personal, StoreVerb::Open)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, StoreCallFailed::Refused(e) if e.code == knoggin_http::Code::Unavailable)
+    );
+    assert_eq!(
+        meta.system_jobs().await.unwrap().unwrap().value.jobs.len(),
+        SYSTEM_JOBS
+    );
+
+    d.launcher
+        .kill(&d.launcher.handle_of(worker).unwrap(), false);
+    clock.advance(5 * 60_000 + 1);
+    *control.behaviour.lock().unwrap() = Behaviour::Echo;
+    // The second router must clear the dead worker before admitting its replacement.
+    // Its claim build differs, so use a restarted fleet at the deployment build.
+    let restarted = d.fleet("0.1.0", true, &endpoint).await;
+    restarted
+        .store_call(slot, user, personal, StoreVerb::Open)
+        .await
+        .unwrap();
+    assert!(
+        meta.system_jobs()
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .jobs
+            .is_empty()
+    );
+    assert_ne!(d.lease(user).await.container_id, Some(worker));
+}
+
+#[tokio::test]
+async fn an_old_open_reply_cannot_complete_a_full_copy_request() {
+    let d = Deployment::new(false).await;
+    let control = Arc::new(StubControl::default());
+    d.launcher.set_runner(stub_runner("0.1.0", true, control));
+    let r = d.router("0.1.0").await;
+    let (user, store) = local_user(&d).await;
+    let fleet = d
+        .fleet("0.1.0", true, &format!("https://{}", r.internal))
+        .await;
+    fleet.acquire(Slot::User(user), user, LIMIT).await.unwrap();
+    let meta = Meta::new(d.db.clone());
+    let fields = meta.field_keys(&*d.keys).await.unwrap();
+    let admin = Admin::new(
+        d.db.clone(),
+        Arc::new(fields),
+        d.storage.clone(),
+        d.clock.clone(),
+    );
+    let request = admin.request_full_copies(Some(store)).await.unwrap()[0].1;
+    fleet.pass(&mut Reconciler::default()).await.unwrap();
+    assert_eq!(admin.full_copy_result(store, request).await.unwrap(), None);
+    assert!(
+        meta.system_jobs()
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .jobs
+            .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn a_request_claims_a_container_and_the_store_survives_a_park() {
     let d = Deployment::new(false).await;
@@ -327,6 +528,24 @@ async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries(
     assert_eq!(server["forgetCleanupOverdue"], 1);
 
     time.advance(HOUR_MS);
+    // Presign and listings still work. The bucket refuses the signed PUT itself.
+    d.storage.set_fault(Fault::Answer(503)).await.unwrap();
+    assert!(
+        fleet
+            .store_call(Slot::User(user), user, id, StoreVerb::Compact)
+            .await
+            .is_err()
+    );
+    let failed = record_of(&d, user, id).await;
+    assert_eq!(failed.newest, waiting.newest);
+    assert_eq!(
+        failed.rebase.unwrap().reason,
+        Some(CleanupReason::StorageUnavailable)
+    );
+    d.storage.set_fault(Fault::None).await.unwrap();
+    // The signed link consumed its upload budget even though the bucket refused it.
+    time.advance(HOUR_MS);
+
     let retry = admin.request_full_copies(Some(id)).await.unwrap()[0].1;
     assert_ne!(retry, request);
     fleet.pass(&mut reconcile).await.unwrap();

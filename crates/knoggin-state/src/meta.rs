@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use knoggin_core::StoreId;
 use knoggin_crypto::{KeyProvider, KeyScope, WrappedKey};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::db::{Cond, StateDb, StateError};
 use crate::keys;
@@ -35,6 +37,25 @@ pub struct ProviderCursor {
 }
 
 impl Record for ProviderCursor {}
+
+/// One admission that is reserved before its container is known, then bound before
+/// execution. An expired bound job remains occupied until its worker is fenced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemJob {
+    pub id: Uuid,
+    pub store: StoreId,
+    pub container: Option<Uuid>,
+    pub until_ms: i64,
+    pub reaping: bool,
+}
+
+/// The deployment-wide admissions for store maintenance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemJobs {
+    pub jobs: Vec<SystemJob>,
+}
+
+impl Record for SystemJobs {}
 
 /// Typed access to the `meta` partition and the reconcile leader.
 #[derive(Debug, Clone)]
@@ -285,6 +306,49 @@ impl Meta {
             None,
         )?;
         self.db.write(vec![w]).await
+    }
+
+    /// The deployment-wide maintenance admissions, absent in older databases.
+    pub async fn system_jobs(&self) -> Result<Option<Versioned<SystemJobs>>, StateError> {
+        read(&*self.db, None, keys::META, keys::SYSTEM_JOBS).await
+    }
+
+    /// Replaces admissions conditionally. No database TTL is used: a bound worker may
+    /// still run after its deadline until the launcher confirms it is gone.
+    pub async fn put_system_jobs(&self, jobs: &SystemJobs, cond: Cond) -> Result<(), StateError> {
+        let w = put(
+            None,
+            keys::META.into(),
+            keys::SYSTEM_JOBS.into(),
+            jobs,
+            None,
+            cond,
+            None,
+        )?;
+        self.db.write(vec![w]).await
+    }
+
+    /// Releases a bound job only when its authenticated worker has completed the call.
+    pub async fn finish_system_job(&self, id: Uuid, container: Uuid) -> Result<(), StateError> {
+        for _ in 0..crate::typed::RETRIES {
+            let Some(read) = self.system_jobs().await? else {
+                return Ok(());
+            };
+            let mut jobs = read.value.clone();
+            jobs.jobs
+                .retain(|j| j.id != id || j.container != Some(container) || j.reaping);
+            if jobs == read.value {
+                return Ok(());
+            }
+            match self.put_system_jobs(&jobs, read.cond()).await {
+                Ok(()) => return Ok(()),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable(
+            "the system jobs kept changing".into(),
+        ))
     }
 
     /// The reconcile leader; `None` once its `until_ms` has passed.

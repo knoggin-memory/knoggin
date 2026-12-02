@@ -12,6 +12,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+/// The authoritative wait state after a snapshot commit.
+pub(crate) const FORGET_REBASE: &str = "x-knoggin-forget-rebase";
+
 /// Paths of the broker's routes.
 pub mod paths {
     use knoggin_core::StoreId;
@@ -26,6 +29,14 @@ pub mod paths {
     pub const SNAPSHOTS: &str = "/internal/v1/stores/{store_id}/snapshots";
     /// `POST` [`super::CommitRequest`].
     pub const COMMIT: &str = "/internal/v1/stores/{store_id}/snapshots/{sequence}/commit";
+    /// Confirms the committed object that satisfies an explicit full-copy request.
+    pub const FULL_COPY: &str = "/internal/v1/stores/{store_id}/full-copy";
+    /// Records a failed full-copy PUT for the current store holder.
+    pub const FULL_COPY_WRITE_FAILED: &str =
+        "/internal/v1/stores/{store_id}/full-copy/write-failed";
+    /// A holder reports that its system store call returned.
+    pub const SYSTEM_JOB_FINISHED: &str = "/internal/v1/system-jobs/{job}/finished";
+
     /// `POST` [`super::RoomRequest`], answers [`super::RoomAnswer`].
     pub const ROOM: &str = "/internal/v1/stores/{store_id}/room";
     /// `POST` [`super::RestoreFailedRequest`]: a restore's snapshot cannot be used.
@@ -53,6 +64,21 @@ pub mod paths {
     /// The `snapshots` path of one store.
     pub fn snapshots(store: StoreId) -> String {
         format!("/internal/v1/stores/{store}/snapshots")
+    }
+
+    /// Records the full copy selected for an explicit request.
+    pub fn full_copy(store: StoreId) -> String {
+        format!("/internal/v1/stores/{store}/full-copy")
+    }
+
+    /// Reports a failure to write a standalone object.
+    pub fn full_copy_write_failed(store: StoreId) -> String {
+        format!("/internal/v1/stores/{store}/full-copy/write-failed")
+    }
+
+    /// Reports that a system store operation returned.
+    pub fn system_job_finished(job: uuid::Uuid) -> String {
+        format!("/internal/v1/system-jobs/{job}/finished")
     }
 
     /// The `room` path of one store.
@@ -300,6 +326,14 @@ impl fmt::Debug for UploadLink {
             .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
+}
+
+/// The standalone point selected by the holder while still under its save lock.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FullCopyProof {
+    pub request: Uuid,
+    pub name: NameParts,
 }
 
 /// The body of `commit`.

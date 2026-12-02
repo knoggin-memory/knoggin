@@ -331,7 +331,7 @@ async fn change(
         Err(e) => return Err(e),
     };
     let a = if matches!(op, Change::Capture) {
-        force_save(edge, place, id, StoreVerb::Save).await?;
+        let _ = force_save(edge, place, id, StoreVerb::Save).await?;
         let mut a = access.store(edge, id).await?;
         a.operator = access.operator();
         a

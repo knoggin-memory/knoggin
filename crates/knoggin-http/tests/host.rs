@@ -1724,6 +1724,123 @@ async fn the_daemons_minute_pass_recovers_a_crash_and_purges_the_old_chain_when_
     );
 }
 
+#[tokio::test]
+async fn a_small_forget_checks_current_sibling_and_kept_usage_after_ack() {
+    use knoggin_core::{Sensitive, StoreId};
+    use knoggin_state::{NewStore, StateError};
+
+    let (env, _) = chain_env(26).await;
+    let store = env.t.store;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let marker = save(&env, &ctx, "low-cost forget").await;
+    let parent = env.t.host.save(store).await.unwrap().unwrap();
+    env.t.host.close(store).await.unwrap();
+    env.t.backend.flush_store(store).await.unwrap();
+    let path = env
+        .t
+        .stores
+        .get(store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .snapshot_bytes;
+    let sibling = StoreId::from_uuid(uuid::Uuid::now_v7());
+    env.t
+        .stores
+        .create_app(
+            env.t.user,
+            NewStore {
+                id: sibling,
+                name: Sensitive::new("sibling".into()),
+            },
+            env.t.clock.now(),
+        )
+        .await
+        .unwrap();
+    // The opened store has no fresh allowance sample when its sibling grows.
+    let sibling_bytes = 2_000_000;
+    let kept = 1_000_000;
+    env.t
+        .backend
+        .set_quota(Some(path + sibling_bytes + kept + 1));
+    env.t.host.open(store).await.unwrap();
+    env.t
+        .stores
+        .update(env.t.user, sibling, |r| {
+            r.snapshot_bytes = sibling_bytes;
+            r.kept_bytes = kept;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    env.counting.fail_full.store(true, Ordering::SeqCst);
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(marker), None)
+        .await
+        .unwrap();
+    let waiting = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert!(waiting.rebase.is_some());
+    assert_eq!(
+        env.counting.saves.lock().unwrap().last().unwrap().2.prev,
+        Some(parent)
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while env.counting.failures.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(env.counting.reserves.lock().unwrap().contains(&0));
+
+    env.counting.fail_full.store(false, Ordering::SeqCst);
+    env.t.host.save(store).await.unwrap();
+    let clean = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(clean.rebase, None);
+    assert!(clean.pending_purges[0].due_ms.is_some());
+}
+
+#[tokio::test]
+async fn close_compacts_when_an_ordinary_change_does_not_fit() {
+    use knoggin_http::host::BackendError;
+
+    let (env, _) = chain_env(26).await;
+    let store = env.t.store;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let marker = save(&env, &ctx, "a marker to forget").await;
+    env.t.host.save(store).await.unwrap();
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(marker), None)
+        .await
+        .unwrap();
+    let waiting = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert!(waiting.rebase.is_some());
+    save(&env, &ctx, "buffered change").await;
+    let expected = exported_records(&env.t.host, &ctx).await;
+
+    *env.counting.fail_with.lock().unwrap() = BackendError::OverQuota;
+    env.counting.fail_next.store(1, Ordering::SeqCst);
+    let full = env.t.host.close(store).await.unwrap().unwrap();
+    assert_eq!(env.counting.failures.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        env.counting.saves.lock().unwrap().last().unwrap().2,
+        SnapshotFile {
+            name: full,
+            prev: None
+        }
+    );
+    let done = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(done.rebase, None);
+    assert_eq!(done.pending_purges[0].below, full.into());
+    assert_eq!(
+        exported_records(&restarted_host(&env), &ctx).await,
+        expected
+    );
+}
+
 async fn append_change(env: &Env, prev: SnapshotName, summary: &str) -> SnapshotFile {
     save(env, &env.t.ctx(Permissions::READ_WRITE), summary).await;
     let name = env.t.host.save(env.t.store).await.unwrap().unwrap();

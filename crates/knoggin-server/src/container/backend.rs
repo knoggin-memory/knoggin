@@ -29,9 +29,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::broker::api::{
-    BrokerCode, ChainLink, CommitRequest, ErrorBody, ErrorEnvelope, NAME_TAKEN, OpenAnswer,
-    OpenPoint, OpenRequest, REBASE_REQUIRED, RESTORE_CHANGED, RestoreFailedRequest, RestoreLink,
-    RoomAnswer, RoomRequest, SnapshotsRequest, UPLOAD_BUDGET, UploadLink, paths,
+    BrokerCode, ChainLink, CommitRequest, ErrorBody, ErrorEnvelope, FORGET_REBASE, FullCopyProof,
+    NAME_TAKEN, OpenAnswer, OpenPoint, OpenRequest, REBASE_REQUIRED, RESTORE_CHANGED,
+    RestoreFailedRequest, RestoreLink, RoomAnswer, RoomRequest, SnapshotsRequest, UPLOAD_BUDGET,
+    UploadLink, paths,
 };
 use crate::link::{
     LaunchSecret, MAX_ANSWER_BYTES, RouterClient, TRANSFER_IDLE, write_container_call,
@@ -135,6 +136,18 @@ impl Link {
         body: Vec<u8>,
         not_found: BackendError,
     ) -> Result<Zeroizing<Vec<u8>>, BackendError> {
+        self.call_with_headers(slot, path, body, not_found)
+            .await
+            .map(|(_, body)| body)
+    }
+
+    async fn call_with_headers(
+        &self,
+        slot: Slot,
+        path: &str,
+        body: Vec<u8>,
+        not_found: BackendError,
+    ) -> Result<(http::HeaderMap, Zeroizing<Vec<u8>>), BackendError> {
         let mut pause = Duration::from_millis(250);
         for _ in 0..BUSY_TRIES {
             if self.is_lost() {
@@ -151,19 +164,21 @@ impl Link {
             let read = async {
                 let answer = self.client.request(req).await.ok()?;
                 let status = answer.status();
+                let headers = answer.headers().clone();
                 let bytes = Limited::new(answer.into_body(), MAX_ANSWER_BYTES)
                     .collect()
                     .await
                     .ok()?
                     .to_bytes();
-                Some((status, Zeroizing::new(bytes.to_vec())))
+                Some((status, headers, Zeroizing::new(bytes.to_vec())))
             };
-            let Ok(Some((status, bytes))) = tokio::time::timeout(CALL_TIMEOUT, read).await else {
+            let Ok(Some((status, headers, bytes))) = tokio::time::timeout(CALL_TIMEOUT, read).await
+            else {
                 tracing::warn!(kind = "broker", "a broker call failed");
                 return Err(BackendError::Unavailable);
             };
             if status.is_success() {
-                return Ok(bytes);
+                return Ok((headers, bytes));
             }
             let error = error_of(&bytes);
             if error
@@ -180,7 +195,11 @@ impl Link {
             {
                 return Err(not_found);
             }
-            return Err(refusal(self, error));
+            let failure = refusal(self, error);
+            if matches!(failure, BackendError::RebaseRequired) && status != StatusCode::CONFLICT {
+                return Err(BackendError::Unavailable);
+            }
+            return Err(failure);
         }
         Err(BackendError::Unavailable)
     }
@@ -331,9 +350,40 @@ fn idle_limited(stream: BodyStream) -> BodyStream {
 
 /// A commit whose upload went through but whose commit failed: it is tried again, for
 /// the same name and without a new upload, before the store's next save.
+#[derive(Clone)]
 struct Pending {
     name: SnapshotName,
+    change: bool,
+    forget_epoch: u64,
     body: Vec<u8>,
+}
+
+#[derive(Default)]
+struct CommitState {
+    forget_epoch: u64,
+    waiting_for_full: bool,
+}
+
+impl CommitState {
+    fn acknowledge(&mut self, pending: &Pending, rebase: Option<&str>) -> Result<(), BackendError> {
+        match rebase {
+            Some("clear") => self.waiting_for_full = false,
+            Some("pending") if pending.change => self.waiting_for_full = true,
+            _ if !pending.change && self.waiting_for_full => {
+                // An older broker can commit the object but cannot arm a wait at
+                // this epoch. Replay the exact full commit to a capable broker.
+                return Err(BackendError::Unavailable);
+            }
+            _ if pending.change && pending.forget_epoch > self.forget_epoch => {
+                // The older broker only accepts this change on replay. A newer
+                // broker admitted it, but its original response may have been lost.
+                self.waiting_for_full = true;
+            }
+            _ => {}
+        }
+        self.forget_epoch = self.forget_epoch.max(pending.forget_epoch);
+        Ok(())
+    }
 }
 
 /// The container's `StoreBackend`: every open and save goes through the broker.
@@ -341,6 +391,7 @@ pub struct RouterBackend {
     link: Arc<Link>,
     slot: Slot,
     pending: Mutex<HashMap<StoreId, Pending>>,
+    committed: Mutex<HashMap<StoreId, CommitState>>,
     confirm: Mutex<HashSet<StoreId>>,
 }
 
@@ -358,6 +409,7 @@ impl RouterBackend {
             link,
             slot,
             pending: Mutex::new(HashMap::new()),
+            committed: Mutex::new(HashMap::new()),
             confirm: Mutex::new(HashSet::new()),
         }
     }
@@ -443,25 +495,36 @@ impl RouterBackend {
         crate::lock(&self.pending)
     }
 
-    async fn commit(
-        &self,
-        store: StoreId,
-        name: SnapshotName,
-        body: Vec<u8>,
-    ) -> Result<(), BackendError> {
-        let path = paths::commit(store, name.sequence());
-        // Not the holder any more: drop the store.
+    async fn commit(&self, store: StoreId, pending: Pending) -> Result<(), BackendError> {
+        let path = paths::commit(store, pending.name.sequence());
+        // The original body is retained until this commit is resolved.
         match self
             .link
-            .call(self.slot, &path, body, BackendError::Deleted)
+            .call_with_headers(
+                self.slot,
+                &path,
+                pending.body.clone(),
+                BackendError::Deleted,
+            )
             .await
         {
-            Ok(_) => {
+            Ok((headers, _)) => {
+                crate::lock(&self.committed)
+                    .entry(store)
+                    .or_default()
+                    .acknowledge(
+                        &pending,
+                        headers.get(FORGET_REBASE).and_then(|h| h.to_str().ok()),
+                    )?;
                 self.pending().remove(&store);
                 Ok(())
             }
             Err(e) => {
-                if matches!(e, BackendError::Deleted | BackendError::LeaseLost) {
+                // Both broker builds answer this conflict before committing a change.
+                // A replay of a committed name answers success, including after response loss.
+                if matches!(e, BackendError::Deleted | BackendError::LeaseLost)
+                    || (pending.change && matches!(e, BackendError::RebaseRequired))
+                {
                     self.pending().remove(&store);
                 }
                 Err(e)
@@ -645,6 +708,13 @@ impl StoreBackend for RouterBackend {
             confirm.remove(&store);
         }
         drop(confirm);
+        crate::lock(&self.committed).insert(
+            store,
+            CommitState {
+                forget_epoch: answer.forget_epoch,
+                waiting_for_full: answer.rebase,
+            },
+        );
         Ok(OpenedStore {
             key,
             wrapped,
@@ -686,13 +756,18 @@ impl StoreBackend for RouterBackend {
 
     async fn save(&self, store: StoreId, snapshot: SealedSnapshot) -> Result<(), BackendError> {
         self.may_ask(store)?;
-        let leftover = self.pending().get(&store).map(|p| (p.name, p.body.clone()));
-        if let Some((pending, body)) = leftover {
-            self.commit(store, pending, body).await?;
-            if pending == snapshot.name {
-                // That name holds the older upload, now committed; the newer changes take
-                // the next sequence.
-                return Err(BackendError::NameTaken);
+        let leftover = self.pending().get(&store).cloned();
+        if let Some(pending) = leftover {
+            let same_name = pending.name == snapshot.name;
+            match self.commit(store, pending).await {
+                Ok(()) if same_name => {
+                    // That name holds the older upload, now committed; the newer changes
+                    // take the next sequence.
+                    return Err(BackendError::NameTaken);
+                }
+                Ok(()) => {}
+                Err(BackendError::RebaseRequired) if snapshot.prev.is_none() => {}
+                Err(e) => return Err(e),
             }
         }
         let SealedSnapshot {
@@ -767,13 +842,30 @@ impl StoreBackend for RouterBackend {
         if tokio::time::timeout(TRANSFER_IDLE, sealing).await.is_err() {
             tracing::warn!(store_id = %store, "the sealing task outlived its upload");
         }
-        let (status, _) = sent?;
-        if status == StatusCode::PRECONDITION_FAILED {
-            return Err(BackendError::NameTaken);
+        let written = match sent {
+            Ok((status, _)) if status.is_success() => Ok(()),
+            Ok((StatusCode::PRECONDITION_FAILED, _)) => Err(BackendError::NameTaken),
+            Ok(_) => Err(BackendError::Unavailable),
+            Err(e) => Err(e),
+        };
+        if prev.is_none() && matches!(written, Err(BackendError::Unavailable)) {
+            // A direct bucket PUT bypasses the broker. Tell it why the outstanding
+            // cleanup failed, without replacing the original save error.
+            if self
+                .link
+                .call(
+                    self.slot,
+                    &paths::full_copy_write_failed(store),
+                    Vec::new(),
+                    BackendError::Unavailable,
+                )
+                .await
+                .is_err()
+            {
+                tracing::warn!(store_id = %store, "the failed full-copy write could not be reported");
+            }
         }
-        if !status.is_success() {
-            return Err(BackendError::Unavailable);
-        }
+        written?;
         // Under the store's room lock until the commit is answered: no reserve of the store
         // runs while the broker sets what stays reserved.
         let lock = match &room {
@@ -794,19 +886,39 @@ impl StoreBackend for RouterBackend {
             forget_epoch,
             keep_bytes: lock.as_ref().map_or(0, |l| l.keep()),
         };
-        let body = to_json(&commit)?;
-        self.pending().insert(
-            store,
-            Pending {
-                name,
-                body: body.clone(),
-            },
-        );
-        self.commit(store, name, body).await?;
+        let pending = Pending {
+            name,
+            change: prev.is_some(),
+            forget_epoch,
+            body: to_json(&commit)?,
+        };
+        self.pending().insert(store, pending.clone());
+        self.commit(store, pending).await?;
         if let Some(lock) = lock {
             lock.committed();
         }
         Ok(())
+    }
+
+    async fn record_full_copy(
+        &self,
+        store: StoreId,
+        request: Uuid,
+        name: SnapshotName,
+    ) -> Result<(), BackendError> {
+        self.may_ask(store)?;
+        self.link
+            .call(
+                self.slot,
+                &paths::full_copy(store),
+                to_json(&FullCopyProof {
+                    request,
+                    name: name.into(),
+                })?,
+                BackendError::Unavailable,
+            )
+            .await
+            .map(|_| ())
     }
 
     async fn restore_failed(
@@ -860,6 +972,33 @@ impl StoreBackend for RouterBackend {
 mod tests {
     use super::*;
     use crate::link::{CertPin, InternalSecret, router_client};
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn an_empty_legacy_reply_after_a_lost_change_ack_preserves_the_wait() {
+        let mut state = CommitState::default();
+        let change = Pending {
+            name: SnapshotName::new(1, 2).unwrap(),
+            change: true,
+            forget_epoch: 1,
+            body: vec![],
+        };
+        assert_eq!(state.acknowledge(&change, None), Ok(()));
+        assert!(state.waiting_for_full);
+        let full = Pending {
+            name: SnapshotName::new(1, 3).unwrap(),
+            change: false,
+            ..change
+        };
+        assert_eq!(
+            state.acknowledge(&full, None),
+            Err(BackendError::Unavailable)
+        );
+        assert!(state.waiting_for_full);
+        assert_eq!(state.acknowledge(&full, Some("clear")), Ok(()));
+        assert!(!state.waiting_for_full);
+        assert_eq!(state.forget_epoch, 1);
+    }
 
     /// A router that takes the connection and never answers: `parked` gives up within
     /// 10 seconds, after 3 tries.

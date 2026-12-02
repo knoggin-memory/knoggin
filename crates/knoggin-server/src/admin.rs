@@ -17,9 +17,9 @@ use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
 use knoggin_state::record::{
-    Actor, AppAction, AppEvent, BeginRefused, ContainerState, FullCopyRequest, FullCopyResult,
-    LeaseState, Newest, ParkReason, RestoreAsk, RestoreRefused, RestoreState, Rollout, Slot,
-    StoreRecord,
+    Actor, AppAction, AppEvent, BeginRefused, CleanupReason, ContainerState, FullCopyRequest,
+    FullCopyResult, LeaseState, Newest, ParkReason, RestoreAsk, RestoreRefused, RestoreState,
+    Rollout, Slot, StoreRecord,
 };
 use knoggin_state::{
     Clock, Containers, FieldKeys, Leases, Members, Meta, StateDb, StateError, Stores, reseal,
@@ -261,39 +261,35 @@ impl Admin {
     ) -> Result<Vec<(StoreId, Uuid)>, AdminError> {
         let ids = match store {
             Some(id) => vec![id],
-            None => knoggin_state::thin_targets(&*self.db)
-                .await?
-                .into_iter()
-                .map(|target| target.store)
-                .collect(),
+            None => knoggin_state::erase::maintenance_store_ids(&*self.db).await?,
         };
         let mut requests = Vec::new();
         for id in ids {
-            let r = match self.stores.get(id).await? {
-                Some(r) => r.value,
-                None if store.is_none() => continue,
-                None => return Err(AdminError::Refused(format!("there is no store {id}"))),
-            };
             let next = FullCopyRequest {
                 id: Uuid::now_v7(),
                 result: None,
             };
-            let (request, _) = self
+            let request = self
                 .stores
-                .update(r.user_id, id, |r| {
+                .update_current(id, |r| {
                     if r.deleted_at_ms.is_some() {
                         return Ok(None);
                     }
                     let pending = r.full_copy_request.filter(|p| p.result.is_none());
                     let request = pending.unwrap_or(next);
                     r.full_copy_request = Some(request);
-                    Ok::<_, AdminError>(Some(request.id))
+                    Ok(Some(request.id))
                 })
                 .await?;
             match request {
-                Some(request) => requests.push((id, request)),
-                None if store.is_some() => return Err(AdminError::Refused(RESTORE_DELETED.into())),
-                None => {}
+                Some(Some(request)) => requests.push((id, request)),
+                Some(None) if store.is_some() => {
+                    return Err(AdminError::Refused(RESTORE_DELETED.into()));
+                }
+                None if store.is_some() => {
+                    return Err(AdminError::Refused(format!("there is no store {id}")));
+                }
+                _ => {}
             }
         }
         Ok(requests)
@@ -315,7 +311,12 @@ impl Admin {
             .ok_or_else(|| {
                 AdminError::Refused(format!("a newer full copy was requested for {store}"))
             })?;
-        Ok(pending.result)
+        Ok(match pending.result {
+            Some(FullCopyResult::Done { committed: None }) => {
+                Some(FullCopyResult::Failed(CleanupReason::Unknown))
+            }
+            result => result,
+        })
     }
 
     /// `admin restore --store <id> --snapshot <name>`, the operator's part of a restore:

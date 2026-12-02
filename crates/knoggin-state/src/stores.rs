@@ -328,6 +328,33 @@ impl Stores {
             .await
     }
 
+    /// Updates a maintenance target through its current owner. A transfer is retried
+    /// from the ID index, and erasure is reported as absence.
+    pub async fn update_current<R>(
+        &self,
+        id: StoreId,
+        mut decide: impl FnMut(&mut StoreRecord) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        for _ in 0..RETRIES {
+            let Some(before) = self.index(id).await? else {
+                return Ok(None);
+            };
+            match self.update(before.value.user_id, id, &mut decide).await {
+                Ok((value, _)) => return Ok(Some(value)),
+                Err(e @ (StateError::NotFound | StateError::Unavailable(_))) => {
+                    let Some(after) = self.index(id).await? else {
+                        return Ok(None);
+                    };
+                    if before.version == after.version {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable("the app kept moving".into()))
+    }
+
     /// [`Self::update`], with the writes `extra` makes from the record as read (with its
     /// version, which the write is made over) and as decided (an entry of a shared app's
     /// changes) in the same write. An error of `extra` ends the update.

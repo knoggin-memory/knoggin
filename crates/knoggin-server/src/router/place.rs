@@ -190,31 +190,10 @@ impl RouterPlace {
 #[async_trait]
 impl SnapshotPlace for RouterPlace {
     async fn cleanup_context(&self, record: &StoreRecord) -> (bool, bool) {
-        let Ok(Some(lease)) = self.fleet.leases.get(record.slot()).await else {
-            return (false, false);
-        };
-        if lease.value.state != LeaseState::Warm {
-            return (lease.value.state == LeaseState::Claiming, false);
-        }
-        let lease = lease.value;
-        let (Some(id), Some(peer)) = (
-            lease.container_id,
-            peer_of(lease.address.as_deref(), lease.cert_sha256.as_deref()),
-        ) else {
-            return (true, false);
-        };
-        match self
-            .fleet
-            .status(id, peer, Some(record.id), STATUS_LIMIT)
+        self.fleet
+            .observe_store(record, true)
             .await
-        {
-            Some(status) => (
-                status.opening.contains(&record.id)
-                    || status.stores.iter().any(|s| s.store_id == record.id),
-                status.locks.iter().any(|lock| lock.store_id == record.id),
-            ),
-            None => (true, false),
-        }
+            .map_or((true, false), |observation| observation.context(record.id))
     }
 
     async fn restore_ended(&self, store: StoreId) {

@@ -229,9 +229,16 @@ async fn park(State(s): S, body: Body) -> Response {
     StatusCode::ACCEPTED.into_response()
 }
 
-/// The store call: one verb on one store of the claim, which nothing else in the
-/// container waits for. `compact` opens the store: every save writes a full copy.
-async fn store_call(State(s): S, body: Body) -> Response {
+#[derive(Deserialize)]
+struct StoreCallQuery {
+    job: Option<Uuid>,
+    request: Option<Uuid>,
+    #[serde(default)]
+    cold: bool,
+}
+
+/// The store call: one verb on one store of the claim.
+async fn store_call(State(s): S, Query(query): Query<StoreCallQuery>, body: Body) -> Response {
     let call: StoreCall = match json_body(body).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -270,11 +277,26 @@ async fn store_call(State(s): S, body: Body) -> Response {
             if call.verb == StoreVerb::Open {
                 host.clear_lock(id);
             }
-            let opened = if call.verb == StoreVerb::Compact {
-                host.compact(id).await
-            } else {
-                host.open(id).await
+            let opened = match (call.verb, query.cold) {
+                (StoreVerb::Compact, true) => host.compact_if_cold(id).await,
+                (StoreVerb::Compact, false) => host.compact_for(id, query.request).await.map(Some),
+                _ => host.open(id).await,
             };
+            if let Some(job) = query.job {
+                let path = crate::broker::api::paths::system_job_finished(job);
+                if s.link
+                    .call(
+                        claim.slot,
+                        &path,
+                        Vec::new(),
+                        knoggin_http::host::BackendError::Unavailable,
+                    )
+                    .await
+                    .is_err()
+                {
+                    tracing::debug!(job_id = %job, "the system job completion could not be reported");
+                }
+            }
             return match opened {
                 Ok(committed) => json(&answer(StoreCallState::Open, committed, None)),
                 Err(e) => match host.lock_of(id) {

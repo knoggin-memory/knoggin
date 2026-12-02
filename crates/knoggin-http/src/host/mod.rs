@@ -688,7 +688,11 @@ impl StoreHost {
     }
 
     async fn open_store(&self, id: StoreId) -> Result<Arc<OpenStore>, ApiError> {
-        let mut state = self.start_open(id)?.state.clone();
+        Self::finish_open(self.start_open(id)?).await
+    }
+
+    async fn finish_open(entry: Arc<Entry>) -> Result<Arc<OpenStore>, ApiError> {
+        let mut state = entry.state.clone();
         let loaded = state
             .wait_for(Option::is_some)
             .await
@@ -708,6 +712,11 @@ impl StoreHost {
 
     /// The store's entry, starting its load when there is none.
     fn start_open(&self, id: StoreId) -> Result<Arc<Entry>, ApiError> {
+        self.start_open_if(id, false)?
+            .ok_or_else(ApiError::internal)
+    }
+
+    fn start_open_if(&self, id: StoreId, only_cold: bool) -> Result<Option<Arc<Entry>>, ApiError> {
         if self.closing.load(Ordering::Relaxed) {
             return Err(ApiError::unavailable(2));
         }
@@ -716,7 +725,7 @@ impl StoreHost {
         }
         let mut entries = lock(&self.entries);
         if let Some(entry) = entries.get(&id) {
-            return Ok(entry.clone());
+            return Ok((!only_cold).then(|| entry.clone()));
         }
         let host = self.me.upgrade().ok_or_else(|| ApiError::unavailable(2))?;
         let (tx, state) = watch::channel(None);
@@ -738,7 +747,7 @@ impl StoreHost {
             tx.send_replace(Some(result));
         });
         self.own(task);
-        Ok(entry)
+        Ok(Some(entry))
     }
 
     /// Keeps a spawned task's handle, so that `shutdown` can stop it.
@@ -1357,15 +1366,35 @@ impl StoreHost {
     }
 
     /// Opens one store and waits for its full copy. A clean standalone copy can be reused.
-    pub async fn compact(&self, id: StoreId) -> Result<Option<SnapshotName>, ApiError> {
+    pub async fn compact(&self, id: StoreId) -> Result<SnapshotName, ApiError> {
+        self.compact_for(id, None).await
+    }
+
+    /// Writes a full copy and records the proof for an explicit hosted request while
+    /// the save lock still protects the selected point.
+    pub async fn compact_for(
+        &self,
+        id: StoreId,
+        request: Option<Uuid>,
+    ) -> Result<SnapshotName, ApiError> {
         let open = self.open_store(id).await?;
-        if let Err(e) = schedule::compact(self, &open).await {
-            return Err(self.save_error(id, e).await);
+        match schedule::compact(self, &open, request).await {
+            Ok(name) => Ok(name),
+            Err(e) => Err(self.save_error(id, e).await),
         }
-        if open.dropped.load(Ordering::SeqCst) {
-            return Err(ApiError::unavailable(1));
+    }
+
+    /// Starts maintenance only if the store has no open or opening entry. If a
+    /// regular request won the open race, its store timer owns cleanup.
+    pub async fn compact_if_cold(&self, id: StoreId) -> Result<Option<SnapshotName>, ApiError> {
+        let Some(entry) = self.start_open_if(id, true)? else {
+            return Ok(None);
+        };
+        let open = Self::finish_open(entry).await?;
+        match schedule::compact(self, &open, None).await {
+            Ok(name) => Ok(Some(name)),
+            Err(e) => Err(self.save_error(id, e).await),
         }
-        Ok(open.save.lock().await.chain.map(|chain| chain.tip))
     }
 
     /// The open store once its load in flight, if any, has ended; `None` when it is not

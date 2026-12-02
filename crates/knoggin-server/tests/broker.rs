@@ -1883,6 +1883,241 @@ async fn a_restore_commit_from_below_a_forget_removes_its_purge_and_a_changed_on
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
+#[tokio::test]
+async fn an_uncapped_undo_into_a_remembered_range_waits_for_the_full_object() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 1), 0, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 2), 1, None).await.0,
+        StatusCode::OK
+    );
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            waiting(
+                r,
+                Restore {
+                    undo_forgets: true,
+                    forget_epoch: 1,
+                    ..restore_of(g, 1, now)
+                },
+            );
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let (_, body) = open(&rig, id, a, "").await;
+    assert!(opened(&body).restore.is_some());
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 3), 2, Some((g, 1))).await.0,
+        StatusCode::OK
+    );
+    let restored = record_of(&rig, a).await;
+    assert_eq!(restored.left_behind.len(), 1);
+    assert!(restored.pending_purges.is_empty());
+
+    rig.stores
+        .update(a.user, a.store, |r| {
+            waiting(
+                r,
+                Restore {
+                    forget_epoch: 2,
+                    ..restore_of(g, 2, now)
+                },
+            );
+            r.last_restore.as_mut().unwrap().undoes = restored.last_restore.as_ref().map(|r| r.id);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let (_, body) = open(&rig, id, a, "").await;
+    assert!(opened(&body).restore.is_some());
+    let before = record_of(&rig, a).await;
+    assert_eq!(
+        before.last_restore.as_ref().unwrap().state,
+        RestoreState::Running
+    );
+    let key = names::snapshot_key(a.store, SnapshotName::new(g, 4).unwrap());
+    rig.storage.omit_from_next_listing(&key, &key);
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 4), 3, Some((g, 2))).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(record_of(&rig, a).await, before);
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 4), 3, Some((g, 2))).await.0,
+        StatusCode::OK
+    );
+    let after = record_of(&rig, a).await;
+    assert_eq!(after.last_restore.unwrap().state, RestoreState::Done);
+    assert_eq!(after.newest, Some(at(g, 4)));
+    assert_eq!(after.pending_purges[0].below, at(g, 4));
+    assert!(after.pending_purges[0].due_ms.is_some());
+}
+
+#[tokio::test]
+async fn replaying_a_full_commit_arms_the_wait_after_an_empty_legacy_reply() {
+    use knoggin_state::record::ChainFigures;
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let base = branch_base(&rig, a).await;
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let (status, answer) = open(&rig, id, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (change, bytes) = make_change(a, &opened(&answer), 1, base);
+    assert_eq!(
+        change_link(&rig, id, a, 1, base, bytes.len() as u64)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    rig.storage.insert(
+        &names::file_key(a.store, change),
+        bytes,
+        Timestamp::from_millis(rig.clock.now()),
+    );
+    let (status, headers, _) = rig
+        .broker_call(
+            id,
+            a.slot(),
+            Method::POST,
+            &paths::commit(a.store, 1),
+            serde_json::json!({"memoryCount": 1, "namespaceCount": 1, "sizeBytes": 1,
+            "forgetEpoch": 1, "prev": NameParts::from(base)})
+            .to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-knoggin-forget-rebase"], "pending");
+
+    // The earlier broker advanced newest on a standalone commit but did not run
+    // arming when the already-acknowledged epoch was unchanged.
+    put(&rig, a.store, g, 2, b"clean");
+    let full = at(g, 2);
+    rig.stores
+        .update(a.user, a.store, |r| {
+            let figures = ChainFigures {
+                base: full,
+                tip: full,
+                base_bytes: 5,
+                change_bytes: 0,
+                change_files: 0,
+                generations: 1,
+            };
+            r.newest = Some(full);
+            r.chain = Some(figures);
+            r.snapshot_bytes = 5;
+            r.snapshot_writer.as_mut().unwrap().head = Some(figures);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let before = record_of(&rig, a).await;
+    assert_eq!(before.forget_epoch, 1);
+    assert!(before.rebase.is_some());
+    assert_eq!(before.pending_purges[0].due_ms, None);
+
+    let body = serde_json::json!({"memoryCount": 1, "namespaceCount": 1,
+        "sizeBytes": 5, "forgetEpoch": 1})
+    .to_string();
+    let (status, headers, _) = rig
+        .broker_call(id, a.slot(), Method::POST, &paths::commit(a.store, 2), body)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-knoggin-forget-rebase"], "clear");
+    let after = record_of(&rig, a).await;
+    assert_eq!(after.newest, Some(full));
+    assert_eq!(after.forget_epoch, 1);
+    assert_eq!(after.rebase, None);
+    assert_eq!(after.pending_purges[0].below, full);
+    assert!(after.pending_purges[0].due_ms.is_some());
+}
+
+#[tokio::test]
+async fn a_full_copy_proof_requires_both_the_committed_base_and_its_object() {
+    use knoggin_state::record::{FullCopyRequest, FullCopyResult};
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 1), 0, None).await.0,
+        StatusCode::OK
+    );
+    let request = Uuid::now_v7();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.full_copy_request = Some(FullCopyRequest {
+                id: request,
+                result: None,
+            });
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let prove = |sequence| {
+        let rig = &rig;
+        async move {
+            rig.broker_call(id, a.slot(), Method::POST, &paths::full_copy(a.store),
+            serde_json::json!({"request": request, "name": {"generation": g, "sequence": sequence}}).to_string()).await.0
+        }
+    };
+    put(&rig, a.store, g, 2, b"orphan");
+    assert_eq!(prove(2).await, StatusCode::CONFLICT);
+    let key = names::snapshot_key(a.store, SnapshotName::new(g, 1).unwrap());
+    rig.storage.omit_from_next_listing(&key, &key);
+    assert_eq!(prove(1).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        record_of(&rig, a).await.full_copy_request.unwrap().result,
+        None
+    );
+
+    // Drop the broker response after the endpoint has recorded the proof.
+    rig.lose_full_copy_reply
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut lost = http::Request::post(format!("{}{}", rig.router_url, paths::full_copy(a.store)))
+        .body(Body::from(
+            serde_json::json!({
+                "request": request, "name": {"generation": g, "sequence": 1}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    write_container_call(
+        lost.headers_mut(),
+        &rig.secret.launch_secret(id),
+        a.slot(),
+        id,
+    );
+    if let Ok(response) = rig.broker_client().request(lost).await {
+        assert!(response.into_body().collect().await.is_err());
+    }
+    let expected = Some(FullCopyResult::Done {
+        committed: Some(at(g, 1)),
+    });
+    assert_eq!(
+        record_of(&rig, a).await.full_copy_request.unwrap().result,
+        expected
+    );
+    assert_eq!(prove(1).await, StatusCode::OK);
+    assert_eq!(record_of(&rig, a).await.newest, Some(at(g, 1)));
+    assert_eq!(
+        record_of(&rig, a).await.full_copy_request.unwrap().result,
+        expected
+    );
+}
+
 /// Every commit ends by dropping the marks that protect nothing, and keeps the others.
 #[tokio::test]
 async fn a_commit_drops_the_marks_that_protect_nothing() {

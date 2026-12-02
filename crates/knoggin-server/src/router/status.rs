@@ -5,7 +5,6 @@
 //! daemon's.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use axum::extract::{Path, State};
 use axum::response::{IntoResponse, Response};
@@ -18,15 +17,12 @@ use knoggin_http::edge::access::StoreRole;
 use knoggin_http::edge::snapshots::{forget_cleanup, last_restore_json};
 use knoggin_http::edge::{Caller, EdgeState};
 use knoggin_state::Users;
-use knoggin_state::record::{ContainerState, LeaseState, StoreRecord};
+use knoggin_state::record::ContainerState;
 use serde::Serialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::lease::{Fleet, db_error, peer_of};
-
-/// The `status` limit of the store status route.
-const STATUS_LIMIT: Duration = Duration::from_secs(2);
+use crate::lease::{Fleet, StoreObservation, db_error};
 
 /// What the admin status reports about this deployment.
 #[derive(Debug, Clone)]
@@ -91,49 +87,37 @@ async fn store_status(
 ) -> Answer {
     let id = store_id(&id)?;
     let (record, _) = s.edge.store_access(&c, id, StoreRole::Viewer).await?;
-    let mut view = status_of(&s, &record.value, id).await?;
-    // The store's last restore, as the daemon's status carries it: the shell shows it on
-    // every screen.
+    let observation = s
+        .fleet
+        .observe_store(&record.value, true)
+        .await
+        .map_err(db_error)?;
+    let (live, locked) = observation.context(id);
+    let mut view = status_of(observation, id);
+    // The store's last restore, as the daemon's status carries it.
     view["restore"] = last_restore_json(&s.edge, &record.value)
         .await?
         .unwrap_or(Value::Null);
-    let state = view["state"].as_str();
-    view["forgetCleanup"] = json!(forget_cleanup(
-        &record.value,
-        s.fleet.now(),
-        state != Some("parked"),
-        state == Some("locked"),
-    ));
+    view["forgetCleanup"] = json!(forget_cleanup(&record.value, s.fleet.now(), live, locked));
     ok(&view)
 }
 
-async fn status_of(s: &ModeState, record: &StoreRecord, id: StoreId) -> Result<Value, ApiError> {
-    let ok = |v: &Value| Ok::<Value, ApiError>(v.clone());
-    let lease = s.fleet.leases.get(record.slot()).await.map_err(db_error)?;
-    let parked = json!({ "state": "parked", "lockedReason": null, "full": false, "model": null, "embedding": null });
-    let waking = json!({ "state": "waking", "lockedReason": null, "full": false, "model": null, "embedding": null });
-    let Some(lease) = lease else {
-        return ok(&parked);
-    };
-    match lease.value.state {
-        LeaseState::Parked => return ok(&parked),
-        LeaseState::Claiming => return ok(&waking),
-        LeaseState::Warm => {}
-    }
-    let (Some(cid), Some(peer)) = (
-        lease.value.container_id,
-        peer_of(
-            lease.value.address.as_deref(),
-            lease.value.cert_sha256.as_deref(),
-        ),
-    ) else {
-        return ok(&waking);
-    };
-    let Some(answer) = s.fleet.status(cid, peer, Some(id), STATUS_LIMIT).await else {
-        return ok(&waking);
+fn status_of(observation: StoreObservation, id: StoreId) -> Value {
+    let answer = match observation {
+        StoreObservation::Cold => {
+            return json!({
+                "state": "parked", "lockedReason": null, "full": false, "model": null, "embedding": null
+            });
+        }
+        StoreObservation::Uncertain => {
+            return json!({
+                "state": "waking", "lockedReason": null, "full": false, "model": null, "embedding": null
+            });
+        }
+        StoreObservation::Report(answer) => answer,
     };
     let model = serde_json::to_value(&answer.model).unwrap_or(Value::Null);
-    let view = if let Some(r) = answer.stores.iter().find(|r| r.store_id == id) {
+    if let Some(r) = answer.stores.iter().find(|r| r.store_id == id) {
         json!({
             "state": "ready", "lockedReason": null, "full": r.full, "model": model,
             "embedding": { "pending": r.pending_embeddings, "total": r.total_embeddable },
@@ -144,8 +128,7 @@ async fn status_of(s: &ModeState, record: &StoreRecord, id: StoreId) -> Result<V
         json!({ "state": "locked", "lockedReason": l.reason.as_str(), "full": false, "model": model, "embedding": null })
     } else {
         json!({ "state": "parked", "lockedReason": null, "full": false, "model": model, "embedding": null })
-    };
-    Ok(view)
+    }
 }
 
 async fn admin_status(State(s): State<ModeState>) -> Answer {
@@ -180,12 +163,23 @@ async fn admin_status(State(s): State<ModeState>) -> Answer {
         .and_then(|r| r.value.retire_before_ms)
         .and_then(|t| Timestamp::from_millis(t).to_rfc3339());
     let now = s.fleet.now();
-    let forget_cleanup_overdue = knoggin_state::thin_targets(&*s.fleet.db)
+    let mut forget_cleanup_overdue = 0;
+    for id in knoggin_state::erase::maintenance_store_ids(&*s.fleet.db)
         .await
         .map_err(db_error)?
-        .iter()
-        .filter(|target| target.rebase.is_some_and(|w| w.overdue(now)))
-        .count();
+    {
+        if s.fleet
+            .stores
+            .get(id)
+            .await
+            .map_err(db_error)?
+            .is_some_and(|r| {
+                r.value.deleted_at_ms.is_none() && r.value.rebase.is_some_and(|w| w.overdue(now))
+            })
+        {
+            forget_cleanup_overdue += 1;
+        }
+    }
     ok(&json!({
         "version": config.build.version,
         "imageDigest": s.info.image_digest,

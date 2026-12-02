@@ -154,6 +154,7 @@ pub struct Rig {
     /// While set, the key provider answers that the key service cannot be reached.
     pub keys_down: Arc<std::sync::atomic::AtomicBool>,
     /// While above zero, each commit is answered 503 and counts it down.
+    pub lose_full_copy_reply: Arc<std::sync::atomic::AtomicBool>,
     pub fail_commits: Arc<std::sync::atomic::AtomicUsize>,
     /// Refuse the next commit after its upload, as an account over quota would.
     pub quota_commit: Arc<std::sync::atomic::AtomicBool>,
@@ -312,6 +313,8 @@ impl Rig {
         let seen = broker_calls.clone();
         let fail_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failing = fail_commits.clone();
+        let lose_full_copy_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let losing = lose_full_copy_reply.clone();
         let quota_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let quota = quota_commit.clone();
         let standalone_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -337,6 +340,8 @@ impl Rig {
                             )
                             .is_ok();
                     let committed = committed.clone();
+                    let lost = path.ends_with("/full-copy")
+                        && losing.swap(false, std::sync::atomic::Ordering::SeqCst);
                     let over_quota = path.ends_with("/commit") && quota.swap(false, std::sync::atomic::Ordering::SeqCst);
                     let moved = (req.method() == Method::GET
                         && path.starts_with(knoggin_server::broker::api::paths::BLOB_PREFIX))
@@ -372,6 +377,15 @@ impl Rig {
                             return (StatusCode::INSUFFICIENT_STORAGE, axum::Json(serde_json::json!({
                                 "error": {"code": "resource_exhausted", "reason": "quota", "message": "Storage full"}
                             }))).into_response();
+                        }
+                        if lost {
+                            use axum::response::IntoResponse;
+                            let written = next.run(req).await;
+                            assert_eq!(written.status(), StatusCode::OK);
+                            let failed = futures_util::stream::once(async {
+                                Err::<bytes::Bytes, _>(std::io::Error::other("reply lost"))
+                            });
+                            return (StatusCode::OK, Body::from_stream(failed)).into_response();
                         }
                         if !path.ends_with("/commit") {
                             return next.run(req).await;
@@ -412,6 +426,7 @@ impl Rig {
             parked,
             asked,
             keys_down,
+            lose_full_copy_reply,
             fail_commits,
             quota_commit,
             standalone_open,

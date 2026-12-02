@@ -93,6 +93,14 @@ pub trait SnapshotPlace: Send + Sync {
     /// One call. Once `Save` or `Close` answers, the store's record names its newest
     /// snapshot.
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError>;
+    /// Saves a standalone full copy and returns the exact point selected under the save lock.
+    async fn compact(&self, _store: StoreId) -> Result<SnapshotName, ApiError> {
+        Err(ApiError::invalid_argument(
+            "full",
+            "On a server, use knoggin admin full-copy.",
+        ))
+    }
+
     /// Whether the store has a live writer and whether it is locked.
     async fn cleanup_context(&self, _record: &StoreRecord) -> (bool, bool) {
         (true, false)
@@ -1888,7 +1896,7 @@ async fn force_save(
     place: &dyn SnapshotPlace,
     id: StoreId,
     verb: StoreVerb,
-) -> Result<(), ApiError> {
+) -> Result<Option<Newest>, ApiError> {
     // A save is forced at most once a minute per store; with nothing unsaved the newest
     // snapshot already is the store.
     let forced = verb == StoreVerb::Compact || place.unsaved(id).await?;
@@ -1911,13 +1919,18 @@ async fn force_save(
             .with_retry_after(seconds(wait)));
         }
     }
-    place.call(id, verb).await?;
+    let captured = if verb == StoreVerb::Compact {
+        Some(Newest::from(place.compact(id).await?))
+    } else {
+        place.call(id, verb).await?;
+        None
+    };
     if forced && let Ok(mut m) = edge.inner().forced.lock() {
         let now = edge.now();
         m.retain(|_, t| now - *t < FORCED_SAVE_GAP_MS);
         m.insert(id, now);
     }
-    Ok(())
+    Ok(captured)
 }
 
 /// Snapshot now.
@@ -1945,7 +1958,7 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
         .transpose()?;
     let place = edge.place()?;
     let verb = snapshot_verb(edge, body.full)?;
-    force_save(edge, &*place, id, verb).await?;
+    let captured = force_save(edge, &*place, id, verb).await?;
     let now = edge.now();
     let until = now.saturating_add(edge.retention_ms());
     let keeper = a.keeper(now);
@@ -1954,7 +1967,8 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
     let kept_max = edge.inner().config.kept_snapshots_per_store;
     // A keep made with the snapshot is in the app's changes; making one is not.
     let kept = |old: &StoreRecord, new: &StoreRecord| {
-        new.newest
+        captured
+            .or(new.newest)
             .and_then(Newest::name)
             .map(|n| mark_events(edge, Some(&a), n, old, new))
             .unwrap_or_default()
@@ -1967,9 +1981,16 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
         kept,
         &[],
         |r, files| {
-            let newest = r
-                .newest
+            let newest = captured
+                .or(r.newest)
                 .ok_or_else(|| conflict("This store has no snapshot yet."))?;
+            if let Some(captured) = captured
+                && !files
+                    .iter()
+                    .any(|f| Some(f.name) == captured.name() && f.prev.is_none())
+            {
+                return Err(MarkRefused::StaleListing);
+            }
             let created = r.mark_of(newest, now).map_err(marks_full)?.kind != MarkKind::Manual;
             if created {
                 if by_key {

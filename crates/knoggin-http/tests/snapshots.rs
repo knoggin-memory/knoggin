@@ -650,6 +650,62 @@ async fn snapshot_now_saves_unsaved_changes_at_once() {
 }
 
 #[tokio::test]
+async fn a_full_copy_keeps_the_selected_point_after_another_save() {
+    let env = Arc::new(env().await);
+    for i in 0..26 {
+        let r = env
+            .local(
+                Method::POST,
+                "/v1/memories",
+                Some(
+                    json!({"summary": format!("large entry {i}"), "fullText": "x".repeat(63 * 1024)}),
+                ),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while env
+            .host
+            .report()
+            .stores
+            .iter()
+            .any(|s| s.pending_embeddings != 0)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let e = env.clone();
+    *env.place.after_compact.lock().unwrap() = Some(Box::pin(async move {
+        remember(&e, "a concurrent save").await;
+        e.host.save(e.personal).await.unwrap().unwrap();
+        e.backend.flush_store(e.personal).await.unwrap();
+    }));
+    let r = snapshot_now(&env, json!({"full": true, "keep": true})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let captured: SnapshotName = r.json["id"].as_str().unwrap().parse().unwrap();
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    let tip = record.newest.and_then(Newest::name).unwrap();
+    assert!(tip > captured);
+    let files = env.backend.files(env.personal).await.unwrap();
+    assert!(files.iter().any(|f| f.name == captured && f.prev.is_none()));
+    assert!(
+        files
+            .iter()
+            .any(|f| f.name == tip && f.prev == Some(captured))
+    );
+    assert!(
+        record
+            .marks
+            .iter()
+            .any(|m| m.name == captured.into() && !m.keepers.is_empty())
+    );
+    assert!(!record.marks.iter().any(|m| m.name == tip.into()));
+}
+
+#[tokio::test]
 async fn snapshot_now_with_no_change_returns_the_last_one() {
     let env = env().await;
     remember(&env, "one").await;
