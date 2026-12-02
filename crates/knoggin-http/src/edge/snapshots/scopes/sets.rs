@@ -276,7 +276,6 @@ async fn change(
     {
         return Ok(false);
     }
-    let files = place.files(id).await?;
     let a = access.store(edge, id).await?;
     let caller = access.caller_now(edge).await?;
     let auth = knoggin_state::Users::guard(&caller.user);
@@ -296,91 +295,82 @@ async fn change(
         until_ms: (kept != Some(true)).then_some(set.until_ms),
         request_id: Some(Uuid::now_v7()),
     };
-    let ((point, charge), after) = edge
-        .change_noted_with(
-            record,
-            |old, new| {
-                let names = old
+    let ((point, charge), after, files) = change_with_listing(
+        edge,
+        record,
+        place,
+        kept == Some(true) && !keeper.operator,
+        |old, new| {
+            let names = old
+                .marks
+                .iter()
+                .chain(&new.marks)
+                .filter(|m| m.keepers.iter().any(|k| k.by == keeper.by))
+                .filter_map(|m| m.name.name())
+                .collect::<std::collections::BTreeSet<_>>();
+            names
+                .into_iter()
+                .flat_map(|name| mark_events(edge, Some(&a), name, old, new))
+                .collect()
+        },
+        &[auth, guard],
+        |r, files| {
+            access.check_record(r)?;
+            let target = match op {
+                Change::Capture => r.newest.ok_or_else(no_snapshot)?,
+                _ => {
+                    let Some(m) = r.marks.iter().find(|m| {
+                        m.keepers
+                            .iter()
+                            .any(|k| k.by == keeper.by && k.live_at(now))
+                    }) else {
+                        r.drop_spent_marks(now);
+                        return Ok((None, None));
+                    };
+                    m.name
+                }
+            };
+            let name = target.name().ok_or_else(ApiError::internal)?;
+            if kept.is_none() || keeper.until_ms.is_some_and(|t| t <= now) {
+                r.release(target, keeper.by, now);
+                r.recount_kept(files, now)
+                    .ok_or(MarkRefused::StaleListing)?;
+                return Ok((Some(name), None));
+            }
+            let floor = r.floor_at(now).and_then(Newest::name);
+            if floor.is_some_and(|f| name < f) {
+                return Err(snapshot_gone().into());
+            }
+            if !complete_restore_point(&restore_files(files), name, floor) {
+                return Err(MarkRefused::StaleListing);
+            }
+            let change = if kept == Some(true) {
+                keep_in(
+                    r,
+                    target,
+                    keeper,
+                    files,
+                    config.kept_snapshots_per_store,
+                    now,
+                )?
+            } else {
+                let previous = r
                     .marks
                     .iter()
-                    .chain(&new.marks)
-                    .filter(|m| m.keepers.iter().any(|k| k.by == keeper.by))
-                    .filter_map(|m| m.name.name())
-                    .collect::<std::collections::BTreeSet<_>>();
-                names
-                    .into_iter()
-                    .flat_map(|name| mark_events(edge, Some(&a), name, old, new))
-                    .collect()
-            },
-            |r| {
-                access.check_record(r)?;
-                let target = match op {
-                    Change::Capture => r.newest.ok_or_else(no_snapshot)?,
-                    _ => {
-                        let Some(m) = r.marks.iter().find(|m| {
-                            m.keepers
-                                .iter()
-                                .any(|k| k.by == keeper.by && k.live_at(now))
-                        }) else {
-                            return Ok((None, None));
-                        };
-                        m.name
-                    }
-                };
-                let name = target.name().ok_or_else(ApiError::internal)?;
-                if kept.is_none() || keeper.until_ms.is_some_and(|t| t <= now) {
-                    r.release(target, keeper.by, now);
-                    return Ok((Some(name), None));
-                }
-                let floor = r.floor_at(now).and_then(Newest::name);
-                if floor.is_some_and(|f| name < f)
-                    || !complete_restore_point(&restore_files(&files), name, floor)
-                {
-                    return Err(snapshot_gone().into());
-                }
-                let change = if kept == Some(true) {
-                    let change = keep_in(
-                        r,
-                        target,
-                        keeper,
-                        restore_bytes(&files, name),
-                        config.kept_snapshots_per_store,
-                        now,
-                    )?;
-                    check_shared_keep(r, config.stored_bytes_per_shared_app, Some(&change))?;
-                    change
-                } else {
-                    let previous = r
-                        .marks
-                        .iter()
-                        .find(|m| m.name == target)
-                        .and_then(|m| m.keep_for_undo(keeper.by));
-                    r.keep(target, keeper, 0, now).map_err(marks_full)?;
-                    KeepChange {
-                        previous,
-                        counted: false,
-                    }
-                };
-                Ok((Some(name), Some(change)))
-            },
-            |_, _| Ok(vec![auth.clone(), guard.clone()]),
-        )
-        .await?;
+                    .find(|m| m.name == target)
+                    .and_then(|m| m.keep_for_undo(keeper.by));
+                r.keep(target, keeper, 0, now).map_err(marks_full)?;
+                r.recount_kept(files, now)
+                    .ok_or(MarkRefused::StaleListing)?;
+                KeepChange { previous }
+            };
+            Ok((Some(name), Some(change)))
+        },
+    )
+    .await?;
     let Some(name) = point else { return Ok(false) };
     if let Some(charge) = charge {
-        let checked = place.files(id).await;
-        let valid = checked.as_ref().is_ok_and(|listed| {
-            complete_restore_point(
-                &restore_files(listed),
-                name,
-                after.value.floor_at(now).and_then(Newest::name),
-            )
-        });
-        if !valid {
-            undo_keep(edge, id, name, keeper, charge).await?;
-            return Err(checked.err().unwrap_or_else(snapshot_gone));
-        }
-        fits_owner_after_keep(edge, &after.value, name, keeper, charge).await?;
+        check_kept_path(edge, place, &after.value, name, keeper, charge, &files).await?;
     }
     Ok(true)
 }

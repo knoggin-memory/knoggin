@@ -1017,6 +1017,7 @@ async fn change_with_listing<R>(
     place: &dyn SnapshotPlace,
     check_allowance: bool,
     events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent>,
+    guards: &[knoggin_state::Write],
     mut decide: impl FnMut(&mut StoreRecord, &[SnapshotObject]) -> Result<R, MarkRefused>,
 ) -> Result<(R, Versioned<StoreRecord>, Vec<SnapshotObject>), ApiError> {
     let config = &edge.inner().config;
@@ -1031,6 +1032,7 @@ async fn change_with_listing<R>(
         }
         let paths = restore_files(&files);
         let noted = Mutex::new(Vec::new());
+        let note = edge.noting_with(&noted, &events);
         let result = edge
             .inner()
             .stores
@@ -1047,7 +1049,11 @@ async fn change_with_listing<R>(
                     r.drop_confirmed_delete_marks(&missing, listed_at);
                     decide(r, &files)
                 },
-                edge.noting_with(&noted, &events),
+                move |old, new| {
+                    let mut writes = note(old, new)?;
+                    writes.extend_from_slice(guards);
+                    Ok(writes)
+                },
                 |old, new| {
                     if !check_allowance || new.kept_bytes <= old.kept_bytes {
                         return None;
@@ -1801,8 +1807,14 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
             .map(|n| mark_events(edge, Some(&a), n, old, new))
             .unwrap_or_default()
     };
-    let ((created, newest, kept), after, files) =
-        change_with_listing(edge, &a.store.value, &*place, keep, kept, |r, files| {
+    let ((created, newest, kept), after, files) = change_with_listing(
+        edge,
+        &a.store.value,
+        &*place,
+        keep,
+        kept,
+        &[],
+        |r, files| {
             let newest = r
                 .newest
                 .ok_or_else(|| conflict("This store has no snapshot yet."))?;
@@ -1828,8 +1840,9 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
                 .then(|| keep_in(r, newest, keeper, files, kept_max, now))
                 .transpose()?;
             Ok((created, newest, kept))
-        })
-        .await?;
+        },
+    )
+    .await?;
     let name = newest.name().ok_or_else(ApiError::internal)?;
     if let Some(change) = kept {
         check_kept_path(edge, &*place, &after.value, name, keeper, change, &files).await?;
@@ -1969,6 +1982,7 @@ async fn change_marks(
         place,
         kept == Some(true),
         |old, new| mark_events(edge, Some(a), name, old, new),
+        &[],
         |r, files| {
             if !complete_restore_point(
                 &restore_files(files),

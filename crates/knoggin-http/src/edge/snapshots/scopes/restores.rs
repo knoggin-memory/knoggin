@@ -986,9 +986,9 @@ impl ScopedStore<'_> {
                             .is_some_and(|(restore, _)| restore == id)
                         {
                             r.fail_restore(reason, Some(self.edge.now()));
-                            return true;
+                            return Ok(true);
                         }
-                        false
+                        Ok(false)
                     },
                 )
                 .await;
