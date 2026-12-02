@@ -46,9 +46,16 @@ enum PauseAt {
     BeforeEvent(AppAction),
     BeforeRestoreSettlement(Uuid),
     BeforeScopedChild(StoreId),
+    ObserveScopedChild(StoreId, Arc<Mutex<ChildAttempt>>),
     AfterScopedChild(StoreId),
     LostScopedChildReply(StoreId),
     BeforeSetProgress(Uuid),
+}
+
+#[derive(Debug, Default)]
+struct ChildAttempt {
+    id: Option<Uuid>,
+    committed: Option<bool>,
 }
 
 impl PauseAt {
@@ -67,6 +74,7 @@ impl PauseAt {
                 }
                 Self::AfterOwnerUsage(_) => false,
                 Self::BeforeScopedChild(store)
+                | Self::ObserveScopedChild(store, _)
                 | Self::AfterScopedChild(store)
                 | Self::LostScopedChildReply(store) => {
                     item.sk == store.to_string()
@@ -177,9 +185,21 @@ impl StateDb for PausingDb {
             }
             Ok(())
         } else {
+            if let PauseAt::ObserveScopedChild(store, attempt) = &at {
+                attempt.lock().unwrap().id = writes.iter().find_map(|w| match w {
+                    Write::Put { item, .. } if item.sk == store.to_string() => {
+                        serde_json::from_value(item.doc["last_restore"]["id"].clone()).ok()
+                    }
+                    _ => None,
+                });
+            }
             reached.send(()).unwrap();
             resume.await.unwrap();
-            self.inner.write(writes).await
+            let result = self.inner.write(writes).await;
+            if let PauseAt::ObserveScopedChild(_, attempt) = &at {
+                attempt.lock().unwrap().committed = Some(result.is_ok());
+            }
+            result
         }
     }
 
@@ -189,6 +209,56 @@ impl StateDb for PausingDb {
         limit: usize,
     ) -> Result<Vec<Item>, StateError> {
         self.inner.scan(after, limit).await
+    }
+}
+
+#[derive(Debug, Default)]
+struct SerialWrites {
+    lock: tokio::sync::Mutex<()>,
+    running_headers: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug)]
+struct SerialWriteDb {
+    db: PausingDb,
+    writes: Arc<SerialWrites>,
+}
+
+#[async_trait::async_trait]
+impl StateDb for SerialWriteDb {
+    async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
+        self.db.get(pk, sk).await
+    }
+
+    async fn query(
+        &self,
+        pk: &str,
+        prefix: &str,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<Vec<Item>, StateError> {
+        self.db.query(pk, prefix, limit, after).await
+    }
+
+    async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
+        if writes.iter().any(|w| {
+            matches!(w, Write::Put { item, .. }
+            if item.pk.starts_with("restores#") && item.doc["state"] == "running")
+        }) {
+            self.writes
+                .running_headers
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let _guard = self.writes.lock.lock().await;
+        self.db.write(writes).await
+    }
+
+    async fn scan(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<Item>, StateError> {
+        self.db.scan(after, limit).await
     }
 }
 
@@ -3526,18 +3596,171 @@ async fn an_interrupted_scope_restore_reuses_its_committed_store_results() {
 }
 
 async fn paused_scope_env() -> (EdgeEnv, Arc<Mutex<Option<WritePause>>>) {
+    paused_scope_env_over(None).await
+}
+
+async fn paused_scope_env_over(
+    writes: Option<Arc<SerialWrites>>,
+) -> (EdgeEnv, Arc<Mutex<Option<WritePause>>>) {
     let pause = Arc::new(Mutex::new(None));
     let env = EdgeEnv::clocked_over(
         |_| {},
         |inner| {
-            Arc::new(PausingDb {
+            let db = PausingDb {
                 inner,
                 pause: pause.clone(),
-            })
+            };
+            match writes {
+                Some(writes) => Arc::new(SerialWriteDb { db, writes }),
+                None => Arc::new(db),
+            }
         },
     )
     .await;
     (env, pause)
+}
+
+#[derive(Clone, Copy)]
+enum PendingRace {
+    Heartbeat,
+    Takeover,
+    LockedHeartbeat,
+}
+
+async fn pending_scope_child(undo: bool, race: PendingRace) {
+    use knoggin_state::snapshots::{SnapshotScope, SnapshotScopes};
+    use std::sync::atomic::Ordering;
+
+    let serial =
+        matches!(race, PendingRace::LockedHeartbeat).then(|| Arc::new(SerialWrites::default()));
+    let (env, pause) = paused_scope_env_over(serial.clone()).await;
+    remember(&env, "in the set").await;
+    saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "after the set").await;
+    saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    let body = json!({"set": set["id"], "preview": preview["id"]});
+    let (path, request, original_child) = if undo {
+        let run = scope_call(&env, Method::POST, "restores", Some(body)).await;
+        assert_eq!(run.status, StatusCode::ACCEPTED);
+        let done = finished_scope(&env, "restores", &run.json["id"]).await;
+        assert_eq!(done["totals"]["restored"], 1, "{done}");
+        (
+            format!("restores/{}/undo", done["id"].as_str().unwrap()),
+            None,
+            serde_json::from_value(finished(&env).await["id"].clone()).unwrap(),
+        )
+    } else {
+        ("restores".into(), Some(body), None)
+    };
+
+    let first = Arc::new(Mutex::new(ChildAttempt::default()));
+    let (reached, resume) = WritePause::arm(
+        &pause,
+        PauseAt::ObserveScopedChild(env.personal, first.clone()),
+    );
+    let reply = scope_call(&env, Method::POST, &path, request.clone()).await;
+    assert_eq!(reply.status, StatusCode::ACCEPTED, "{}", reply.json);
+    wait_for_write(reached).await;
+    let id = serde_json::from_value(reply.json["id"].clone()).unwrap();
+    let scopes = SnapshotScopes::new(env.db.clone(), env.fields.clone());
+    let scope = SnapshotScope::User(env.user);
+    let before = scopes.restore(scope, id).await.unwrap().unwrap();
+    let first_child = first.lock().unwrap().id.unwrap();
+
+    let child_id = if matches!(race, PendingRace::Takeover) {
+        let winner = Arc::new(Mutex::new(ChildAttempt::default()));
+        let (won, proceed) = WritePause::arm(
+            &pause,
+            PauseAt::ObserveScopedChild(env.personal, winner.clone()),
+        );
+        env.clock.advance(MINUTE + 1);
+        let retry = scope_call(&env, Method::POST, &path, request.clone()).await;
+        assert_eq!(retry.status, StatusCode::ACCEPTED, "{}", retry.json);
+        assert_eq!(retry.json["id"], reply.json["id"]);
+        wait_for_write(won).await;
+        let current = scopes.restore(scope, id).await.unwrap().unwrap();
+        assert_ne!(current.value.worker, before.value.worker);
+
+        resume.send(()).unwrap();
+        for _ in 0..50 {
+            if first.lock().unwrap().committed.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(first.lock().unwrap().committed, Some(false));
+        assert!(scopes.pick(id, env.personal).await.unwrap().is_none());
+        let winner_id = winner.lock().unwrap().id.unwrap();
+        assert_ne!(winner_id, first_child);
+        proceed.send(()).unwrap();
+        winner_id
+    } else {
+        tokio::time::pause();
+        let requested = || {
+            serial
+                .as_ref()
+                .unwrap()
+                .running_headers
+                .load(Ordering::SeqCst)
+        };
+        let writes_before = serial.as_ref().map(|_| requested());
+        env.clock.advance(11_000);
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let mut beat = scopes.restore(scope, id).await.unwrap().unwrap();
+        for _ in 0..50 {
+            if writes_before.map_or(beat.version > before.version, |n| requested() > n) {
+                break;
+            }
+            tokio::task::yield_now().await;
+            beat = scopes.restore(scope, id).await.unwrap().unwrap();
+        }
+        tokio::time::resume();
+        if let Some(n) = writes_before {
+            assert!(requested() > n, "the heartbeat is queued behind the child");
+            assert_eq!(beat.version, before.version);
+        } else {
+            assert!(beat.version > before.version);
+            assert!(beat.value.heartbeat_ms > before.value.heartbeat_ms);
+        }
+        assert_eq!(beat.value.worker, before.value.worker);
+        resume.send(()).unwrap();
+        first_child
+    };
+
+    let done = finished_scope(&env, "restores", &reply.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    let pick = scopes.pick(id, env.personal).await.unwrap().unwrap();
+    assert_eq!(pick.restore, Some(child_id));
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    let child = record.last_restore.unwrap();
+    assert_eq!(child.id, child_id);
+    assert_eq!(child.undoes, original_child);
+    assert_eq!(child.scope_restore, Some(id));
+    assert_eq!(child.state, RestoreState::Done);
+    let retry = scope_call(&env, Method::POST, &path, request).await;
+    assert_eq!(retry.json["id"], reply.json["id"]);
+    assert_eq!(finished(&env).await["id"], json!(child_id));
+}
+
+#[tokio::test]
+async fn a_heartbeat_does_not_fence_the_workers_own_execute_or_undo() {
+    pending_scope_child(false, PendingRace::Heartbeat).await;
+    pending_scope_child(true, PendingRace::Heartbeat).await;
+}
+
+#[tokio::test]
+async fn a_takeover_fences_the_old_pending_execute_or_undo() {
+    pending_scope_child(false, PendingRace::Takeover).await;
+    pending_scope_child(true, PendingRace::Takeover).await;
+}
+
+#[tokio::test]
+async fn a_heartbeat_keeps_polling_a_child_that_holds_the_state_write_lock() {
+    pending_scope_child(false, PendingRace::LockedHeartbeat).await;
+    pending_scope_child(true, PendingRace::LockedHeartbeat).await;
 }
 
 #[tokio::test]

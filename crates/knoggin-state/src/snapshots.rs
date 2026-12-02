@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::record::{Actor, Keeper, Newest, Record, Versioned, cond_of, decode, decode_plain};
-use crate::{Cond, FieldKeys, StateDb, StateError, Write, keys, typed};
+use crate::{Cond, FieldKeys, Item, StateDb, StateError, Write, keys, typed};
 
 /// The scope recorded by a set or restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -600,6 +600,7 @@ impl SnapshotScopes {
         typed::read_all(&*self.db, &keys::scope_restores(scope), "")
             .await?
             .into_iter()
+            .filter(|item| !item.sk.starts_with("worker/"))
             .map(decode_plain)
             .collect()
     }
@@ -636,7 +637,22 @@ impl SnapshotScopes {
     ) -> Result<Versioned<ScopeRestore>, StateError> {
         let w = Self::job_write(job, previous)?;
         let after = typed::after_put(job.clone(), &w, previous.map(|p| p.version));
-        self.db.write(vec![w]).await?;
+        let mut writes = vec![w];
+        let active = Self::active_worker(job);
+        let old = previous.and_then(|p| Self::active_worker(&p.value));
+        if active != old {
+            if let Some(sk) = old {
+                writes.push(Write::delete(
+                    keys::scope_restores(job.scope),
+                    sk,
+                    Cond::Any,
+                ));
+            }
+            if let Some(sk) = active {
+                writes.push(Self::worker_start(job.scope, sk, after.expires_ms));
+            }
+        }
+        self.db.write(writes).await?;
         Ok(after)
     }
 
@@ -700,24 +716,36 @@ impl SnapshotScopes {
         confirmed.heartbeat_ms = run.at_ms;
         let w = Self::job_write(run, None)?;
         let after = typed::after_put(run.clone(), &w, None);
-        self.db
-            .write(vec![Self::job_write(&confirmed, Some(source))?, w])
-            .await?;
+        let mut writes = vec![Self::job_write(&confirmed, Some(source))?, w];
+        if let Some(sk) = Self::active_worker(run) {
+            writes.push(Self::worker_start(run.scope, sk, after.expires_ms));
+        }
+        self.db.write(writes).await?;
         Ok(after)
+    }
+
+    fn active_worker(job: &ScopeRestore) -> Option<String> {
+        (!job.dry_run && job.state == JobState::Running)
+            .then(|| format!("worker/{}/{}", job.id, job.worker))
+    }
+
+    fn worker_start(scope: SnapshotScope, sk: String, expires_ms: Option<i64>) -> Write {
+        Write::put(
+            Item::new(keys::scope_restores(scope), sk, serde_json::Value::Null)
+                .expiring(expires_ms),
+            Cond::Absent,
+        )
     }
 
     /// Fences a mutation against a worker that lost the job or already finished.
     pub async fn restore_guard(&self, job: &ScopeRestore) -> Result<Write, StateError> {
-        let read = self
-            .restore(job.scope, job.id)
-            .await?
-            .filter(|r| r.value.worker == job.worker && r.value.state == JobState::Running)
-            .ok_or(StateError::Conflict)?;
-        Ok(Write::check(
-            keys::scope_restores(job.scope),
-            job.id.to_string(),
-            read.cond(),
-        ))
+        // The worker item changes only when a distinct worker starts or stops, in the
+        // same transaction as the job header. Progress and heartbeats touch the header
+        // alone. An already-running legacy job installs a fence when a retry takes over.
+        let pk = keys::scope_restores(job.scope);
+        let sk = Self::active_worker(job).ok_or(StateError::Conflict)?;
+        let item = self.db.get(&pk, &sk).await?.ok_or(StateError::Conflict)?;
+        Ok(Write::check(pk, sk, Cond::Version(item.version)))
     }
 
     /// A single store's pick in this job.
@@ -772,6 +800,12 @@ impl SnapshotScopes {
         previous: &Versioned<ScopeRestore>,
         picks: &[ScopePick],
     ) -> Result<Versioned<ScopeRestore>, StateError> {
+        if job.state != previous.value.state
+            || job.worker != previous.value.worker
+            || job.dry_run != previous.value.dry_run
+        {
+            return Err(StateError::Conflict);
+        }
         let header = Self::job_write(job, Some(previous))?;
         let after = typed::after_put(job.clone(), &header, Some(previous.version));
         let mut writes = vec![header];
@@ -847,10 +881,20 @@ pub(crate) async fn erase_user_scope(db: &dyn StateDb, user: UserId) -> Result<(
         Ok(())
     }
     let jobs = keys::scope_restores(user);
-    for job in typed::read_all(db, &jobs, "").await? {
-        clear(db, &keys::restore_picks(&job.sk)).await?;
+    for item in typed::read_all(db, &jobs, "").await? {
+        if item.sk.starts_with("worker/") {
+            continue;
+        }
+        let version = item.version;
+        let sk = item.sk.clone();
+        let job: Versioned<ScopeRestore> = decode_plain(item)?;
+        clear(db, &keys::restore_picks(&sk)).await?;
+        let mut writes = vec![Write::delete(&jobs, sk, Cond::Version(version))];
+        if let Some(worker) = SnapshotScopes::active_worker(&job.value) {
+            writes.push(Write::delete(&jobs, worker, Cond::Any));
+        }
+        db.write(writes).await?;
     }
-    clear(db, &jobs).await?;
     clear(db, &keys::set_failures(user)).await?;
     clear(db, &keys::snapshot_sets(user)).await
 }

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use knoggin_state::snapshots::{ScopeTotals, SetState, SnapshotSet};
+use tokio::task::JoinSet;
 
 use super::*;
 
@@ -448,6 +449,7 @@ async fn refresh_pick(edge: &EdgeState, p: &mut ScopePick) {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Work {
     Preview,
     Execute(Uuid),
@@ -492,26 +494,35 @@ async fn run(
         }
     };
     for batch in ids.chunks(BATCH) {
-        let mut results = stream::iter(batch.iter().copied())
-            .map(|id| {
+        // A child can hold the local state database lock while its write reaches disk.
+        // Let it finish independently if a heartbeat is waiting for that same lock.
+        let mut results = JoinSet::new();
+        for &id in batch {
+            let (edge, access, place, db, job) = (
+                edge.clone(),
+                access.clone(),
+                place.clone(),
+                db.clone(),
+                job.clone(),
+            );
+            results.spawn(async move {
                 let task = ScopedStore {
-                    edge,
-                    access,
+                    edge: &edge,
+                    access: &access,
                     place: place.as_ref(),
                     db: &db,
                     job: &job,
                     id,
                 };
-                let work = &work;
-                async move { task.process(work).await }
-            })
-            .buffer_unordered(BATCH);
+                task.process(&work).await
+            });
+        }
         let mut picks = Vec::new();
         loop {
             tokio::select! {
-                p = results.next() => match p {
+                p = results.join_next() => match p {
                     Some(p) => {
-                        let p = p?;
+                        let p = p.map_err(|e| ApiError::from_join(&e))??;
                         totals.add(&p);
                         picks.push(p);
                     }
