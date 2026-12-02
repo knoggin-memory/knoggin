@@ -22,14 +22,22 @@ export const namespacesQuery = () =>
 export const memoryTotal = (namespaces: Namespace[], scope: string | null) =>
   scope === null ? namespaces.reduce((a, n) => a + n.memoryCount, 0) : (namespaces.find((n) => n.name === scope)?.memoryCount ?? 0);
 
+export const ACCESS_RECHECK_MS = 2_000;
+
 /** GET /v1/stores, a control route: every figure on the Apps pages comes from it. */
-export const storesQuery = () =>
-  createQuery(() => ({
-    queryKey: ['stores'],
-    queryFn: () => get<Items<Store>>('/v1/stores').then((r) => r.items),
-    enabled: !!session.value?.signedIn,
-    staleTime: 10_000,
-  }));
+export const storesQuery = (watchAccess?: () => boolean, sharedTarget?: () => string | null) =>
+  createQuery(() => {
+    const watch = watchAccess?.();
+    const target = sharedTarget?.();
+    return {
+      queryKey: ['stores'],
+      queryFn: () => get<Items<Store>>('/v1/stores').then((r) => r.items),
+      enabled: !!session.value?.signedIn,
+      staleTime: 10_000,
+      refetchInterval: (q) => watch || (target && q.state.data?.some((s) => s.id === target && s.shared))
+        ? ACCESS_RECHECK_MS : false,
+    };
+  });
 
 export const keysQuery = (id: () => string | null) =>
   createQuery(() => ({

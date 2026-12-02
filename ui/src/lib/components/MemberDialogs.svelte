@@ -16,7 +16,7 @@
   import { liveKey } from '$lib/queries';
 
   let {
-    storeId, appName, people = [], keys, operator = false, action = $bindable(null), ondone,
+    storeId, appName, people = [], keys, operator = false, action = $bindable(null), allowed, ondone,
   }: {
     storeId: string;
     appName: string;
@@ -24,6 +24,7 @@
     keys?: ApiKey[];
     operator?: boolean;
     action?: MemberAction | null;
+    allowed: (action: MemberAction) => boolean;
     ondone: (kind: MemberAction['kind']) => void;
   } = $props();
 
@@ -39,6 +40,10 @@
   let confirm = $state('');
   let busy = $state(false);
   let error = $state('');
+  const permitted = $derived(action !== null && allowed(action));
+  $effect(() => {
+    if (action && !permitted) action = null;
+  });
   $effect(() => {
     void action;
     email = '';
@@ -69,7 +74,7 @@
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    if (!action || busy || !ready) return;
+    if (!action || !permitted || busy || !ready) return;
     const current = action;
     busy = true;
     error = '';
@@ -103,7 +108,7 @@
   const form = $props.id();
 </script>
 
-<Dialog bind:open={() => action !== null, (open) => { if (!open) action = null; }} {title} alert={action?.kind === 'remove' || action?.kind === 'leave'}>
+<Dialog bind:open={() => permitted, (open) => { if (!open) action = null; }} {title} alert={action?.kind === 'remove' || action?.kind === 'leave'}>
   <form id={form} class="stack" onsubmit={submit}>
     {#if action?.kind === 'add'}
       <p class="dialog-text">{ADD_PEOPLE}</p>

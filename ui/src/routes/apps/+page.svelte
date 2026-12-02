@@ -16,7 +16,7 @@
   import { ago, count, days, daysUntil, longDate, ms } from '$lib/format';
   import { usedOf } from '$lib/sentences';
   import { session } from '$lib/session.svelte';
-  import { ROLE_LABEL, SHARING_UNAVAILABLE } from '$lib/sharing';
+  import { ROLE_LABEL, SHARING_UNAVAILABLE, sharedAppDeletion } from '$lib/sharing';
 
   const stores = storesQuery();
   const apps = $derived((stores.data ?? []).filter((s) => s.kind === 'app'));
@@ -67,7 +67,7 @@
                   {#if session.server && session.signInOn}<span class="tag">{ROLE_LABEL[a.role]}</span>{/if}
                   {#if !a.shared}<IsolatedTag app={a} />{/if}
                 </span>
-                {#if a.addedAt}<span class="sub">Added by {a.addedByName ?? 'an app admin'} on {new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' }).format(new Date(a.addedAt))}</span>{/if}
+                {#if a.addedBy && a.addedAt}<span class="sub">Added by {a.addedByName ?? 'an app admin'} on {new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' }).format(new Date(a.addedAt))}</span>{/if}
                 <span class="sub">{a.id}</span>
                 {#if a.quota}<span class="sub">{usedOf(a.quota)}</span>{/if}
               </span>
@@ -77,7 +77,7 @@
               <span role="cell" class="val">{longDate(a.createdAt)}</span>
               <span role="cell" class="row-actions">
                 {#if deleted}
-                  <span class="tag warn">{a.shared && a.deleteAfter ? `Deleted by ${a.owner.name ?? 'the owner'}, erased on ${longDate(a.deleteAfter)}` : `Deletes in ${days(daysUntil(a.deleteAfter))}`}</span>
+                  <span class="tag warn">{a.shared && a.deleteAfter ? sharedAppDeletion(a, longDate(a.deleteAfter)) : `Deletes in ${days(daysUntil(a.deleteAfter))}`}</span>
                   {#if a.role === 'owner' && !session.remoteLocal}<button type="button" class="btn-secondary btn-small" onclick={() => undo(a.id)}>Undo</button>{/if}
                 {/if}
                 {#if errors[a.id]}<span class="field-error" role="alert">{errors[a.id]}</span>{/if}

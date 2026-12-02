@@ -528,6 +528,21 @@ pub(crate) async fn openapi() -> Answer {
     Ok(r)
 }
 
+fn note_store_owner(view: &mut StoreView, store: &StoreRecord, owner: &User) {
+    view.owner.name = Some(owner.name.as_ref().map(|name| name.expose().clone()));
+    // Account removal stamps the app with the owner's mark, leaving earlier app deletions alone.
+    if store.shared && store.deleted_at_ms.is_some() && store.deleted_at_ms == owner.deleted_at_ms {
+        view.deleted_with_owner = Some(true);
+    }
+}
+
+fn note_direct_add(view: &mut StoreView, member: &Member) {
+    if let Some(adder) = member.added_by {
+        view.added_by = Some(adder);
+        view.added_at = Some(Timestamp::from_millis(member.joined_ms));
+    }
+}
+
 #[utoipa::path(get, path = "/v1/stores", tag = "stores",
     params(("includeDeleted" = Option<bool>, Query, description = "Default true")),
     responses((status = 200, body = Items<StoreView>), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
@@ -570,7 +585,7 @@ pub(crate) async fn list_stores(
     let live = edge.live_counts();
     let config = &inner.config;
     let mut items = Vec::with_capacity(stores.len());
-    let mut names = HashMap::new();
+    let mut people = HashMap::new();
     for (s, role, member) in &stores {
         let mut view = StoreView::new(
             s,
@@ -580,25 +595,27 @@ pub(crate) async fn list_stores(
             config.stored_bytes_per_shared_app,
         );
         if let Some(m) = member {
-            view.added_by = m.added_by;
-            view.added_at = Some(Timestamp::from_millis(m.joined_ms));
+            note_direct_add(&mut view, m);
         }
         if s.shared {
             for person in std::iter::once(s.user_id).chain(view.added_by) {
-                if let std::collections::hash_map::Entry::Vacant(entry) = names.entry(person) {
-                    let name = inner
+                if let std::collections::hash_map::Entry::Vacant(entry) = people.entry(person) {
+                    let user = inner
                         .users
                         .get(person)
                         .await
                         .map_err(state_error)?
-                        .and_then(|u| u.value.name.map(Sensitive::into_inner));
-                    entry.insert(name);
+                        .map(|u| u.value);
+                    entry.insert(user);
                 }
             }
-            view.owner.name = names.get(&s.user_id).cloned();
+            if let Some(owner) = people.get(&s.user_id).and_then(Option::as_ref) {
+                note_store_owner(&mut view, s, owner);
+            }
             view.added_by_name = view
                 .added_by
-                .and_then(|id| names.get(&id).cloned().flatten());
+                .and_then(|id| people.get(&id)?.as_ref()?.name.as_ref())
+                .map(|name| name.expose().clone());
         }
         items.push(view);
     }
@@ -659,11 +676,10 @@ pub(crate) async fn get_store(
     let inner = edge.inner();
     let mut view = edge.store_view(&store, role);
     let owner = inner.users.get(store.user_id).await.map_err(state_error)?;
-    view.owner.name = Some(
-        owner
-            .as_ref()
-            .and_then(|u| u.value.name.as_ref().map(|name| name.expose().clone())),
-    );
+    view.owner.name = Some(None);
+    if let Some(owner) = &owner {
+        note_store_owner(&mut view, &store, &owner.value);
+    }
     if let Some(m) = inner
         .members
         .get(store.id, c.user.value.id)
@@ -671,8 +687,7 @@ pub(crate) async fn get_store(
         .map_err(state_error)?
         .filter(|_| role != StoreRole::Owner)
     {
-        view.added_by = m.value.added_by;
-        view.added_at = Some(Timestamp::from_millis(m.value.joined_ms));
+        note_direct_add(&mut view, &m.value);
     }
     if store.shared {
         let members = inner.members.list(store.id).await.map_err(state_error)?;

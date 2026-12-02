@@ -5,6 +5,7 @@
 <script lang="ts">
   import { DropdownMenu } from 'bits-ui';
   import { createQuery } from '@tanstack/svelte-query';
+  import { goto } from '$app/navigation';
   import { page } from '$app/state';
   import Screen from '$lib/components/Screen.svelte';
   import PageHeader from '$lib/components/PageHeader.svelte';
@@ -14,7 +15,7 @@
   import LoadFailed from '$lib/components/LoadFailed.svelte';
   import Loading from '$lib/components/Loading.svelte';
   import { ApiError, del, get, patch, post } from '$lib/api/client';
-  import type { Restore, Snapshot, SnapshotList } from '$lib/api/shapes';
+  import type { Restore, Snapshot, SnapshotList, Store } from '$lib/api/shapes';
   import { queryClient } from '$lib/query';
   import { storesQuery } from '$lib/queries';
   import { store } from '$lib/store.svelte';
@@ -25,10 +26,11 @@
   import { restoreForEveryone } from '$lib/sharing';
 
   const DAY = 86_400_000;
-  const stores = storesQuery();
   const asked = $derived(page.url.searchParams.get('store'));
-  /** The store, or `null` for a `?store=` that is not a store ID: no request is built from it. */
-  const id = $derived(asked === null ? store.id : isStoreId(asked) ? asked : null);
+  const requested = $derived(asked === null ? store.id : isStoreId(asked) ? asked.toLowerCase() : null);
+  let replacingStoreLink = $state<string | null>(null);
+  const id = $derived(asked !== null && asked === replacingStoreLink ? session.value?.personalStoreId ?? null : requested);
+  const stores = storesQuery(undefined, () => id);
   const current = $derived(stores.data?.find((s) => s.id === id));
   const storeName = $derived(current?.kind === 'personal' ? 'Personal store' : (current?.name ?? 'This store'));
   const role = $derived(roleOf({ local: !!session.local, remoteLocal: session.remoteLocal, role: current?.role, isAdmin: session.isAdmin }));
@@ -37,12 +39,51 @@
   const base = $derived(`/v1/stores/${id}`);
 
   const running = (r: Restore | null | undefined) => r?.state === 'waiting' || r?.state === 'running';
-  const list = createQuery(() => ({
-    queryKey: ['snapshots', id],
-    queryFn: () => get<SnapshotList>(`/v1/stores/${id}/snapshots`),
-    enabled: !!id,
-    refetchInterval: (q: { state: { data?: SnapshotList } }) => (running(q.state.data?.restore) ? 1_000 : false),
-  }));
+  const list = createQuery(() => {
+    const target = id;
+    return {
+      queryKey: ['snapshots', target],
+      queryFn: () => get<SnapshotList>(`/v1/stores/${target}/snapshots`),
+      enabled: !!target,
+      refetchInterval: (q: { state: { data?: SnapshotList } }) => (running(q.state.data?.restore) ? 1_000 : false),
+    };
+  });
+  const accessFailure = $derived.by(() => {
+    const failure = list.error;
+    return !list.isFetching && failure instanceof ApiError
+      && (failure.code === 'not_found' || failure.code === 'store_deleting')
+      && queryClient.getQueryState(['snapshots', id])?.error === failure ? failure : null;
+  });
+  const canManage = $derived(!!id && can.manage && !accessFailure);
+  let lastShared: Store | undefined;
+  let lastLost = store.lostStoreId;
+  $effect(() => {
+    const newlyLost = store.lostStoreId !== lastLost;
+    lastLost = store.lostStoreId;
+    if (replacingStoreLink !== null) return;
+    // An operator may still reach snapshots of a store that is no longer in their switcher.
+    if (asked !== null && newlyLost && lastLost && lastLost === requested && !session.isAdmin) {
+      clearStoreLink();
+      return;
+    }
+    if (lastShared?.id !== id) lastShared = undefined;
+    if (current?.shared) lastShared = current;
+    const wasShared = lastShared?.id === id;
+    const removed = !session.isAdmin && wasShared && stores.isSuccess && !current;
+    if (!id || id === session.value?.personalStoreId || (!accessFailure && !removed)) return;
+    store.gone(removed || accessFailure?.code === 'not_found', id, current?.name ?? (wasShared ? lastShared?.name : undefined));
+    if (asked !== null) clearStoreLink();
+  });
+  function clearStoreLink() {
+    if (asked === null || replacingStoreLink === asked) return;
+    const old = asked;
+    replacingStoreLink = old;
+    const url = new URL(page.url.href);
+    url.searchParams.delete('store');
+    void goto(url, { replace: true, reset: false, state: page.state }).finally(() => {
+      if (replacingStoreLink === old) replacingStoreLink = null;
+    });
+  }
   const data = $derived(list.data);
   const rows = $derived(data ? withFolds(data.items, data.folded) : []);
   /** The points of each folded hour that has been opened, for this store only. */
@@ -56,6 +97,14 @@
     hours = {};
     await queryClient.invalidateQueries({ queryKey: ['snapshots', id] });
   };
+  let textStore: string | null = null;
+  $effect(() => {
+    if (textStore && textStore === id && !can.text && session.isAdmin) {
+      hours = {};
+      void queryClient.resetQueries({ queryKey: ['snapshots', id], exact: true });
+    }
+    textStore = can.text ? id : null;
+  });
   async function openHour(hour: string) {
     if (hours[hour]) {
       const { [hour]: _, ...rest } = hours;
@@ -64,14 +113,15 @@
     }
     hours = { ...hours, [hour]: 'loading' };
     const from = id;
+    const withText = can.text;
     let items: Snapshot[] | null = null;
     try {
       items = (await get<SnapshotList>(`${base}/snapshots`, { query: { hour } })).items;
     } catch {
       /* the fold stays closed */
     }
-    // Another store was opened meanwhile: its folds are its own.
-    if (from !== id) return;
+    // A switch or loss of membership may have cleared the old fold while it loaded.
+    if (from !== id || (session.isAdmin && withText && !can.text)) return;
     const { [hour]: _, ...rest } = hours;
     hours = items ? { ...rest, [hour]: items } : rest;
   }
@@ -94,6 +144,7 @@
   let rowError = $state<{ id: string; text: string } | null>(null);
   const refusal = (e: unknown) => (e instanceof ApiError ? (snapshotRefusal(e.reason) ?? e.message) : 'Could not do that.');
   async function rowAct(s: Snapshot, fn: () => Promise<unknown>) {
+    if (!canManage || !byId(s.id)) return;
     busyId = s.id;
     rowError = null;
     try {
@@ -112,6 +163,7 @@
   const copyId = (s: Snapshot) => navigator.clipboard.writeText(s.id).catch(() => undefined);
   let cancelError = $state<string | null>(null);
   async function cancel() {
+    if (!canManage || !running(restore)) return;
     cancelError = null;
     try {
       await del(`${base}/restore`);
@@ -133,11 +185,27 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let unchanged = $state<Named | null>(null);
+  let openedFor = $state<string | null>(null);
+  let openedWithText = $state(false);
+  let undoId = $state<string | null>(null);
+  function allowed(m: Mode) {
+    return canManage && ((m !== 'rename' && m !== 'note') || can.text);
+  }
+  const dialogAllowed = $derived(openedFor === id && allowed(mode)
+    && (!openedWithText || can.text)
+    && (mode !== 'undo' || (!!undoId && restore?.id === undoId && restore.state === 'done')));
+  $effect(() => {
+    if (open && !dialogAllowed) open = false;
+  });
   let defaultName = '';
   /** "Hold until" of the before-restore snapshot a restore leaves, fixed when the dialog opens. */
   let heldUntil = $state('');
   let removedAt = $state('');
   function show(m: Mode, s: Snapshot | null = null) {
+    if (!allowed(m) || (s && !byId(s.id))) return;
+    openedFor = id;
+    openedWithText = can.text;
+    undoId = m === 'undo' ? restore?.id ?? null : null;
     mode = m;
     chosen = s;
     error = null;
@@ -152,7 +220,8 @@
     removedAt = dayMonthTime(now + DAY);
     open = true;
   }
-  async function submit(fn: () => Promise<boolean | void>) {
+  async function submit(expected: Mode, fn: () => Promise<boolean | void>) {
+    if (!open || mode !== expected || !dialogAllowed || busy) return;
     busy = true;
     error = null;
     try {
@@ -165,27 +234,29 @@
     }
   }
   const snapshotNow = () =>
-    submit(async () => {
-      const name = text.trim();
+    submit('now', async () => {
+      const name = can.text ? text.trim() : '';
       const s = await post<Snapshot>(`${base}/snapshots`, {
         name: name && name !== defaultName ? name : undefined,
-        note: note.trim() || undefined,
+        note: (can.text && note.trim()) || undefined,
         keep: keepIt || undefined,
       });
       if (s.created !== false) return true;
       unchanged = SNAPSHOTS.unchanged(displayName(s));
       return false;
     });
-  const rename = () => submit(() => patch(one(chosen!), { name: text.trim() || null }));
-  const editNote = () => submit(() => patch(one(chosen!), { note: note.trim() || null }));
-  const remove = () => submit(() => del(one(chosen!)));
-  const confirmRelease = () => submit(() => patch(one(chosen!), { kept: false }));
-  const doRestore = () =>
-    submit(() =>
+  const rename = () => submit('rename', () => patch(one(chosen!), { name: text.trim() || null }));
+  const editNote = () => submit('note', () => patch(one(chosen!), { note: note.trim() || null }));
+  const remove = () => submit('delete', () => del(one(chosen!)));
+  const confirmRelease = () => submit('release', () => patch(one(chosen!), { kept: false }));
+  function doRestore() {
+    if (!chosen || (chosen.holdsForgotten && !undoForgets) || running(restore)) return;
+    return submit(mode === 'undo' ? 'undo' : 'restore', () =>
       mode === 'undo'
-        ? post(`${base}/restore/undo`, { restore: restore!.id, undoForgets: undoForgets || undefined })
+        ? post(`${base}/restore/undo`, { restore: undoId, undoForgets: undoForgets || undefined })
         : post(`${base}/restore`, { snapshot: chosen!.id, undoForgets: undoForgets || undefined }),
     );
+  }
   const title = $derived.by(() => {
     const s = chosen;
     switch (mode) {
@@ -227,7 +298,7 @@
     <span role="cell" class="val" title={new Date(s.takenAt).toLocaleString()}>{ago(ms(s.takenAt))}</span>
     <span role="cell" class="val num">{bytes(s.restoreBytes)}</span>
     <span role="cell" class="stays">{folded && s.stays === 'thinning' ? 'may thin out at any time' : staysText(s)}</span>
-    {#if can.manage}
+    {#if canManage}
       <span role="cell" class="actions">
         {#if s.stays !== 'latest'}
           <button type="button" class="btn-secondary btn-small" disabled={busyId === s.id || running(restore)} onclick={() => show('restore', s)}>Restore</button>
@@ -265,7 +336,7 @@
   <PageHeader title="Snapshots" meta={storeName} />
   <div class="toolbar">
     <p class="lede">{SNAPSHOTS.intro(days(retention))}</p>
-    {#if can.manage && id}<div class="end"><button type="button" class="btn-primary" onclick={() => show('now')}>Snapshot now</button></div>{/if}
+    {#if canManage}<div class="end"><button type="button" class="btn-primary" onclick={() => show('now')}>Snapshot now</button></div>{/if}
   </div>
   {#if !can.manage}<p class="caption">{SNAPSHOTS.lookOnly}</p>{/if}
 
@@ -280,7 +351,7 @@
       <Banner role="status">
         <span>{@render named(SNAPSHOTS.restoring(targetName, targetTime ? dayMonthTime(targetTime) : ''))}</span>
         {#if cancelError}<span class="field-error" role="alert">{cancelError}</span>{/if}
-        {#snippet action()}{#if can.manage}<button type="button" class="btn-secondary btn-small" onclick={cancel}>Cancel</button>{/if}{/snippet}
+        {#snippet action()}{#if canManage}<button type="button" class="btn-secondary btn-small" onclick={cancel}>Cancel</button>{/if}{/snippet}
       </Banner>
     {:else if restore?.state === 'done'}
       <Banner role="status">
@@ -295,7 +366,7 @@
           )}
         </span>
         {@render finished(restore)}
-        {#snippet action()}{#if can.manage && before}<button type="button" class="btn-secondary btn-small" onclick={() => show('undo', before)}>Undo restore</button>{/if}{/snippet}
+        {#snippet action()}{#if canManage && before}<button type="button" class="btn-secondary btn-small" onclick={() => show('undo', before)}>Undo restore</button>{/if}{/snippet}
       </Banner>
     {:else if restore?.state === 'failed'}
       <Banner warn role="alert" text={restoreFailed(restore.reason)}>{@render finished(restore)}</Banner>
@@ -317,10 +388,10 @@
     {:else}
       <div class="card table-card">
         <div class="table-scroll">
-          <div class="table snaps-table" class:look={!can.manage} role="table" aria-label="Snapshots">
+          <div class="table snaps-table" class:look={!canManage} role="table" aria-label="Snapshots">
             <div class="thead" role="row">
               <span role="columnheader">Snapshot</span><span role="columnheader">Taken</span><span role="columnheader" class="num" title="Size to restore">Size</span><span role="columnheader">Stays</span>
-              {#if can.manage}<span role="columnheader"><span class="visually-hidden">Actions</span></span>{/if}
+              {#if canManage}<span role="columnheader"><span class="visually-hidden">Actions</span></span>{/if}
             </div>
             {#each rows as row (row.kind === 'fold' ? `h${row.hour}` : row.snapshot.id)}
               {#if row.kind === 'snapshot'}
@@ -346,14 +417,16 @@
   {/if}
 </Screen>
 
-<Dialog bind:open {title} alert={mode === 'delete' || mode === 'release'}>
+<Dialog bind:open={() => open && dialogAllowed, (next) => (open = next)} {title} alert={mode === 'delete' || mode === 'release'}>
   {#if mode === 'now'}
     <form id="snap-form" class="stack" onsubmit={(e) => (e.preventDefault(), snapshotNow())}>
       {#if unchanged}
         <p>{@render named(unchanged)}</p>
       {:else}
-        <div class="field"><label for="snap-name">Name</label><input class="input" id="snap-name" type="text" autocomplete="off" maxlength="64" bind:value={text} /></div>
-        <div class="field"><label for="snap-note">Note</label><textarea class="input" id="snap-note" rows="3" maxlength="500" bind:value={note}></textarea></div>
+        {#if can.text}
+          <div class="field"><label for="snap-name">Name</label><input class="input" id="snap-name" type="text" autocomplete="off" maxlength="64" bind:value={text} /></div>
+          <div class="field"><label for="snap-note">Note</label><textarea class="input" id="snap-note" rows="3" maxlength="500" bind:value={note}></textarea></div>
+        {/if}
         <label class="check" for="snap-keep"><input id="snap-keep" type="checkbox" bind:checked={keepIt} /><span class="t">Keep it</span></label>
       {/if}
     </form>
@@ -409,7 +482,7 @@
       {:else if mode === 'release'}
         <button type="button" class="btn-primary" disabled={busy} onclick={confirmRelease}>Stop keeping</button>
       {:else}
-        <button type="button" class="btn-primary" disabled={busy || (!!chosen?.holdsForgotten && !undoForgets)} onclick={doRestore}>Restore</button>
+        <button type="button" class="btn-primary" disabled={busy || running(restore) || (!!chosen?.holdsForgotten && !undoForgets)} onclick={doRestore}>Restore</button>
       {/if}
     {/if}
   {/snippet}

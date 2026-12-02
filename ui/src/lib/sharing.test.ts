@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { ApiKey, Member } from './api/shapes';
 import {
   ADD_PEOPLE, KEYS_STOPPED, LEAVE_APP, REMOVE_MEMBER, REVOKE_MEMBER_KEYS, ROTATE_MAKER_LEFT, SHARING_UNAVAILABLE, SNAPSHOT_KEY_HELP,
-  appChange, canManageApp, canWriteMemories, handOverTo, keysMadeBy, lostAppAccess, restoreForEveryone, savedByLabel, shareApp, undoUserRemoval,
+  appChange, canManageApp, canWriteMemories, handOverTo, keysMadeBy, lostAppAccess, restoreForEveryone, savedByLabel, shareApp, sharedAppDeletion, undoUserRemoval,
 } from './sharing';
 import { LEAVE_SHARED_APPS } from './sentences';
 
@@ -66,5 +66,11 @@ describe('shared apps', () => {
     expect(KEYS_STOPPED).toBe("This app's keys are stopped because its owner can no longer sign in. Ask a server admin to remove them.");
     expect(ROTATE_MAKER_LEFT).toBe("Made by someone who can no longer manage this app's keys. Rotate it.");
     expect(SNAPSHOT_KEY_HELP).toBe('It can never bring back forgotten memories.');
+  });
+
+  it('distinguishes app deletion by its owner from account removal', () => {
+    const owner = { id: ana.userId, name: ana.name };
+    expect(sharedAppDeletion({ owner }, '4 Dec')).toBe('Deleted by Ana, erased on 4 Dec');
+    expect(sharedAppDeletion({ owner, deletedWithOwner: true }, '4 Dec')).toBe('Deleted with the owner’s account, erased on 4 Dec');
   });
 });

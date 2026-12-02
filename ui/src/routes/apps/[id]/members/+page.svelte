@@ -8,9 +8,9 @@
   import Loading from '$lib/components/Loading.svelte';
   import LoadFailed from '$lib/components/LoadFailed.svelte';
   import MemberDialogs, { type MemberAction } from '$lib/components/MemberDialogs.svelte';
-  import { get } from '$lib/api/client';
+  import { ApiError, get } from '$lib/api/client';
   import type { AppChange, Items, Page, Store } from '$lib/api/shapes';
-  import { keysQuery, membersQuery, storesQuery, storeDetailQuery } from '$lib/queries';
+  import { ACCESS_RECHECK_MS, keysQuery, membersQuery, storesQuery } from '$lib/queries';
   import { queryClient } from '$lib/query';
   import { store } from '$lib/store.svelte';
   import { session } from '$lib/session.svelte';
@@ -22,16 +22,17 @@
   const usersPage = $derived(page.url.searchParams.get('user'));
   const enabled = $derived(!!session.server && session.signInOn);
   const operator = $derived(!!usersPage && isStoreId(usersPage) && session.isAdmin && enabled);
-  const stores = storesQuery();
+  let action = $state<MemberAction | null>(null);
+  let actionFor = $state<{ id: string; operator: boolean } | null>(null);
+  const stores = storesQuery(() => !!action && !operator);
   const adminStores = createQuery(() => ({
     queryKey: ['user-stores', usersPage],
     queryFn: () => get<Items<Store>>(`/v1/users/${usersPage}/stores`).then((r) => r.items),
     enabled: operator,
+    refetchInterval: action && operator ? ACCESS_RECHECK_MS : false,
   }));
   const mine = $derived(stores.data?.find((s) => s.id === id));
-  const found = $derived((operator ? adminStores.data : stores.data)?.find((s) => s.id === id && s.kind === 'app' && s.shared));
-  const detail = storeDetailQuery(() => (found && !operator ? id : null));
-  const app = $derived(operator ? found : detail.data ?? found);
+  const app = $derived((operator ? adminStores.data : stores.data)?.find((s) => s.id === id && s.kind === 'app' && s.shared));
   const members = membersQuery(() => (enabled && app ? id : null), () => operator);
   const people = $derived(members.data ?? []);
   const me = $derived(people.find((p) => p.userId === session.value?.user?.id));
@@ -46,8 +47,27 @@
     enabled: history,
   }));
   const keys = keysQuery(() => (active && mine && (manager || operator) ? id : null));
-  let action = $state<MemberAction | null>(null);
   const back = $derived(operator ? '/users' : `/apps/${id}`);
+
+  function mayAct(next: MemberAction) {
+    if (!enabled || !app) return false;
+    if (operator && adminStores.error instanceof ApiError && adminStores.error.code === 'permission_denied') return false;
+    if (next.kind === 'owner') {
+      return operator ? active || !!app.recoverableByAdmin : active && app.role === 'owner';
+    }
+    if (!active) return false;
+    if (next.kind === 'add') return manager;
+    if (next.member.userId === app.owner.id) return false;
+    if (next.kind === 'role') return manager;
+    if (next.kind === 'leave') return !operator && next.member.userId === me?.userId;
+    return (manager || operator) && next.member.userId !== me?.userId;
+  }
+
+  function show(next: MemberAction) {
+    if (!mayAct(next)) return;
+    actionFor = { id, operator };
+    action = next;
+  }
 
   function refresh(kind: MemberAction['kind']) {
     if (kind === 'leave') {
@@ -83,10 +103,10 @@
     <div class="toolbar">
       {#if operator}<span class="tag">Server admin</span>{/if}
       {#if active && manager}
-        <button type="button" class="btn-primary" onclick={() => (action = { kind: 'add' })}>Add people</button>
+        <button type="button" class="btn-primary" onclick={() => show({ kind: 'add' })}>Add people</button>
       {/if}
       {#if active && !operator && me && me.role !== 'owner'}
-        <button type="button" class="btn-secondary" onclick={() => (action = { kind: 'leave', member: me })}>Leave</button>
+        <button type="button" class="btn-secondary" onclick={() => show({ kind: 'leave', member: me })}>Leave</button>
       {/if}
     </div>
     {#if members.isPending}
@@ -114,15 +134,15 @@
                 <span role="cell" class="row-actions">
                   {#if person.role === 'owner'}
                     {#if operator && (active || app.recoverableByAdmin)}
-                      <button type="button" class="btn-secondary btn-small" onclick={() => (action = { kind: 'owner' })}>Name an owner</button>
+                      <button type="button" class="btn-secondary btn-small" onclick={() => show({ kind: 'owner' })}>Name an owner</button>
                     {:else if active && app.role === 'owner' && !operator}
-                      <button type="button" class="btn-secondary btn-small" onclick={() => (action = { kind: 'owner' })}>Hand over ownership</button>
+                      <button type="button" class="btn-secondary btn-small" onclick={() => show({ kind: 'owner' })}>Hand over ownership</button>
                     {/if}
                   {:else if active && (manager || operator)}
                     {#if manager}
-                      <button type="button" class="btn-secondary btn-small" aria-label="Change role for {memberName(person)}" onclick={() => (action = { kind: 'role', member: person })}>Change role</button>
+                      <button type="button" class="btn-secondary btn-small" aria-label="Change role for {memberName(person)}" onclick={() => show({ kind: 'role', member: person })}>Change role</button>
                     {/if}
-                    {#if !self}<button type="button" class="btn-secondary btn-small" aria-label="Remove {memberName(person)}" disabled={manager && !keys.data} onclick={() => (action = { kind: 'remove', member: person })}>Remove</button>{/if}
+                    {#if !self}<button type="button" class="btn-secondary btn-small" aria-label="Remove {memberName(person)}" disabled={manager && !keys.data} onclick={() => show({ kind: 'remove', member: person })}>Remove</button>{/if}
                   {/if}
                 </span>
               </div>
@@ -157,9 +177,11 @@
         {/if}
       </section>
     {/if}
-    <MemberDialogs storeId={id} appName={app.name} {people} keys={keys.data} {operator} bind:action ondone={refresh} />
   {/if}
 </Screen>
+
+<MemberDialogs storeId={id} appName={app?.name ?? ''} {people} keys={keys.data} {operator} bind:action
+  allowed={(next) => actionFor?.id === id && actionFor.operator === operator && mayAct(next)} ondone={refresh} />
 
 <style>
   .people-table { grid-template-columns: minmax(14ch, 1fr) minmax(22ch, 1fr) auto auto minmax(12ch, 1fr) auto; }

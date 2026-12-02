@@ -24,7 +24,7 @@ async function chooseApp(page: Page, app: string) {
   await page.getByRole('menuitemradio', { name: new RegExp(app) }).click();
 }
 
-test('two people share an app, manage access and hand it over', async ({ browser }) => {
+test('two people share an app, manage access and hand it over', async ({ browser, request }) => {
   const ana = await signedIn(browser, process.env.KNOGGIN_SHARING_OWNER);
   const bo = await signedIn(browser, process.env.KNOGGIN_SHARING_MEMBER);
   const name = 'Shared project';
@@ -88,6 +88,9 @@ test('two people share an app, manage access and hand it over', async ({ browser
   const keyRow = bo.getByRole('row', { name: /laptop-agent/ });
   await expect(keyRow.getByText('Manage snapshots')).toBeVisible();
   await expect(keyRow.getByText('bo', { exact: true })).toBeVisible();
+  const keyMemories = () => request.get(new URL('/v1/memories', bo.url()).href, {
+    headers: { Authorization: `Bearer ${secret}` },
+  });
 
   const saved = await ana.request.post('/v1/memories', {
     headers: { 'X-Knoggin-UI': '1', 'Knoggin-Store': id },
@@ -116,6 +119,18 @@ test('two people share an app, manage access and hand it over', async ({ browser
   await expect(restore.getByText('This changes the app for everyone in it (2 people).')).toBeVisible();
   await ana.keyboard.press('Escape');
 
+  const deepLink = `/snapshots?store=${id}&view=recent#points`;
+  await bo.goto(deepLink);
+  await bo.getByRole('row', { name: /Before the second memory/ }).getByRole('button', { name: 'Restore', exact: true }).click();
+  const boRestore = bo.getByRole('dialog', { name: /^Restore / });
+  await expect(boRestore.getByRole('button', { name: 'Restore', exact: true })).toBeEnabled();
+  const boMembers = await bo.context().newPage();
+  await boMembers.goto(`${path}/members`);
+  await boMembers.getByRole('button', { name: 'Add people' }).click();
+  const boAdd = boMembers.getByRole('dialog', { name: 'Add people' });
+  await boAdd.getByLabel('Email').fill('another@test.example');
+  await expect(boAdd.getByRole('button', { name: 'Add person' })).toBeEnabled();
+
   await ana.goto(`${path}/members`);
   await ana.getByRole('button', { name: 'Change role for bo' }).click();
   const change = ana.getByRole('dialog', { name: 'Change role for bo' });
@@ -124,7 +139,19 @@ test('two people share an app, manage access and hand it over', async ({ browser
   await expect(ana.getByRole('row', { name: /bo@test\.example/ })).toContainText('Viewer');
   await expect(ana.getByText('Changed a member’s role')).toBeVisible();
 
-  await bo.reload();
+  await bo.bringToFront();
+  await expect(boRestore).toBeHidden();
+  await expect(bo).toHaveURL((url) => url.pathname + url.search + url.hash === deepLink);
+  await expect(bo.getByText('Only the owner or an app admin can keep or restore snapshots.')).toBeVisible();
+  await expect(bo.getByRole('button', { name: 'Snapshot now' })).toHaveCount(0);
+  await expect(bo.getByRole('button', { name: 'Restore', exact: true })).toHaveCount(0);
+  await boMembers.bringToFront();
+  await expect(boMembers.getByRole('heading', { name: 'Changes to this app' })).toHaveCount(0);
+  await expect(boAdd).toBeHidden();
+  await expect(boMembers.getByRole('button', { name: 'Leave', exact: true })).toBeVisible();
+  await boMembers.close();
+
+  await bo.goto('/keys');
   await expect(keyRow.getByText(/Made by someone who can no longer manage/)).toBeVisible();
   await expect(bo.getByRole('button', { name: 'New key' })).toHaveCount(0);
   await expect(bo.getByRole('button', { name: 'Rotate laptop-agent' })).toHaveCount(0);
@@ -140,6 +167,20 @@ test('two people share an app, manage access and hand it over', async ({ browser
   await expect(bo.getByRole('button', { name: 'Restore', exact: true })).toHaveCount(0);
   await bo.goto('/explore');
   await expect(bo.getByRole('button', { name: summary })).toBeVisible();
+  await bo.goto(deepLink);
+  await expect(bo.getByRole('row', { name: /Before the second memory/ })).toBeVisible();
+  const beforeRemoval = await bo.evaluate(() => history.length);
+  const personal = (await (await bo.request.get('/v1/session')).json()).personalStoreId;
+  expect(personal).toMatch(/^[a-f0-9-]+$/);
+  let readPersonalSnapshots = false;
+  bo.on('response', (response) => {
+    if (response.ok() && new URL(response.url()).pathname === `/v1/stores/${personal}/snapshots`) {
+      readPersonalSnapshots = true;
+    }
+  });
+  const authenticated = await keyMemories();
+  expect(authenticated.status()).toBe(200);
+  expect((await authenticated.json()).items).toEqual(expect.arrayContaining([expect.objectContaining({ summary })]));
 
   await ana.getByRole('button', { name: 'Remove bo' }).click();
   const remove = ana.getByRole('alertdialog', { name: `Remove bo from ${name}?` });
@@ -148,8 +189,14 @@ test('two people share an app, manage access and hand it over', async ({ browser
   await remove.getByRole('button', { name: 'Remove person' }).click();
   await expect(ana.getByRole('row', { name: /bo@test\.example/ })).toHaveCount(0);
   expect((await bo.request.get(`/v1/stores/${id}`)).status()).toBe(404);
-  expect((await bo.request.get('/v1/memories', { headers: { Authorization: `Bearer ${secret}` } })).status()).toBe(401);
-  // A new request in the tab detects the lost membership even if the event stream is parked.
+  expect((await keyMemories()).status()).toBe(401);
+  await bo.bringToFront();
+  await expect(bo).toHaveURL(/\/snapshots\?view=recent#points$/);
+  expect(await bo.evaluate(() => history.length)).toBe(beforeRemoval);
+  await expect(bo.getByRole('button', { name: /Personal.*Switch store/i })).toBeVisible();
+  await expect(bo.getByText('Personal store', { exact: true })).toBeVisible();
+  await expect.poll(() => readPersonalSnapshots).toBe(true);
+  await expect(bo.getByRole('row', { name: /Before the second memory/ })).toHaveCount(0);
   await bo.getByRole('link', { name: 'Health', exact: true }).click();
   await expect(bo.getByText(`You no longer have access to ${name}.`)).toBeVisible();
   await expect(bo.getByRole('button', { name: /Personal.*Switch store/i })).toBeVisible();

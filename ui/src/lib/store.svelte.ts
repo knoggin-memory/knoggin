@@ -22,6 +22,7 @@ function load(key: string): string | null {
 class CurrentStore {
   private chosen = $state<string | null>(load(KEY));
   lostApp = $state<string | null>(null);
+  lostStoreId = $state<string | null>(null);
 
   constructor() {
     observe((o) => {
@@ -45,6 +46,7 @@ class CurrentStore {
     if (id === this.id) return;
     this.chosen = id === session.value?.personalStoreId ? null : id;
     this.lostApp = null;
+    this.lostStoreId = null;
     try {
       if (this.chosen) {
         localStorage.setItem(KEY, this.chosen);
@@ -65,16 +67,20 @@ class CurrentStore {
     selection.select(null);
   }
 
-  /** The current store answered `not_found` or `store_deleting`: fall back to the personal store.
+  /** A store in use can no longer be reached: fall back to the personal store.
    *  If the personal store itself is being deleted, the account was deleted somewhere else. */
-  gone(accessLost = false) {
-    if (this.isPersonal) void session.load();
-    else {
-      const name = queryClient.getQueryData<Store[]>(['stores'])?.find((s) => s.id === this.id)?.name ?? load(NAME);
-      this.set(session.value?.personalStoreId ?? '');
-      if (accessLost) this.lostApp = name ?? 'this app';
-      void queryClient.invalidateQueries({ queryKey: ['stores'] });
+  gone(accessLost = false, id = this.id, knownName?: string) {
+    const personal = session.value?.personalStoreId;
+    if (!id || id === personal) {
+      void session.load();
+      return;
     }
+    const name = knownName ?? queryClient.getQueryData<Store[]>(['stores'])?.find((s) => s.id === id)?.name
+      ?? (id === this.id ? load(NAME) : null);
+    this.set(personal ?? '');
+    this.lostStoreId = id;
+    if (accessLost) this.lostApp = name ?? 'this app';
+    void queryClient.invalidateQueries({ queryKey: ['stores'] });
   }
 }
 

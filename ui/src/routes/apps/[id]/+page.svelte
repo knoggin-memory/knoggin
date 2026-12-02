@@ -26,11 +26,13 @@
   import { queryClient } from '$lib/query';
   import { ago, bytes, count, days, daysUntil, longDate, ms } from '$lib/format';
   import { KEYS_ELSEWHERE, SNAPSHOTS } from '$lib/sentences';
-  import { canManageApp, KEYS_STOPPED, lostAppAccess, ROLE_LABEL, shareApp, SHARING_UNAVAILABLE } from '$lib/sharing';
+  import { canManageApp, KEYS_STOPPED, lostAppAccess, ROLE_LABEL, shareApp, sharedAppDeletion, SHARING_UNAVAILABLE } from '$lib/sharing';
   import { appConnect } from '$lib/setup';
 
   const id = $derived(page.params.id ?? '');
-  const stores = storesQuery();
+  let memberAction = $state<MemberAction | null>(null);
+  let memberActionFor = $state<string | null>(null);
+  const stores = storesQuery(() => !!memberAction);
   const listed = $derived(stores.data?.find((s) => s.id === id));
   const detail = storeDetailQuery(() => (listed?.kind === 'app' ? id : null));
   const app = $derived(listed ? detail.data ?? listed : undefined);
@@ -45,7 +47,6 @@
   let renaming = $state(false);
   let deleting = $state(false);
   let sharing = $state(false);
-  let memberAction = $state<MemberAction | null>(null);
   let confirm = $state('');
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -90,7 +91,10 @@
       queryClient.setQueryData<Store>(['store-detail', target], updated);
       if (id === target) {
         sharing = false;
-        if (next) memberAction = { kind: 'add' };
+        if (next) {
+          memberActionFor = target;
+          memberAction = { kind: 'add' };
+        }
       }
       await refresh(target);
     });
@@ -145,7 +149,7 @@
     <div class="empty"><p>No app with this ID.</p><a class="btn-secondary" href="/apps">Back to Apps</a></div>
   {:else}
     {#if deleted}
-      <Banner warn title={app.shared ? `Deleted by ${app.owner.name ?? 'the owner'}, erased on ${app.deleteAfter ? longDate(app.deleteAfter) : 'the scheduled date'}.` : `Scheduled for deletion in ${days(daysUntil(app.deleteAfter))}.`} text="Its keys are turned off and agents cannot reach it. After that the store and its encryption key are removed for good.">
+      <Banner warn title={app.shared ? `${sharedAppDeletion(app, app.deleteAfter ? longDate(app.deleteAfter) : 'the scheduled date')}.` : `Scheduled for deletion in ${days(daysUntil(app.deleteAfter))}.`} text="Its keys are turned off and agents cannot reach it. After that the store and its encryption key are removed for good.">
         {#snippet action()}{#if own}<button type="button" class="btn-secondary btn-small" disabled={busy} onclick={undo}>Undo delete</button>{/if}{/snippet}
       </Banner>
     {:else}
@@ -261,7 +265,6 @@
         <button type="button" class="btn-primary" disabled={busy || !own} onclick={toggleShare}>{app.shared ? 'Stop sharing' : 'Share app'}</button>
       {/snippet}
     </Dialog>
-    <MemberDialogs storeId={id} appName={app.name} bind:action={memberAction} ondone={() => refresh()} />
     <Dialog bind:open={deleting} title="Delete {app.name}?" alert>
       {#if app.shared}
         {#if app.people !== undefined && keys.data}
@@ -286,6 +289,11 @@
     </Dialog>
   {/if}
 </Screen>
+
+<MemberDialogs storeId={id} appName={app?.name ?? ''} bind:action={memberAction}
+  allowed={(next) => next.kind === 'add' && memberActionFor === id && sharingAvailable && !accessLost
+    && !!listed?.shared && listed.status === 'active' && canManageApp(listed.role)}
+  ondone={() => refresh()} />
 
 <style>
   .start {

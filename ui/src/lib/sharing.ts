@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { ApiKey, AppChange, Member, StoreRole } from './api/shapes';
+import type { ApiKey, AppChange, Member, Store, StoreRole } from './api/shapes';
 
 export const ROLE_LABEL: Record<StoreRole, string> = {
   owner: 'Owner',
@@ -26,6 +26,10 @@ export const handOverTo = (name: string, operator: boolean) =>
 export const undoUserRemoval = (name: string) =>
   `Undo brings back ${name}'s own stores. It does not put them back into shared apps; an app admin adds them again.`;
 export const lostAppAccess = (name: string) => `You no longer have access to ${name}.`;
+export const sharedAppDeletion = (app: Pick<Store, 'deletedWithOwner' | 'owner'>, date: string) =>
+  app.deletedWithOwner
+    ? `Deleted with the owner’s account, erased on ${date}`
+    : `Deleted by ${app.owner.name ?? 'the owner'}, erased on ${date}`;
 export const restoreForEveryone = (people: number) =>
   `This changes the app for everyone in it (${people} ${people === 1 ? 'person' : 'people'}).`;
 export const shareApp = (storage: string | null) =>

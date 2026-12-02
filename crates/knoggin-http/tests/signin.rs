@@ -4429,6 +4429,10 @@ async fn sharing_screens_read_their_counts_attribution_and_recovery_plan() {
         StatusCode::OK
     );
     assert_eq!(
+        s.add(&t.bob, &manual, "dave", "viewer").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
         s.cookie(
             &t.bob,
             Method::DELETE,
@@ -4498,7 +4502,70 @@ async fn sharing_screens_read_their_counts_attribution_and_recovery_plan() {
     let app = |id: &str| apps.iter().find(|v| v["id"] == id).unwrap();
     assert_eq!(app(&alone)["recoverableByAdmin"], true);
     assert_eq!(app(&manual)["recoverableByAdmin"], false);
+    let visible = s.cookie(&t.dave, Method::GET, "/v1/stores", None).await;
+    let apps = visible.json["items"].as_array().unwrap();
+    for (id, with_owner) in [(&alone, true), (&manual, false)] {
+        let row = apps.iter().find(|v| v["id"] == *id).unwrap();
+        let overview = s.store(&t.dave, id).await;
+        assert_eq!(overview.status, StatusCode::OK, "{}", overview.json);
+        for view in [row, &overview.json] {
+            assert_ne!(view["deletedAt"], Value::Null, "{view}");
+            assert_eq!(view["owner"]["name"], "bob", "{view}");
+            assert_eq!(
+                view["deletedWithOwner"].as_bool(),
+                with_owner.then_some(true),
+                "{view}"
+            );
+        }
+    }
     assert_eq!(s.role_in(&t.alice, &t.app).await.as_deref(), Some("owner"));
+}
+
+#[tokio::test]
+async fn a_founder_keeps_their_join_date_without_direct_add_attribution() {
+    let t = team().await;
+    let s = &t.s;
+    let created = s.store(&t.bob, &t.app).await.json["createdAt"].clone();
+    let added = s.store(&t.dave, &t.app).await.json["addedAt"].clone();
+    assert!(added.is_string());
+    s.e.clock.advance(60_000);
+    assert_eq!(
+        s.hand_over(&t.bob, &t.app, &t.alice_id, false).await.status,
+        StatusCode::NO_CONTENT
+    );
+    for (who, role, adder, at) in [
+        (&t.bob, "admin", Value::Null, Value::Null),
+        (&t.dave, "viewer", json!(t.bob_id), added.clone()),
+    ] {
+        let list = s.cookie(who, Method::GET, "/v1/stores", None).await;
+        let row = list.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == t.app)
+            .unwrap();
+        let overview = s.store(who, &t.app).await;
+        assert_eq!(overview.status, StatusCode::OK, "{}", overview.json);
+        for view in [row, &overview.json] {
+            assert_eq!(view["role"], role, "{view}");
+            assert_eq!(view["addedBy"], adder, "{view}");
+            assert_eq!(view["addedAt"], at, "{view}");
+        }
+    }
+    let roster = s
+        .cookie(
+            &t.alice,
+            Method::GET,
+            &format!("/v1/stores/{}/members", t.app),
+            None,
+        )
+        .await;
+    let people = roster.json["items"].as_array().unwrap();
+    let member = |id: &str| people.iter().find(|p| p["userId"] == id).unwrap();
+    assert_eq!(member(&t.bob_id)["joinedAt"], created);
+    assert_eq!(member(&t.bob_id)["addedBy"], Value::Null);
+    assert_eq!(member(&t.dave_id)["joinedAt"], added);
+    assert_eq!(member(&t.dave_id)["addedBy"], t.bob_id);
 }
 
 #[tokio::test]

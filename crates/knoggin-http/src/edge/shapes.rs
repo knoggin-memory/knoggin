@@ -49,6 +49,10 @@ pub(crate) struct StoreView {
     pub(crate) status: Status,
     pub(crate) deleted_at: Option<Timestamp>,
     pub(crate) delete_after: Option<Timestamp>,
+    /// This shared app was marked for deletion with its owner's account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) deleted_with_owner: Option<bool>,
     /// Served by a container of its own on a server.
     pub(crate) isolated: bool,
     /// The size of the store's newest snapshot, in bytes.
@@ -64,13 +68,13 @@ pub(crate) struct StoreView {
     pub(crate) shared: bool,
     /// The user the store sits under.
     pub(crate) owner: OwnerView,
-    /// Who added the caller to the app; `null` for the owner.
+    /// Who directly added the caller to the app, if anyone.
     pub(crate) added_by: Option<UserId>,
     /// The name of the person who added the caller, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub(crate) added_by_name: Option<String>,
-    /// When the caller was added; `null` for the owner.
+    /// When the caller was directly added to the app, if applicable.
     pub(crate) added_at: Option<Timestamp>,
     /// `GET /v1/stores/{id}` of a shared app only: how many people are in it, the owner
     /// included.
@@ -152,6 +156,7 @@ impl StoreView {
             },
             deleted_at: r.deleted_at_ms.map(Timestamp::from_millis),
             delete_after: r.deleted_at_ms.map(|t| delete_after(t, soft_delete_days)),
+            deleted_with_owner: None,
             isolated: r.isolated,
             snapshot_bytes: r.snapshot_bytes,
             quota: shared_app_limit
