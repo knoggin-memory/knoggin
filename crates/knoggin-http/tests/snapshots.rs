@@ -4060,3 +4060,36 @@ async fn a_scope_restore_recovers_the_exact_child_after_a_lost_write_reply() {
     assert_eq!(done["totals"]["restored"], 1, "{done}");
     assert_eq!(finished(&env).await["id"], json!(waiting.id));
 }
+
+#[tokio::test]
+async fn a_new_save_leaves_a_confirmed_set_pick_eligible_at_the_write() {
+    let (env, pause) = paused_scope_env().await;
+    remember(&env, "point in the set").await;
+    let older = saved(&env).await;
+    let set = take_set(&env, true).await;
+    env.clock.advance(MINUTE + 1);
+    remember(&env, "later point").await;
+    let later = saved(&env).await;
+    let preview = set_preview(&env, &set["id"]).await;
+    assert_eq!(preview["totals"]["ready"], 1, "{preview}");
+
+    let (reached, resume) = WritePause::arm(&pause, PauseAt::BeforeScopedChild(env.personal));
+    let run = scope_call(
+        &env,
+        Method::POST,
+        "restores",
+        Some(json!({
+            "set": set["id"], "preview": preview["id"]
+        })),
+    )
+    .await;
+    assert_eq!(run.status, StatusCode::ACCEPTED);
+    wait_for_write(reached).await;
+    remember(&env, "saved while the write is fenced").await;
+    assert_ne!(saved(&env).await, later);
+    resume.send(()).unwrap();
+
+    let done = finished_scope(&env, "restores", &run.json["id"]).await;
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
+    assert_eq!(done["stores"][0]["snapshot"]["id"], older);
+}

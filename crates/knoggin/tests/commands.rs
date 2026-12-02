@@ -834,10 +834,10 @@ fn snapshot_sets_and_restore_all_from_the_command_line() {
     assert_eq!(refusal.code, 1);
     assert!(refusal.stdout.contains("Nothing was restored."));
     let done = home.json(&["restore", id, "--all", "--yes"]);
-    assert_eq!(done["totals"]["restored"], 1);
+    assert_eq!(done["totals"]["restored"], 1, "{done}");
     let undo = home.json(&["restore", "--all", "--undo"]);
     assert_eq!(undo["undoes"], done["id"]);
-    assert_eq!(undo["totals"]["restored"], 1);
+    assert_eq!(undo["totals"]["restored"], 1, "{undo}");
     assert_eq!(
         home.json(&["snapshots", "delete", id, "--all"])["deleted"],
         id

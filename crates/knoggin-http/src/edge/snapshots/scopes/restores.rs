@@ -731,22 +731,26 @@ impl ScopedStore<'_> {
     }
 
     async fn current_pick(&self) -> Result<(Acting, ScopePick, bool), ApiError> {
-        let before = self.access.store(self.edge, self.id).await?.store.value;
-        let unsaved = self.place.unsaved(self.id).await?;
-        let files = self.place.files(self.id).await?;
-        let a = self.access.store(self.edge, self.id).await?;
-        if a.store.value.holder != before.holder || a.store.value.newest != before.newest {
-            return Err(ApiError::unavailable(2));
+        for _ in 0..2 {
+            let before = self.access.store(self.edge, self.id).await?.store.value;
+            let unsaved = self.place.unsaved(self.id).await?;
+            let files = self.place.files(self.id).await?;
+            let a = self.access.store(self.edge, self.id).await?;
+            if a.store.value.holder != before.holder || a.store.value.newest != before.newest {
+                // A save may advance the record while the listing is flushed.
+                continue;
+            }
+            let selection = ScopeSelection {
+                scope: self.job.scope,
+                target: self.job.target,
+                undo_forgets: self.job.undo_forgets,
+                retention_days: self.edge.inner().config.retention_days,
+                now_ms: self.edge.now(),
+            };
+            let p = selection.pick(&a.store.value, &files, unsaved);
+            return Ok((a, p, unsaved));
         }
-        let selection = ScopeSelection {
-            scope: self.job.scope,
-            target: self.job.target,
-            undo_forgets: self.job.undo_forgets,
-            retention_days: self.edge.inner().config.retention_days,
-            now_ms: self.edge.now(),
-        };
-        let p = selection.pick(&a.store.value, &files, unsaved);
-        Ok((a, p, unsaved))
+        Err(ApiError::unavailable(2))
     }
 
     async fn execute(&self, preview: Uuid) -> Result<ScopePick, ApiError> {
@@ -809,7 +813,8 @@ impl ScopedStore<'_> {
                 set.as_ref(),
                 |record| {
                     let now = self.edge.now();
-                    if record.newest != a.store.value.newest
+                    let time_pick_may_move = set.is_none() && record.newest != a.store.value.newest;
+                    if time_pick_may_move
                         || record.forget_epoch != a.store.value.forget_epoch
                         || record.holder != a.store.value.holder
                         || (record.newest == Some(target) && !unsaved)
