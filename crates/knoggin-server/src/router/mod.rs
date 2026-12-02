@@ -357,9 +357,9 @@ pub struct Backends {
     pub launcher: &'static str,
 }
 
-/// Everything `knoggin router` starts with: the settings, and the pieces the binary built
-/// (the state database already connected, and on Postgres migrated, within its 60
-/// seconds; the key provider; the bucket; the launcher; the listeners' sockets, bound but not listening).
+/// The settings and components that `knoggin router` starts with.
+/// The binary has already connected the state database and validated initialized-only
+/// state. The listener sockets are bound and will listen only after startup succeeds.
 pub struct RouterStart {
     /// Hosted maintenance authority for the broker and the fleet.
     pub maintenance: crate::maintenance::HostedMaintenance,
@@ -389,6 +389,8 @@ pub struct RouterStart {
     pub db: Arc<dyn StateDb>,
     /// The master key.
     pub keys: Arc<dyn KeyProvider>,
+    /// Field keys validated by initialized-only startup. When absent, bootstrap as usual.
+    pub initialized_fields: Option<knoggin_state::seal::FieldKeys>,
     /// The bucket.
     pub storage: Arc<dyn ObjectStorage>,
     /// The launcher.
@@ -447,6 +449,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         spec,
         db,
         keys,
+        initialized_fields,
         storage,
         launcher,
         clock,
@@ -475,16 +478,20 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
         (Some(url), _) | (None, Some(url)) => url.clone(),
         (None, None) => return Err("internal.router_url must be set outside one host".into()),
     };
-    // 3. The schema record; 4. the field key.
+    // 3. The schema record and 4. the field key, unless already validated by the binary.
     let meta = Meta::new(db.clone());
-    meta.check_schema()
-        .await
-        .map_err(|e| format!("the state database: {e}"))?;
-    let fields = Arc::new(
-        meta.field_keys(&*keys)
-            .await
-            .map_err(|e| format!("the field key: {e}"))?,
-    );
+    let initialized_only = initialized_fields.is_some();
+    let fields = Arc::new(match initialized_fields {
+        Some(fields) => fields,
+        None => {
+            meta.check_schema()
+                .await
+                .map_err(|e| format!("the state database: {e}"))?;
+            meta.field_keys(&*keys)
+                .await
+                .map_err(|e| format!("the field key: {e}"))?
+        }
+    });
     // 5. In mode none, no user but the local one; then that user exists.
     let users = Users::new(db.clone(), fields.clone());
     guard::router_users(&edge, &users).await?;
@@ -505,6 +512,9 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
     )
     .await
     .map_err(|e| format!("the edge layer: {e}"))?;
+    if initialized_only {
+        state.check_initialized_readiness(keys.clone());
+    }
     // 6. Discovery: an unreachable provider is tried again for `timing.discovery` (60
     // seconds), then the start fails; anything else stops it at once.
     let deadline = tokio::time::Instant::now() + timing.discovery;

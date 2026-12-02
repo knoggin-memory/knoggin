@@ -1453,7 +1453,7 @@ impl SelftestReport {
     }
 }
 
-/// `admin selftest`: the state database (one read), the key provider and the bucket.
+/// `admin selftest`: the state database, the key provider and the bucket.
 /// `router_may_delete` is `storage.router_may_delete`.
 pub async fn selftest(
     db: Arc<dyn StateDb>,
@@ -1462,28 +1462,42 @@ pub async fn selftest(
     http: &reqwest::Client,
     now: Timestamp,
     router_may_delete: bool,
+    initialized_only: bool,
 ) -> SelftestReport {
-    // The schema read is the health check.
-    let database = Meta::new(db)
-        .check_schema()
-        .await
-        .map_err(|e| e.to_string());
-    let key_provider = async {
-        let (key, wrapped) = keys
-            .generate(knoggin_crypto::KeyScope::STATE)
-            .await
-            .map_err(|e| e.to_string())?;
-        let back = keys
-            .unwrap(knoggin_crypto::KeyScope::STATE, &wrapped)
-            .await
-            .map_err(|e| e.to_string())?;
-        if knoggin_crypto::token::eq(key.expose(), back.expose()) {
-            Ok(())
-        } else {
-            Err("the key did not unwrap to itself".to_owned())
-        }
+    let meta = Meta::new(db);
+    let database = if initialized_only {
+        meta.require_initialized().await
+    } else {
+        meta.check_schema().await
     }
-    .await;
+    .map_err(|e| e.to_string());
+    let key_provider = if initialized_only {
+        match &database {
+            Ok(()) => meta
+                .initialized_field_keys(keys)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.clone()),
+        }
+    } else {
+        async {
+            let (key, wrapped) = keys
+                .generate(knoggin_crypto::KeyScope::STATE)
+                .await
+                .map_err(|e| e.to_string())?;
+            let back = keys
+                .unwrap(knoggin_crypto::KeyScope::STATE, &wrapped)
+                .await
+                .map_err(|e| e.to_string())?;
+            if knoggin_crypto::token::eq(key.expose(), back.expose()) {
+                Ok(())
+            } else {
+                Err("the key did not unwrap to itself".to_owned())
+            }
+        }
+        .await
+    };
     let bucket = bucket_selftest(storage, http, now, router_may_delete).await;
     SelftestReport {
         database,

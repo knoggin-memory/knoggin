@@ -439,7 +439,9 @@ pub(crate) struct State {
     pub(crate) backend: Option<Backend>,
     pub(crate) postgres_url_file: Option<PathBuf>,
     pub(crate) postgres_doc_key_file: Option<PathBuf>,
+    pub(crate) postgres_migrate: Option<bool>,
     pub(crate) dynamodb_table: Option<String>,
+    pub(crate) dynamodb_initialize: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -742,7 +744,9 @@ const KEYS: &[(&str, Kind)] = {
         ("state.backend", Str),
         ("state.postgres_url_file", Str),
         ("state.postgres_doc_key_file", Str),
+        ("state.postgres_migrate", Bool),
         ("state.dynamodb_table", Str),
+        ("state.dynamodb_initialize", Bool),
         ("storage.bucket", Str),
         ("storage.region", Str),
         ("storage.endpoint_url", Str),
@@ -928,6 +932,15 @@ impl Config {
                 set_path(&mut table, key, convert(name, value.expose(), *kind)?);
             } else if let Some(key) = SECRETS.iter().find(|k| env_name(k) == *name) {
                 secrets.insert(*key, value.clone());
+            } else if name.starts_with("KNOGGIN_WRITER_ADMISSION__")
+                || matches!(
+                    name.as_str(),
+                    "KNOGGIN_WRITER_ADMISSION"
+                        | "KNOGGIN_INTERNAL__COMPATIBLE_SECRET"
+                        | "KNOGGIN_INTERNAL__COMPATIBLE_SECRET_FILE"
+                )
+            {
+                bail!("{name} is for hosted writer admission, which this build does not support");
             }
             // Any other name is not a setting and is ignored.
         }
@@ -998,6 +1011,13 @@ impl Config {
     }
 
     fn validate(&self) -> anyhow::Result<()> {
+        if self.state.postgres_migrate.is_some() && self.state.backend != Some(Backend::Postgres) {
+            bail!("state.postgres_migrate needs state.backend = \"postgres\"");
+        }
+        if self.state.dynamodb_initialize.is_some() && self.state.backend != Some(Backend::Dynamodb)
+        {
+            bail!("state.dynamodb_initialize needs state.backend = \"dynamodb\"");
+        }
         let positive = |name: &str, v: f64| {
             if v.is_finite() && v > 0.0 {
                 Ok(())
@@ -1264,6 +1284,57 @@ mod tests {
         assert!(!shown.contains("mkr"), "{shown}");
         assert!(shown.contains("allowed_emails: 1"), "{shown}");
         assert!(!shown.contains(&d.path().display().to_string()), "{shown}");
+    }
+
+    #[test]
+    fn initialized_only_settings_use_normal_boolean_overrides_and_match_the_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        for (backend, setting, variable) in [
+            (
+                "postgres",
+                "postgres_migrate",
+                "KNOGGIN_STATE__POSTGRES_MIGRATE",
+            ),
+            (
+                "dynamodb",
+                "dynamodb_initialize",
+                "KNOGGIN_STATE__DYNAMODB_INITIALIZE",
+            ),
+        ] {
+            let config = load(
+                dir.path(),
+                &format!("[state]\nbackend = \"{backend}\"\n{setting} = true\n"),
+                &[(variable, "false")],
+                &Flags::default(),
+            )
+            .unwrap();
+            assert!(
+                config
+                    .effective()
+                    .contains(&(format!("state.{setting}"), Value::Boolean(false)))
+            );
+            let error =
+                load(dir.path(), "", &[(variable, "false")], &Flags::default()).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("state.{setting} needs state.backend"))
+            );
+        }
+    }
+
+    #[test]
+    fn writer_admission_environment_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for variable in [
+            "KNOGGIN_WRITER_ADMISSION__ENDPOINT",
+            "KNOGGIN_INTERNAL__COMPATIBLE_SECRET_FILE",
+        ] {
+            let error =
+                load(dir.path(), "", &[(variable, "/fixture")], &Flags::default()).unwrap_err();
+            assert!(error.to_string().contains(variable));
+            assert!(error.to_string().contains("this build does not support"));
+        }
     }
 
     #[test]
@@ -1875,6 +1946,8 @@ mod tests {
             Some("0.0.0.0:9091")
         );
         assert_eq!(c.state.backend, None);
+        assert!(c.state.postgres_migrate.is_none());
+        assert!(c.state.dynamodb_initialize.is_none());
         let c = Config::load(
             &env(d.path(), &[]),
             Role::Local,

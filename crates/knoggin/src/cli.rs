@@ -772,6 +772,7 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     }
     let keys = server::keys_setting(config)?;
     let state = server::state_setting(config, Role::Admin)?;
+    let initialized_only = state.initialized_only();
     let storage_settings = server::storage_settings(config)?;
     let provider = server::key_provider(&keys).await?;
     let connected = server::connect_state(&state, clock.clone(), false, Some(&*provider)).await;
@@ -795,6 +796,7 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
             &http,
             knoggin_core::Timestamp::from_millis(clock()),
             storage_settings.router_may_delete,
+            initialized_only,
         )
         .await;
         let show = |r: Result<(), String>| r.err().unwrap_or_else(|| "ok".into());
@@ -807,11 +809,14 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         ctx.print(&v, || flat_text(&v));
         return Ok(u8::from(!report.passed()));
     }
+    let meta = knoggin_state::Meta::new(db.clone());
     let fields = Arc::new(
-        knoggin_state::Meta::new(db.clone())
-            .field_keys(&*provider)
-            .await
-            .map_err(|e| anyhow!("the field key: {e}"))?,
+        if initialized_only {
+            meta.initialized_field_keys(&*provider).await
+        } else {
+            meta.field_keys(&*provider).await
+        }
+        .map_err(|e| anyhow!("the field key: {e}"))?,
     );
     if let AdminCommand::Users(UsersCommand::Remove { subject, email }) = &c {
         return remove_users(

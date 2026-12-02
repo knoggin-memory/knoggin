@@ -347,6 +347,7 @@ impl Deployment {
         });
         let start = RouterStart {
             maintenance: knoggin_server::testing::hosted_maintenance(),
+            initialized_fields: None,
             edge,
             settings,
             one_host,

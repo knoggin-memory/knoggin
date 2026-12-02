@@ -264,10 +264,10 @@ async fn the_admin_self_test_checks_the_database_the_key_provider_and_the_bucket
     let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(clock.clock()));
     let keys = knoggin_crypto::testing::test_provider();
     let now = Timestamp::from_millis(clock.now());
-    let report = selftest(db.clone(), &keys, &router, &http(), now, false).await;
+    let report = selftest(db.clone(), &keys, &router, &http(), now, false, false).await;
     assert!(report.passed(), "{report:?}");
     storage.weaken(Some(Weakness::NoExpiry));
-    let report = selftest(db, &keys, &router, &http(), now, false).await;
+    let report = selftest(db, &keys, &router, &http(), now, false, false).await;
     assert!(!report.passed());
     assert!(report.database.is_ok() && report.key_provider.is_ok());
     assert_eq!(report.bucket.unwrap_err().step, BucketStep::Expiry);

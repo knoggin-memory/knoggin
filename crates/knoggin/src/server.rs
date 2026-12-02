@@ -32,7 +32,7 @@ use knoggin_server::settings::{
     RouterSettings, SecretText, StorageSettings,
 };
 use knoggin_server::storage::{ObjectStorage, S3Storage};
-use knoggin_state::{Clock, DynamoDb, PostgresDb, StateDb, system_clock};
+use knoggin_state::{Clock, DynamoDb, Meta, PostgresDb, StateDb, system_clock};
 use tokio::sync::watch;
 
 use crate::config::{Backend, Config, Env, KeyProviderKind, LauncherKind, LogLevel, Role};
@@ -105,9 +105,10 @@ pub(crate) enum StateSetting {
         url: knoggin_core::Sensitive<String>,
         doc_keys: MasterKeySet,
         doc_key_file: PathBuf,
+        initialize: bool,
     },
     /// AWS: the table.
-    Dynamodb { table: String },
+    Dynamodb { table: String, initialize: bool },
 }
 
 impl StateSetting {
@@ -116,6 +117,12 @@ impl StateSetting {
         match self {
             Self::Postgres { .. } => "postgres",
             Self::Dynamodb { .. } => "dynamodb",
+        }
+    }
+
+    pub(crate) fn initialized_only(&self) -> bool {
+        match self {
+            Self::Postgres { initialize, .. } | Self::Dynamodb { initialize, .. } => !initialize,
         }
     }
 }
@@ -133,7 +140,10 @@ pub(crate) fn state_setting(config: &Config, role: Role) -> anyhow::Result<State
                 .dynamodb_table
                 .clone()
                 .filter(|t| !t.is_empty())
-                .map(|table| StateSetting::Dynamodb { table })
+                .map(|table| StateSetting::Dynamodb {
+                    table,
+                    initialize: config.state.dynamodb_initialize.unwrap_or(true),
+                })
                 .ok_or_else(|| anyhow!("state.backend = \"dynamodb\" needs state.dynamodb_table"));
         }
         Some(Backend::LocalFile) => bail!(
@@ -156,6 +166,7 @@ pub(crate) fn state_setting(config: &Config, role: Role) -> anyhow::Result<State
         url,
         doc_keys,
         doc_key_file: path,
+        initialize: config.state.postgres_migrate.unwrap_or(true),
     })
 }
 
@@ -175,28 +186,29 @@ const STATE_KEY_WRONG: &str = "the state database does not open with the current
 const ROTATION_UNFINISHED: &str =
     "a key rotation did not finish: run \"knoggin admin rotate-master-key\" again";
 
-/// Connects, trying Postgres for up to 60 seconds, then reads the schema record, which must
-/// open with the state key, and refuses a key rotation that did not finish. A read that fails for another reason (no table yet, before the
-/// router's first migration) is no refusal: the role goes on and meets it again later. `router`: Postgres is migrated, and an empty DynamoDB table gets
-/// its state key. DynamoDB needs `keys`, which unwraps (and for the router makes) that key.
+/// Connects, trying Postgres for up to 60 seconds. A default router migrates Postgres or
+/// initializes an empty DynamoDB table. Default roles keep the permissive startup probe for
+/// a database that has never started. Initialized-only callers validate the existing
+/// metadata before doing their work, after the early retire-before clear check for admin.
 pub(crate) async fn connect_state(
     s: &StateSetting,
     clock: Clock,
     router: bool,
     keys: Option<&dyn KeyProvider>,
 ) -> anyhow::Result<State> {
+    let initialize = router && !s.initialized_only();
     let state = match s {
         StateSetting::Postgres { url, doc_keys, .. } => {
-            connect_postgres(url, doc_keys, clock, router).await?
+            connect_postgres(url, doc_keys, clock, initialize).await?
         }
-        StateSetting::Dynamodb { table } => {
+        StateSetting::Dynamodb { table, .. } => {
             let keys = keys.ok_or_else(|| {
                 anyhow!("state.backend = \"dynamodb\" needs keys.provider and its key")
             })?;
             let conf = aws_sdk_dynamodb::config::Builder::from(&aws_config().await);
             // Kept as the error it is, so that `retire-before clear` can tell a table no
             // router has opened yet.
-            let db = DynamoDb::open(conf, table.clone(), clock, keys, router)
+            let db = DynamoDb::open(conf, table.clone(), clock, keys, initialize)
                 .await
                 .map_err(|e| anyhow::Error::new(e).context("the state database"))?;
             State {
@@ -205,10 +217,10 @@ pub(crate) async fn connect_state(
             }
         }
     };
-    match knoggin_state::Meta::new(state.db.clone())
-        .schema_opens()
-        .await
-    {
+    if s.initialized_only() {
+        return Ok(state);
+    }
+    match Meta::new(state.db.clone()).schema_opens().await {
         Err(knoggin_state::StateError::Corrupt(_)) => Err(anyhow!(STATE_KEY_WRONG)),
         Err(knoggin_state::StateError::RotationUnfinished) => Err(anyhow!(ROTATION_UNFINISHED)),
         Ok(()) => Ok(state),
@@ -233,7 +245,7 @@ pub(crate) fn item_key(s: &StateSetting, clock: Clock) -> Box<dyn ItemKey> {
             file: doc_key_file.clone(),
             clock,
         }),
-        StateSetting::Dynamodb { table } => Box::new(DynamoItemKey {
+        StateSetting::Dynamodb { table, .. } => Box::new(DynamoItemKey {
             table: table.clone(),
             clock,
         }),
@@ -712,6 +724,16 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
     let db: Arc<dyn StateDb> = connect_state(&state, clock.clone(), true, Some(&*keys))
         .await?
         .db;
+    let initialized_fields = if state.initialized_only() {
+        Some(
+            Meta::new(db.clone())
+                .initialized_field_keys(&*keys)
+                .await
+                .context("the initialized state database")?,
+        )
+    } else {
+        None
+    };
     let bucket = storage(&settings.storage).await;
     // The sockets are bound now and listen only at the last start-up step.
     let bind = config
@@ -847,6 +869,7 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
             spec,
             db,
             keys,
+            initialized_fields,
             storage: bucket,
             launcher,
             clock,
@@ -945,6 +968,7 @@ pub(crate) fn parse_every(text: &str) -> Result<Duration, String> {
 /// `knoggin lifecycle [--every <duration>]`.
 pub(crate) async fn lifecycle(config: &Config, every: Option<Duration>) -> anyhow::Result<u8> {
     let state = state_setting(config, Role::Lifecycle)?;
+    let initialized_only = state.initialized_only();
     let storage_settings = storage_settings(config)?;
     let clock = system_clock();
     // On DynamoDB the state key is wrapped by the master key; Postgres has its own file.
@@ -953,6 +977,12 @@ pub(crate) async fn lifecycle(config: &Config, every: Option<Duration>) -> anyho
         StateSetting::Postgres { .. } => None,
     };
     let state = connect_state(&state, clock.clone(), false, keys.as_deref()).await?;
+    if initialized_only {
+        Meta::new(state.db.clone())
+            .require_initialized()
+            .await
+            .context("the initialized state database")?;
+    }
     let (stop, _watching) = stop_signal()?;
     let code = knoggin_server::lifecycle::run(
         knoggin_server::lifecycle::Lifecycle {

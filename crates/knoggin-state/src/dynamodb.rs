@@ -286,6 +286,21 @@ impl DynamoDb {
 
 #[async_trait]
 impl StateDb for DynamoDb {
+    async fn validate_state_key(&self, keys: &dyn KeyProvider) -> Result<(), StateError> {
+        let record = read_state_key(&self.client, &self.table)
+            .await?
+            .ok_or(StateError::StateKeyMissing)?;
+        if record.previous.is_some() {
+            return Err(StateError::RotationUnfinished);
+        }
+        let key = keys.unwrap(KeyScope::ITEMS, &record.current).await?;
+        let item_key = key.derive(ITEM_KEY_INFO);
+        if !knoggin_crypto::token::eq(item_key.expose(), self.item_keys[0].expose()) {
+            return Err(StateError::Corrupt("the state key changed"));
+        }
+        Ok(())
+    }
+
     async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
         if pk == STATE_KEY {
             return Ok(None);
@@ -1484,6 +1499,91 @@ mod tests {
 
     fn targets(calls: &[(String, Value)]) -> Vec<&str> {
         calls.iter().map(|(t, _)| t.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn initialized_dynamo_state_uses_existing_metadata_and_never_creates_keys() {
+        let missing = MockServer::start().await;
+        get_answers(&missing, STATE_KEY, None, None).await;
+        assert!(matches!(
+            open(&missing, false).await,
+            Err(StateError::StateKeyMissing)
+        ));
+        assert_eq!(
+            targets(&sent(&missing).await),
+            ["DynamoDB_20120810.GetItem"]
+        );
+
+        let server = MockServer::start().await;
+        let keys = test_provider();
+        let (state_key, wrapped) = keys.generate(KeyScope::ITEMS).await.unwrap();
+        let state_row = json!({
+            "pk": { "S": STATE_KEY }, "sk": { "S": "-" },
+            "wrapped": { "B": STANDARD.encode(&wrapped.blob) },
+            "kek_id": { "S": wrapped.kek_id },
+        });
+        get_answers(&server, STATE_KEY, Some(state_row.clone()), None).await;
+        let db = Arc::new(open(&server, false).await.unwrap());
+        let (_, field) = keys.generate(KeyScope::STATE).await.unwrap();
+        let field = serde_json::to_value(crate::record::FieldKeyRecord {
+            key: crate::record::WrappedFieldKey {
+                wrapped_key: base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&field.blob),
+                kek_id: field.kek_id,
+            },
+            previous: None,
+        })
+        .unwrap();
+        let item_key = state_key.derive(ITEM_KEY_INFO);
+        for (sk, doc) in [
+            (
+                keys::SCHEMA,
+                Some(json!({ "version": crate::meta::SCHEMA_VERSION })),
+            ),
+            (keys::ROTATION, None),
+            (keys::FIELD_KEY, Some(field)),
+        ] {
+            let body = doc.map_or_else(
+                || json!({}),
+                |doc| json!({ "Item": {
+                    "pk": { "S": keys::META }, "sk": { "S": sk }, "version": { "N": "1" },
+                    "doc": { "B": STANDARD.encode(seal_item(&item_key, keys::META, sk, None, &doc).unwrap()) }
+                }}),
+            );
+            Mock::given(header("x-amz-target", "DynamoDB_20120810.GetItem"))
+                .and(body_partial_json(
+                    json!({ "Key": { "pk": { "S": keys::META }, "sk": { "S": sk } } }),
+                ))
+                .respond_with(answer(200, body))
+                .mount(&server)
+                .await;
+        }
+        crate::Meta::new(db.clone())
+            .initialized_field_keys(&keys)
+            .await
+            .unwrap();
+        assert_eq!(
+            targets(&sent(&server).await),
+            ["DynamoDB_20120810.GetItem"; 5]
+        );
+
+        server.reset().await;
+        let mut rotating = state_row.clone();
+        rotating["wrapped_prev"] = state_row["wrapped"].clone();
+        rotating["kek_id_prev"] = state_row["kek_id"].clone();
+        get_answers(&server, STATE_KEY, Some(rotating), None).await;
+        assert!(matches!(
+            db.validate_state_key(&keys).await,
+            Err(StateError::RotationUnfinished)
+        ));
+        assert_eq!(targets(&sent(&server).await), ["DynamoDB_20120810.GetItem"]);
+
+        server.reset().await;
+        get_answers(&server, STATE_KEY, None, None).await;
+        assert!(matches!(
+            db.validate_state_key(&keys).await,
+            Err(StateError::StateKeyMissing)
+        ));
+        assert_eq!(targets(&sent(&server).await), ["DynamoDB_20120810.GetItem"]);
     }
 
     #[tokio::test]
