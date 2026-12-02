@@ -30,6 +30,10 @@
     try {
       const s = app ? await patch<Store>(`/v1/stores/${app.id}`, { name: trimmed }) : await post<Store>('/v1/stores', { name: trimmed, isolated });
       await queryClient.invalidateQueries({ queryKey: ['stores'] });
+      if (app) {
+        await queryClient.invalidateQueries({ queryKey: ['store-detail', app.id] });
+        await queryClient.invalidateQueries({ queryKey: ['app-changes', app.id] });
+      }
       open = false;
       if (!app) goto(`/apps/${s.id}`);
     } catch (err) {

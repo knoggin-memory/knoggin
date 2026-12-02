@@ -5,6 +5,7 @@
   import { DropdownMenu } from 'bits-ui';
   import { goto } from '$app/navigation';
   import Icon from './Icon.svelte';
+  import { ROLE_LABEL } from '$lib/sharing';
   import AppNameDialog from './AppNameDialog.svelte';
   import { store } from '$lib/store.svelte';
   import { storesQuery } from '$lib/queries';
@@ -50,7 +51,11 @@
               <span class="micro-label menu-label">Apps</span>
             {/if}
             <DropdownMenu.RadioItem value={s.id} class="menu-item">
-              <span class="store-menu-row"><span>{s.name}</span></span><span class="menu-n">{count(s.memoryCount)}</span>
+              <span class="store-menu-row">
+                {#if s.shared}<Icon name="users" size="var(--icon-sm)" />{/if}
+                <span>{s.name}{#if s.shared} <span class="menu-role">{ROLE_LABEL[s.role]}</span>{/if}</span>
+              </span>
+              <span class="menu-n">{count(s.memoryCount)}</span>
             </DropdownMenu.RadioItem>
           {/each}
         </DropdownMenu.RadioGroup>
@@ -63,3 +68,7 @@
 </div>
 
 <AppNameDialog bind:open={creating} />
+
+<style>
+  .menu-role { display: block; color: var(--color-text-muted); font-size: var(--text-small); }
+</style>

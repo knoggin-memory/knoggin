@@ -15,7 +15,8 @@
   import { EDGE_NAME_LABELS } from '$lib/map/encoding';
   import { ago, duration, longDate, ms, phaseLabel, truncateWords } from '$lib/format';
   import { DAY_MS } from '$lib/fsrs';
-  import { namespacesQuery, storeKey, thresholdsOf } from '$lib/queries';
+  import { currentStoreQuery, keysQuery, membersQuery, namespacesQuery, storeKey, thresholdsOf } from '$lib/queries';
+  import { canWriteMemories, savedByLabel } from '$lib/sharing';
   import { status } from '$lib/status.svelte';
   import { session } from '$lib/session.svelte';
   import { forgetEffect, NOT_SAVED } from '$lib/sentences';
@@ -48,6 +49,12 @@
   const record = createQuery(() => ({ queryKey: storeKey('memory', id), queryFn: () => memoryRecord(id) }));
   const history = createQuery(() => ({ queryKey: storeKey('history', id, inline), queryFn: () => memoryHistory(id, inline ? 12 : 3) }));
   const namespaces = namespacesQuery();
+  const currentStore = currentStoreQuery();
+  const writable = $derived(canWriteMemories(currentStore()?.role));
+  const sharedId = () => currentStore()?.shared ? currentStore()!.id : null;
+  const members = membersQuery(sharedId);
+  const keys = keysQuery(sharedId);
+  const savedBy = $derived(sharedId() && record.data ? savedByLabel(record.data.savedBy, members.data ?? [], keys.data ?? []) : null);
   // Direct links, strongest first (inline only).
   const neighbors = createQuery(() => ({
     queryKey: storeKey('neighbors', id, 1),
@@ -110,7 +117,7 @@
   );
 
   async function doReinforce(quality: number) {
-    if (!row.data) return;
+    if (!row.data || !writable) return;
     busy = true;
     error = null;
     note = null;
@@ -130,7 +137,7 @@
   }
 
   async function doForget() {
-    if (!row.data) return;
+    if (!row.data || !writable) return;
     busy = true;
     try {
       await forget(id);
@@ -178,6 +185,7 @@
   {#if note}<span class="small" role="status">{note}</span>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <div class="actions">
+    {#if writable}
     <DropdownMenu.Root>
       <DropdownMenu.Trigger class="btn-primary grow" disabled={busy || m.phase === 'ghost'} title={m.phase === 'ghost' ? 'A ghost has no content left.' : undefined}>Reinforce</DropdownMenu.Trigger>
       <DropdownMenu.Portal>
@@ -188,7 +196,9 @@
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
+    {/if}
     <button type="button" class="btn-secondary grow" onclick={secondary.onclick}>{secondary.label}</button>
+    {#if writable}
     <DropdownMenu.Root>
       <DropdownMenu.Trigger class="btn-secondary square" aria-label="More actions"><Icon name="more" /></DropdownMenu.Trigger>
       <DropdownMenu.Portal>
@@ -197,11 +207,12 @@
         </DropdownMenu.Content>
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
+    {/if}
   </div>
 
   {#if m.phase === 'ghost'}<span class="hint">A ghost has no content left.</span>{/if}
 
-  <Dialog bind:open={confirming} title="Forget this memory?" alert>
+  {#if writable}<Dialog bind:open={confirming} title="Forget this memory?" alert>
     <p class="fade-text">{truncateWords(m.summary ?? 'Summary dropped', 60)}</p>
     <p class="dialog-text">{forgetEffect(!!session.server)}</p>
     {#if error}<p class="field-error" role="alert">{error}</p>{/if}
@@ -209,7 +220,7 @@
       <button type="button" class="btn-secondary" onclick={() => (confirming = false)}>Keep it</button>
       <button type="button" class="btn-danger" disabled={busy} onclick={doForget}>Forget</button>
     {/snippet}
-  </Dialog>
+  </Dialog>{/if}
 {/snippet}
 
 {#if inline}
@@ -242,6 +253,7 @@
         <dl class="facts">
           <div><dt>Namespace</dt><dd class="mono">{m.namespace}</dd></div>
           <div><dt>Created</dt><dd class="mono">{fmtDate(m.createdAt)}</dd></div>
+          {#if savedBy}<div><dt>Saved by</dt><dd>{savedBy}</dd></div>{/if}
           <div><dt>Last accessed</dt><dd class="mono">{m.retrievedAt ? ago(ms(m.retrievedAt)) : 'Never'}</dd></div>
           <div><dt>Stability</dt><dd class="mono">{duration(m.stability)}</dd></div>
           <div><dt>ID</dt><dd class="mono id">{m.id}</dd></div>
@@ -296,6 +308,7 @@
         </button>
       {/if}
       <span class="meta">{m.namespace}{labels ? ` · ${labels}` : ''} · {m.degree} links</span>
+      {#if savedBy}<span class="meta">Saved by {savedBy}</span>{/if}
       {#if m.phase === 'full' && record.data?.fullText}
         <button type="button" class="link" aria-expanded={showFull} onclick={() => (showFull = !showFull)}>
           {showFull ? 'Hide full text' : 'Show full text'}

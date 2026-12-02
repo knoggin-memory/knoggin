@@ -120,7 +120,7 @@ export const NOT_FOR_YOU = {
 export const KEYS_ELSEWHERE = 'Keys are managed on the machine that runs Knoggin. Run knoggin open there.';
 
 /** Deleting your own account on a server: the apps you share go on without you. */
-export const LEAVE_SHARED_APPS = 'You will leave the apps you share. They keep working for everyone else.';
+export const LEAVE_SHARED_APPS = 'You will leave the apps you share. They keep working for everyone else. You will not be put back if you undo.';
 
 /** Why a restore failed (`Restore.reason`), as the clause in the failed-restore banner. The
  *  record keeps six reasons and `unknown` for any other. */

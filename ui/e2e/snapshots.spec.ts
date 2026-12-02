@@ -166,6 +166,45 @@ const listOf = (store: string) => ({
   limits: { manual: 0, manualMax: 20, kept: 1, keptMax: 10 },
 });
 
+for (const { status, code } of [{ status: 404, code: 'not_found' }, { status: 500, code: 'internal' }]) {
+  test(`a snapshot link returning ${status} keeps the selected app and lets the reader retry`, async ({ page }) => {
+    const name = `Selected app ${status} ${run}`;
+    const selected = (await api<{ id: string }>(daemon(), 'POST', '/v1/stores', { name })).body.id;
+    await page.route('**/v1/stores', async (route) => {
+      const response = await route.fetch();
+      const body = await response.json();
+      const items = body.items.map((item: { id: string }) => item.id === selected ? { ...item, shared: true } : item);
+      await route.fulfill({ response, json: { ...body, items } });
+    });
+    let available = false;
+    await page.route(`**/v1/stores/${A}/snapshots`, (route) => available
+      ? route.fulfill({ json: listOf(A) })
+      : route.fulfill({ status, json: { error: { code } } }));
+
+    const origin = await open(page);
+    await page.getByRole('button', { name: /Switch store$/ }).click();
+    const option = page.getByRole('menuitemradio', { name: new RegExp(name) });
+    await expect(option).toContainText('Owner');
+    await option.click();
+    const switcher = page.getByRole('button', { name: `App: ${name}. Switch store` });
+    await expect(switcher).toBeVisible();
+
+    const link = `${origin}/snapshots?store=${A.toUpperCase()}&view=recent#points`;
+    await page.goto(link);
+    const retry = page.getByRole('button', { name: 'Retry', exact: true });
+    await expect(retry).toBeVisible();
+    await expect(page).toHaveURL(link);
+    await expect(switcher).toBeVisible();
+    await expect(page.getByText(/You no longer have access/)).toHaveCount(0);
+
+    available = true;
+    await retry.click();
+    await expect(page.getByRole('row', { name: `Latest of ${A}` })).toBeVisible();
+    await expect(page).toHaveURL(link);
+    await expect(switcher).toBeVisible();
+  });
+}
+
 test('a crafted store link builds no request, folds belong to their store, and stopping a keep asks when it removes', async ({ page }) => {
   const asked: string[] = [];
   page.on('request', (r) => asked.push(new URL(r.url()).pathname));

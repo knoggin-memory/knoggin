@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // What the Snapshots screen draws from the API's snapshot shapes: names in local time,
 // chips, the Stays column, who keeps one, who may do what, and where folded hours go.
-import type { FoldedHour, Snapshot, WhoView } from './api/shapes';
+import type { FoldedHour, Snapshot, StoreRole, WhoView } from './api/shapes';
 import { dayMonth, dayMonthTime } from './format';
 
 const KIND: Record<string, string> = { automatic: 'Automatic', manual: 'Manual', before_restore: 'Before restore' };
@@ -67,20 +67,21 @@ export function whoText(w: WhoView): string {
   }
 }
 
-export type Role = 'owner' | 'app_admin' | 'editor' | 'viewer' | 'server_admin';
+export type Role = StoreRole | 'server_admin' | 'server_admin_member';
 
 /** The reader's role on a store. Locally the owner is whoever runs `knoggin open`; a cookie
- *  session at the public address may only look. On a server, every store of one's own is
- *  owned; a server admin reaches other people's. */
-export function roleOf(r: { local: boolean; remoteLocal: boolean; own: boolean; isAdmin: boolean }): Role {
+ *  session at the public address may only look. Server admins can manage other
+ *  stores' snapshots, and can edit names and notes where they can read memories. */
+export function roleOf(r: { local: boolean; remoteLocal: boolean; role?: StoreRole; isAdmin: boolean }): Role {
   if (r.local) return r.remoteLocal ? 'viewer' : 'owner';
-  return r.own ? 'owner' : r.isAdmin ? 'server_admin' : 'viewer';
+  if (r.role === 'owner' || r.role === 'admin' || !r.isAdmin) return r.role ?? 'viewer';
+  return r.role ? 'server_admin_member' : 'server_admin';
 }
 
 /** What a role may do: `manage` (snapshot now, keep, delete, restore), and `text` (rename and
  *  edit notes, only where the reader can read the store). */
 export function controls(role: Role): { manage: boolean; text: boolean } {
-  const member = role === 'owner' || role === 'app_admin';
+  const member = role === 'owner' || role === 'admin' || role === 'server_admin_member';
   return { manage: member || role === 'server_admin', text: member };
 }
 

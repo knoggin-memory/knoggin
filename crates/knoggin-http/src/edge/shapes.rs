@@ -49,6 +49,10 @@ pub(crate) struct StoreView {
     pub(crate) status: Status,
     pub(crate) deleted_at: Option<Timestamp>,
     pub(crate) delete_after: Option<Timestamp>,
+    /// This shared app was marked for deletion with its owner's account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) deleted_with_owner: Option<bool>,
     /// Served by a container of its own on a server.
     pub(crate) isolated: bool,
     /// The size of the store's newest snapshot, in bytes.
@@ -64,15 +68,36 @@ pub(crate) struct StoreView {
     pub(crate) shared: bool,
     /// The user the store sits under.
     pub(crate) owner: OwnerView,
-    /// Who added the caller to the app; `null` for the owner.
+    /// Who directly added the caller to the app, if anyone.
     pub(crate) added_by: Option<UserId>,
-    /// When the caller was added; `null` for the owner.
+    /// The name of the person who added the caller, when available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) added_by_name: Option<String>,
+    /// When the caller was directly added to the app, if applicable.
     pub(crate) added_at: Option<Timestamp>,
     /// `GET /v1/stores/{id}` of a shared app only: how many people are in it, the owner
     /// included.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub(crate) people: Option<u64>,
+    /// On an owner's app overview, the configured allowance if it is shared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) shared_app_limit: Option<u64>,
+    /// On a shared app's overview, whether stopping sharing would exceed the owner's quota.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) unsharing_exceeds_quota: Option<bool>,
+    /// On a shared app's overview, whether the allow-list stops its owner's keys.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) keys_stopped: Option<bool>,
+    /// On the admin's store list, whether this app was deleted along with its owner
+    /// and is still within its recovery period.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) recoverable_by_admin: Option<bool>,
 }
 
 /// The owner of a store.
@@ -82,7 +107,7 @@ pub(crate) struct StoreView {
 #[ts(rename = "StoreOwner")]
 pub(crate) struct OwnerView {
     pub(crate) id: UserId,
-    /// `GET /v1/stores/{id}` only: the owner's name, or `null`.
+    /// The owner's name, or `null` when they gave none.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub(crate) name: Option<Option<String>>,
@@ -131,6 +156,7 @@ impl StoreView {
             },
             deleted_at: r.deleted_at_ms.map(Timestamp::from_millis),
             delete_after: r.deleted_at_ms.map(|t| delete_after(t, soft_delete_days)),
+            deleted_with_owner: None,
             isolated: r.isolated,
             snapshot_bytes: r.snapshot_bytes,
             quota: shared_app_limit
@@ -146,8 +172,13 @@ impl StoreView {
                 name: None,
             },
             added_by: None,
+            added_by_name: None,
             added_at: None,
             people: None,
+            shared_app_limit: None,
+            unsharing_exceeds_quota: None,
+            keys_stopped: None,
+            recoverable_by_admin: None,
         }
     }
 }
@@ -369,6 +400,18 @@ pub(crate) struct DeleteAccount {
 pub(crate) struct AccountDeleted {
     pub(crate) deleted_at: Timestamp,
     pub(crate) delete_after: Timestamp,
+}
+
+/// What removal would do to one shared app owned by the person.
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = SharedAppRemoval)]
+#[ts(rename = "SharedAppRemoval")]
+pub(crate) struct SharedAppRemoval {
+    pub(crate) id: StoreId,
+    pub(crate) name: String,
+    /// The person who would take over, or `null` when the app is scheduled for deletion.
+    pub(crate) successor: Option<OwnerView>,
 }
 
 /// `GET /healthz`.

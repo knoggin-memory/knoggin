@@ -4,6 +4,7 @@
 //! own account.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -136,7 +137,8 @@ async fn hand_on(
         if !current.value.shared || current.value.deleted_at_ms.is_some() {
             return Ok(());
         }
-        let Some((member, to, name)) = successor(state, &current.value).await? else {
+        let Some((member, to, name)) = successor(state, &current.value, &HashMap::new()).await?
+        else {
             return Ok(());
         };
         let detail = serde_json::json!({ "from": from, "to": to.value.id }).to_string();
@@ -181,6 +183,7 @@ async fn hand_on(
 async fn successor(
     state: &Removal,
     store: &StoreRecord,
+    earlier_transfers: &HashMap<UserId, u64>,
 ) -> Result<Option<(Versioned<Member>, Versioned<User>, Sensitive<String>)>, StateError> {
     let mut people = state.members.list(store.id).await?;
     people.retain(|m| m.value.role != MemberRole::Viewer);
@@ -200,7 +203,14 @@ async fn successor(
             continue;
         }
         let theirs = state.stores.list(user.value.id).await?;
-        if theirs.iter().filter(|s| s.value.shared).count() as u64 >= most {
+        let owned = theirs.iter().filter(|s| s.value.shared).count() as u64;
+        if owned
+            + earlier_transfers
+                .get(&user.value.id)
+                .copied()
+                .unwrap_or_default()
+            >= most
+        {
             continue;
         }
         let name = free_name(&theirs, store.name.expose());
@@ -210,6 +220,30 @@ async fn successor(
 }
 
 impl Removal {
+    /// Previews the hand-overs of a removal, in the same order and with the same
+    /// eligibility rules. The actual removal checks again against current state.
+    pub async fn preview_shared_apps(
+        &self,
+        owner: UserId,
+    ) -> Result<Vec<(StoreRecord, Option<User>)>, StateError> {
+        let mut earlier_transfers = HashMap::new();
+        let mut apps = Vec::new();
+        for store in self.stores.list(owner).await?.into_iter().map(|s| s.value) {
+            if !store.shared {
+                continue;
+            }
+            let mut next = None;
+            if store.deleted_at_ms.is_none()
+                && let Some((_, user, _)) = successor(self, &store, &earlier_transfers).await?
+            {
+                *earlier_transfers.entry(user.value.id).or_default() += 1;
+                next = Some(user.value);
+            }
+            apps.push((store, next));
+        }
+        Ok(apps)
+    }
+
     fn takeover_limit(&self) -> u64 {
         2 * u64::from(self.shared_apps_per_user)
     }

@@ -4411,6 +4411,164 @@ async fn deleting_the_owner_hands_the_app_to_the_longest_standing_app_admin_then
 }
 
 #[tokio::test]
+async fn sharing_screens_read_their_counts_attribution_and_recovery_plan() {
+    let t = team().await;
+    let s = &t.s;
+    let alone = s.new_app(&t.bob, "Only a viewer").await;
+    assert_eq!(
+        s.set_shared(&t.bob, &alone, true).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        s.add(&t.bob, &alone, "dave", "viewer").await.status,
+        StatusCode::CREATED
+    );
+    let manual = s.new_app(&t.bob, "Deleted by its owner").await;
+    assert_eq!(
+        s.set_shared(&t.bob, &manual, true).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        s.add(&t.bob, &manual, "dave", "viewer").await.status,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        s.cookie(
+            &t.bob,
+            Method::DELETE,
+            &format!("/v1/stores/{manual}"),
+            None
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    s.e.clock.advance(60_000);
+    let list = s.cookie(&t.dave, Method::GET, "/v1/stores", None).await;
+    let team = list.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == t.app)
+        .unwrap();
+    assert_eq!(team["addedByName"], "bob");
+    let snaps = format!("/v1/stores/{}/snapshots", t.app);
+    for who in [&t.dave, &t.root] {
+        let snapshots = s.cookie(who, Method::GET, &snaps, None).await;
+        assert_eq!(snapshots.status, StatusCode::OK, "{}", snapshots.json);
+        assert_eq!(snapshots.json["people"], 4);
+    }
+    let key = s.new_key(&t.bob, &t.app).await;
+    let looks = s.token(&key, Method::GET, "/v1/snapshots", None).await;
+    assert_eq!(looks.status, StatusCode::OK, "{}", looks.json);
+    assert!(looks.json.get("people").is_none());
+
+    let admin_route = format!("/v1/users/{}/removal-preview", t.bob_id);
+    let preview = s
+        .cookie(&t.bob, Method::GET, "/v1/account/removal-preview", None)
+        .await;
+    assert_eq!(preview.status, StatusCode::OK, "{}", preview.json);
+    let preview_admin = s.cookie(&t.root, Method::GET, &admin_route, None).await;
+    assert_eq!(
+        preview_admin.status,
+        StatusCode::OK,
+        "{}",
+        preview_admin.json
+    );
+    assert_eq!(preview.json, preview_admin.json);
+    let apps = preview.json["items"].as_array().unwrap();
+    assert_eq!(apps.len(), 3);
+    let app = |id: &str| apps.iter().find(|v| v["id"] == id).unwrap();
+    assert_eq!(
+        app(&t.app)["successor"],
+        json!({"id": t.alice_id, "name": "alice"})
+    );
+    assert_eq!(app(&alone)["successor"], Value::Null);
+    assert_eq!(app(&manual)["successor"], Value::Null);
+    let refused = s.cookie(&t.dave, Method::GET, &admin_route, None).await;
+    assert_eq!(refused.error(), Code::PermissionDenied);
+    assert_eq!(s.role_in(&t.bob, &t.app).await.as_deref(), Some("owner"));
+
+    s.remove(&t.root, &t.bob_id).await;
+    let stores = s
+        .cookie(
+            &t.root,
+            Method::GET,
+            &format!("/v1/users/{}/stores", t.bob_id),
+            None,
+        )
+        .await;
+    let apps = stores.json["items"].as_array().unwrap();
+    let app = |id: &str| apps.iter().find(|v| v["id"] == id).unwrap();
+    assert_eq!(app(&alone)["recoverableByAdmin"], true);
+    assert_eq!(app(&manual)["recoverableByAdmin"], false);
+    let visible = s.cookie(&t.dave, Method::GET, "/v1/stores", None).await;
+    let apps = visible.json["items"].as_array().unwrap();
+    for (id, with_owner) in [(&alone, true), (&manual, false)] {
+        let row = apps.iter().find(|v| v["id"] == *id).unwrap();
+        let overview = s.store(&t.dave, id).await;
+        assert_eq!(overview.status, StatusCode::OK, "{}", overview.json);
+        for view in [row, &overview.json] {
+            assert_ne!(view["deletedAt"], Value::Null, "{view}");
+            assert_eq!(view["owner"]["name"], "bob", "{view}");
+            assert_eq!(
+                view["deletedWithOwner"].as_bool(),
+                with_owner.then_some(true),
+                "{view}"
+            );
+        }
+    }
+    assert_eq!(s.role_in(&t.alice, &t.app).await.as_deref(), Some("owner"));
+}
+
+#[tokio::test]
+async fn a_founder_keeps_their_join_date_without_direct_add_attribution() {
+    let t = team().await;
+    let s = &t.s;
+    let created = s.store(&t.bob, &t.app).await.json["createdAt"].clone();
+    let added = s.store(&t.dave, &t.app).await.json["addedAt"].clone();
+    assert!(added.is_string());
+    s.e.clock.advance(60_000);
+    assert_eq!(
+        s.hand_over(&t.bob, &t.app, &t.alice_id, false).await.status,
+        StatusCode::NO_CONTENT
+    );
+    for (who, role, adder, at) in [
+        (&t.bob, "admin", Value::Null, Value::Null),
+        (&t.dave, "viewer", json!(t.bob_id), added.clone()),
+    ] {
+        let list = s.cookie(who, Method::GET, "/v1/stores", None).await;
+        let row = list.json["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"] == t.app)
+            .unwrap();
+        let overview = s.store(who, &t.app).await;
+        assert_eq!(overview.status, StatusCode::OK, "{}", overview.json);
+        for view in [row, &overview.json] {
+            assert_eq!(view["role"], role, "{view}");
+            assert_eq!(view["addedBy"], adder, "{view}");
+            assert_eq!(view["addedAt"], at, "{view}");
+        }
+    }
+    let roster = s
+        .cookie(
+            &t.alice,
+            Method::GET,
+            &format!("/v1/stores/{}/members", t.app),
+            None,
+        )
+        .await;
+    let people = roster.json["items"].as_array().unwrap();
+    let member = |id: &str| people.iter().find(|p| p["userId"] == id).unwrap();
+    assert_eq!(member(&t.bob_id)["joinedAt"], created);
+    assert_eq!(member(&t.bob_id)["addedBy"], Value::Null);
+    assert_eq!(member(&t.dave_id)["joinedAt"], added);
+    assert_eq!(member(&t.dave_id)["addedBy"], t.bob_id);
+}
+
+#[tokio::test]
 async fn a_shared_apps_key_survives_its_maker_and_its_owner() {
     let t = team().await;
     let s = &t.s;

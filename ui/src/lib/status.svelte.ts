@@ -166,7 +166,7 @@ class Status {
         break;
       }
       case 'resource_exhausted':
-        if (write) {
+        if (write && (isStore || e.reason === 'quota')) {
           this.fullByWrite = true;
           this.quotaMessage = e.reason === 'quota' ? e.message : null;
         }
@@ -232,8 +232,9 @@ class Status {
       if (st.state !== 'locked') this.lockedByError = null;
       if (wasBlocked && st.state === 'ready') void queryClient.refetchQueries({ type: 'active' });
     } catch (e) {
+      if (store.id !== id) return;
       if (e instanceof ApiError && (e.code === 'not_found' || e.code === 'store_deleting')) {
-        store.gone();
+        store.gone(e.code === 'not_found');
         return;
       }
     }

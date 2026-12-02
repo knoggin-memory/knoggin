@@ -10,13 +10,16 @@
   import { reinforce } from '$lib/api/memories';
   import type { AdminStatus, HealthReport, SystemStatus } from '$lib/api/shapes';
   import { ago, bytes, count, duration, inFuture, longDate, ms, phaseLabel } from '$lib/format';
-  import { storeKey } from '$lib/queries';
+  import { currentStoreQuery, storeKey } from '$lib/queries';
+  import { canWriteMemories } from '$lib/sharing';
   import { session } from '$lib/session.svelte';
   import { status } from '$lib/status.svelte';
   import { store } from '$lib/store.svelte';
 
   // No timers: store routes are refreshed after the user acts and when the tab regains focus.
   const client = useQueryClient();
+  const currentStore = currentStoreQuery();
+  const writable = $derived(canWriteMemories(currentStore()?.role));
   const report = createQuery(() => ({
     queryKey: storeKey('health', scope.current),
     queryFn: () => sget<HealthReport>('/v1/ui/health', { namespace: scope.current }, true),
@@ -61,6 +64,7 @@
   let done = $state<Set<string>>(new Set());
   let error = $state<string | null>(null);
   async function doReinforce(id: string) {
+    if (!writable) return;
     reinforcing = id;
     error = null;
     try {
@@ -131,7 +135,7 @@
         <div class="fade-row">
           <span class="fade-text" class:ghost={m.summary === null}>{m.summary ?? 'Summary dropped'}</span>
           <span class="caption nowrap">{isDone ? 'Reinforced' : `${phaseLabel(m.to)} ${m.daysUntilChange <= 0 ? 'at the next sweep' : `in ${duration(m.daysUntilChange)}`}`}</span>
-          <button type="button" class="btn-secondary btn-small" disabled={reinforcing === m.id || isDone} onclick={() => doReinforce(m.id)}>{isDone ? 'Reinforced' : 'Reinforce'}</button>
+          {#if writable}<button type="button" class="btn-secondary btn-small" disabled={reinforcing === m.id || isDone} onclick={() => doReinforce(m.id)}>{isDone ? 'Reinforced' : 'Reinforce'}</button>{/if}
         </div>
       {:else}
         {#if report.isPending}{#each [0, 1, 2] as i (i)}<span class="skeleton bar"></span>{/each}{:else}<p class="muted">Nothing is fading.</p>{/if}

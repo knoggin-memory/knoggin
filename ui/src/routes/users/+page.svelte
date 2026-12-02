@@ -10,12 +10,14 @@
   import NotForYou from '$lib/components/NotForYou.svelte';
   import LoadFailed from '$lib/components/LoadFailed.svelte';
   import Loading from '$lib/components/Loading.svelte';
+  import SharedAppRemovalPreview from '$lib/components/SharedAppRemovalPreview.svelte';
   import { session, dayLabel, who } from '$lib/session.svelte';
   import { NOT_FOR_YOU } from '$lib/sentences';
   import { ApiError, del, get, post } from '$lib/api/client';
-  import type { AdminStatus, Page, User } from '$lib/api/shapes';
+  import type { AdminStatus, Items, Page, SharedAppRemoval, Store, User } from '$lib/api/shapes';
   import { queryClient } from '$lib/query';
   import { ago, count, days, ms } from '$lib/format';
+  import { undoUserRemoval } from '$lib/sharing';
 
   const denied = $derived(
     session.local ? NOT_FOR_YOU.usersLocal : !session.signInOn ? NOT_FOR_YOU.usersSignInOff : !session.isAdmin ? NOT_FOR_YOU.member : null,
@@ -43,6 +45,21 @@
 
   let removing = $state<User | null>(null);
   let removeOpen = $state(false);
+  let restoring = $state<User | null>(null);
+  let restoreOpen = $state(false);
+  let viewing = $state<User | null>(null);
+  let storesOpen = $state(false);
+  const userStores = createQuery(() => ({
+    queryKey: ['user-stores', viewing?.id],
+    queryFn: () => get<Items<Store>>(`/v1/users/${viewing!.id}/stores`).then((r) => r.items),
+    enabled: storesOpen && !!viewing,
+  }));
+  const removal = createQuery(() => ({
+    queryKey: ['user-removal-preview', removing?.id],
+    queryFn: () => get<Items<SharedAppRemoval>>(`/v1/users/${removing!.id}/removal-preview`).then((r) => r.items),
+    enabled: removeOpen && !!removing,
+    staleTime: 0,
+  }));
   $effect(() => {
     if (!removeOpen) removing = null;
   });
@@ -55,6 +72,8 @@
       await fn();
       await queryClient.invalidateQueries({ queryKey: ['users'] });
       await queryClient.invalidateQueries({ queryKey: ['admin-status'] });
+      await queryClient.invalidateQueries({ queryKey: ['user-stores'] });
+      await queryClient.invalidateQueries({ queryKey: ['stores'] });
     } catch (e) {
       error = e instanceof ApiError ? e.message : 'Could not do that.';
     } finally {
@@ -66,7 +85,10 @@
       await del(`/v1/users/${removing!.id}`);
       removeOpen = false;
     });
-  const restore = (u: User) => act(() => post(`/v1/users/${u.id}/undelete`));
+  const restore = () => act(async () => {
+    await post(`/v1/users/${restoring!.id}/undelete`);
+    restoreOpen = false;
+  });
   const since = (u: User) => (u.container.since ? (u.container.state === 'active' ? `for ${ago(ms(u.container.since)).replace(' ago', '')}` : ago(ms(u.container.since))) : '');
 </script>
 
@@ -78,7 +100,7 @@
     <p class="lede">
       Your identity provider and the allow-list in Knoggin’s settings decide who can sign in. People appear here after they first sign in or connect an agent. Admins are named in the server config.
     </p>
-    {#if error}<p class="field-error" role="alert">{error}</p>{/if}
+    {#if error && !removeOpen && !restoreOpen}<p class="field-error" role="alert">{error}</p>{/if}
     {#if users.isPending}
       <Loading />
     {:else if users.isError}
@@ -98,7 +120,7 @@
                   <span class="avatar" aria-hidden="true">{w.initials}</span>
                   <span class="cell-main"><strong class="user-name">{w.text}</strong>{#if u.name && u.email}<span class="sub">{u.email}</span>{/if}</span>
                 </span>
-                <span role="cell"><span class="tag">{u.isAdmin ? 'Admin' : 'Member'}</span></span>
+                <span role="cell"><span class="tag">{u.isAdmin ? 'Server admin' : 'User'}</span></span>
                 {#if removed}
                   <span role="cell"><span class="tag warn">Scheduled for deletion · {u.deletedBy === 'self' ? 'by the user' : 'by an admin'}</span></span>
                 {:else}
@@ -107,17 +129,17 @@
                     <span class="mono small muted">{since(u)}</span>
                   </span>
                 {/if}
-                <span role="cell" class="val num">{u.appCount}</span>
+                <span role="cell" class="val num"><button type="button" class="link" aria-label="Stores for {w.text}" onclick={() => ((viewing = u), (storesOpen = true))}>{u.appCount}</button></span>
                 <span role="cell" class="val">{dayLabel(u.lastActiveOn)}</span>
                 <span role="cell" class="end">
                   {#if removed}
-                    <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => restore(u)}>Restore</button>
+                    <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => ((error = null), (restoring = u), (restoreOpen = true))}>Restore</button>
                   {:else if u.id !== me}
                     <DropdownMenu.Root>
                       <DropdownMenu.Trigger class="icon-btn" aria-label="Actions for {u.name || u.email || w.text}"><Icon name="more" /></DropdownMenu.Trigger>
                       <DropdownMenu.Portal>
                         <DropdownMenu.Content class="menu" sideOffset={4} align="end">
-                          <DropdownMenu.Item class="menu-item danger" onSelect={() => ((removing = u), (removeOpen = true))}>Remove user…</DropdownMenu.Item>
+                          <DropdownMenu.Item class="menu-item danger" onSelect={() => ((error = null), (removing = u), (removeOpen = true))}>Remove user…</DropdownMenu.Item>
                         </DropdownMenu.Content>
                       </DropdownMenu.Portal>
                     </DropdownMenu.Root>
@@ -136,13 +158,41 @@
 
 <Dialog bind:open={removeOpen} title="Remove {removing ? removing.name || removing.email || who(removing).text : ''}?" alert>
   <p class="dialog-text">
-    Their personal store and {removing?.appCount === 1 ? '1 app' : `${removing?.appCount ?? 0} apps`} are scheduled for deletion and can be restored for {days(session.value?.softDeleteDays ?? 7)}. To stop them signing in again, remove them in your identity provider too, or take them off the allow-list. After the undo period they could sign in again and start with an empty account.
+    Their personal store and apps that stay under their account are scheduled for deletion and can be restored for {days(session.value?.softDeleteDays ?? 7)}. They lose access to shared apps. To stop them signing in again, remove them in your identity provider too, or take them off the allow-list.
   </p>
+  {#if removal.isFetching}<Loading />
+  {:else if removal.isError}<LoadFailed error={removal.error} onretry={() => removal.refetch()} />
+  {:else if removal.data}<SharedAppRemovalPreview apps={removal.data} />{/if}
   {#if error}<span class="field-error" role="alert">{error}</span>{/if}
   {#snippet actions()}
     <button type="button" class="btn-secondary" onclick={() => (removeOpen = false)}>Keep user</button>
-    <button type="button" class="btn-danger" disabled={busy} onclick={remove}>Remove user</button>
+    <button type="button" class="btn-danger" disabled={busy || !removal.isSuccess || removal.isFetching} onclick={remove}>Remove user</button>
   {/snippet}
+</Dialog>
+
+<Dialog bind:open={restoreOpen} title="Undo removal?" alert>
+  {#if restoring}<p class="dialog-text">{undoUserRemoval(who(restoring).text)}</p>{/if}
+  {#if error}<span class="field-error" role="alert">{error}</span>{/if}
+  {#snippet actions()}
+    <button type="button" class="btn-secondary" onclick={() => (restoreOpen = false)}>Cancel</button>
+    <button type="button" class="btn-primary" disabled={busy} onclick={restore}>Undo removal</button>
+  {/snippet}
+</Dialog>
+
+<Dialog bind:open={storesOpen} title="Stores for {viewing ? who(viewing).text : ''}">
+  {#if userStores.isPending}<Loading />
+  {:else if userStores.isError}<LoadFailed error={userStores.error} onretry={() => userStores.refetch()} />
+  {:else}
+    {#each userStores.data ?? [] as app (app.id)}
+      <div class="fade-row user-store">
+        <strong>{app.name}</strong>
+        {#if app.shared}<span class="tag">Shared app</span>{/if}
+        {#if app.status === 'deleted'}<span class="tag warn">Scheduled for deletion</span>{/if}
+        {#if app.shared}<a href="/apps/{app.id}/members?user={viewing?.id}">{app.recoverableByAdmin ? 'Recover ownership' : 'Members'}</a>{/if}
+      </div>
+    {/each}
+  {/if}
+  {#snippet actions()}<button type="button" class="btn-secondary" onclick={() => (storesOpen = false)}>Close</button>{/snippet}
 </Dialog>
 
 <style>
@@ -155,4 +205,5 @@
   .sentinel {
     height: var(--hairline);
   }
+  .user-store { flex-wrap: wrap; overflow-wrap: anywhere; }
 </style>

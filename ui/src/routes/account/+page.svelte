@@ -6,12 +6,15 @@
   import PageHeader from '$lib/components/PageHeader.svelte';
   import Banner from '$lib/components/Banner.svelte';
   import Dialog from '$lib/components/Dialog.svelte';
+  import Loading from '$lib/components/Loading.svelte';
+  import LoadFailed from '$lib/components/LoadFailed.svelte';
+  import SharedAppRemovalPreview from '$lib/components/SharedAppRemovalPreview.svelte';
   import { storesQuery } from '$lib/queries';
   import { session, who } from '$lib/session.svelte';
   import { status } from '$lib/status.svelte';
   import { prefs, type Theme } from '$lib/prefs.svelte';
   import { ApiError, del, downloadExport, get, post, token } from '$lib/api/client';
-  import type { AdminStatus } from '$lib/api/shapes';
+  import type { AdminStatus, Items, SharedAppRemoval } from '$lib/api/shapes';
   import { count, days } from '$lib/format';
   import { LEAVE_SHARED_APPS } from '$lib/sentences';
 
@@ -31,6 +34,13 @@
   let error = $state<string | null>(null);
   let exportErrors = $state<Record<string, string>>({});
   let downloaded = $state<Record<string, boolean>>({});
+  const shares = $derived(!!session.server && session.signInOn);
+  const removal = createQuery(() => ({
+    queryKey: ['account-removal-preview'],
+    queryFn: () => get<Items<SharedAppRemoval>>('/v1/account/removal-preview').then((r) => r.items),
+    enabled: deleting && shares,
+    staleTime: 0,
+  }));
 
   const signInLabel = $derived(s?.auth === 'oauth' ? `On · OAuth through ${s.provider?.name ?? 'the identity provider'}` : 'Off');
   const keySource = $derived(
@@ -98,7 +108,7 @@
             <div class="who">
               <span class="name">{profile.text}</span>
               {#if s?.user?.name && s.user.email}<span class="muted">{s.user.email}</span>{/if}
-              <span class="caption">Profile from {s?.provider?.name ?? 'the identity provider'}{session.server ? ` · ${session.isAdmin ? 'Admin' : 'Member'}` : ''}</span>
+              <span class="caption">Profile from {s?.provider?.name ?? 'the identity provider'}{session.server ? ` · ${session.isAdmin ? 'Server admin' : 'User'}` : ''}</span>
             </div>
           </div>
           <button type="button" class="btn-secondary" onclick={signOut}>Sign out</button>
@@ -139,8 +149,8 @@
       {#if !session.remoteLocal}
         <div class="rule"></div>
         <div class="split">
-          <div class="t"><strong>Delete my data</strong><span class="caption">Removes your personal store, your apps and their keys. You can undo it for {days(undoDays)}.</span></div>
-          <button type="button" class="btn-secondary" onclick={() => (deleting = true)}>Delete my data…</button>
+          <div class="t"><strong>Delete my data</strong><span class="caption">Schedules your personal store and apps for deletion and turns off their keys. You can undo it for {days(undoDays)}.</span></div>
+          <button type="button" class="btn-secondary" onclick={() => ((error = null), (deleting = true))}>Delete my data…</button>
         </div>
       {/if}
     </section>
@@ -163,16 +173,22 @@
 
 <Dialog bind:open={deleting} title="Delete your data?" alert>
   <p class="dialog-text">
-    Your personal store, your apps and their keys are scheduled for deletion{session.cookieSession
+    Your personal store and apps that stay under your account are scheduled for deletion{session.cookieSession
       ? `, and you are signed out. Sign in again within ${days(undoDays)} to undo it.`
       : `. You can undo it for ${days(undoDays)}.`}
-    {#if session.server && session.signInOn}{LEAVE_SHARED_APPS}{/if}
+    Their keys stop working now. Unexpired keys work again if you undo.
   </p>
+  {#if shares}
+    <p class="dialog-text">{LEAVE_SHARED_APPS}</p>
+    {#if removal.isFetching}<Loading />
+    {:else if removal.isError}<LoadFailed error={removal.error} onretry={() => removal.refetch()} />
+    {:else if removal.data}<SharedAppRemovalPreview apps={removal.data} />{/if}
+  {/if}
   <button type="button" class="link small start" onclick={() => (deleting = false)}>Export first</button>
   {#if error}<span class="field-error" role="alert">{error}</span>{/if}
   {#snippet actions()}
     <button type="button" class="btn-secondary" onclick={() => (deleting = false)}>Keep my data</button>
-    <button type="button" class="btn-danger" disabled={busy} onclick={deleteData}>Delete my data</button>
+    <button type="button" class="btn-danger" disabled={busy || (shares && (!removal.isSuccess || removal.isFetching))} onclick={deleteData}>Delete my data</button>
   {/snippet}
 </Dialog>
 

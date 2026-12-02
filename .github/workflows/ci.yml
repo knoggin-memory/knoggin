@@ -191,6 +191,20 @@ jobs:
           unzip -j -o "$RUNNER_TEMP/uv.whl" uv-0.13.9.data/scripts/uv -d "$HOME/.cargo/bin"
           chmod +x "$HOME/.cargo/bin/uv"
           uv python install 3.15.2
+      # The sharing browser flow uses the one-host router and test identity provider.
+      - name: Install Node and pnpm
+        run: |
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/node.tar.xz" https://nodejs.org/dist/v26.13.1/node-v26.13.1-linux-x64.tar.xz
+          echo "5c063e46bab0fbc1c17cc445d7ff129cbdcd0471be6ed83b6ab864f8143bc864  $RUNNER_TEMP/node.tar.xz" | sha256sum -c -
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 2 -o "$RUNNER_TEMP/pnpm.tar.gz" https://github.com/pnpm/pnpm/releases/download/v12.21.0/pnpm-linux-x64.tar.gz
+          echo "84c4773bcf4a217f4083cd7b2a91e4cee6103cf42426c1282ef37d308f55a410  $RUNNER_TEMP/pnpm.tar.gz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/node" "$RUNNER_TEMP/pnpm"
+          tar -xJf "$RUNNER_TEMP/node.tar.xz" -C "$RUNNER_TEMP/node" --strip-components=1
+          tar -xzf "$RUNNER_TEMP/pnpm.tar.gz" -C "$RUNNER_TEMP/pnpm"
+          echo "$RUNNER_TEMP/node/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/pnpm" >> "$GITHUB_PATH"
+      - run: pnpm -C ui install --frozen-lockfile
+      - run: pnpm -C ui exec playwright install --with-deps chromium
       - run: cargo nextest run --workspace --locked --profile ci --run-ignored only -E 'kind(test) & binary(#stack_*)'
         env:
           UV_PYTHON: "3.15.2"

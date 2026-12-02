@@ -43,6 +43,7 @@ export function connectEvents(
   storeId: () => string | null,
   onEvent: Listener,
   onState?: (connected: boolean) => void,
+  onGone?: (id: string, accessLost: boolean) => void,
 ): () => void {
   let delay = 500;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -90,6 +91,10 @@ export function connectEvents(
     if (!res.ok || !res.body) {
       onState?.(false);
       const e = parseError(res.status, await res.json().catch(() => null), res.headers.get('Retry-After'));
+      if (!closed && id && (e.code === 'not_found' || e.code === 'store_deleting') && onGone) {
+        onGone(id, e.code === 'not_found');
+        return;
+      }
       if (e.code === 'rate_limited' || e.code === 'permission_denied' || e.code === 'unauthenticated') {
         refused = true; // a refused stream stops asking and shows nothing
         return;

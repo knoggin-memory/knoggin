@@ -13,6 +13,10 @@ import type { UserId } from "./UserId";
  */
 export type Store = { id: StoreId, kind: StoreKind, name: string, createdAt: string, memoryCount: number, lastWriteAt: string | null, lastWriteClient: string | null, namespaceCount: number, status: StoreLifecycle, deletedAt: string | null, deleteAfter: string | null, 
 /**
+ * This shared app was marked for deletion with its owner's account.
+ */
+deletedWithOwner?: boolean, 
+/**
  * Served by a container of its own on a server.
  */
 isolated: boolean, 
@@ -38,15 +42,36 @@ shared: boolean,
  */
 owner: StoreOwner, 
 /**
- * Who added the caller to the app; `null` for the owner.
+ * Who directly added the caller to the app, if anyone.
  */
 addedBy: UserId | null, 
 /**
- * When the caller was added; `null` for the owner.
+ * The name of the person who added the caller, when available.
+ */
+addedByName?: string, 
+/**
+ * When the caller was directly added to the app, if applicable.
  */
 addedAt: string | null, 
 /**
  * `GET /v1/stores/{id}` of a shared app only: how many people are in it, the owner
  * included.
  */
-people?: number, };
+people?: number, 
+/**
+ * On an owner's app overview, the configured allowance if it is shared.
+ */
+sharedAppLimit?: number, 
+/**
+ * On a shared app's overview, whether stopping sharing would exceed the owner's quota.
+ */
+unsharingExceedsQuota?: boolean, 
+/**
+ * On a shared app's overview, whether the allow-list stops its owner's keys.
+ */
+keysStopped?: boolean, 
+/**
+ * On the admin's store list, whether this app was deleted along with its owner
+ * and is still within its recovery period.
+ */
+recoverableByAdmin?: boolean, };

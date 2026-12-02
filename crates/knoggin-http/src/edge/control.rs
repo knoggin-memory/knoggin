@@ -32,8 +32,8 @@ use super::check::{Caller, Credential, SessionSeen, state_error};
 use super::members::audit;
 use super::shapes::{
     AccountDeleted, ContainerView, CreateKey, CreateStore, CreatedKey, DeleteAccount, Health,
-    KeyView, Provider, QuotaView, Ready, RotateKey, SessionApp, SessionCredential, SessionUser,
-    SessionView, StoreView, UpdateStore, UserView, delete_after,
+    KeyView, OwnerView, Provider, QuotaView, Ready, RotateKey, SessionApp, SessionCredential,
+    SessionUser, SessionView, SharedAppRemoval, StoreView, UpdateStore, UserView, delete_after,
 };
 use super::{Arrival, EdgeState, Role};
 use crate::error::{ApiError, Code};
@@ -66,10 +66,12 @@ pub(crate) fn routes(edge: EdgeState) -> Router {
             axum::routing::delete(revoke_key),
         )
         .route("/v1/account", axum::routing::delete(delete_account))
+        .route("/v1/account/removal-preview", get(account_removal_preview))
         .route("/v1/account/undelete", post(undelete_account))
         .route("/v1/users", get(list_users))
         .route("/v1/users/{id}", axum::routing::delete(remove_user))
         .route("/v1/users/{id}/stores", get(user_stores))
+        .route("/v1/users/{id}/removal-preview", get(user_removal_preview))
         .route("/v1/users/{id}/undelete", post(restore_user))
         .with_state(edge)
 }
@@ -354,7 +356,9 @@ impl EdgeState {
                     .get(admin)
                     .await
                     .map_err(state_error)?
-                    .is_some_and(|u| u.value.deleted_at_ms.is_none())
+                    .is_some_and(|u| {
+                        u.value.deleted_at_ms.is_none() && self.allowed_on_server(&u.value)
+                    })
                 {
                     admins.push(admin);
                 }
@@ -524,6 +528,21 @@ pub(crate) async fn openapi() -> Answer {
     Ok(r)
 }
 
+fn note_store_owner(view: &mut StoreView, store: &StoreRecord, owner: &User) {
+    view.owner.name = Some(owner.name.as_ref().map(|name| name.expose().clone()));
+    // Account removal stamps the app with the owner's mark, leaving earlier app deletions alone.
+    if store.shared && store.deleted_at_ms.is_some() && store.deleted_at_ms == owner.deleted_at_ms {
+        view.deleted_with_owner = Some(true);
+    }
+}
+
+fn note_direct_add(view: &mut StoreView, member: &Member) {
+    if let Some(adder) = member.added_by {
+        view.added_by = Some(adder);
+        view.added_at = Some(Timestamp::from_millis(member.joined_ms));
+    }
+}
+
 #[utoipa::path(get, path = "/v1/stores", tag = "stores",
     params(("includeDeleted" = Option<bool>, Query, description = "Default true")),
     responses((status = 200, body = Items<StoreView>), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
@@ -565,23 +584,41 @@ pub(crate) async fn list_stores(
     });
     let live = edge.live_counts();
     let config = &inner.config;
-    let items = stores
-        .iter()
-        .map(|(s, role, member)| {
-            let mut view = StoreView::new(
-                s,
-                *role,
-                config.soft_delete_days,
-                live.get(&s.id).copied(),
-                config.stored_bytes_per_shared_app,
-            );
-            if let Some(m) = member {
-                view.added_by = m.added_by;
-                view.added_at = Some(Timestamp::from_millis(m.joined_ms));
+    let mut items = Vec::with_capacity(stores.len());
+    let mut people = HashMap::new();
+    for (s, role, member) in &stores {
+        let mut view = StoreView::new(
+            s,
+            *role,
+            config.soft_delete_days,
+            live.get(&s.id).copied(),
+            config.stored_bytes_per_shared_app,
+        );
+        if let Some(m) = member {
+            note_direct_add(&mut view, m);
+        }
+        if s.shared {
+            for person in std::iter::once(s.user_id).chain(view.added_by) {
+                if let std::collections::hash_map::Entry::Vacant(entry) = people.entry(person) {
+                    let user = inner
+                        .users
+                        .get(person)
+                        .await
+                        .map_err(state_error)?
+                        .map(|u| u.value);
+                    entry.insert(user);
+                }
             }
-            view
-        })
-        .collect();
+            if let Some(owner) = people.get(&s.user_id).and_then(Option::as_ref) {
+                note_store_owner(&mut view, s, owner);
+            }
+            view.added_by_name = view
+                .added_by
+                .and_then(|id| people.get(&id)?.as_ref()?.name.as_ref())
+                .map(|name| name.expose().clone());
+        }
+        items.push(view);
+    }
     ok(&Items { items })
 }
 
@@ -638,14 +675,11 @@ pub(crate) async fn get_store(
     let store = store.value;
     let inner = edge.inner();
     let mut view = edge.store_view(&store, role);
-    view.owner.name = Some(
-        inner
-            .users
-            .get(store.user_id)
-            .await
-            .map_err(state_error)?
-            .and_then(|u| u.value.name.map(Sensitive::into_inner)),
-    );
+    let owner = inner.users.get(store.user_id).await.map_err(state_error)?;
+    view.owner.name = Some(None);
+    if let Some(owner) = &owner {
+        note_store_owner(&mut view, &store, &owner.value);
+    }
     if let Some(m) = inner
         .members
         .get(store.id, c.user.value.id)
@@ -653,12 +687,20 @@ pub(crate) async fn get_store(
         .map_err(state_error)?
         .filter(|_| role != StoreRole::Owner)
     {
-        view.added_by = m.value.added_by;
-        view.added_at = Some(Timestamp::from_millis(m.value.joined_ms));
+        note_direct_add(&mut view, &m.value);
     }
     if store.shared {
         let members = inner.members.list(store.id).await.map_err(state_error)?;
         view.people = Some(members.len() as u64 + 1);
+        view.keys_stopped = owner.as_ref().map(|u| !edge.allowed_on_server(&u.value));
+        if role == StoreRole::Owner && view.delete_after.is_none() && members.is_empty() {
+            view.unsharing_exceeds_quota = edge
+                .quota(Account::Owner(store.user_id))
+                .await?
+                .map(|q| q.used_bytes.saturating_add(store.used_bytes()) > q.limit_bytes);
+        }
+    } else if store.kind == StoreKind::App && role == StoreRole::Owner {
+        view.shared_app_limit = inner.config.stored_bytes_per_shared_app;
     }
     ok(&view)
 }
@@ -1495,9 +1537,64 @@ pub(crate) async fn user_stores(State(edge): Edge, Path(id): Path<String>, q: Qu
     });
     let items = stores
         .iter()
-        .map(|s| edge.store_view(s, StoreRole::Owner))
+        .map(|s| {
+            let mut view = edge.store_view(s, StoreRole::Owner);
+            view.owner.name = Some(user.value.name.as_ref().map(|name| name.expose().clone()));
+            if s.shared {
+                view.recoverable_by_admin = Some(s.deleted_at_ms.is_some_and(|at| {
+                    user.value.deleted_at_ms == Some(at) && !edge.undo_window_passed(at)
+                }));
+            }
+            view
+        })
         .collect();
     ok(&Items { items })
+}
+
+async fn removal_preview(edge: &EdgeState, user: UserId) -> Answer {
+    let items = edge
+        .inner()
+        .removal
+        .preview_shared_apps(user)
+        .await
+        .map_err(state_error)?
+        .into_iter()
+        .map(|(app, successor)| SharedAppRemoval {
+            id: app.id,
+            name: app.name.into_inner(),
+            successor: successor.map(|user| OwnerView {
+                id: user.id,
+                name: Some(user.name.or(user.email).map(Sensitive::into_inner)),
+            }),
+        })
+        .collect();
+    ok(&Items { items })
+}
+
+#[utoipa::path(get, path = "/v1/account/removal-preview", tag = "account",
+    responses((status = 200, body = Items<SharedAppRemoval>), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn account_removal_preview(
+    State(edge): Edge,
+    Extension(c): Extension<Caller>,
+    q: QueryMap,
+) -> Answer {
+    q.finish()?;
+    owner_only(&edge, &c)?;
+    edge.may_share()?;
+    removal_preview(&edge, c.user.value.id).await
+}
+
+#[utoipa::path(get, path = "/v1/users/{id}/removal-preview", tag = "admin",
+    responses((status = 200, body = Items<SharedAppRemoval>), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
+pub(crate) async fn user_removal_preview(
+    State(edge): Edge,
+    Path(id): Path<String>,
+    q: QueryMap,
+) -> Answer {
+    q.finish()?;
+    edge.may_share()?;
+    let user = edge.other_user(&id).await?;
+    removal_preview(&edge, user.value.id).await
 }
 
 #[utoipa::path(delete, path = "/v1/users/{id}", tag = "admin",

@@ -9,6 +9,7 @@
   import { queryClient } from '$lib/query';
   import { session } from '$lib/session.svelte';
   import { dateIn, daysUntilDate, keyLifetime, lifetimeChoices, lifetimeLabel } from '$lib/format';
+  import { SNAPSHOT_KEY_HELP } from '$lib/sharing';
 
   let {
     storeId,
@@ -20,6 +21,7 @@
 
   let name = $state('');
   let write = $state(true);
+  let manageSnapshots = $state(false);
   /** A number of days from the list, or `date` for "Until a date". */
   let expires = $state('90');
   let until = $state('');
@@ -52,6 +54,7 @@
     if (creating) {
       name = '';
       write = true;
+      manageSnapshots = false;
       preset(90);
       error = null;
     }
@@ -74,7 +77,10 @@
     if (!revokeOpen) revoking = null;
   });
 
-  const refresh = () => queryClient.invalidateQueries({ queryKey: ['keys'] });
+  const refresh = () => Promise.all([
+    queryClient.invalidateQueries({ queryKey: ['keys', storeId] }),
+    queryClient.invalidateQueries({ queryKey: ['app-changes', storeId] }),
+  ]);
 
   async function run(fn: () => Promise<void>) {
     busy = true;
@@ -94,7 +100,7 @@
     return run(async () => {
       const r = await post<{ key: ApiKey; secret: string }>(`/v1/stores/${storeId}/keys`, {
         name: name.trim(),
-        permissions: write ? ['memory:read', 'memory:write'] : ['memory:read'],
+        permissions: ['memory:read', ...(write ? ['memory:write'] : []), ...(write && manageSnapshots ? ['snapshots:manage'] : [])],
         expiresInDays: chosen,
       });
       creating = false;
@@ -144,7 +150,8 @@
     <div class="field" role="group" aria-labelledby="key-perms">
       <span class="label" id="key-perms">Permissions</span>
       <label class="check" for="key-read"><input id="key-read" type="checkbox" checked disabled /><span class="t"><span>Read</span><span class="hint">Recall and search memories. Every key can read.</span></span></label>
-      <label class="check" for="key-write"><input id="key-write" type="checkbox" bind:checked={write} /><span class="t"><span>Write</span><span class="hint">Store, reinforce and forget, without asking you. Leave off for agents that should only recall.</span></span></label>
+      <label class="check" for="key-write"><input id="key-write" type="checkbox" bind:checked={write} onchange={(e) => { if (!e.currentTarget.checked) manageSnapshots = false; }} /><span class="t"><span>Write</span><span class="hint">Store, reinforce and forget, without asking you. Leave off for agents that should only recall.</span></span></label>
+      <label class="check" for="key-snapshots"><input id="key-snapshots" type="checkbox" bind:checked={manageSnapshots} disabled={!write} /><span class="t"><span>Can manage snapshots (keep, delete, restore)</span><span class="hint">{SNAPSHOT_KEY_HELP}</span></span></label>
     </div>
     {@render lifetime('key-exp')}
     {#if error}<span class="field-error" role="alert">{error}</span>{/if}
