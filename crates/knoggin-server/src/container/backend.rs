@@ -383,10 +383,15 @@ struct Pending {
 struct CommitState {
     forget_epoch: u64,
     waiting_for_full: bool,
+    deferred_forget: bool,
 }
 
 impl CommitState {
     fn acknowledge(&mut self, pending: &Pending, rebase: Option<&str>) -> Result<(), BackendError> {
+        if !self.deferred_forget {
+            self.forget_epoch = self.forget_epoch.max(pending.forget_epoch);
+            return Ok(());
+        }
         match rebase {
             Some("clear") => self.waiting_for_full = false,
             Some("pending") if pending.change => self.waiting_for_full = true,
@@ -654,6 +659,12 @@ fn to_json(value: &impl serde::Serialize) -> Result<Vec<u8>, BackendError> {
 
 #[async_trait]
 impl StoreBackend for RouterBackend {
+    fn deferred_forget(&self, store: StoreId) -> bool {
+        crate::lock(&self.committed)
+            .get(&store)
+            .is_some_and(|state| state.deferred_forget)
+    }
+
     fn chain_policy(&self) -> Option<ChainPolicy> {
         Some(ChainPolicy::SERVER)
     }
@@ -732,7 +743,8 @@ impl StoreBackend for RouterBackend {
             store,
             CommitState {
                 forget_epoch: answer.forget_epoch,
-                waiting_for_full: answer.rebase,
+                waiting_for_full: answer.deferred_forget && answer.rebase,
+                deferred_forget: answer.deferred_forget,
             },
         );
         Ok(OpenedStore {
@@ -1001,7 +1013,10 @@ mod tests {
     #[test]
     #[allow(clippy::unwrap_used)]
     fn an_empty_legacy_reply_after_a_lost_change_ack_preserves_the_wait() {
-        let mut state = CommitState::default();
+        let mut state = CommitState {
+            deferred_forget: true,
+            ..CommitState::default()
+        };
         let change = Pending {
             name: SnapshotName::new(1, 2).unwrap(),
             change: true,

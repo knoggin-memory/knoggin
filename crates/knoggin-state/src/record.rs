@@ -1289,6 +1289,15 @@ impl StoreRecord {
     // The forget rules. Only the broker at commit and the local backend at save write
     // them; the lifecycle task reads them through `ThinTarget`.
 
+    /// The hosted mixed-mode rule: a forget is committed in a standalone copy,
+    /// so the undo window starts at that commit.
+    pub fn note_legacy_forget(&mut self, name: Newest, epoch: u64, now_ms: i64) {
+        if epoch > self.forget_epoch {
+            self.forget_epoch = epoch;
+            self.schedule_purge(name, now_ms);
+        }
+    }
+
     /// A committed snapshot `name` carries forget counter `epoch`. A counter above every
     /// one committed before means it holds a new forget. The undo window starts when a
     /// durable full copy contains that forget.

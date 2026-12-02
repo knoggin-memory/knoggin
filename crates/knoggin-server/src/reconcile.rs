@@ -369,9 +369,10 @@ impl Fleet {
                 Err(e) => step_failed("hand_over", &e),
             }
         }
-        if state
-            .full_copy_scan_ms
-            .is_none_or(|t| now.saturating_sub(t) >= 30_000)
+        if self.config.maintenance.enabled()
+            && state
+                .full_copy_scan_ms
+                .is_none_or(|t| now.saturating_sub(t) >= 30_000)
         {
             match self.full_copy_pass(state, up, now).await {
                 Ok(()) => state.full_copy_scan_ms = Some(now),

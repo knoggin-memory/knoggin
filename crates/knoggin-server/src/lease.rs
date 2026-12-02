@@ -70,6 +70,8 @@ pub const CLAIM_LIMIT: Duration = Duration::from_secs(10);
 /// launcher.
 #[derive(Debug, Clone)]
 pub struct FleetConfig {
+    /// Hosted maintenance authority for this router.
+    pub maintenance: crate::maintenance::HostedMaintenance,
     /// This router's ID, a UUIDv7 made when the process starts.
     pub router_id: Uuid,
     /// This router's build.
@@ -137,6 +139,7 @@ pub struct Fleet {
     pub(crate) reported: Mutex<crate::reconcile::Reported>,
     /// Set once the router's shutdown has begun: from then on nothing is claimed.
     stopping: std::sync::atomic::AtomicBool,
+    mixed_store_jobs: tokio::sync::Semaphore,
 }
 
 impl std::fmt::Debug for Fleet {
@@ -360,6 +363,7 @@ impl Fleet {
             delivered_moves: Mutex::default(),
             reported: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
+            mixed_store_jobs: tokio::sync::Semaphore::new(SYSTEM_JOBS),
             config,
         }))
     }
@@ -1426,6 +1430,19 @@ impl Fleet {
         verb: StoreVerb,
     ) -> Result<StoreCallAnswer, StoreCallFailed> {
         if matches!(verb, StoreVerb::Open | StoreVerb::Compact) {
+            if !self.config.maintenance.enabled() {
+                let _permit = self
+                    .mixed_store_jobs
+                    .acquire()
+                    .await
+                    .map_err(|_| ApiError::unavailable(2))?;
+                let lease = self
+                    .acquire_as(slot, owner, Instant::now() + verb.limit(), true)
+                    .await?;
+                return self
+                    .send_store_call(slot, store, verb, &lease.value, api::paths::STORE, None)
+                    .await;
+            }
             return match self
                 .system_store_call(slot, owner, store, verb, None, false)
                 .await
@@ -1461,6 +1478,9 @@ impl Fleet {
         request: Option<Uuid>,
         cold: bool,
     ) -> Result<StoreCallAnswer, StoreCallFailed> {
+        if !self.config.maintenance.enabled() {
+            return Err(ApiError::unavailable(2).into());
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         let fleet = self.clone();
         self.spawn(async move {

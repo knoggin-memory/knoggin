@@ -292,6 +292,7 @@ impl Rig {
         };
         let peers = PeerLimits::new(clock.clock());
         let config = BrokerConfig {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
             secret: secret.clone(),
             leases: leases.clone(),
             meta: knoggin_state::Meta::new(db.clone()),

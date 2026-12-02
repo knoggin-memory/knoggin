@@ -838,6 +838,7 @@ pub(crate) async fn router(config: &Config, env: &Env) -> anyhow::Result<u8> {
     };
     let code = run_router(
         RouterStart {
+            maintenance: Default::default(),
             edge,
             settings,
             one_host,

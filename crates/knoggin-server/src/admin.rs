@@ -150,6 +150,7 @@ pub struct Admin {
     /// The time.
     pub clock: Clock,
     scopes: knoggin_state::snapshots::SnapshotScopes,
+    maintenance: crate::maintenance::HostedMaintenance,
 }
 
 impl std::fmt::Debug for Admin {
@@ -183,7 +184,14 @@ impl Admin {
             db,
             storage,
             clock,
+            maintenance: Default::default(),
         }
+    }
+
+    /// Uses the same maintenance authority as the router.
+    pub fn with_maintenance(mut self, maintenance: crate::maintenance::HostedMaintenance) -> Self {
+        self.maintenance = maintenance;
+        self
     }
 
     fn now(&self) -> i64 {
@@ -266,6 +274,11 @@ impl Admin {
         &self,
         store: Option<StoreId>,
     ) -> Result<Vec<(StoreId, Uuid)>, AdminError> {
+        if !self.maintenance.enabled() {
+            return Err(AdminError::Refused(
+                "Hosted full copy is unavailable while older writers are eligible.".into(),
+            ));
+        }
         let ids = match store {
             Some(id) => vec![id],
             None => knoggin_state::erase::maintenance_store_ids(&*self.db).await?,

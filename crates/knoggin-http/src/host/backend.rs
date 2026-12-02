@@ -25,6 +25,12 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Whether a forget can be saved in a change before its standalone copy.
+    /// Local backends support it. Hosted workers use the rule of their open.
+    fn deferred_forget(&self, _store: StoreId) -> bool {
+        true
+    }
+
     /// Held by the host across snapshot selection, authentication and any fallback,
     /// for backends that reconcile a pending record write before it can be flushed.
     async fn lock_open(&self, _store: StoreId) -> Option<tokio::sync::OwnedMutexGuard<()>> {

@@ -1034,3 +1034,8 @@ impl StateDb for FlakyDb {
         Ok(())
     }
 }
+/// Exercises the new work in an isolated, in-process fixture. Hosted binaries
+/// have no configuration path to this value.
+pub fn hosted_maintenance() -> crate::maintenance::HostedMaintenance {
+    crate::maintenance::HostedMaintenance::for_fixture()
+}

@@ -610,7 +610,8 @@ async fn an_old_open_reply_cannot_complete_a_full_copy_request() {
         Arc::new(fields),
         d.storage.clone(),
         d.clock.clone(),
-    );
+    )
+    .with_maintenance(knoggin_server::testing::hosted_maintenance());
     let request = admin.request_full_copies(Some(store)).await.unwrap()[0].1;
     assert_eq!(
         admin.request_full_copies(Some(store)).await.unwrap()[0].1,
@@ -900,7 +901,8 @@ async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries(
         Arc::new(fields),
         d.storage.clone(),
         time.clock(),
-    );
+    )
+    .with_maintenance(knoggin_server::testing::hosted_maintenance());
     let request = admin.request_full_copies(Some(id)).await.unwrap()[0].1;
     assert_eq!(
         admin.request_full_copies(Some(id)).await.unwrap(),

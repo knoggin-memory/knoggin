@@ -346,6 +346,7 @@ impl Deployment {
             public: public_addr,
         });
         let start = RouterStart {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
             edge,
             settings,
             one_host,
@@ -399,6 +400,7 @@ impl Deployment {
             .await
             .unwrap();
         let mut config = FleetConfig {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
             router_id: Uuid::now_v7(),
             build: BuildInfo::new(build),
             spec: if one_host {

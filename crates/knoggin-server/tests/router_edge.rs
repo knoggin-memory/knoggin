@@ -101,6 +101,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
     let storage = Arc::new(MemoryStorage::start(clock.clock()).await.unwrap());
     let fleet = Fleet::new(
         FleetConfig {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
             router_id: Uuid::now_v7(),
             build: BuildInfo::new("0.1.0"),
             spec: String::new(),

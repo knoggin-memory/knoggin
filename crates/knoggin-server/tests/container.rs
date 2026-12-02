@@ -65,6 +65,7 @@ fn fixture_fleet(rig: &Rig) -> Arc<Fleet> {
     );
     Fleet::new(
         FleetConfig {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
             router_id: uuid::Uuid::now_v7(),
             build: BuildInfo::new("0.1.0"),
             spec: String::new(),

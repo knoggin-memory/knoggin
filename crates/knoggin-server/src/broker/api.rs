@@ -216,6 +216,9 @@ pub struct OpenAnswer {
     pub keys: Vec<GenerationKey>,
     /// Write a new full copy after loading this path.
     pub rebase: bool,
+    /// Whether this broker allows a forget to commit before its full copy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_forget: bool,
     /// The host confirms this path if it authenticates. It can then be an undo point.
     #[serde(default)]
     pub confirm_recovered: bool,
@@ -456,6 +459,7 @@ mod tests {
                 read_key: Some(KeyText(Zeroizing::new("r".into()))),
             }],
             rebase: true,
+            deferred_forget: true,
             confirm_recovered: false,
             restore: Some(RestoreLink {
                 id: Uuid::nil(),

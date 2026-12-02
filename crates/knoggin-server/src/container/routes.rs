@@ -299,6 +299,13 @@ async fn store_call(State(s): S, Query(query): Query<StoreCallQuery>, body: Body
             }
         }
         StoreVerb::Open | StoreVerb::Compact => {
+            if query.job.is_none() {
+                if query.request.is_some() || query.cold {
+                    return ApiError::unavailable(2).into_response();
+                }
+                // A mixed router uses the predecessor's request-scoped open.
+                return open_or_compact(&s, &claim, call, query).await;
+            }
             let Some(guard) = s.begin_maintenance(query.job, id) else {
                 return ApiError::unavailable(2).into_response();
             };
@@ -350,9 +357,9 @@ async fn open_or_compact(
     if call.verb == StoreVerb::Open {
         host.clear_lock(id);
     }
-    let opened = match (call.verb, query.cold) {
-        (StoreVerb::Compact, true) => host.compact_if_cold(id).await,
-        (StoreVerb::Compact, false) => host.compact_for(id, query.request).await.map(Some),
+    let opened = match (call.verb, query.cold, query.job) {
+        (StoreVerb::Compact, true, Some(_)) => host.compact_if_cold(id).await,
+        (StoreVerb::Compact, false, Some(_)) => host.compact_for(id, query.request).await.map(Some),
         _ => host.open(id).await,
     };
     if let Some(job) = query.job

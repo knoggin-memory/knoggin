@@ -196,6 +196,7 @@ pub fn broker(
         })
     });
     broker_router(BrokerConfig {
+        maintenance: fleet.config().maintenance,
         secret: Arc::new(fleet.config().secret.clone()),
         leases: fleet.leases.clone(),
         meta: fleet.meta.clone(),
@@ -360,6 +361,8 @@ pub struct Backends {
 /// (the state database already connected, and on Postgres migrated, within its 60
 /// seconds; the key provider; the bucket; the launcher; the listeners' sockets, bound but not listening).
 pub struct RouterStart {
+    /// Hosted maintenance authority for the broker and the fleet.
+    pub maintenance: crate::maintenance::HostedMaintenance,
     /// The edge layer's settings (`server.*`, `auth.*`, `limits.*`); `per_address` and
     /// `per_user` are filled from `settings.limits` here.
     pub edge: EdgeConfig,
@@ -435,6 +438,7 @@ pub async fn run_router(start: RouterStart, stop: impl Future<Output = ()> + Sen
 
 async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> {
     let RouterStart {
+        maintenance,
         mut edge,
         settings,
         one_host,
@@ -539,6 +543,7 @@ async fn prepare(start: RouterStart) -> Result<(RouterRole, Listeners), String> 
     let limits = &edge.limits;
     let fleet = Fleet::new(
         FleetConfig {
+            maintenance,
             router_id: Uuid::now_v7(),
             build: build.clone(),
             spec,

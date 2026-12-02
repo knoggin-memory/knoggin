@@ -2072,7 +2072,8 @@ async fn a_full_copy_proof_requires_both_the_committed_base_and_its_object() {
         std::sync::Arc::new(fields),
         rig.storage.clone(),
         rig.clock.clock(),
-    );
+    )
+    .with_maintenance(knoggin_server::testing::hosted_maintenance());
     let prove = |request, sequence| {
         let rig = &rig;
         async move {

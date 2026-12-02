@@ -195,6 +195,30 @@ impl Stores {
         first: Newest,
         grant: SnapshotGrant,
     ) -> Result<SnapshotGrantResult, StateError> {
+        self.register_grant(store, holder, first, grant, true).await
+    }
+
+    /// Uses the ordinary writer's recent-receipt window while older routers can
+    /// still write. No change-refusal capacity is spent in this mode.
+    pub async fn register_legacy_snapshot_grant(
+        &self,
+        store: StoreId,
+        holder: Holder,
+        first: Newest,
+        grant: SnapshotGrant,
+    ) -> Result<SnapshotGrantResult, StateError> {
+        self.register_grant(store, holder, first, grant, false)
+            .await
+    }
+
+    async fn register_grant(
+        &self,
+        store: StoreId,
+        holder: Holder,
+        first: Newest,
+        grant: SnapshotGrant,
+        reserve_refusal: bool,
+    ) -> Result<SnapshotGrantResult, StateError> {
         let pk = keys::store(store);
         let sk = keys::SNAPSHOT_GRANTS;
         for _ in 0..RETRIES {
@@ -249,28 +273,34 @@ impl Stores {
                     SnapshotGrantResult::NameTaken
                 });
             }
-            next.grants.retain(|g| {
-                g.prev.is_none()
-                    || (record.newest.is_none_or(|n| g.name > n)
-                        && !record.snapshot_rejected(g.name))
-            });
-            let changes = next.grants.iter().filter(|g| g.prev.is_some()).count();
-            if grant.prev.is_some()
-                && (changes >= RECENT_SNAPSHOT_GRANTS - 1
-                    || record.refused_change_count() + changes >= CHANGE_REFUSAL_BUDGET)
-            {
-                return Ok(SnapshotGrantResult::NeedsFullCopy);
-            }
-            if changes == RECENT_SNAPSHOT_GRANTS {
-                // A pre-existing writer may already have all eight change receipts.
-                // Keep them and still let it issue a recoverable standalone upload.
-                next.fallback_full = Some(grant);
-            } else {
-                next.grants.extend(next.fallback_full.take());
-                if next.grants.len() >= RECENT_SNAPSHOT_GRANTS
-                    && let Some(oldest) = next.grants.iter().position(|g| g.prev.is_none())
+            if reserve_refusal {
+                next.grants.retain(|g| {
+                    g.prev.is_none()
+                        || (record.newest.is_none_or(|n| g.name > n)
+                            && !record.snapshot_rejected(g.name))
+                });
+                let changes = next.grants.iter().filter(|g| g.prev.is_some()).count();
+                if grant.prev.is_some()
+                    && (changes >= RECENT_SNAPSHOT_GRANTS - 1
+                        || record.refused_change_count() + changes >= CHANGE_REFUSAL_BUDGET)
                 {
-                    next.grants.remove(oldest);
+                    return Ok(SnapshotGrantResult::NeedsFullCopy);
+                }
+                if changes == RECENT_SNAPSHOT_GRANTS {
+                    // Leave the legacy writer's eight live receipts intact.
+                    next.fallback_full = Some(grant);
+                } else {
+                    next.grants.extend(next.fallback_full.take());
+                    if next.grants.len() >= RECENT_SNAPSHOT_GRANTS
+                        && let Some(oldest) = next.grants.iter().position(|g| g.prev.is_none())
+                    {
+                        next.grants.remove(oldest);
+                    }
+                    next.grants.push(grant);
+                }
+            } else {
+                if next.grants.len() == RECENT_SNAPSHOT_GRANTS {
+                    next.grants.remove(0);
                 }
                 next.grants.push(grant);
             }

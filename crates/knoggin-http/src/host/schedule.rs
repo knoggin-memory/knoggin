@@ -198,6 +198,7 @@ async fn save(
 ) -> Result<Option<SnapshotName>, BackendError> {
     let mut state = open.save.lock().await;
     let policy = host.backend.chain_policy();
+    let deferred_forget = host.backend.deferred_forget(open.id);
     let max_len = host.config.memory_budget.unwrap_or(u64::MAX);
     loop {
         if open.dropped.load(Ordering::SeqCst) {
@@ -243,6 +244,7 @@ async fn save(
             if let (Some(policy), Some(chain)) = (policy, chain)
                 && !must_full
                 && !guard.needs_base()
+                && (deferred_forget || !new_forget)
                 && (!compacting
                     || new_forget
                     || ((closing || mode == Save::Normal) && counters != saved))
@@ -266,7 +268,8 @@ async fn save(
                 if fits && (!rebase || final_change) {
                     change = Some((content, mark));
                     prev = Some(chain.tip);
-                    rebase_after = closing || compacting || (new_forget && rebase);
+                    rebase_after =
+                        closing || (deferred_forget && (compacting || (new_forget && rebase)));
                 }
             }
             let (content, mark) = change.unwrap_or_else(|| guard.encode_full());
@@ -344,7 +347,7 @@ async fn save(
                 }
                 if let (Some(_), Some(chain)) = (prev, &mut state.chain) {
                     chain.append(name, len);
-                    if counters.forgets > saved.forgets {
+                    if deferred_forget && counters.forgets > saved.forgets {
                         let now = Instant::now();
                         let wait = state.forget_wait.get_or_insert(ForgetWait {
                             first: now,

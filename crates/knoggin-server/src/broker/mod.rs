@@ -120,6 +120,8 @@ pub type AskPark =
 
 /// What the broker is built with.
 pub struct BrokerConfig {
+    /// Hosted maintenance authority for this broker.
+    pub maintenance: crate::maintenance::HostedMaintenance,
     /// `internal.secret`: every container token is recomputed from it.
     pub secret: Arc<InternalSecret>,
     /// Lease records.
@@ -371,13 +373,16 @@ pub fn broker_router(mut config: BrokerConfig) -> Result<Router, LinkError> {
         .route(paths::OPENED, post(confirm_open))
         .route(paths::SNAPSHOTS, post(snapshots))
         .route(paths::COMMIT, post(commit))
-        .route(paths::FULL_COPY, post(full_copy))
-        .route(paths::FULL_COPY_WRITE_FAILED, post(full_copy_write_failed))
-        .route(paths::SYSTEM_JOB_FINISHED, post(system_job_finished))
-        .route(paths::SYSTEM_JOB_START, post(system_job_start))
         .route(paths::ROOM, post(room))
         .route(paths::RESTORE_FAILED, post(restore_failed))
         .route(paths::PARKED, post(parked));
+    if broker.config.maintenance.enabled() {
+        router = router
+            .route(paths::FULL_COPY, post(full_copy))
+            .route(paths::FULL_COPY_WRITE_FAILED, post(full_copy_write_failed))
+            .route(paths::SYSTEM_JOB_FINISHED, post(system_job_finished))
+            .route(paths::SYSTEM_JOB_START, post(system_job_start));
+    }
     if broker.config.one_host {
         router = router.route(&format!("{}{{*key}}", paths::BLOB_PREFIX), any(blob::blob));
     }
@@ -634,7 +639,9 @@ async fn open(
     if let Some(why) = dropped {
         next.drop_restore(why, Some(now_ms));
     }
-    next.separate_rejected_changes();
+    if broker.config.maintenance.enabled() {
+        next.separate_rejected_changes();
+    }
     let names: Vec<SnapshotName> = listed.iter().map(|o| o.name).collect();
     let link_ttl_ms = i64::try_from(broker.config.link_ttl.as_millis()).unwrap_or(i64::MAX);
     next.drop_evicted(&names, now_ms, link_ttl_ms);
@@ -768,7 +775,8 @@ async fn open(
     } else {
         None
     };
-    let rebase = next.rebase.is_some()
+    let deferred_forget = broker.config.maintenance.enabled();
+    let rebase = (deferred_forget && next.rebase.is_some())
         || next.snapshot_writer.as_ref().is_some_and(|w| w.must_full)
         || base_header.is_some_and(|h| {
             h.kek_id != wrapped.kek_id
@@ -835,6 +843,7 @@ async fn open(
         kek_id: wrapped.kek_id,
         keys,
         rebase,
+        deferred_forget,
         confirm_recovered,
         restore: restore.map(|(id, from)| RestoreLink {
             id,
@@ -1116,6 +1125,9 @@ fn write_parent(
 
 /// Records an observable failure only for the same writer and outstanding cleanup.
 async fn note_rebase_refusal(broker: &Broker, record: &StoreRecord, reason: CleanupReason) {
+    if !broker.config.maintenance.enabled() {
+        return;
+    }
     let Some(waiting) = record.rebase else { return };
     if let Err(e) = broker
         .config
@@ -1212,18 +1224,24 @@ async fn snapshots(
         {
             return Err(BrokerError::unavailable());
         }
-        match broker
-            .config
-            .stores
-            .register_snapshot_grant(record.value.id, checked.me(), writer.first, grant)
-            .await?
-        {
+        let stores = &broker.config.stores;
+        let registered = if broker.config.maintenance.enabled() {
+            stores
+                .register_snapshot_grant(record.value.id, checked.me(), writer.first, grant)
+                .await?
+        } else {
+            stores
+                .register_legacy_snapshot_grant(record.value.id, checked.me(), writer.first, grant)
+                .await?
+        };
+        match registered {
             SnapshotGrantResult::Granted => Ok(()),
             SnapshotGrantResult::NameTaken => Err(named_conflict(NAME_TAKEN)),
             SnapshotGrantResult::NeedsFullCopy => Err(named_conflict(REBASE_REQUIRED)),
         }
     };
-    if file.prev.is_some() {
+    let reserve_refusal = broker.config.maintenance.enabled() && file.prev.is_some();
+    if reserve_refusal {
         // A refusal slot must exist before charging quota, budget or a change link.
         register().await?;
     }
@@ -1270,7 +1288,7 @@ async fn snapshots(
             return Err(storage_failed(e));
         }
     };
-    if file.prev.is_none() {
+    if !reserve_refusal {
         register().await?;
     }
     let method = signed.method.clone();
@@ -1510,6 +1528,7 @@ async fn commit(
     let real = real.unwrap_or(0);
     let now_ms = (broker.config.clock)();
     let retention_days = broker.config.retention_days;
+    let deferred_forget = broker.config.maintenance.enabled();
     // An object larger than the store counts can only come from a link granted before the
     // store's counted size fell: it is checked against the hard line like a larger link,
     // then the record is written again. The update decides on the record it writes, so a
@@ -1573,9 +1592,14 @@ async fn commit(
                                 }
                             }
                         }
+                        if !deferred_forget && restored.is_none() {
+                            // As before, a new purge makes its change parent ineligible.
+                            // A refused change leaves this purge unwritten.
+                            r.note_legacy_forget(point, request.forget_epoch, now_ms);
+                        }
                         // Only ever raise `newest`; a lower name is answered as done.
                         if replay {
-                            if restored.is_none() {
+                            if deferred_forget && restored.is_none() {
                                 r.note_forget(
                                     point,
                                     request.forget_epoch,
@@ -1611,13 +1635,17 @@ async fn commit(
                             None => r.counted_bytes(),
                         };
                         if limit.is_some() && path_bytes > spared {
-                            if raised && file.prev.is_some() && r.snapshot_writer.is_some() {
+                            if deferred_forget
+                                && raised
+                                && file.prev.is_some()
+                                && r.snapshot_writer.is_some()
+                            {
                                 r.remember_rejected_change(point);
                                 return Ok(Committed::QuotaRejected);
                             }
                             return Err(CommitError::Grew(path_bytes));
                         }
-                        if restored.is_none() {
+                        if deferred_forget && restored.is_none() {
                             r.note_forget(point, request.forget_epoch, now_ms, file.prev.is_none());
                         }
                         let before = r
@@ -1694,7 +1722,8 @@ async fn commit(
             // Raised once and lowered again since by the holder itself: refused.
             (Err(CommitError::Grew(needed)), Some(limit)) if !raised => {
                 match raise_counted(&broker, &record.value, me, needed, limit).await {
-                    Err(e) if file.prev.is_some() && e.reason == Some(QUOTA) => {}
+                    Err(e) if deferred_forget && file.prev.is_some() && e.reason == Some(QUOTA) => {
+                    }
                     other => other?,
                 }
                 raised = true;
@@ -1743,10 +1772,12 @@ async fn commit(
         );
     }
     let mut response = StatusCode::OK.into_response();
-    response.headers_mut().insert(
-        api::FORGET_REBASE,
-        HeaderValue::from_static(if rebase { "pending" } else { "clear" }),
-    );
+    if deferred_forget {
+        response.headers_mut().insert(
+            api::FORGET_REBASE,
+            HeaderValue::from_static(if rebase { "pending" } else { "clear" }),
+        );
+    }
     Ok(response)
 }
 
