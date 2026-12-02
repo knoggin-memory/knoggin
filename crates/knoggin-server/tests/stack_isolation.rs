@@ -1077,6 +1077,7 @@ async fn broker_open_from(s: &Stack, c: &stack::UserContainer, slot: &str, store
     use std::sync::Arc;
 
     use http_body_util::Full;
+    use knoggin_server::broker::api::OpenRequest;
     use knoggin_server::link::{
         InternalSecret, ServerIdentity, pinned_client_config, write_container_call,
     };
@@ -1121,10 +1122,15 @@ async fn broker_open_from(s: &Stack, c: &stack::UserContainer, slot: &str, store
             .unwrap();
     tokio::spawn(connection);
     let id: uuid::Uuid = c.knoggin_id.parse().unwrap();
+    let body = serde_json::to_vec(&OpenRequest {
+        chain_open: true,
+        after: None,
+    })
+    .unwrap();
     let mut req = http::Request::post(format!("/internal/v1/stores/{store}/open"))
         .header(http::header::HOST, "router")
         .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Full::new(bytes::Bytes::from_static(b"{}")))
+        .body(Full::new(bytes::Bytes::from(body)))
         .unwrap();
     write_container_call(
         req.headers_mut(),
