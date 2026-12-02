@@ -534,18 +534,15 @@ pub(super) async fn edit(
     }
     let db = db(&edge);
     let saved = if let Some(keep) = body.kept {
-        begin_change(&edge, &mut next, SetState::Editing, Some(keep));
+        next.state = SetState::Editing;
+        next.changed_ms = edge.now();
+        next.pending_keep = Some(keep);
         let pending = db.save_set(&next, &current).await.map_err(state_error)?;
-        let old_run = current.value.failure_run;
         let (edge, access) = (edge.clone(), access.clone());
         tokio::spawn(async move {
-            let mut pending = pending;
             let ids = db.cleanup_stores(access.scope).await.map_err(state_error)?;
-            if let Some(old_run) = old_run {
-                db.clear_set_failures(&pending, old_run)
-                    .await
-                    .map_err(state_error)?;
-            }
+            let mut pending = db.drain_set_failures(&pending).await.map_err(state_error)?;
+            let mut next = new_outcome(&pending.value);
             let mut kept = false;
             for batch in ids.chunks(BATCH) {
                 let result =
@@ -575,13 +572,12 @@ pub(super) async fn edit(
     )
 }
 
-fn begin_change(edge: &EdgeState, next: &mut SnapshotSet, state: SetState, keep: Option<bool>) {
-    next.state = state;
-    next.changed_ms = edge.now();
-    next.pending_keep = keep;
+fn new_outcome(prior: &SnapshotSet) -> SnapshotSet {
+    let mut next = prior.clone();
     next.failed.clear();
     next.failed_count = 0;
     next.failure_run = Some(Uuid::now_v7());
+    next
 }
 
 pub(super) async fn remove(edge: EdgeState, access: ScopeAccess, id: Uuid) -> Answer {
@@ -593,16 +589,14 @@ pub(super) async fn remove(edge: EdgeState, access: ScopeAccess, id: Uuid) -> An
     }
     let db = db(&edge);
     let mut next = current.value.clone();
-    begin_change(&edge, &mut next, SetState::Removing, None);
+    next.state = SetState::Removing;
+    next.changed_ms = edge.now();
+    next.pending_keep = None;
     let pending = db.save_set(&next, &current).await.map_err(state_error)?;
     tokio::spawn(async move {
-        let mut pending = pending;
         let ids = db.cleanup_stores(access.scope).await.map_err(state_error)?;
-        if let Some(old_run) = current.value.failure_run {
-            db.clear_set_failures(&pending, old_run)
-                .await
-                .map_err(state_error)?;
-        }
+        let mut pending = db.drain_set_failures(&pending).await.map_err(state_error)?;
+        let mut next = new_outcome(&pending.value);
         for batch in ids.chunks(BATCH) {
             let result =
                 run_change(&edge, &access, &*place, &pending, batch, Change::Remove).await?;

@@ -503,14 +503,51 @@ impl SnapshotScopes {
             .collect()
     }
 
-    /// Clears an obsolete operation's failure rows while the new worker holds the set.
-    pub async fn clear_set_failures(
+    /// Drains the old outcome before a new generation can be published.
+    /// An interrupted drain leaves the remaining rows addressable at their current count.
+    pub async fn drain_set_failures(
         &self,
         current: &Versioned<SnapshotSet>,
-        old: Uuid,
-    ) -> Result<(), StateError> {
-        self.change_failure_rows(current, &format!("{}/{old}/", current.value.id), None)
-            .await
+    ) -> Result<Versioned<SnapshotSet>, StateError> {
+        let mut current = current.clone();
+        let pk = keys::set_failures(current.value.scope);
+        let prefix = format!("{}/", current.value.id);
+        let active = current
+            .value
+            .failure_run
+            .map(|run| format!("{prefix}{run}/"));
+        let limit = crate::MAX_WRITES - 1;
+        let mut cursor = None;
+        loop {
+            // Include rows left unreachable by an older writer as well as the current run.
+            let rows = self
+                .db
+                .query(&pk, &prefix, limit, cursor.as_deref())
+                .await?;
+            if rows.is_empty() {
+                return Ok(current);
+            }
+            cursor = rows.last().map(|row| row.sk.clone());
+            let removed = rows
+                .iter()
+                .filter(|row| {
+                    active
+                        .as_ref()
+                        .is_some_and(|active| row.sk.starts_with(active))
+                })
+                .count() as u64;
+            let mut next = current.value.clone();
+            next.failed_count = next.failed_count.saturating_sub(removed);
+            let header = self.set_write(&next, Some(&current))?;
+            let after = typed::after_put(next, &header, Some(current.version));
+            let mut writes = vec![header];
+            writes.extend(
+                rows.into_iter()
+                    .map(|row| Write::delete(row.pk, row.sk, Cond::Version(row.version))),
+            );
+            self.db.write(writes).await?;
+            current = after;
+        }
     }
 
     /// Finishes the operation and applies the set's deadline to its outcome rows.

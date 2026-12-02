@@ -50,6 +50,8 @@ enum PauseAt {
     AfterScopedChild(StoreId),
     LostScopedChildReply(StoreId),
     BeforeSetProgress(Uuid),
+    LostSetProgressReply(Uuid),
+    FailSetStoreList(UserId),
 }
 
 #[derive(Debug, Default)]
@@ -72,7 +74,7 @@ impl PauseAt {
                     item.sk == store.to_string()
                         && item.doc["kept_bytes"].as_u64().is_some_and(|b| b > 0)
                 }
-                Self::AfterOwnerUsage(_) => false,
+                Self::AfterOwnerUsage(_) | Self::FailSetStoreList(_) => false,
                 Self::BeforeScopedChild(store)
                 | Self::ObserveScopedChild(store, _)
                 | Self::AfterScopedChild(store)
@@ -84,6 +86,14 @@ impl PauseAt {
                     item.sk == set.to_string()
                         && item.pk.starts_with("snapshot-sets#")
                         && item.doc["state"] == "editing"
+                }
+                Self::LostSetProgressReply(set) => {
+                    item.sk == set.to_string()
+                        && item.pk.starts_with("snapshot-sets#")
+                        && item.doc["state"] == "editing"
+                        && writes.iter().any(|w| {
+                            matches!(w, Write::Put { item, .. } if item.pk.starts_with("set-failures#"))
+                        })
                 }
                 Self::BeforeRestoreSettlement(previous) => {
                     item.doc["restore"].is_null()
@@ -143,14 +153,20 @@ impl StateDb for PausingDb {
     ) -> Result<Vec<Item>, StateError> {
         let result = self.inner.query(pk, sk_prefix, limit, after).await;
         let pause = self.pause.lock().unwrap().take_if(|p| {
-            matches!(p.at, PauseAt::AfterOwnerUsage(user) if pk == format!("user-stores#{user}"))
+            matches!(p.at, PauseAt::AfterOwnerUsage(user) | PauseAt::FailSetStoreList(user)
+                if pk == format!("user-stores#{user}"))
         });
         if let Some(WritePause {
-            reached, resume, ..
+            at,
+            reached,
+            resume,
         }) = pause
         {
             reached.send(()).unwrap();
             resume.await.unwrap();
+            if matches!(at, PauseAt::FailSetStoreList(_)) {
+                return Err(StateError::Unavailable("could not list the stores".into()));
+            }
         }
         result
     }
@@ -174,13 +190,17 @@ impl StateDb for PausingDb {
             PauseAt::AfterEvent(_)
                 | PauseAt::AfterScopedChild(_)
                 | PauseAt::LostScopedChildReply(_)
+                | PauseAt::LostSetProgressReply(_)
         ) {
             self.inner.write(writes).await?;
             reached.send(()).unwrap();
             resume.await.unwrap();
-            if matches!(at, PauseAt::LostScopedChildReply(_)) {
+            if matches!(
+                at,
+                PauseAt::LostScopedChildReply(_) | PauseAt::LostSetProgressReply(_)
+            ) {
                 return Err(StateError::Unavailable(
-                    "lost the reply after writing the restore".into(),
+                    "lost the reply after committing the write".into(),
                 ));
             }
             Ok(())
@@ -4158,6 +4178,101 @@ async fn refused_keep_is_not_kept_and_failed_names_are_pageable() {
     assert_eq!(refused.json["kept"], false);
     assert_eq!(refused.json["failedStores"][0]["name"], "Personal store");
     assert_eq!(refused.json["failedStores"][0]["reason"], "snapshot_limit");
+}
+
+#[tokio::test]
+async fn interrupted_set_edits_leave_only_the_current_failure_rows() {
+    let pause = Arc::new(Mutex::new(None));
+    let env = EdgeEnv::clocked_over(
+        |c| c.kept_snapshots_per_store = 0,
+        |inner| {
+            Arc::new(PausingDb {
+                inner,
+                pause: pause.clone(),
+            })
+        },
+    )
+    .await;
+    remember(&env, "set point").await;
+    saved(&env).await;
+    let set = take_set(&env, false).await;
+    let id = serde_json::from_value(set["id"].clone()).unwrap();
+    let path = format!("snapshots/{id}");
+    let failures = format!("set-failures#{}", env.user);
+    let rows = || env.db.query(&failures, "", 10, None);
+    let mut previous = None;
+    for stop in [
+        PauseAt::LostSetProgressReply(id),
+        PauseAt::FailSetStoreList(env.user),
+    ] {
+        let (reached, resume) = WritePause::arm(&pause, stop);
+        let (reply, ()) = tokio::join!(
+            scope_call(&env, Method::PATCH, &path, Some(json!({"kept": true}))),
+            async {
+                wait_for_write(reached).await;
+                let current = rows().await.unwrap();
+                assert_eq!(current.len(), 1, "{current:?}");
+                assert_eq!(
+                    previous.get_or_insert_with(|| current[0].sk.clone()),
+                    &current[0].sk
+                );
+                resume.send(()).unwrap();
+            },
+        );
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{}",
+            reply.json
+        );
+        env.clock.advance(5 * MINUTE + 1);
+        let live = scope_call(&env, Method::GET, &path, None).await;
+        assert_eq!(live.json["state"], "interrupted");
+        assert_eq!(live.json["failed"], 1);
+        assert_eq!(live.json["failedStores"][0]["reason"], "snapshot_limit");
+    }
+    let done = scope_call(&env, Method::PATCH, &path, Some(json!({"kept": true}))).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.json);
+    assert_eq!(done.json["state"], "done");
+    assert_eq!(done.json["kept"], false);
+    assert_eq!(done.json["failed"], 1);
+    assert_eq!(done.json["failedStores"][0]["name"], "Personal store");
+    let current = rows().await.unwrap();
+    assert_eq!(current.len(), 1);
+    assert_ne!(previous.as_ref(), Some(&current[0].sk));
+    assert!(current[0].expires_ms.is_some());
+    env.clock.advance(8 * 24 * HOUR);
+    assert!(rows().await.unwrap().is_empty());
+    assert_eq!(
+        scope_call(&env, Method::GET, &path, None).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn a_kept_sets_failure_rows_remain_until_removal() {
+    let env = env().await;
+    remember(&env, "kept point").await;
+    saved(&env).await;
+    let app = env.app("Empty store").await;
+    let set = take_set(&env, true).await;
+    let path = format!("snapshots/{}", set["id"].as_str().unwrap());
+    assert_eq!(set["kept"], true);
+    assert_eq!(set["failed"], 1);
+    assert_eq!(set["failedStores"][0]["storeId"], json!(app));
+    env.clock.advance(8 * 24 * HOUR);
+    let later = scope_call(&env, Method::GET, &path, None).await;
+    assert_eq!(later.json["failedStores"], set["failedStores"]);
+    assert_eq!(
+        scope_call(&env, Method::DELETE, &path, None).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let rows = env
+        .db
+        .query(&format!("set-failures#{}", env.user), "", 10, None)
+        .await
+        .unwrap();
+    assert!(rows.is_empty());
 }
 
 #[tokio::test]
