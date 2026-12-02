@@ -278,7 +278,9 @@ test('scope restore previews a set and requires the exact confirmation', async (
   await expect.poll(newest, { timeout: 20_000 }).not.toBe(before);
   await page.getByRole('button', { name: 'Restore to a time…' }).click();
   const dialog = page.getByRole('dialog', { name: 'Restore to a time' });
-  await expect(dialog.getByLabel('Date and time')).toHaveAttribute('min', /T/);
+  const date = dialog.getByRole('textbox', { name: 'Date and time', exact: true });
+  await expect(date).toHaveAttribute('min', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
+  await expect(date).toHaveAttribute('max', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/);
   await expect(dialog.getByRole('button', { name: 'Preview' })).toBeDisabled();
   await dialog.getByLabel('Snapshot set').selectOption({ label: setName });
   await dialog.getByRole('button', { name: 'Preview' }).click();

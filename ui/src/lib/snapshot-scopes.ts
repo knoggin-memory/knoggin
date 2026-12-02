@@ -33,7 +33,9 @@ export function scopePickTime(row: ScopeRestoreStore, at?: string | null): strin
   const time = row.snapshot?.takenAt;
   if (!time) return '—';
   const minutes = at ? Math.floor((Date.parse(at) - Date.parse(time)) / 60_000) : 0;
-  const gap = minutes >= 60 ? `${Math.floor(minutes / 60)} hours` : `${minutes} minutes`;
+  const amount = minutes >= 60 ? Math.floor(minutes / 60) : minutes;
+  const unit = minutes >= 60 ? 'hour' : 'minute';
+  const gap = `${amount} ${unit}${amount === 1 ? '' : 's'}`;
   return `${dayMonthTime(time)}${minutes > 0 ? ` (${gap} before the time you picked)` : ''}`;
 }
 
