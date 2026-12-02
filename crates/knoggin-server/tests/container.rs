@@ -1883,6 +1883,16 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
     );
     let snapshots_at = format!("/v1/stores/{}/snapshots", a.store);
     let restore_at = format!("/v1/stores/{}/restore", a.store);
+    let scope_restores = "/v1/account/restores";
+    let scope_point = |result: &serde_json::Value| {
+        result["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["storeId"] == a.store.to_string())
+            .unwrap()
+            .clone()
+    };
     let select = |method, path: &str, body: serde_json::Value| {
         let router = router.clone();
         let req = http::Request::builder()
@@ -1963,6 +1973,17 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
             rig.commits.lock().unwrap().last().unwrap()["prev"]["sequence"],
             1
         );
+        let at = Timestamp::from_millis(rig.clock.now())
+            .to_rfc3339()
+            .unwrap();
+        let (status, prior) = select(
+            Method::POST,
+            scope_restores,
+            json!({"at": at, "dryRun": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prior}");
+        assert_eq!(scope_point(&prior)["snapshot"]["id"], rejected.to_string());
         // Model a reservation released after the link was granted and consumed by a sibling.
         rig.stores
             .update(a.user, a.store, |r| {
@@ -1998,9 +2019,6 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
         assert_eq!(list["items"].as_array().unwrap().len(), 1);
         assert_eq!(list["items"][0]["id"], base.to_string());
         assert_eq!(list["folded"], json!([]));
-        let at = Timestamp::from_millis(rig.clock.now())
-            .to_rfc3339()
-            .unwrap();
         let (status, picked) =
             select(Method::POST, &restore_at, json!({"at": at, "dryRun": true})).await;
         assert_eq!(status, StatusCode::OK, "{picked}");
@@ -2011,6 +2029,46 @@ async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
                 .await
                 .unwrap(),
             base
+        );
+        let (status, preview) = select(
+            Method::POST,
+            scope_restores,
+            json!({"at": at, "dryRun": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(scope_point(&preview)["snapshot"]["id"], base.to_string());
+        let (status, started) = select(
+            Method::POST,
+            scope_restores,
+            json!({"at": at, "preview": prior["id"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let execution = format!("{scope_restores}/{}", started["id"].as_str().unwrap());
+        let done = tokio::time::timeout(SECONDS, async {
+            loop {
+                let (status, result) = select(Method::GET, &execution, json!(null)).await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                if result["state"] != "running" {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done["state"], "done", "{done}");
+        assert_eq!(scope_point(&done)["reason"], "changed_since_preview");
+        assert!(
+            rig.stores
+                .get(a.store)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .restore
+                .is_none()
         );
         for name in [rejected, dependent] {
             let (status, picked) = select(

@@ -1894,7 +1894,7 @@ async fn force_save(
     place: &dyn SnapshotPlace,
     id: StoreId,
     verb: StoreVerb,
-) -> Result<Option<Newest>, ApiError> {
+) -> Result<Option<SnapshotName>, ApiError> {
     // A save is forced at most once a minute per store; with nothing unsaved the newest
     // snapshot already is the store.
     let forced = verb == StoreVerb::Compact || place.unsaved(id).await?;
@@ -1918,7 +1918,7 @@ async fn force_save(
         }
     }
     let captured = if verb == StoreVerb::Compact {
-        Some(Newest::from(place.compact(id).await?))
+        Some(place.compact(id).await?)
     } else {
         place.call(id, verb).await?;
         None
@@ -1956,7 +1956,7 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
         .transpose()?;
     let place = edge.place()?;
     let verb = snapshot_verb(edge, body.full)?;
-    let captured = force_save(edge, &*place, id, verb).await?;
+    let captured = force_save(edge, &*place, id, verb).await?.map(Newest::from);
     let now = edge.now();
     let until = now.saturating_add(edge.retention_ms());
     let keeper = a.keeper(now);

@@ -141,14 +141,14 @@ knoggin restore --cancel             # a restore that is not finished
 **All my stores.** In Snapshots, switch to **All my stores** and choose **Snapshot now** to make a set. The snapshots are saved within the seconds the pass takes. An ordinary set expires after `retention.days`. Keeping the set holds the points it could keep until you release it. The set lists which stores could not be kept. `knoggin snapshots keep <set id> --all` reports those stores and exits with a nonzero status when a keep is refused. Removing a set releases its own keeps, so any separate keeps stay.
 
 ```sh
-knoggin snapshots now --all --name "Before cleanup"
+knoggin snapshots now --all --name "Before cleanup" [--full]
 knoggin snapshots list --all
 knoggin restore <set id> --all --dry-run
 knoggin restore --at "2026-11-26 09:12" --all --yes
 knoggin restore --undo --all
 ```
 
-The preview shows the point each store can go back to. Each store restores separately to its own point. A closed store may wait until its next open. Undo cancels restores still waiting and returns restored stores to the snapshots they left, as long as they have had no later restore.
+With `--full`, the set records the standalone copy selected for each store it captures. The preview shows the point each store can go back to. Each store restores separately to its own point. A closed store may wait until its next open. Undo cancels restores still waiting and returns restored stores to the snapshots they left, as long as they have had no later restore.
 
 **When a restore does not go through**, the store opens from its newest snapshot, unchanged, and `restore` says why. The reason, as the API gives it:
 

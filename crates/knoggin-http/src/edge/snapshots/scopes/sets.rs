@@ -208,6 +208,7 @@ pub(super) async fn get_set(
 pub(super) async fn start(edge: EdgeState, access: ScopeAccess, body: SnapshotNow) -> Answer {
     owner_only(&edge, &access.caller)?;
     may_name(&access, body.name.is_some() || body.note.is_some())?;
+    let verb = snapshot_verb(&edge, body.full)?;
     let name = body
         .name
         .as_deref()
@@ -262,8 +263,15 @@ pub(super) async fn start(edge: EdgeState, access: ScopeAccess, body: SnapshotNo
             let mut done = set.clone();
             let mut kept = false;
             for batch in ids.chunks(BATCH) {
-                let result =
-                    run_change(&edge, &access, &*place, &current, batch, Change::Capture).await?;
+                let result = run_change(
+                    &edge,
+                    &access,
+                    &*place,
+                    &current,
+                    batch,
+                    Change::Capture(verb),
+                )
+                .await?;
                 kept |= result.permanent;
                 done.stores += result.captured;
                 done.failed_count += result.failures.len() as u64;
@@ -288,7 +296,7 @@ pub(super) async fn start(edge: EdgeState, access: ScopeAccess, body: SnapshotNo
 
 #[derive(Clone, Copy)]
 enum Change {
-    Capture,
+    Capture(StoreVerb),
     Keep(bool),
     Remove,
 }
@@ -323,18 +331,18 @@ async fn change(
             if matches!(e.reason, Some("shared" | "deleted" | "left_scope"))
                 || e.code == Code::NotFound =>
         {
-            if !matches!(op, Change::Capture) && has_keeper(edge, id, set.id, false).await? {
+            if !matches!(op, Change::Capture(_)) && has_keeper(edge, id, set.id, false).await? {
                 return Err(e);
             }
             return Ok(false);
         }
         Err(e) => return Err(e),
     };
-    let a = if matches!(op, Change::Capture) {
-        let _ = force_save(edge, place, id, StoreVerb::Save).await?;
+    let (a, captured) = if let Change::Capture(verb) = op {
+        let captured = force_save(edge, place, id, verb).await?;
         let mut a = access.store(edge, id).await?;
         a.operator = access.operator();
-        a
+        (a, captured)
     } else {
         if !a
             .store
@@ -345,7 +353,7 @@ async fn change(
         {
             return Ok(false);
         }
-        a
+        (a, None)
     };
     let caller = access.caller_now(edge).await?;
     let auth = knoggin_state::Users::guard(&caller.user);
@@ -354,7 +362,7 @@ async fn change(
     let config = &edge.inner().config;
     let now = edge.now();
     let kept = match op {
-        Change::Capture => Some(set.pending_keep.unwrap_or(set.kept)),
+        Change::Capture(_) => Some(set.pending_keep.unwrap_or(set.kept)),
         Change::Keep(value) => Some(value),
         Change::Remove => None,
     };
@@ -421,7 +429,10 @@ async fn change(
                 access.check_record(r)?;
             }
             let target = match op {
-                Change::Capture => r.newest.ok_or_else(no_snapshot)?,
+                Change::Capture(_) => captured
+                    .map(Newest::from)
+                    .or(r.newest)
+                    .ok_or_else(no_snapshot)?,
                 _ => {
                     let Some(m) = r.marks.iter().find(|m| {
                         m.keepers
@@ -445,7 +456,9 @@ async fn change(
             if floor.is_some_and(|f| name < f) {
                 return Err(snapshot_gone().into());
             }
-            if !complete_restore_point(r, &restore_files(files), name, now) {
+            if !complete_restore_point(r, &restore_files(files), name, now)
+                || captured.is_some() && !files.iter().any(|f| f.name == name && f.prev.is_none())
+            {
                 return Err(MarkRefused::StaleListing);
             }
             if matches!(op, Change::Keep(_))
@@ -689,7 +702,7 @@ async fn run_change(
         // An inconclusive path check can leave an approved keeper in place.
         batch.permanent |= permanent;
         match result {
-            Ok(true) if matches!(op, Change::Capture) => {
+            Ok(true) if matches!(op, Change::Capture(_)) => {
                 batch.captured += 1;
                 batch.permanent |= current.value.pending_keep == Some(true);
             }
