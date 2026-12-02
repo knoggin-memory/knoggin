@@ -112,6 +112,14 @@ impl ScopeAccess {
             .map_err(state_error)?
             .filter(|u| u.value.deleted_at_ms.is_none())
             .ok_or_else(|| ApiError::permission_denied("This account cannot manage snapshots."))?;
+        if edge.inner().config.role == Role::Server
+            && let Some(provider) = &edge.inner().oauth
+            && !provider.config.open_sign_up
+            && !crate::edge::check::stored_verified(&caller.user.value)
+                .is_some_and(|email| provider.config.allowed(email))
+        {
+            return Err(crate::edge::check::not_allowed());
+        }
         caller.is_admin = edge.is_admin(&caller.user.value);
         if self.admin_route && !caller.is_admin {
             return Err(ApiError::permission_denied("This route needs an admin"));

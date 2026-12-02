@@ -3557,3 +3557,67 @@ async fn the_admin_snapshot_list_prints_the_restore_path() {
     let list = admin.snapshots(a.store, 7).await.unwrap();
     assert_eq!(list["items"][0]["chain"], serde_json::Value::Null);
 }
+
+#[tokio::test]
+async fn an_operator_can_restore_and_undo_one_users_scope_with_no_router() {
+    use knoggin_server::admin::ScopeOperation;
+    use knoggin_state::snapshots::SnapshotScope;
+
+    let rig = Rig::start(Options::default()).await;
+    let admin = admin_of(&rig);
+    let a = rig.account().await;
+    let b = rig.account().await;
+    rig.clock.advance(2 * 3_600_000);
+    let now = rig.clock.now();
+    let older = SnapshotName::new(1, 1).unwrap();
+    let newest = SnapshotName::new(1, 2).unwrap();
+    for user in [a, b] {
+        for (name, at) in [(older, now - 3_600_000), (newest, now)] {
+            rig.storage.insert(
+                &names::snapshot_key(user.store, name),
+                vec![1; 10],
+                Timestamp::from_millis(at),
+            );
+        }
+        rig.stores
+            .update(user.user, user.store, |r| {
+                r.newest = Some(newest.into());
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+    let scope = SnapshotScope::User(a.user);
+    let list = admin.scope_snapshots(scope, 7).await.unwrap();
+    assert_eq!(list["stores"].as_array().unwrap().len(), 1);
+    assert_eq!(list["stores"][0]["storeId"], serde_json::json!(a.store));
+    assert_eq!(
+        list["stores"][0]["items"][0]["path"],
+        names::snapshot_key(a.store, newest)
+    );
+
+    let run = admin
+        .restore_scope(
+            scope,
+            ScopeOperation::At(Timestamp::from_millis(now - 1_800_000)),
+            NO_FLAGS,
+            7,
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["totals"]["waiting"], 1, "{run}");
+    let id = run["id"].as_str().unwrap().parse().unwrap();
+    let first = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    let second = rig.stores.get(b.store).await.unwrap().unwrap().value;
+    assert_eq!(target_of(&first), Some(older));
+    assert_eq!(first.last_restore.unwrap().scope_restore, Some(id));
+    assert!(second.last_restore.is_none());
+
+    let undo = admin
+        .restore_scope(scope, ScopeOperation::Undo(id), NO_FLAGS, 7)
+        .await
+        .unwrap();
+    assert_eq!(undo["stores"][0]["state"], "cancelled");
+    let r = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(r.last_restore.unwrap().state, RestoreState::Cancelled);
+}

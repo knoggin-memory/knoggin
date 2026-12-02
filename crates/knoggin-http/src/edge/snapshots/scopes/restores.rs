@@ -966,6 +966,9 @@ impl ScopedStore<'_> {
                     .is_some_and(|(current, _)| current == id)
                 {
                     self.place.call(self.id, StoreVerb::Open).await?;
+                    // Open returns once the point is loaded. Include its first save in
+                    // the job so an eagerly opened store reports the committed result.
+                    self.place.call(self.id, StoreVerb::Save).await?;
                 }
             }
             Ok::<_, ApiError>(())
