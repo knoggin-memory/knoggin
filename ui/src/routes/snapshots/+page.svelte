@@ -316,7 +316,7 @@
         {#if s.stays !== 'latest'}
           <button type="button" class="btn-secondary btn-small" disabled={busyId === s.id || running(restore)} onclick={() => show('restore', s)}>Restore</button>
         {/if}
-        {#if s.kept}
+        {#if s.canReleaseKeep}
           <button type="button" class="btn-secondary btn-small" disabled={busyId === s.id} onclick={() => release(s)}>Stop keeping</button>
         {:else}
           <button type="button" class="btn-secondary btn-small" disabled={busyId === s.id} onclick={() => keep(s)}>Keep</button>

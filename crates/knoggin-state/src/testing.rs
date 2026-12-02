@@ -2635,6 +2635,8 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
         stores: 0,
         failed: Vec::new(),
         failed_count: 0,
+        failure_run: None,
+        pending_keep: None,
     };
     scopes.start_set(&set, 10, 60_000).await.unwrap();
     let doc = raw(&**db, &keys::snapshot_sets(scope), &set.id.to_string()).await;
@@ -2654,7 +2656,23 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
     assert_eq!(read.value.note.as_ref().unwrap().expose(), "Private note");
     let mut set = set;
     set.state = SetState::Done;
-    scopes.save_set(&set, &read).await.unwrap();
+    set.failure_run = Some(Uuid::now_v7());
+    set.failed_count = 1;
+    scopes
+        .save_set_batch(
+            &set,
+            &read,
+            &[crate::snapshots::SetFailure {
+                store: app,
+                reason: "snapshot_limit".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        scopes.set_failures(&set, None, 10).await.unwrap()[0].store,
+        app
+    );
 
     let mut job = ScopeRestore {
         id: Uuid::now_v7(),
@@ -2681,6 +2699,7 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
         state: PickState::Skipped,
         reason: Some("shared".into()),
         restore: None,
+        keeper: None,
     };
     let previous = scopes.save_restore(&job, None).await.unwrap();
     scopes
@@ -2732,6 +2751,13 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
             .is_none()
     );
     assert!(scopes.set(scope, set.id).await.unwrap().is_none());
+    assert!(
+        scopes
+            .set_failures(&set, None, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(scopes.restore(scope, job.id).await.unwrap().is_none());
     assert!(scopes.pick(job.id, app).await.unwrap().is_none());
     assert!(members.apps_of(di).await.unwrap().is_empty());
@@ -3088,6 +3114,10 @@ pub struct WalkFixture {
     personal: StoreId,
     app: StoreId,
     key_hash: [u8; 32],
+    legacy_set: Uuid,
+    timed_set: Uuid,
+    scope_job: Uuid,
+    scope_expires: i64,
 }
 
 const WALK_ISSUER: &str = "https://issuer.example";
@@ -3124,7 +3154,7 @@ pub async fn walk_conformance(
     assert_eq!(
         report,
         Report {
-            items_resealed: 22,
+            items_resealed: 28,
             sessions_ended: 1,
             unclaimed_removed: 3,
         }
@@ -3137,7 +3167,39 @@ pub async fn walk_conformance(
     allowance_still_guards_growth_after_the_walk(&walk, &fixture, 2).await;
     the_walk_signs_everyone_out(&walk, 2).await;
     api_keys_still_work_after_the_walk(&walk, &fixture, 2).await;
-    an_interrupted_walk_can_be_run_again(&walk, &fixture, clock, 2).await
+    let last = an_interrupted_walk_can_be_run_again(&walk, &fixture, clock, 2).await;
+    clock.advance(knoggin_core::snapshot::HOUR_MS);
+    let scopes = crate::snapshots::SnapshotScopes::new(walk, numbered_field_keys(last));
+    let scope = crate::snapshots::SnapshotScope::User(fixture.user);
+    assert!(
+        scopes
+            .set(scope, fixture.legacy_set)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        scopes
+            .set(scope, fixture.timed_set)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        scopes
+            .restore(scope, fixture.scope_job)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        scopes
+            .pick(fixture.scope_job, fixture.app)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    last
 }
 
 /// One of every kind of item, sealed with field keys 1, and two index items that no record
@@ -3255,11 +3317,18 @@ async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixtur
     )
     .await
     .unwrap();
+    let scope_expires = now + knoggin_core::snapshot::HOUR_MS;
+    let (legacy_set, timed_set, scope_job) =
+        fill_scope_records(db, keys, user.id, app, now, scope_expires).await;
     let fixture = WalkFixture {
         user: user.id,
         personal: user.personal_store_id,
         app,
         key_hash,
+        legacy_set,
+        timed_set,
+        scope_job,
+        scope_expires,
     };
     signed_in_and_leading(db, 1, &fixture, clock).await;
     db.write(vec![
@@ -3291,6 +3360,95 @@ async fn fill_every_kind(db: &Arc<dyn StateDb>, clock: &TestClock) -> WalkFixtur
     .await
     .unwrap();
     fixture
+}
+
+async fn fill_scope_records(
+    db: &Arc<dyn StateDb>,
+    fields: Arc<FieldKeys>,
+    owner: UserId,
+    app: StoreId,
+    now: i64,
+    until: i64,
+) -> (Uuid, Uuid, Uuid) {
+    use crate::snapshots::{
+        JobState, PickState, ScopePick, ScopeRestore, ScopeTarget, SetFailure, SetState,
+        SnapshotScope, SnapshotScopes, SnapshotSet,
+    };
+    let scope = SnapshotScope::User(owner);
+    let scopes = SnapshotScopes::new(db.clone(), fields);
+    let mut set = SnapshotSet {
+        id: Uuid::now_v7(),
+        scope,
+        name: Some(s("marker-set-name")),
+        note: Some(s("marker-set-note")),
+        by: crate::record::Actor::User(owner),
+        at_ms: now,
+        changed_ms: now,
+        until_ms: until,
+        kept: true,
+        state: SetState::Done,
+        stores: 1,
+        failed: vec![app],
+        failed_count: 1,
+        failure_run: None,
+        pending_keep: None,
+    };
+    let legacy = set.id;
+    scopes.start_set(&set, 10, 0).await.unwrap();
+    set.id = Uuid::now_v7();
+    set.kept = false;
+    set.failed.clear();
+    set.failure_run = Some(Uuid::now_v7());
+    scopes.start_set(&set, 10, 0).await.unwrap();
+    let before = scopes.set(scope, set.id).await.unwrap().unwrap();
+    scopes
+        .save_set_batch(
+            &set,
+            &before,
+            &[SetFailure {
+                store: app,
+                reason: "quota".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let job = ScopeRestore {
+        id: Uuid::now_v7(),
+        scope,
+        target: ScopeTarget::Set(set.id),
+        by: set.by,
+        at_ms: now,
+        dry_run: true,
+        undo_forgets: false,
+        preview: None,
+        undoes: None,
+        execution: None,
+        worker: Uuid::now_v7(),
+        heartbeat_ms: now,
+        state: JobState::Done,
+        finished_ms: Some(now),
+        totals: Default::default(),
+    };
+    let before = scopes.save_restore(&job, None).await.unwrap();
+    scopes
+        .save_batch(
+            &job,
+            &before,
+            &[ScopePick {
+                store: app,
+                point: Some(SnapshotName::new(1, 1).unwrap().into()),
+                taken_ms: Some(now),
+                forgotten: false,
+                state: PickState::Ready,
+                reason: None,
+                restore: None,
+                keeper: None,
+            }],
+        )
+        .await
+        .unwrap();
+    (legacy, set.id, job.id)
 }
 
 /// A session with its index item, and a reconcile leader: what the walk drops.
@@ -3447,6 +3605,10 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
             "key",
             "lease",
             "meta",
+            "restore-picks",
+            "restores",
+            "set-failures",
+            "snapshot-sets",
             "snapshots",
             "store",
             "store-events",
@@ -3461,6 +3623,51 @@ async fn after_the_walk_everything_opens_under_the_new_keys_only(
             "users"
         ]
     );
+    let scope = crate::snapshots::SnapshotScope::User(fixture.user);
+    let scopes = crate::snapshots::SnapshotScopes::new(db.clone(), new.clone());
+    let legacy = scopes
+        .set(scope, fixture.legacy_set)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.value.note.unwrap().expose(), "marker-set-note");
+    assert_eq!(legacy.value.failed, vec![fixture.app]);
+    assert_eq!(legacy.expires_ms, None);
+    let timed = scopes.set(scope, fixture.timed_set).await.unwrap().unwrap();
+    assert_eq!(
+        timed.value.name.as_ref().unwrap().expose(),
+        "marker-set-name"
+    );
+    assert_eq!(timed.expires_ms, Some(fixture.scope_expires));
+    let failed = scopes.set_failures(&timed.value, None, 1).await.unwrap();
+    assert_eq!(
+        (failed[0].store, failed[0].reason.as_str()),
+        (fixture.app, "quota")
+    );
+    for part in [
+        keys::restore_picks(fixture.scope_job),
+        keys::set_failures(scope),
+    ] {
+        let items = db.query(&part, "", 10, None).await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].expires_ms, Some(fixture.scope_expires));
+    }
+    let job = scopes
+        .restore(scope, fixture.scope_job)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.expires_ms, Some(fixture.scope_expires));
+    assert_eq!(
+        scopes
+            .pick(fixture.scope_job, fixture.app)
+            .await
+            .unwrap()
+            .unwrap()
+            .point,
+        Some(SnapshotName::new(1, 1).unwrap().into())
+    );
+
     // The index items moved to their new names, and the old names lead nowhere.
     let users = Users::new(db.clone(), new.clone());
     let user = users

@@ -51,6 +51,7 @@ struct App {
     fields: Arc<knoggin_state::FieldKeys>,
     fleet: Arc<Fleet>,
     launcher: Arc<FakeLauncher>,
+    control: Arc<StubControl>,
     storage: Arc<MemoryStorage>,
     db: Arc<dyn StateDb>,
     user: UserId,
@@ -96,7 +97,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
     .await
     .unwrap();
     let control = Arc::new(StubControl::default());
-    let launcher = FakeLauncher::new(stub_runner("0.1.0", true, control), clock.clock());
+    let launcher = FakeLauncher::new(stub_runner("0.1.0", true, control.clone()), clock.clock());
     let storage = Arc::new(MemoryStorage::start(clock.clock()).await.unwrap());
     let fleet = Fleet::new(
         FleetConfig {
@@ -164,6 +165,7 @@ async fn app(per_address: Rate, per_user: Rate) -> App {
         fields: fields.clone(),
         fleet,
         launcher,
+        control,
         storage,
         keys: ApiKeys::new(db.clone(), fields),
         db,
@@ -969,4 +971,109 @@ async fn an_expired_set_leaves_a_kept_descendants_full_copy_charged() {
     assert!(keys.contains(&child_key));
     assert!(!keys.contains(&unrelated_key));
     assert_eq!(record().await.kept_bytes, 16);
+}
+
+#[tokio::test]
+async fn scope_preview_checks_the_valid_warm_holder_and_refuses_unavailable_status() {
+    use knoggin_core::snapshot::SnapshotName;
+    use knoggin_http::edge::snapshots::SnapshotPlace;
+    use knoggin_server::link::api::StoreReport;
+    use knoggin_state::record::{Holder, LeaseState};
+    use knoggin_state::{Leases, StateError, Stores};
+    use serde_json::{Value, json};
+
+    let a = app(wide(), wide()).await;
+    let response = call(
+        &a,
+        CLIENT,
+        req(Method::GET, "/v1/tags").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let slot = Slot::User(a.user);
+    let leases = Leases::new(a.db.clone());
+    let lease = leases.get(slot).await.unwrap().unwrap();
+    assert_eq!(lease.value.state, LeaseState::Warm);
+    let stores = Stores::new(a.db.clone(), a.fields.clone());
+    let store = stores
+        .create_app(
+            a.user,
+            NewStore {
+                id: StoreId::from_uuid(Uuid::now_v7()),
+                name: Sensitive::new("App moved to its own slot".into()),
+            },
+            a.clock.now(),
+        )
+        .await
+        .unwrap()
+        .value
+        .id;
+    let newest = SnapshotName::new(1, 1).unwrap();
+    a.storage.insert(
+        &names::snapshot_key(store, newest),
+        vec![1],
+        Timestamp::from_millis(a.clock.now()),
+    );
+    stores
+        .update(a.user, store, |record| {
+            record.isolated = true;
+            record.newest = Some(newest.into());
+            record.holder = Some(Holder {
+                slot,
+                generation: lease.value.generation,
+            });
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let place = RouterPlace::new(a.fleet.clone());
+    let preview = || async {
+        let (status, accepted) = scope_request(
+            &a,
+            Method::POST,
+            "/v1/admin/restores",
+            json!({"at": Timestamp::from_millis(a.clock.now()), "dryRun": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+        let path = format!("/v1/admin/restores/{}", accepted["id"].as_str().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, job) = scope_request(&a, Method::GET, &path, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{job}");
+                if job["state"] == "done" {
+                    break job["stores"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["storeId"] == json!(store))
+                        .unwrap()
+                        .clone();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    assert_eq!(preview().await["state"], "unchanged");
+    *a.control.stores.lock().unwrap() = vec![StoreReport {
+        store_id: store,
+        memory_count: 1,
+        estimated_bytes: 1,
+        unsaved: true,
+        last_sequence: 1,
+        pending_embeddings: 0,
+        total_embeddable: 1,
+        full: false,
+    }];
+    assert!(place.unsaved(store).await.unwrap());
+    assert_eq!(preview().await["state"], "ready");
+    let mut broken = lease.value.clone();
+    broken.address = None;
+    leases.put(slot, &broken, lease.cond()).await.unwrap();
+    assert!(place.unsaved(store).await.is_err());
+    let unable = preview().await;
+    assert_eq!(unable["state"], "failed", "{unable}");
+    assert_eq!(unable["reason"], "unavailable");
 }

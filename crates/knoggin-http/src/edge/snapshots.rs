@@ -12,6 +12,7 @@
 //! `memory:write`, and does the rest with `snapshots:manage`; an access token lists and
 //! takes snapshots. Neither ever brings forgotten memories back.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -32,6 +33,7 @@ use knoggin_state::record::{
     PendingPurge, ReplacedKeep, RestoreAsk, RestoreRefused, RestoreState, SnapshotText,
     StoreRecord, StoreRestore,
 };
+use knoggin_state::snapshots::{SnapshotScope, SnapshotScopes};
 use knoggin_state::{StateError, Versioned};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -245,6 +247,12 @@ pub(crate) struct SnapshotView {
     restore_bytes: u64,
     /// Someone keeps it until they stop.
     kept: bool,
+    /// The caller can release an independent keep. Set holds are managed through their set.
+    can_release_keep: bool,
+    /// Whether this release request removed an independent keep.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    released_keep: Option<bool>,
     kept_by: Option<WhoView>,
     kept_at: Option<Timestamp>,
     /// Kept, and once the caller stops keeping it nothing else holds it: it is then removed
@@ -549,6 +557,8 @@ struct Acting {
     actor: Actor,
     /// A person: signed in, or the local owner. Never a key or an access token.
     person: bool,
+    /// The caller may see names of whole-server sets.
+    may_name_server_sets: bool,
     /// The user the caller acts as.
     user: UserId,
 }
@@ -652,6 +662,7 @@ impl EdgeState {
         Ok(Acting {
             operator,
             store,
+            may_name_server_sets: person && c.is_admin,
             keeper,
             actor,
             person,
@@ -703,7 +714,7 @@ fn checked_text(field: &str, text: &str) -> Result<String, ApiError> {
 
 impl EdgeState {
     /// The place the process set, else `not_found` as for a route it does not serve.
-    fn place(&self) -> Result<Arc<dyn SnapshotPlace>, ApiError> {
+    pub(super) fn place(&self) -> Result<Arc<dyn SnapshotPlace>, ApiError> {
         self.inner()
             .snapshots
             .get()
@@ -808,7 +819,7 @@ impl EdgeState {
 
 /// The entries a change of the marks on snapshot `name` makes, by `by` (none: the system,
 /// undoing a keep the request could not finish): a new keeper is a keep, a keeper gone a
-/// release; a delete and its undo.
+/// release; a delete and its undo. Timed set holds are not permanent keeps.
 fn mark_events(
     edge: &EdgeState,
     by: Option<&Acting>,
@@ -820,7 +831,11 @@ fn mark_events(
     let mark = |r: &StoreRecord| r.marks.iter().find(|m| m.name == at).cloned();
     let (old, new) = (mark(old), mark(new));
     let keepers = |m: &Option<Mark>| -> Vec<KeeperId> {
-        m.iter().flat_map(|m| &m.keepers).map(|k| k.by).collect()
+        m.iter()
+            .flat_map(|m| &m.keepers)
+            .filter(|k| keeps(k))
+            .map(|k| k.by)
+            .collect()
     };
     let deleted = |m: &Option<Mark>| {
         m.as_ref()
@@ -830,7 +845,8 @@ fn mark_events(
     let mut actions = Vec::new();
     if after.iter().any(|k| !before.contains(k)) {
         actions.push(AppAction::SnapshotKept);
-    } else if before.iter().any(|k| !after.contains(k)) {
+    }
+    if before.iter().any(|k| !after.contains(k)) {
         actions.push(AppAction::SnapshotReleased);
     }
     match (deleted(&old), deleted(&new)) {
@@ -862,17 +878,22 @@ fn labels(
 /// person's: stopping it, which needs the owner or an app admin, releases every person's
 /// keep, also that of someone who has left the app, after sharing was turned off too (a
 /// server admin's keep stays).
-fn released_with(record: &StoreRecord, at: Newest, by: KeeperId) -> Vec<KeeperId> {
-    let mut people: Vec<KeeperId> = record
+fn released_with(record: &StoreRecord, at: Newest, by: KeeperId, operator: bool) -> Vec<KeeperId> {
+    record
         .marks
         .iter()
         .filter(|m| m.name == at)
         .flat_map(|m| &m.keepers)
-        .filter(|k| !k.operator && matches!(k.by, KeeperId::User(_)))
+        .filter(|k| {
+            keeps(k)
+                && (k.by == by
+                    || (!operator
+                        && matches!(by, KeeperId::User(_))
+                        && !k.operator
+                        && matches!(k.by, KeeperId::User(_))))
+        })
         .map(|k| k.by)
-        .collect();
-    people.push(by);
-    people
+        .collect()
 }
 
 /// Whether thinning holds `files[i]` no more once `by` stops keeping it: stopping then
@@ -882,12 +903,13 @@ fn unheld_after_release(
     files: &[SnapshotObject],
     i: usize,
     by: KeeperId,
+    operator: bool,
     retention_days: u32,
     now: i64,
 ) -> bool {
     let mut r = record.clone();
     let at = Newest::from(files[i].name);
-    for k in released_with(record, at, by) {
+    for k in released_with(record, at, by, operator) {
         r.release(at, k, now);
     }
     labels(&r, files, retention_days, now)[i].is_none()
@@ -1050,6 +1072,7 @@ async fn change_with_listing<R>(
                         return Err(MarkRefused::StaleListing);
                     }
                     r.drop_confirmed_delete_marks(&missing, listed_at);
+                    r.drop_expired_set_keepers(listed_at);
                     decide(r, &files)
                 },
                 move |old, new| {
@@ -1175,7 +1198,13 @@ fn kind_text(kind: MarkKind) -> (&'static str, &'static str) {
     }
 }
 
-fn who_kept(k: &Keeper) -> WhoView {
+fn who_kept(k: &Keeper, sets: &BTreeMap<Uuid, String>) -> WhoView {
+    if let KeeperId::Set(id) = k.by {
+        return WhoView {
+            kind: "set",
+            name: sets.get(&id).cloned(),
+        };
+    }
     let kind = match k.by {
         _ if k.operator => "server_admin",
         KeeperId::User(_) => "user",
@@ -1241,6 +1270,47 @@ fn thinning_stays(
 
 /// What one listing shows of a store at `now`. A server admin with no role in the store
 /// gets no names or notes: no texts.
+async fn set_names(edge: &EdgeState, record: &StoreRecord, a: &Acting) -> BTreeMap<Uuid, String> {
+    let scopes = SnapshotScopes::new(edge.inner().db.clone(), edge.inner().fields.clone());
+    let mut names = BTreeMap::new();
+    for keeper in record
+        .marks
+        .iter()
+        .flat_map(|m| &m.keepers)
+        .filter(|k| keeps(k))
+    {
+        let KeeperId::Set(id) = keeper.by else {
+            continue;
+        };
+        if names.contains_key(&id) {
+            continue;
+        }
+        let private = SnapshotScope::User(record.user_id);
+        let from_private = scopes.set(private, id).await.ok().flatten();
+        let set = match from_private {
+            Some(set) => Some(set),
+            None => scopes.set(SnapshotScope::Server, id).await.ok().flatten(),
+        };
+        if let Some(set) = set.map(|s| s.value) {
+            let visible = match set.scope {
+                SnapshotScope::Server => a.may_name_server_sets,
+                SnapshotScope::User(owner) => a.person && a.user == owner && !a.operator,
+            };
+            let name = match set.name.filter(|_| visible) {
+                Some(name) => name.expose().clone(),
+                None => format!(
+                    "All stores, {} UTC",
+                    Timestamp::from_millis(set.at_ms)
+                        .utc_minute()
+                        .unwrap_or_default()
+                ),
+            };
+            names.insert(id, name);
+        }
+    }
+    names
+}
+
 struct Listing<'a> {
     edge: &'a EdgeState,
     record: &'a StoreRecord,
@@ -1249,11 +1319,13 @@ struct Listing<'a> {
     texts: &'a [(SnapshotName, Versioned<SnapshotText>)],
     /// Who the caller keeps snapshots as.
     by: KeeperId,
+    operator: bool,
+    sets: BTreeMap<Uuid, String>,
     now: i64,
 }
 
 impl<'a> Listing<'a> {
-    fn new(
+    async fn new(
         edge: &'a EdgeState,
         record: &'a StoreRecord,
         files: &'a [SnapshotObject],
@@ -1262,6 +1334,7 @@ impl<'a> Listing<'a> {
     ) -> Self {
         let now = edge.now();
         let labels = labels(record, files, edge.inner().config.retention_days, now);
+        let sets = set_names(edge, record, a).await;
         Self {
             edge,
             record,
@@ -1269,6 +1342,8 @@ impl<'a> Listing<'a> {
             labels,
             texts: if a.operator { &[] } else { texts },
             by: a.keeper,
+            operator: a.operator,
+            sets,
             now,
         }
     }
@@ -1320,7 +1395,7 @@ impl<'a> Listing<'a> {
             m.keepers
                 .iter()
                 .filter(|k| keeps(k) && k.live_at(now))
-                .min_by_key(|k| k.at_ms)
+                .min_by_key(|k| (!matches!(k.by, KeeperId::Set(_)), k.at_ms))
         });
         let remove_at = (label != Some(RetainedBecause::Newest))
             .then(|| record.remove_at(name, now))
@@ -1355,7 +1430,8 @@ impl<'a> Listing<'a> {
                 self.forget_at(name),
             )
         };
-        let release_removes = keeper.is_some()
+        let can_release_keep = !released_with(record, name, self.by, self.operator).is_empty();
+        let release_removes = can_release_keep
             && self
                 .files
                 .iter()
@@ -1366,6 +1442,7 @@ impl<'a> Listing<'a> {
                         self.files,
                         i,
                         self.by,
+                        self.operator,
                         self.edge.inner().config.retention_days,
                         now,
                     )
@@ -1398,7 +1475,9 @@ impl<'a> Listing<'a> {
                 .map(|m| Timestamp::from_millis(m.marked_ms)),
             restore_bytes: restore_bytes(self.files, o.name),
             kept: keeper.is_some(),
-            kept_by: keeper.map(who_kept),
+            can_release_keep,
+            released_keep: None,
+            kept_by: keeper.map(|k| who_kept(k, &self.sets)),
             kept_at: keeper.map(|k| Timestamp::from_millis(k.at_ms)),
             release_removes,
             created_by,
@@ -1644,7 +1723,7 @@ async fn list(edge: &EdgeState, c: &Caller, id: StoreId, mut q: QueryMap) -> Ans
             .map_err(state_error)?;
     }
     texts.retain(|(n, _)| !gone.contains(n));
-    let mut list = Listing::new(edge, record, &files, &texts, &a).list(hour);
+    let mut list = Listing::new(edge, record, &files, &texts, &a).await.list(hour);
     if record.shared && a.person && hour.is_none() {
         let members = edge
             .inner()
@@ -1707,7 +1786,9 @@ async fn view_after(
         .snapshot_texts(record.id)
         .await
         .map_err(state_error)?;
-    Listing::new(edge, record, &files, &texts, a).view_of(name)
+    Listing::new(edge, record, &files, &texts, a)
+        .await
+        .view_of(name)
 }
 
 #[utoipa::path(post, path = "/v1/stores/{id}/snapshots", tag = "snapshots", request_body = SnapshotNow,
@@ -1911,12 +1992,11 @@ async fn update(
         .map(|n| n.as_deref().map(|n| checked_text("note", n)).transpose())
         .transpose()?;
     let place = edge.place()?;
-    let after = change_marks(edge, &a, &*place, name, body.kept, body.deleted).await?;
+    let (after, released) = change_marks(edge, &a, &*place, name, body.kept, body.deleted).await?;
     set_text(edge, id, name, own_name, note).await?;
-    json(
-        StatusCode::OK,
-        &view_after(edge, &a, &*place, &after, name).await?,
-    )
+    let mut view = view_after(edge, &a, &*place, &after, name).await?;
+    view.released_keep = (body.kept == Some(false)).then_some(released);
+    json(StatusCode::OK, &view)
 }
 
 #[utoipa::path(delete, path = "/v1/stores/{id}/snapshots/{snapshotId}", tag = "snapshots",
@@ -1959,7 +2039,7 @@ async fn change_marks(
     name: SnapshotName,
     kept: Option<bool>,
     deleted: Option<bool>,
-) -> Result<StoreRecord, ApiError> {
+) -> Result<(StoreRecord, bool), ApiError> {
     let record = &a.store.value;
     if kept.is_none() && deleted.is_none() {
         let files = place.files(record.id).await?;
@@ -1972,14 +2052,14 @@ async fn change_marks(
         {
             return Err(no_snapshot());
         }
-        return Ok(record.clone());
+        return Ok((record.clone(), false));
     }
     let now = edge.now();
     let keeper = a.keeper(now);
     let kept_max = edge.inner().config.kept_snapshots_per_store;
     let days = edge.inner().config.retention_days;
     let at = Newest::from(name);
-    let (keep, after, files) = change_with_listing(
+    let ((keep, released), after, files) = change_with_listing(
         edge,
         record,
         place,
@@ -1998,6 +2078,7 @@ async fn change_marks(
                 return Err(snapshot_gone().into());
             }
             let mut keep = None;
+            let mut released = false;
             match kept {
                 Some(true) => {
                     keep = Some(keep_in(r, at, keeper, files, kept_max, now)?);
@@ -2005,14 +2086,19 @@ async fn change_marks(
                 Some(false) => {
                     // Nothing else retains it: it goes 24 hours from now, and can be kept
                     // again until then.
-                    let i = files.iter().position(|o| o.name == name);
-                    let unheld =
-                        i.is_some_and(|i| unheld_after_release(r, files, i, keeper.by, days, now));
-                    for by in released_with(r, at, keeper.by) {
+                    let release = released_with(r, at, keeper.by, keeper.operator);
+                    released = !release.is_empty();
+                    let unheld = released
+                        && files.iter().position(|o| o.name == name).is_some_and(|i| {
+                            unheld_after_release(r, files, i, keeper.by, keeper.operator, days, now)
+                        });
+                    for by in release {
                         r.release(at, by, now);
                     }
-                    r.recount_kept(files, now)
-                        .ok_or(MarkRefused::StaleListing)?;
+                    if released {
+                        r.recount_kept(files, now)
+                            .ok_or(MarkRefused::StaleListing)?;
+                    }
                     if unheld {
                         let mark = r.mark_of(at, now).map_err(marks_full)?;
                         if mark.delete_due_ms.is_none() {
@@ -2050,14 +2136,14 @@ async fn change_marks(
                 }
                 None => {}
             }
-            Ok(keep)
+            Ok((keep, released))
         },
     )
     .await?;
     if let Some(change) = keep {
         check_kept_path(edge, place, &after.value, name, keeper, change, &files).await?;
     }
-    Ok(after.value)
+    Ok((after.value, released))
 }
 
 #[utoipa::path(get, path = "/v1/stores/{id}/restore", tag = "snapshots",
@@ -2295,6 +2381,7 @@ async fn begin(
                 return Err(snapshot_gone().into());
             }
             let earlier = r.last_restore.clone();
+            r.drop_expired_set_keepers(now);
             r.begin_restore(&ask, now)
                 .map_err(|why| Refused(begin_refused(why)))?;
             Ok(earlier)
@@ -2323,6 +2410,7 @@ async fn begin(
                 let ours = !r.withdraw_restore(ask.id, before.clone(), now)
                     && r.waiting_restore().is_some_and(|(id, _)| id == ask.id);
                 if ours {
+                    r.drop_expired_set_keepers(now);
                     r.cancel_restore(Some(now));
                 }
                 Ok(ours)
@@ -2611,6 +2699,7 @@ async fn cancel(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap) -> Answe
         if r.restore.is_none() {
             return Err(conflict("No restore of this store is waiting or running.").into());
         }
+        r.drop_expired_set_keepers(now);
         r.cancel_restore(Some(now));
         Ok(())
     })

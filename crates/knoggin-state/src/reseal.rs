@@ -110,11 +110,13 @@ const TABLE: &[Row] = &[
         "SnapshotText",
         Action::Reseal(SnapshotText::SEALED),
     ),
+    at("snapshot-sets", ONE, "SetGate", Action::Rewrite),
     row(
         "snapshot-sets",
         "SnapshotSet",
         Action::Reseal(SnapshotSet::SEALED),
     ),
+    row("set-failures", "SetFailure", Action::Rewrite),
     row("restores", "ScopeRestore", Action::Rewrite),
     row("restore-picks", "ScopePick", Action::Rewrite),
     row("store-members", "Member", Action::Rewrite),
@@ -351,7 +353,11 @@ mod tests {
     #[test]
     fn every_record_type_is_walked() {
         let mut found = 0;
-        for source in [include_str!("record.rs"), include_str!("meta.rs")] {
+        for source in [
+            include_str!("record.rs"),
+            include_str!("meta.rs"),
+            include_str!("snapshots.rs"),
+        ] {
             for line in source.lines() {
                 let Some(rest) = line.trim().strip_prefix("impl Record for ") else {
                     continue;
@@ -403,7 +409,8 @@ mod tests {
         assert_eq!(at("store#1", keys::SNAPSHOT_GRANTS), Some("SnapshotGrants"));
         assert_eq!(at("store#1", "unknown"), None);
         assert_eq!(at("snapshot-sets#server", "3"), Some("SnapshotSet"));
-        assert_eq!(at("snapshot-sets#server", "-"), Some("SnapshotSet"));
+        assert_eq!(at("snapshot-sets#server", "-"), Some("SetGate"));
+        assert_eq!(at("set-failures#server", "3/2/1"), Some("SetFailure"));
         assert_eq!(at("restores#server", "3"), Some("ScopeRestore"));
         assert_eq!(at("restore-picks#3", "1"), Some("ScopePick"));
         assert_eq!(at("user-store-names#1", "ab"), Some("StoreRef"));

@@ -17,10 +17,11 @@ use knoggin_core::time::Timestamp;
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::new_api_key;
 use knoggin_state::record::{
-    Account, ApiKey, AppAction, DeletedBy, LeaseState, Member, MemberRole, ParkReason, Permission,
-    Slot, StoreKind, StoreRecord, User,
+    Account, ApiKey, AppAction, DeletedBy, KeeperId, LeaseState, Member, MemberRole, ParkReason,
+    Permission, Slot, StoreKind, StoreRecord, User,
 };
 use knoggin_state::removal::{self, request_park, serving_slots};
+use knoggin_state::snapshots::{SnapshotScope, SnapshotScopes};
 use knoggin_state::stores::MAX_APP_NAME_CHARS;
 use knoggin_state::users::{LOCAL_IDENTITY, Users};
 use knoggin_state::{NewApiKey, NewStore, StateError, Versioned};
@@ -785,6 +786,20 @@ pub(crate) async fn update_store(
         if let Some(shared) = body.shared {
             edge.sharing_change(&checked.value, shared).await?;
         }
+        let settled = if body.shared == Some(true) && !checked.value.shared {
+            edge.settle_private_sets(&checked.value).await?
+        } else {
+            None
+        };
+        let apply = |s: &mut StoreRecord| {
+            let moved = set(s)?;
+            if let Some(settled) = &settled {
+                s.marks.clone_from(&settled.marks);
+                s.kept_bytes = settled.kept_bytes;
+            }
+            s.drop_expired_set_keepers(edge.now());
+            Ok(moved)
+        };
         let attempted = AtomicBool::new(false);
         let recheck = AtomicBool::new(false);
         let noting = edge.noting(&c, &noted);
@@ -808,13 +823,13 @@ pub(crate) async fn update_store(
                     user,
                     id,
                     Sensitive::new(name),
-                    |s| set(s).map_err(Renaming),
+                    |s| apply(s).map_err(Renaming),
                     extra,
                 )
                 .await
                 .map_err(|r| r.0),
             None => stores
-                .update_with(user, id, |s| set(s).map_err(Refused), extra)
+                .update_with(user, id, |s| apply(s).map_err(Refused), extra)
                 .await
                 .map_err(|r| r.0),
         };
@@ -839,6 +854,60 @@ pub(crate) async fn update_store(
 }
 
 impl EdgeState {
+    async fn settle_private_sets(
+        &self,
+        current: &StoreRecord,
+    ) -> Result<Option<StoreRecord>, ApiError> {
+        let mut candidate = current.clone();
+        let now = self.now();
+        candidate.drop_expired_set_keepers(now);
+        if !candidate
+            .marks
+            .iter()
+            .flat_map(|m| &m.keepers)
+            .any(|k| matches!(k.by, KeeperId::Set(_)))
+        {
+            return Ok(None);
+        }
+        let inner = self.inner();
+        let server = SnapshotScopes::new(inner.db.clone(), inner.fields.clone())
+            .sets(SnapshotScope::Server)
+            .await
+            .map_err(state_error)?;
+        let mut recount = false;
+        candidate.marks.retain_mut(|mark| {
+            let counts = mark.counts_at(now);
+            let before = mark.keepers.len();
+            mark.keepers.retain(|k| match k.by {
+                KeeperId::Set(id) => server.iter().any(|set| set.value.id == id),
+                _ => true,
+            });
+            if counts && !mark.counts_at(now) {
+                recount = true;
+                mark.owner_charge_id = None;
+            }
+            mark.keepers.len() == before
+                || !mark.keepers.is_empty()
+                || mark.delete_due_ms.is_some()
+                || mark.keep_until_ms.is_some_and(|until| until > now)
+        });
+        if recount {
+            let files = if candidate.marks.iter().any(|mark| mark.counts_at(now)) {
+                let place = self.place().map_err(|_| ApiError::unavailable(2))?;
+                place
+                    .files(current.id)
+                    .await
+                    .map_err(|_| ApiError::unavailable(2))?
+            } else {
+                Vec::new()
+            };
+            candidate
+                .recount_kept(&files, now)
+                .ok_or_else(|| ApiError::unavailable(2))?;
+        }
+        Ok(Some(candidate))
+    }
+
     /// Whether the owner may turn sharing of `store` on or off: only for an app; on, while
     /// they own fewer shared apps than `limits.shared_apps_per_user` (one marked deleted is
     /// still theirs until it is erased, and its undo needs no room); off, once nobody else

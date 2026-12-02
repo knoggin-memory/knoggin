@@ -821,24 +821,7 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         AdminCommand::Snapshots { store, user, all } => {
             if let Some(scope) = operator_scope(user, all) {
                 let v = admin.scope_snapshots(scope, config.retention.days).await?;
-                ctx.print(&v, || {
-                    v["stores"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .flat_map(|s| {
-                            let title = format!("Store {}", s["storeId"]);
-                            let lines: Vec<_> = s["items"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .map(admin_snapshot_line)
-                                .collect();
-                            std::iter::once(title).chain(lines)
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                });
+                ctx.print(&v, || admin_scope_snapshot_text(&v));
                 return Ok(0);
             }
             let v = admin
@@ -883,13 +866,22 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                     .restore_scope(scope, operation, flags, config.retention.days)
                     .await?;
                 ctx.print(&result, || {
-                    format!(
+                    let mut text = format!(
                         "Restore {}: {} waiting, {} unchanged, {} failed.",
                         result["id"],
                         result["totals"]["waiting"],
                         result["totals"]["unchanged"],
                         result["totals"]["failed"]
-                    )
+                    );
+                    for row in result["stores"].as_array().into_iter().flatten() {
+                        if let Some(hint) = row["hint"].as_str() {
+                            text.push_str(&format!(
+                                "\nStore {}: {hint}",
+                                row["storeId"].as_str().unwrap_or_default()
+                            ));
+                        }
+                    }
+                    text
                 });
                 return Ok(u8::from(
                     result["totals"]["failed"].as_u64().unwrap_or_default() > 0,
@@ -1748,6 +1740,29 @@ fn operator_scope(
     }
 }
 
+fn admin_scope_snapshot_text(v: &Value) -> String {
+    v["stores"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|s| {
+            let id = s["storeId"].as_str().unwrap_or_default();
+            let title = match s["reason"].as_str() {
+                Some(reason) => format!("Store {id} (skipped: {reason})"),
+                None => format!("Store {id}"),
+            };
+            let lines: Vec<_> = s["items"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(admin_snapshot_line)
+                .collect();
+            std::iter::once(title).chain(lines)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// One line of `admin snapshots`: the name, where it is (storage, the file it is built on,
 /// its path), its size and time, and why it stays.
 fn admin_snapshot_line(i: &Value) -> String {
@@ -1877,6 +1892,40 @@ fn set_line(set: &Value, offset: i64) -> String {
         set["stores"],
         set["failed"]
     )
+}
+
+async fn complete_set_outcome(
+    client: &Client,
+    path: &str,
+    mut set: Value,
+) -> anyhow::Result<Value> {
+    while let Some(after) = set["nextFailureCursor"].as_str() {
+        let page = client
+            .json(Method::GET, &format!("{path}?failureCursor={after}"), None)
+            .await?;
+        let failed = set["failedStores"]
+            .as_array_mut()
+            .context("Missing failed stores")?;
+        failed.extend(
+            page["failedStores"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        set["nextFailureCursor"] = page["nextFailureCursor"].clone();
+    }
+    Ok(set)
+}
+
+fn set_outcome_text(set: &Value, offset: i64) -> String {
+    let mut text = set_line(set, offset);
+    for failure in set["failedStores"].as_array().into_iter().flatten() {
+        let name = failure["name"].as_str().unwrap_or_default();
+        let reason = failure["reason"].as_str().unwrap_or_default();
+        text.push_str(&format!("\n  {name}: {reason}"));
+    }
+    text
 }
 
 async fn wait_for_scope(client: &Client, path: &str, mut value: Value) -> anyhow::Result<Value> {
@@ -2109,7 +2158,10 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
             let v = client.json(Method::POST, &base, Some(&body)).await?;
             if all {
                 let v = wait_for_scope(&client, &base, v).await?;
-                let text = format!("Took a snapshot set: {}", set_line(&v, offset));
+                let key = v["id"].as_str().context("The snapshot set has no ID")?;
+                let path = one(key);
+                let v = complete_set_outcome(&client, &path, v).await?;
+                let text = format!("Took a snapshot set: {}", set_outcome_text(&v, offset));
                 let failed = v["failed"].as_u64().unwrap_or_default() > 0;
                 ctx.print(&v, || text);
                 return Ok(u8::from(failed));
@@ -2127,18 +2179,33 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
         SnapshotsCommand::Keep { id, .. } => {
             let body = json!({ "kept": true });
             let v = client.json(Method::PATCH, &one(&id), Some(&body)).await?;
-            let text = if all {
-                set_line(&v, offset)
-            } else {
-                format!("Kept {id} until you release it.")
-            };
-            (v, text)
+            if all {
+                let v = complete_set_outcome(&client, &one(&id), v).await?;
+                let kept = v["kept"] == true;
+                let text = set_outcome_text(&v, offset);
+                let failed = v["failed"].as_u64().unwrap_or_default() > 0;
+                ctx.print(&v, || {
+                    if kept {
+                        text
+                    } else {
+                        format!("No snapshots were kept. {text}")
+                    }
+                });
+                return Ok(u8::from(failed || !kept));
+            }
+            (v, format!("Kept {id} until you release it."))
         }
         SnapshotsCommand::Release { id, .. } => {
             let body = json!({ "kept": false });
             let v = client.json(Method::PATCH, &one(&id), Some(&body)).await?;
-            let text = if all {
-                set_line(&v, offset)
+            if all {
+                let v = complete_set_outcome(&client, &one(&id), v).await?;
+                let failed = v["failed"].as_u64().unwrap_or_default() > 0 || v["kept"] == true;
+                ctx.print(&v, || set_outcome_text(&v, offset));
+                return Ok(u8::from(failed));
+            }
+            let text = if v["releasedKeep"] == false {
+                format!("There was no independent keep to release for {id}.")
             } else if v["stays"] == "removing" {
                 format!(
                     "Nothing else holds {id}. It will be removed on {}; you can keep it again until then.",
@@ -2708,6 +2775,22 @@ async fn healthcheck(ctx: &Ctx<'_>, url: Option<String>) -> anyhow::Result<u8> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+
+    #[test]
+    fn admin_scope_snapshot_text_names_shared_and_deleted_store_skips() {
+        use serde_json::json;
+
+        use super::admin_scope_snapshot_text;
+
+        let text = admin_scope_snapshot_text(&json!({"stores": [
+            {"storeId":"a", "state":"skipped", "reason":"shared"},
+            {"storeId":"b", "state":"skipped", "reason":"deleted"},
+        ]}));
+        assert_eq!(
+            text,
+            "Store a (skipped: shared)\nStore b (skipped: deleted)"
+        );
+    }
 
     #[test]
     fn a_restore_is_dropped_when_the_last_restore_is_another_or_none() {

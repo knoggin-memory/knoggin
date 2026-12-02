@@ -7,6 +7,9 @@ use knoggin_state::snapshots::{
 
 use super::*;
 
+const ONLINE_FORGET_RESTORE: &str =
+    "Bring back forgotten memories from the running server’s Snapshots screen.";
+
 /// The action of an offline scoped restore.
 #[derive(Debug, Clone, Copy)]
 pub enum ScopeOperation {
@@ -109,16 +112,45 @@ impl Admin {
             finished_ms: None,
             totals: ScopeTotals::default(),
         };
-        let mut header = self.scopes.save_restore(&job, None).await?;
-        let ids = self.scope_stores(scope).await?;
-        let mut results = Vec::new();
+        let mut header = if let Some(source) = &original {
+            let (stored, run) = self.start_scope_undo(scope, source.id, &job).await?;
+            if !run {
+                return self.scope_result(&stored.value).await;
+            }
+            job = stored.value.clone();
+            stored
+        } else {
+            self.scopes.save_restore(&job, None).await?
+        };
+        let ids = if let Some(source) = &original {
+            self.scope_results(source.id)
+                .await?
+                .into_iter()
+                .filter(|p| p.restore.is_some())
+                .map(|p| p.store)
+                .collect()
+        } else {
+            self.scope_stores(scope).await?
+        };
+        job.totals = ScopeTotals::default();
         for id in ids {
             let outcome = self.scope_store(&job, id, retention_days).await;
             let pick = match outcome {
                 Ok(Some(pick)) => pick,
                 Ok(None) => continue,
+                Err(
+                    e @ AdminError::State(
+                        StateError::Unavailable(_) | StateError::Conflict | StateError::Internal,
+                    ),
+                ) => return Err(e),
                 Err(e) => {
-                    let mut p = skipped(id, "restore_failed");
+                    let reason = if matches!(&e, AdminError::Refused(reason) if reason == ONLINE_FORGET_RESTORE)
+                    {
+                        "forget_override_requires_online_restore"
+                    } else {
+                        "restore_failed"
+                    };
+                    let mut p = skipped(id, reason);
                     p.state = PickState::Failed;
                     tracing::warn!(store_id = %id, error = %e, "the operator could not restore a store");
                     p
@@ -130,15 +162,91 @@ impl Admin {
                 .scopes
                 .save_batch(&job, &header, std::slice::from_ref(&pick))
                 .await?;
-            results.push(
-                json!({"storeId": id, "state": pick.state, "reason": pick.reason,
-                "snapshot": pick.point.and_then(Newest::name).map(|n| n.to_string())}),
-            );
         }
         job.state = JobState::Done;
         job.finished_ms = Some(self.now());
         self.scopes.finish_restore(&job, &header).await?;
-        Ok(json!({"id": job.id, "state": "done", "stores": results,
+        self.scope_result(&job).await
+    }
+
+    async fn start_scope_undo(
+        &self,
+        scope: SnapshotScope,
+        id: Uuid,
+        job: &ScopeRestore,
+    ) -> Result<(knoggin_state::Versioned<ScopeRestore>, bool), AdminError> {
+        for _ in 0..5 {
+            let source = self
+                .scopes
+                .restore(scope, id)
+                .await?
+                .ok_or(StateError::NotFound)?;
+            let attempt = if let Some(child) = source.value.execution {
+                let old = self
+                    .scopes
+                    .restore(scope, child)
+                    .await?
+                    .ok_or(StateError::NotFound)?;
+                if old.value.by != Actor::Operator || old.value.undo_forgets != job.undo_forgets {
+                    return Err(AdminError::Refused(
+                        "Use the original method and options to retry this undo.".into(),
+                    ));
+                }
+                if old.value.state == JobState::Done
+                    || old.value.state == JobState::Running
+                        && self.now().saturating_sub(old.value.heartbeat_ms) < 60_000
+                {
+                    return Ok((old, false));
+                }
+                let mut next = old.value.clone();
+                next.state = JobState::Running;
+                next.finished_ms = None;
+                next.heartbeat_ms = self.now();
+                next.worker = Uuid::now_v7();
+                self.scopes.save_restore(&next, Some(&old)).await
+            } else {
+                let source = match self.scopes.retain_restore_picks(&source, job.at_ms).await {
+                    Err(StateError::Conflict) => continue,
+                    result => result?,
+                };
+                self.scopes.start_followup(&source, job).await
+            };
+            match attempt {
+                Ok(run) => return Ok((run, true)),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StateError::Unavailable("The scope undo kept changing".into()).into())
+    }
+
+    async fn scope_results(&self, job: Uuid) -> Result<Vec<ScopePick>, AdminError> {
+        let mut cursor = None;
+        let mut picks = Vec::new();
+        loop {
+            let page = self.scopes.picks(job, cursor, 100).await?;
+            cursor = page.last().map(|p| p.store);
+            let done = page.len() < 100;
+            picks.extend(page);
+            if done {
+                return Ok(picks);
+            }
+        }
+    }
+
+    async fn scope_result(&self, job: &ScopeRestore) -> Result<Value, AdminError> {
+        let results: Vec<_> = self
+            .scope_results(job.id)
+            .await?
+            .into_iter()
+            .map(|pick| {
+                json!({"storeId": pick.store, "state": pick.state, "reason": pick.reason,
+                "hint": (pick.reason.as_deref() == Some("forget_override_requires_online_restore"))
+                    .then_some(ONLINE_FORGET_RESTORE),
+                "snapshot": pick.point.and_then(Newest::name).map(|n| n.to_string())})
+            })
+            .collect();
+        Ok(json!({"id": job.id, "state": job.state, "stores": results,
             "totals": {"stores": job.totals.stores, "waiting": job.totals.waiting,
                 "restored": job.totals.restored, "failed": job.totals.failed,
                 "unchanged": job.totals.unchanged, "skipped": job.totals.skipped}}))
@@ -150,6 +258,32 @@ impl Admin {
         id: StoreId,
         days: u32,
     ) -> Result<Option<ScopePick>, AdminError> {
+        if let Some(mut pick) = self.scopes.pick(job.id, id).await? {
+            if pick.state == PickState::Waiting {
+                let record = self.record(id).await?;
+                if !record
+                    .last_restore
+                    .as_ref()
+                    .is_some_and(|last| Some(last.id) == pick.restore)
+                {
+                    return Ok(Some(skipped(id, "restored_again")));
+                }
+                match record.last_restore.as_ref().map(|last| last.state) {
+                    Some(RestoreState::Waiting) => {
+                        self.scopes.restore_guard(job).await?;
+                        if self.park_for_restore(&record).await.is_ok() {
+                            pick.reason = None;
+                        }
+                    }
+                    Some(RestoreState::Running) => {}
+                    Some(RestoreState::Done | RestoreState::Undone) => {
+                        pick.state = PickState::Done;
+                    }
+                    _ => pick.state = PickState::Failed,
+                }
+            }
+            return Ok(Some(pick));
+        }
         let expected = if let Some(original) = job.undoes {
             let Some(id) = self
                 .scopes
@@ -216,9 +350,15 @@ impl Admin {
             now_ms: now,
         };
         if expected.is_none() {
-            let lease = Leases::new(self.db.clone()).get(record.slot()).await?;
+            let leases = Leases::new(self.db.clone());
+            let lease = leases.get(record.slot()).await?;
             // When the router is down, a warm container may have unsaved writes.
-            let may_have_unsaved = lease.is_some_and(|l| l.value.state != LeaseState::Parked);
+            let mut may_have_unsaved = lease.is_some_and(|l| l.value.state != LeaseState::Parked);
+            if let Some(holder) = record.holder.filter(|h| h.slot != record.slot()) {
+                may_have_unsaved |= leases.get(holder.slot).await?.is_some_and(|l| {
+                    l.value.generation == holder.generation && l.value.state == LeaseState::Warm
+                });
+            }
             pick = selection.pick(&record, &files, may_have_unsaved);
             if pick.state != PickState::Ready {
                 return Ok(Some(pick));
@@ -234,6 +374,11 @@ impl Admin {
         pick.forgotten = record.holds_forgotten(target);
         if pick.forgotten && !job.undo_forgets {
             return Ok(Some(skipped(id, "would_undo_forget")));
+        }
+        if pick.forgotten {
+            pick.state = PickState::Failed;
+            pick.reason = Some("forget_override_requires_online_restore".into());
+            return Ok(Some(pick));
         }
         let child = Uuid::now_v7();
         pick.state = PickState::Waiting;
@@ -260,6 +405,12 @@ impl Admin {
                     "The store changed while choosing its restore point.".into(),
                 ));
             }
+            if r.holds_forgotten(target) {
+                return Err(AdminError::Refused(
+                    "This restore needs the running server to bring back forgotten memories."
+                        .into(),
+                ));
+            }
             restore_checks(r, &ask, now)
         })
         .await?;
@@ -279,29 +430,45 @@ impl Admin {
         mut apply: impl FnMut(&mut StoreRecord) -> Result<(), AdminError>,
     ) -> Result<(), AdminError> {
         let detail = json!({"restore": pick.restore, "scopeRestore": job.id});
-        self.update_with_notes(
-            record.user_id,
-            record.id,
-            |r| {
-                if let Some(reason) = exclusion(job.scope, r) {
-                    return Err(AdminError::Refused(reason.into()));
-                }
-                apply(r)
-            },
-            |_, _| {
-                let mut events = vec![self.admin_event(action, &detail)];
-                if pick.forgotten && job.undo_forgets {
-                    events.push(self.admin_event(AppAction::ForgetUndone, &detail));
-                }
-                events
-            },
-            vec![SnapshotScopes::pick_write(
-                job.id,
-                pick,
-                Some(self.now().saturating_add(30 * MILLIS_PER_DAY)),
-            )?],
-        )
-        .await
+        let worker = self.scopes.restore_guard(job).await?;
+        let result = self
+            .update_with_notes(
+                record.user_id,
+                record.id,
+                |r| {
+                    if let Some(reason) = exclusion(job.scope, r) {
+                        return Err(AdminError::Refused(reason.into()));
+                    }
+                    r.drop_expired_set_keepers(self.now());
+                    apply(r)
+                },
+                |_, _| {
+                    let mut events = vec![self.admin_event(action, &detail)];
+                    if pick.forgotten && job.undo_forgets {
+                        events.push(self.admin_event(AppAction::ForgetUndone, &detail));
+                    }
+                    events
+                },
+                vec![
+                    worker,
+                    SnapshotScopes::pick_write(
+                        job.id,
+                        pick,
+                        Some(self.now().saturating_add(30 * MILLIS_PER_DAY)),
+                    )?,
+                ],
+            )
+            .await;
+        if matches!(
+            result,
+            Err(AdminError::State(
+                StateError::Unavailable(_) | StateError::Conflict | StateError::Internal
+            ))
+        ) && self.scopes.pick(job.id, pick.store).await?.as_ref() == Some(pick)
+        {
+            return Ok(());
+        }
+        result
     }
 }
 
@@ -329,5 +496,6 @@ fn skipped(store: StoreId, reason: &str) -> ScopePick {
         state: PickState::Skipped,
         reason: Some(reason.into()),
         restore: None,
+        keeper: None,
     }
 }

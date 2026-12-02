@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use knoggin_state::snapshots::{SetRefused, SetState, SnapshotSet};
+use knoggin_state::snapshots::{SetFailure, SetRefused, SetState, SnapshotSet};
 
 use super::*;
 
@@ -21,6 +21,8 @@ pub(crate) struct SetView {
     stores: u64,
     failed: u64,
     failed_stores: Vec<SetFailedStore>,
+    next_failure_cursor: Option<StoreId>,
+    pending_keep: Option<bool>,
     stays_until: Option<Timestamp>,
 }
 
@@ -29,6 +31,7 @@ pub(crate) struct SetView {
 pub(crate) struct SetFailedStore {
     store_id: StoreId,
     name: String,
+    reason: String,
 }
 
 #[derive(Deserialize, ToSchema, ts_rs::TS)]
@@ -61,13 +64,33 @@ pub(super) fn who(edge: &EdgeState, access: &ScopeAccess, by: Actor) -> WhoView 
         Actor::User(user) if matches!(access.scope, SnapshotScope::User(owner) if owner != user) => {
             "server_admin"
         }
+        Actor::User(_) if access.scope == SnapshotScope::Server => "server_admin",
         Actor::User(_) if edge.inner().config.role == Role::Local => "local",
         Actor::User(_) => "user",
     };
     WhoView { kind, name: None }
 }
 
-pub(super) async fn view(edge: &EdgeState, access: &ScopeAccess, set: SnapshotSet) -> SetView {
+pub(super) async fn view(
+    edge: &EdgeState,
+    access: &ScopeAccess,
+    set: SnapshotSet,
+    cursor: Option<StoreId>,
+) -> Result<SetView, ApiError> {
+    let mut failures = if set.failed_count != 0 {
+        db(edge)
+            .set_failures(&set, cursor, PAGE + 1)
+            .await
+            .map_err(state_error)?
+    } else {
+        Vec::new()
+    };
+    let next_failure_cursor = if failures.len() > PAGE {
+        failures.truncate(PAGE);
+        failures.last().map(|fail| fail.store)
+    } else {
+        None
+    };
     let may_read = may_name(access, true).is_ok();
     let name = set
         .name
@@ -75,7 +98,7 @@ pub(super) async fn view(edge: &EdgeState, access: &ScopeAccess, set: SnapshotSe
         .filter(|_| may_read)
         .map(|n| n.expose().clone());
     let at = Timestamp::from_millis(set.at_ms);
-    SetView {
+    Ok(SetView {
         id: set.id,
         scope: set.scope.into(),
         name_is_default: name.is_none(),
@@ -98,18 +121,21 @@ pub(super) async fn view(edge: &EdgeState, access: &ScopeAccess, set: SnapshotSe
         },
         stores: set.stores,
         failed: set.failed_count,
-        failed_stores: stream::iter(set.failed)
-            .map(|store_id| async move {
+        failed_stores: stream::iter(failures)
+            .map(|fail| async move {
                 SetFailedStore {
-                    store_id,
-                    name: access.store_name(edge, store_id).await,
+                    store_id: fail.store,
+                    name: access.store_name(edge, fail.store).await,
+                    reason: fail.reason,
                 }
             })
             .buffered(BATCH)
             .collect()
             .await,
+        next_failure_cursor,
+        pending_keep: set.pending_keep.filter(|_| set.state == SetState::Editing),
         stays_until: (!set.kept).then(|| Timestamp::from_millis(set.until_ms)),
-    }
+    })
 }
 
 async fn load(
@@ -124,11 +150,22 @@ async fn load(
         .ok_or_else(|| ApiError::not_found("No such snapshot set"))
 }
 
-pub(super) async fn get_set(edge: EdgeState, access: ScopeAccess, id: Uuid) -> Answer {
+pub(super) async fn get_set(
+    edge: EdgeState,
+    access: ScopeAccess,
+    id: Uuid,
+    cursor: Option<StoreId>,
+) -> Answer {
     edge.place()?;
     json(
         StatusCode::OK,
-        &view(&edge, &access, load(&edge, &access, id).await?.value).await,
+        &view(
+            &edge,
+            &access,
+            load(&edge, &access, id).await?.value,
+            cursor,
+        )
+        .await?,
     )
 }
 
@@ -157,11 +194,13 @@ pub(super) async fn start(edge: EdgeState, access: ScopeAccess, body: SnapshotNo
         at_ms: now,
         changed_ms: now,
         until_ms: now.saturating_add(edge.retention_ms()),
-        kept: body.keep == Some(true),
+        kept: false,
         state: SetState::Running,
         stores: 0,
         failed: Vec::new(),
         failed_count: 0,
+        failure_run: Some(Uuid::now_v7()),
+        pending_keep: Some(body.keep.unwrap_or_default()),
     };
     let (max, gap) = if access.scope == SnapshotScope::Server {
         (20, 600_000)
@@ -179,28 +218,29 @@ pub(super) async fn start(edge: EdgeState, access: ScopeAccess, body: SnapshotNo
         SetRefused::State(e) => state_error(e),
     })?;
 
-    let accepted = view(&edge, &access, set.clone()).await;
+    let accepted = view(&edge, &access, set.clone(), None).await?;
     tokio::spawn(async move {
         let task = async {
             let mut current = load(&edge, &access, set.id).await?;
             let ids = access.stores(&edge).await?;
             let mut done = set.clone();
+            let mut kept = false;
             for batch in ids.chunks(BATCH) {
-                run_change(
-                    &edge,
-                    &access,
-                    &*place,
-                    &mut done,
-                    &current,
-                    batch,
-                    Change::Capture,
-                )
-                .await;
+                let result =
+                    run_change(&edge, &access, &*place, &current, batch, Change::Capture).await?;
+                kept |= result.permanent;
+                done.stores += result.captured;
+                done.failed_count += result.failures.len() as u64;
+                done.kept = kept;
                 done.changed_ms = edge.now();
-                current = db.save_set(&done, &current).await.map_err(state_error)?;
+                current = db
+                    .save_set_batch(&done, &current, &result.failures)
+                    .await
+                    .map_err(state_error)?;
             }
+            done.pending_keep = None;
             done.state = SetState::Done;
-            db.save_set(&done, &current).await.map_err(state_error)?;
+            db.finish_set(&done, &current).await.map_err(state_error)?;
             Ok::<_, ApiError>(())
         };
         if let Err(e) = task.await {
@@ -208,20 +248,6 @@ pub(super) async fn start(edge: EdgeState, access: ScopeAccess, body: SnapshotNo
         }
     });
     json(StatusCode::ACCEPTED, &accepted)
-}
-
-fn record_result(set: &mut SnapshotSet, id: StoreId, result: Result<bool, ApiError>, taking: bool) {
-    match result {
-        Ok(true) if taking => set.stores += 1,
-        Err(e) => {
-            set.failed_count += 1;
-            if set.failed.len() < PAGE {
-                set.failed.push(id);
-            }
-            tracing::warn!(store_id = %id, set_id = %set.id, error = ?e, "a snapshot set could not change this store");
-        }
-        _ => {}
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -242,41 +268,49 @@ async fn change(
     let set = &current.value;
     // Check inclusion before any call to a container. A set can hold one point per
     // store, and a later change only touches the keeper with this set's ID.
-    let a = match access.store(edge, id).await {
+    let clean = matches!(op, Change::Remove | Change::Keep(false));
+    let acting = async {
+        let mut a = if clean {
+            let caller = access.caller_now(edge).await?;
+            let a = edge.acting(&caller, id, Act::Manage).await?;
+            check_cleanup(access.scope, &a.store.value)?;
+            a
+        } else {
+            access.store(edge, id).await?
+        };
+        a.operator = access.operator();
+        Ok::<_, ApiError>(a)
+    };
+    let a = match acting.await {
         Ok(a) => a,
-        Err(e) if matches!(e.reason, Some("shared" | "deleted")) => {
-            if !matches!(op, Change::Capture)
-                && edge
-                    .inner()
-                    .stores
-                    .get(id)
-                    .await
-                    .map_err(state_error)?
-                    .is_some_and(|r| {
-                        r.value
-                            .marks
-                            .iter()
-                            .any(|m| live(m, edge.now()).any(|k| k.by == KeeperId::Set(set.id)))
-                    })
-            {
+        Err(e)
+            if matches!(e.reason, Some("shared" | "deleted" | "left_scope"))
+                || e.code == Code::NotFound =>
+        {
+            if !matches!(op, Change::Capture) && has_keeper(edge, id, set.id, false).await? {
                 return Err(e);
             }
             return Ok(false);
         }
         Err(e) => return Err(e),
     };
-    if matches!(op, Change::Capture) {
+    let a = if matches!(op, Change::Capture) {
         force_save(edge, place, id).await?;
-    } else if !a
-        .store
-        .value
-        .marks
-        .iter()
-        .any(|m| m.keepers.iter().any(|k| k.by == KeeperId::Set(set.id)))
-    {
-        return Ok(false);
-    }
-    let a = access.store(edge, id).await?;
+        let mut a = access.store(edge, id).await?;
+        a.operator = access.operator();
+        a
+    } else {
+        if !a
+            .store
+            .value
+            .marks
+            .iter()
+            .any(|m| m.keepers.iter().any(|k| k.by == KeeperId::Set(set.id)))
+        {
+            return Ok(false);
+        }
+        a
+    };
     let caller = access.caller_now(edge).await?;
     let auth = knoggin_state::Users::guard(&caller.user);
     let guard = SnapshotScopes::set_guard(current);
@@ -284,7 +318,7 @@ async fn change(
     let config = &edge.inner().config;
     let now = edge.now();
     let kept = match op {
-        Change::Capture => Some(set.kept),
+        Change::Capture => Some(set.pending_keep.unwrap_or(set.kept)),
         Change::Keep(value) => Some(value),
         Change::Remove => None,
     };
@@ -295,27 +329,61 @@ async fn change(
         until_ms: (kept != Some(true)).then_some(set.until_ms),
         request_id: Some(Uuid::now_v7()),
     };
+    if kept.is_none() || keeper.until_ms.is_some_and(|t| t <= now) {
+        let uncharged = record
+            .marks
+            .iter()
+            .flat_map(|m| &m.keepers)
+            .filter(|k| k.by == keeper.by)
+            .all(|k| k.operator || !keeps(k));
+        if uncharged {
+            let (found, _) = edge
+                .change_noted_with(
+                    record,
+                    |old, new| set_events(edge, &a, keeper.by, old, new),
+                    |r| {
+                        check_cleanup(access.scope, r)?;
+                        if r.marks
+                            .iter()
+                            .flat_map(|m| &m.keepers)
+                            .any(|k| k.by == keeper.by && !k.operator && keeps(k))
+                        {
+                            return Err(Refused(ApiError::unavailable(2)));
+                        }
+                        let mut found = false;
+                        r.marks.retain_mut(|m| {
+                            let before = m.keepers.len();
+                            m.keepers.retain(|k| k.by != keeper.by);
+                            if m.keepers.len() == before {
+                                return true;
+                            }
+                            found = true;
+                            !m.keepers.is_empty()
+                                || m.counted_bytes != 0
+                                || m.delete_due_ms.is_some()
+                                || m.keep_until_ms.is_some_and(|until| until > now)
+                        });
+                        Ok(found)
+                    },
+                    |_, _| Ok(vec![auth.clone(), guard.clone()]),
+                )
+                .await?;
+            return Ok(found);
+        }
+    }
     let ((point, charge), after, files) = change_with_listing(
         edge,
         record,
         place,
         kept == Some(true) && !keeper.operator,
-        |old, new| {
-            let names = old
-                .marks
-                .iter()
-                .chain(&new.marks)
-                .filter(|m| m.keepers.iter().any(|k| k.by == keeper.by))
-                .filter_map(|m| m.name.name())
-                .collect::<std::collections::BTreeSet<_>>();
-            names
-                .into_iter()
-                .flat_map(|name| mark_events(edge, Some(&a), name, old, new))
-                .collect()
-        },
+        |old, new| set_events(edge, &a, keeper.by, old, new),
         &[auth, guard],
         |r, files| {
-            access.check_record(r)?;
+            if clean {
+                check_cleanup(access.scope, r)?;
+            } else {
+                access.check_record(r)?;
+            }
             let target = match op {
                 Change::Capture => r.newest.ok_or_else(no_snapshot)?,
                 _ => {
@@ -343,6 +411,18 @@ async fn change(
             }
             if !complete_restore_point(&restore_files(files), name, floor) {
                 return Err(MarkRefused::StaleListing);
+            }
+            if matches!(op, Change::Keep(_))
+                && r.marks.iter().any(|m| {
+                    m.name == target
+                        && live(m, now).any(|k| {
+                            k.by == keeper.by
+                                && k.until_ms == keeper.until_ms
+                                && k.operator == keeper.operator
+                        })
+                })
+            {
+                return Ok((Some(name), None));
             }
             let change = if kept == Some(true) {
                 keep_in(
@@ -375,6 +455,57 @@ async fn change(
     Ok(true)
 }
 
+fn check_cleanup(scope: SnapshotScope, r: &StoreRecord) -> Result<(), ApiError> {
+    if let SnapshotScope::User(user) = scope {
+        if r.user_id != user {
+            return Err(
+                ApiError::permission_denied("This store left the scope.").with_reason("left_scope")
+            );
+        }
+        if r.shared {
+            return Err(conflict("This app is shared.").with_reason("shared"));
+        }
+    }
+    Ok(())
+}
+
+fn set_events(
+    edge: &EdgeState,
+    a: &Acting,
+    keeper: KeeperId,
+    old: &StoreRecord,
+    new: &StoreRecord,
+) -> Vec<AppEvent> {
+    let names = old
+        .marks
+        .iter()
+        .chain(&new.marks)
+        .filter(|m| m.keepers.iter().any(|k| k.by == keeper))
+        .filter_map(|m| m.name.name())
+        .collect::<std::collections::BTreeSet<_>>();
+    names
+        .into_iter()
+        .flat_map(|name| mark_events(edge, Some(a), name, old, new))
+        .collect()
+}
+
+async fn has_keeper(
+    edge: &EdgeState,
+    id: StoreId,
+    set: Uuid,
+    permanent: bool,
+) -> Result<bool, ApiError> {
+    let record = edge.inner().stores.get(id).await.map_err(state_error)?;
+    let now = edge.now();
+    Ok(record.is_some_and(|r| {
+        let floor = r.value.floor_at(now);
+        r.value.marks.iter().any(|m| {
+            (!permanent || floor.is_none_or(|f| m.name >= f))
+                && live(m, now).any(|k| k.by == KeeperId::Set(set) && (!permanent || keeps(k)))
+        })
+    }))
+}
+
 pub(super) async fn edit(
     edge: EdgeState,
     access: ScopeAccess,
@@ -403,43 +534,54 @@ pub(super) async fn edit(
     }
     let db = db(&edge);
     let saved = if let Some(keep) = body.kept {
-        let ids = access.stores(&edge).await?;
-        next.state = SetState::Editing;
-        next.changed_ms = edge.now();
+        begin_change(&edge, &mut next, SetState::Editing, Some(keep));
         let pending = db.save_set(&next, &current).await.map_err(state_error)?;
-        next.failed.clear();
-        next.failed_count = 0;
+        let old_run = current.value.failure_run;
         let (edge, access) = (edge.clone(), access.clone());
         tokio::spawn(async move {
             let mut pending = pending;
+            let ids = db.cleanup_stores(access.scope).await.map_err(state_error)?;
+            if let Some(old_run) = old_run {
+                db.clear_set_failures(&pending, old_run)
+                    .await
+                    .map_err(state_error)?;
+            }
+            let mut kept = false;
             for batch in ids.chunks(BATCH) {
-                run_change(
-                    &edge,
-                    &access,
-                    &*place,
-                    &mut next,
-                    &pending,
-                    batch,
-                    Change::Keep(keep),
-                )
-                .await;
+                let result =
+                    run_change(&edge, &access, &*place, &pending, batch, Change::Keep(keep))
+                        .await?;
+                kept |= result.permanent;
+                next.failed_count += result.failures.len() as u64;
                 next.changed_ms = edge.now();
-                pending = db.save_set(&next, &pending).await.map_err(state_error)?;
+                pending = db
+                    .save_set_batch(&next, &pending, &result.failures)
+                    .await
+                    .map_err(state_error)?;
             }
-            // Keep the set record while any indefinite entries may need release.
-            if keep || next.failed_count == 0 {
-                next.kept = keep;
-            }
+            next.kept = kept;
+            next.pending_keep = None;
             next.state = SetState::Done;
-            db.save_set(&next, &pending).await.map_err(state_error)
+            db.finish_set(&next, &pending).await.map_err(state_error)
         })
         .await
         .map_err(|_| ApiError::internal())??
     } else {
-        next.state = SetState::Done;
         db.save_set(&next, &current).await.map_err(state_error)?
     };
-    json(StatusCode::OK, &view(&edge, &access, saved.value).await)
+    json(
+        StatusCode::OK,
+        &view(&edge, &access, saved.value, None).await?,
+    )
+}
+
+fn begin_change(edge: &EdgeState, next: &mut SnapshotSet, state: SetState, keep: Option<bool>) {
+    next.state = state;
+    next.changed_ms = edge.now();
+    next.pending_keep = keep;
+    next.failed.clear();
+    next.failed_count = 0;
+    next.failure_run = Some(Uuid::now_v7());
 }
 
 pub(super) async fn remove(edge: EdgeState, access: ScopeAccess, id: Uuid) -> Answer {
@@ -449,29 +591,27 @@ pub(super) async fn remove(edge: EdgeState, access: ScopeAccess, id: Uuid) -> An
     if current.value.busy_at(edge.now()) {
         return Err(conflict("This set is already changing."));
     }
-    let ids = access.stores(&edge).await?;
-    let mut next = current.value.clone();
-    next.state = SetState::Removing;
-    next.changed_ms = edge.now();
     let db = db(&edge);
+    let mut next = current.value.clone();
+    begin_change(&edge, &mut next, SetState::Removing, None);
     let pending = db.save_set(&next, &current).await.map_err(state_error)?;
-    next.failed.clear();
-    next.failed_count = 0;
     tokio::spawn(async move {
         let mut pending = pending;
+        let ids = db.cleanup_stores(access.scope).await.map_err(state_error)?;
+        if let Some(old_run) = current.value.failure_run {
+            db.clear_set_failures(&pending, old_run)
+                .await
+                .map_err(state_error)?;
+        }
         for batch in ids.chunks(BATCH) {
-            run_change(
-                &edge,
-                &access,
-                &*place,
-                &mut next,
-                &pending,
-                batch,
-                Change::Remove,
-            )
-            .await;
+            let result =
+                run_change(&edge, &access, &*place, &pending, batch, Change::Remove).await?;
+            next.failed_count += result.failures.len() as u64;
             next.changed_ms = edge.now();
-            pending = db.save_set(&next, &pending).await.map_err(state_error)?;
+            pending = db
+                .save_set_batch(&next, &pending, &result.failures)
+                .await
+                .map_err(state_error)?;
         }
         if next.failed_count != 0 {
             next.changed_ms = edge.now().saturating_sub(5 * 60_000);
@@ -485,19 +625,45 @@ pub(super) async fn remove(edge: EdgeState, access: ScopeAccess, id: Uuid) -> An
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+#[derive(Default)]
+struct BatchResult {
+    captured: u64,
+    permanent: bool,
+    failures: Vec<SetFailure>,
+}
+
 async fn run_change(
     edge: &EdgeState,
     access: &ScopeAccess,
     place: &dyn SnapshotPlace,
-    next: &mut SnapshotSet,
     current: &Versioned<SnapshotSet>,
     ids: &[StoreId],
     op: Change,
-) {
+) -> Result<BatchResult, ApiError> {
+    let mut batch = BatchResult::default();
     let mut results = stream::iter(ids.iter().copied())
         .map(|id| async move { (id, change(edge, access, place, current, id, op).await) })
         .buffer_unordered(BATCH);
-    while let Some((id, r)) = results.next().await {
-        record_result(next, id, r, matches!(op, Change::Capture));
+    while let Some((id, result)) = results.next().await {
+        match result {
+            Ok(true) if matches!(op, Change::Capture) => {
+                batch.captured += 1;
+                batch.permanent |= current.value.pending_keep == Some(true);
+            }
+            Ok(true) if matches!(op, Change::Keep(true)) => batch.permanent = true,
+            Ok(_) => {}
+            Err(e) => {
+                if !matches!(op, Change::Remove) {
+                    // An inconclusive path check can leave an approved keeper in place.
+                    batch.permanent |= has_keeper(edge, id, current.value.id, true).await?;
+                }
+                batch.failures.push(SetFailure {
+                    store: id,
+                    reason: e.reason.unwrap_or_else(|| e.code.as_str()).into(),
+                });
+                tracing::warn!(store_id = %id, set_id = %current.value.id, error = ?e, "a snapshot set could not change this store");
+            }
+        }
     }
+    Ok(batch)
 }

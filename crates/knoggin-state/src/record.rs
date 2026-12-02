@@ -2091,6 +2091,20 @@ impl StoreRecord {
         self.kept_bytes = self.kept_bytes.saturating_sub(freed);
     }
 
+    /// Prunes expired timed set keepers without affecting any permanent path charge.
+    pub fn drop_expired_set_keepers(&mut self, now_ms: i64) {
+        self.marks.retain_mut(|mark| {
+            let before = mark.keepers.len();
+            mark.keepers
+                .retain(|k| !matches!(k.by, KeeperId::Set(_)) || k.live_at(now_ms));
+            mark.keepers.len() == before
+                || !mark.keepers.is_empty()
+                || mark.counted_bytes != 0
+                || mark.delete_due_ms.is_some()
+                || mark.keep_until_ms.is_some_and(|until| until > now_ms)
+        });
+    }
+
     /// Drops the marks that protect nothing at `now_ms`: below the floor, or kept by
     /// nobody and past their keep-until time. A removal marker stays while its file exists,
     /// since a later point may still use that file. Keepers

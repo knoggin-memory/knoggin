@@ -847,3 +847,52 @@ fn snapshot_sets_and_restore_all_from_the_command_line() {
         json!([])
     );
 }
+
+#[test]
+fn a_snapshot_set_keep_that_is_refused_exits_nonzero_and_names_the_store() {
+    let home = Home::new().with("KNOGGIN_LIMITS__KEPT_SNAPSHOTS_PER_STORE", "0");
+    let _daemon = home.daemon();
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({"summary": "point to keep"})),
+    );
+    assert_eq!(r.status, 201);
+    let set = home.json(&["snapshots", "now", "--all"]);
+    let id = set["id"].as_str().unwrap();
+    let kept = home.run(&["snapshots", "keep", id, "--all"]);
+    assert_eq!(kept.code, 1, "{}{}", kept.stdout, kept.stderr);
+    assert!(kept.stdout.contains("No snapshots were kept."));
+    assert!(kept.stdout.contains("Personal store: snapshot_limit"));
+    let kept = home.run(&["snapshots", "keep", id, "--all", "--json"]);
+    assert_eq!(kept.code, 1);
+    let outcome = kept.json();
+    assert_eq!(outcome["kept"], false);
+    assert_eq!(outcome["failed"], 1);
+    assert_eq!(outcome["failedStores"][0]["name"], "Personal store");
+}
+
+#[test]
+fn a_one_store_cli_release_reports_when_only_a_set_keeps_the_point() {
+    let home = Home::new();
+    let _daemon = home.daemon();
+    let r = home.sock(
+        "POST",
+        "/v1/memories",
+        &[],
+        Some(&json!({"summary":"set point"})),
+    );
+    assert_eq!(r.status, 201);
+    home.json(&["snapshots", "now", "--all", "--keep"]);
+    let list = home.json(&["snapshots", "list"]);
+    let point = list["items"][0]["id"].as_str().unwrap();
+    let release = home.run(&["snapshots", "release", point]);
+    assert_eq!(release.code, 0, "{}", release.stderr);
+    assert!(
+        release
+            .stdout
+            .contains("There was no independent keep to release")
+    );
+    assert_eq!(home.json(&["snapshots", "list"])["items"][0]["kept"], true);
+}

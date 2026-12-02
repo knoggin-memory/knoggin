@@ -26,6 +26,7 @@
   let selectedJob = $state<string | null>(null);
   let cursor = $state<string | null>(null);
   let error = $state('');
+  let failurePages = $state<Record<string, { failedStores: SnapshotSet['failedStores']; nextFailureCursor: string | null }>>({});
   let busy = $state(false);
 
   const list = createQuery(() => ({
@@ -121,7 +122,36 @@
 
   function resume(job: ScopeRestore) {
     void action(async () => {
-      onrun(await post<ScopeRestore>(`${base}/restores`, { ...job.target, preview: job.preview, undoForgets: job.bringsBackForgotten }));
+      const result = job.undoes
+        ? await post<ScopeRestore>(`${base}/restores/${job.undoes}/undo`, {})
+        : await post<ScopeRestore>(`${base}/restores`, { ...job.target, preview: job.preview, undoForgets: job.bringsBackForgotten });
+      onrun(result);
+    });
+  }
+
+  function setFailureReason(reason: string) {
+    if (reason === 'snapshot_limit') return 'This store has reached its snapshot limit.';
+    if (reason === 'quota') return 'This store has reached its storage allowance.';
+    if (reason === 'deleted') return 'This store is scheduled for deletion.';
+    if (reason === 'permission_denied') return 'You can no longer manage snapshots for this store.';
+    return 'Could not change snapshots for this store.';
+  }
+
+  function changeKeep(set: SnapshotSet, kept: boolean) {
+    void action(async () => {
+      delete failurePages[set.id];
+      const result = await patch<SnapshotSet>(`${base}/snapshots/${set.id}`, { kept });
+      if (kept && !result.kept && !result.failed) error = 'This set has no snapshots that can be kept.';
+    });
+  }
+
+  function moreFailures(set: SnapshotSet, failureCursor: string) {
+    void action(async () => {
+      const next = await get<SnapshotSet>(`${base}/snapshots/${set.id}`, { query: { failureCursor } });
+      failurePages[set.id] = {
+        failedStores: [...(failurePages[set.id]?.failedStores ?? set.failedStores), ...next.failedStores],
+        nextFailureCursor: next.nextFailureCursor,
+      };
     });
   }
 </script>
@@ -182,6 +212,7 @@
   <section class="card scope-card" aria-label="Snapshots of all stores">
     <h2 class="card-title">Snapshots of all stores</h2>
     {#each sets as set (set.id)}
+      {@const failures = failurePages[set.id] ?? set}
       <div class="scope-row">
         <div><strong>{setName(set)}</strong>{#if set.note}<p>{set.note}</p>{/if}</div>
         <span>{set.state === 'running' ? 'Taking snapshots…' : set.state === 'editing' ? 'Changing keeps…' : set.state === 'removing' ? 'Removing…' : set.state === 'interrupted' ? 'Interrupted' : countText(set.stores)}</span>
@@ -189,18 +220,26 @@
         {#if set.failed}
           <span>{set.failed} failed</span>
           <ul aria-label="Stores that failed">
-            {#each set.failedStores as failed (failed.storeId)}
-              <li><a href="/snapshots?store={failed.storeId}">{failed.name}</a></li>
+            {#each failures.failedStores as failed (failed.storeId)}
+              <li><a href="/snapshots?store={failed.storeId}">{failed.name}</a> · {setFailureReason(failed.reason)}</li>
             {/each}
           </ul>
+          {#if failures.nextFailureCursor}
+            <button type="button" class="btn-secondary btn-small" disabled={busy}
+              onclick={() => moreFailures(set, failures.nextFailureCursor!)}>More failed stores</button>
+          {/if}
         {/if}
         {#if manage && set.state === 'done'}
           <div class="row-actions">
-            <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => void action(() => patch(`${base}/snapshots/${set.id}`, { kept: !set.kept }))}>{set.kept ? 'Stop keeping' : 'Keep'}</button>
+            <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => changeKeep(set, !set.kept)}>{set.kept ? 'Stop keeping' : 'Keep'}</button>
             {#if mayName}<button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => setDialog(set)}>Edit name and note</button>{/if}
             <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => { removing = set; removingOpen = true; error = ''; }}>Remove</button>
           </div>
         {:else if manage && set.state === 'interrupted'}
+          {#if set.pendingKeep !== null}
+            <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => changeKeep(set, set.pendingKeep!)}>Retry {set.pendingKeep ? 'keeping' : 'release'}</button>
+          {/if}
+          {#if mayName}<button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => setDialog(set)}>Edit name and note</button>{/if}
           <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => { removing = set; removingOpen = true; error = ''; }}>Remove</button>
         {/if}
       </div>
@@ -219,7 +258,7 @@
         <span>{r.totals.restored} restored · {r.totals.waiting} waiting · {r.totals.skipped} skipped · {r.totals.failed} failed</span>
         {#if manage && r.state === 'done' && !undone.has(r.id) && r.totals.restored + r.totals.waiting > 0}
           <button type="button" class="btn-secondary btn-small" onclick={() => confirmUndo(r)}>Undo restore</button>
-        {:else if manage && r.state === 'interrupted' && r.preview}
+        {:else if manage && r.state === 'interrupted' && (r.preview || r.undoes)}
           <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => resume(r)}>Resume</button>
         {/if}
       </div>

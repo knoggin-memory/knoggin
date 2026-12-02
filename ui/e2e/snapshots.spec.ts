@@ -142,6 +142,7 @@ const snap = (store: string, id: string, name: string, over: Record<string, unkn
   markedAt: null,
   restoreBytes: 2048,
   kept: false,
+  canReleaseKeep: false,
   keptBy: null,
   keptAt: null,
   releaseRemoves: false,
@@ -158,7 +159,7 @@ const snap = (store: string, id: string, name: string, over: Record<string, unkn
 const listOf = (store: string) => ({
   items: [
     snap(store, '0000000001-0000000050', `Latest of ${store}`, { stays: 'latest', retainedBecause: ['newest'] }),
-    snap(store, '0000000001-0000000040', `Kept of ${store}`, { kept: true, keptBy: { kind: 'local', name: null }, keptAt: '2026-11-30T14:31:00Z', stays: 'kept', releaseRemoves: true }),
+    snap(store, '0000000001-0000000040', `Kept of ${store}`, { kept: true, canReleaseKeep: true, keptBy: { kind: 'local', name: null }, keptAt: '2026-11-30T14:31:00Z', stays: 'kept', releaseRemoves: true }),
   ],
   folded: [{ hour: HOUR, count: 1 }],
   pendingForget: null,
@@ -246,6 +247,21 @@ test('a crafted store link builds no request, folds belong to their store, and s
   expect(asked.filter((p) => p.includes('/v1/stores/') && !p.startsWith(`/v1/stores/${A}`) && !p.startsWith(`/v1/stores/${B}`) && /\/snapshots|\/restore/.test(p))).toEqual([]);
 });
 
+test('a set-only hold shows its name and leaves the independent Keep action', async ({ page }) => {
+  await page.route(`**/v1/stores/${A}/snapshots`, (route) => route.fulfill({ json: {
+    ...listOf(A),
+    items: [snap(A, '0000000001-0000000050', 'Snapshot held by a set', {
+      kept: true, keptBy: { kind: 'set', name: 'Project archive' }, stays: 'latest',
+    })],
+    folded: [],
+  } }));
+  await open(page, `/snapshots?store=${A}`);
+  const row = page.getByRole('row', { name: 'Snapshot held by a set' });
+  await expect(row.getByText('Kept', { exact: true })).toHaveAttribute('title', 'Kept as part of Project archive');
+  await expect(row.getByRole('button', { name: 'Stop keeping' })).toHaveCount(0);
+  await expect(row.getByRole('button', { name: 'Keep', exact: true })).toBeVisible();
+});
+
 test('scope restore previews a set and requires the exact confirmation', async ({ page }) => {
   test.setTimeout(120_000);
   const d = daemon();
@@ -324,7 +340,7 @@ test('the server scope waits for its preview and requires the exact host name', 
     nextCursor: null,
   };
   const sets = [{ id: set, scope: job.scope, name: 'Before cleanup', nameIsDefault: false, note: null,
-    takenAt, createdBy: job.requestedBy, kept: true, state: 'done', stores: 1, failed: 0, failedStores: [], staysUntil: null }];
+    takenAt, createdBy: job.requestedBy, kept: true, state: 'done', stores: 1, failed: 0, failedStores: [], nextFailureCursor: null, pendingKeep: null, staysUntil: null }];
   let applied: unknown;
   await page.route('**/v1/session', async (route) => {
     const response = await route.fetch();

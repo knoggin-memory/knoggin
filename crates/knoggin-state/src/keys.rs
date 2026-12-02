@@ -27,8 +27,9 @@ pub(crate) fn user_emails(hash: &str) -> String {
 pub(crate) fn user_stores(user: impl Display) -> String {
     format!("user-stores#{user}")
 }
+pub(crate) const STORE_PREFIX: &str = "store#";
 pub(crate) fn store(id: impl Display) -> String {
-    format!("store#{id}")
+    format!("{STORE_PREFIX}{id}")
 }
 pub(crate) fn user_store_names(user: impl Display) -> String {
     format!("user-store-names#{user}")
@@ -57,6 +58,9 @@ pub(crate) fn snapshot_texts(store: impl Display) -> String {
 }
 pub(crate) fn snapshot_sets(scope: impl Display) -> String {
     format!("snapshot-sets#{scope}")
+}
+pub(crate) fn set_failures(scope: impl Display) -> String {
+    format!("set-failures#{scope}")
 }
 pub(crate) fn scope_restores(scope: impl Display) -> String {
     format!("restores#{scope}")

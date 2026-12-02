@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use knoggin_state::snapshots::ScopeTotals;
+use knoggin_state::snapshots::{ScopeTotals, SetState, SnapshotSet};
 
 use super::*;
 
@@ -138,6 +138,11 @@ async fn load(
         .restore(access.scope, id)
         .await
         .map_err(state_error)?
+        .filter(|job| {
+            !job.value.dry_run
+                || job.value.execution.is_some()
+                || edge.now().saturating_sub(job.value.at_ms) < HOUR_MS
+        })
         .ok_or_else(|| ApiError::not_found("No such restore"))
 }
 
@@ -242,52 +247,9 @@ pub(super) async fn request(
     let id = body
         .preview
         .ok_or_else(|| ApiError::invalid_argument("preview", "preview the restore first"))?;
-    let mut preview = load(&edge, &access, id).await?;
-    if !preview.value.dry_run
-        || preview.value.state != JobState::Done
-        || preview.value.target != target
-        || preview.value.undo_forgets != undo_forgets
-        || preview.value.by != job.by
-        || edge.now().saturating_sub(preview.value.at_ms) >= HOUR_MS
-    {
-        return Err(ApiError::invalid_argument(
-            "preview",
-            "use a completed preview for this restore",
-        ));
-    }
     access.check_target(&edge).await?;
     job.preview = Some(id);
-    let current = loop {
-        if let Some(previous) = preview.value.execution {
-            let old = load(&edge, &access, previous).await?;
-            if !interrupted(&old.value, edge.now()) && old.value.state != JobState::Failed {
-                return json(
-                    StatusCode::ACCEPTED,
-                    &view(&edge, &access, &old.value, Vec::new(), None),
-                );
-            }
-            job = old.value.clone();
-            job.state = JobState::Running;
-            job.finished_ms = None;
-            job.heartbeat_ms = edge.now();
-            job.worker = Uuid::now_v7();
-            match db.save_restore(&job, Some(&old)).await {
-                Ok(resumed) => break resumed,
-                Err(StateError::Conflict) => continue,
-                Err(e) => return Err(state_error(e)),
-            }
-        }
-        match db.start_restore(&preview, &job).await {
-            Ok(created) => break created,
-            Err(StateError::Conflict) => preview = load(&edge, &access, id).await?,
-            Err(e) => return Err(state_error(e)),
-        }
-    };
-    start(&edge, &access, current, Work::Execute(id));
-    json(
-        StatusCode::ACCEPTED,
-        &view(&edge, &access, &job, Vec::new(), None),
-    )
+    followup(edge, access, id, job, Work::Execute(id)).await
 }
 
 pub(super) async fn undo(edge: EdgeState, access: ScopeAccess, id: Uuid) -> Answer {
@@ -299,13 +261,74 @@ pub(super) async fn undo(edge: EdgeState, access: ScopeAccess, id: Uuid) -> Answ
     }
     let mut job = make_job(&edge, &access, original.value.target, false, false);
     job.undoes = Some(id);
+    followup(edge, access, id, job, Work::Undo(id)).await
+}
+
+async fn followup(
+    edge: EdgeState,
+    access: ScopeAccess,
+    id: Uuid,
+    job: ScopeRestore,
+    work: Work,
+) -> Answer {
     let db = db(&edge);
-    let current = db.save_restore(&job, None).await.map_err(state_error)?;
-    start(&edge, &access, current, Work::Undo(id));
-    json(
-        StatusCode::ACCEPTED,
-        &view(&edge, &access, &job, Vec::new(), None),
-    )
+    let invalid_preview =
+        || ApiError::invalid_argument("preview", "use a completed preview for this restore");
+    for _ in 0..5 {
+        let source = load(&edge, &access, id).await?;
+        if job.preview.is_some()
+            && (!source.value.dry_run
+                || source.value.state != JobState::Done
+                || source.value.target != job.target
+                || source.value.undo_forgets != job.undo_forgets
+                || source.value.by != job.by)
+        {
+            return Err(invalid_preview());
+        }
+        let attempt = if let Some(previous) = source.value.execution {
+            let old = load(&edge, &access, previous).await?;
+            if old.value.by != job.by {
+                return Err(ApiError::permission_denied(
+                    "This restore was started by someone else.",
+                ));
+            }
+            if !interrupted(&old.value, edge.now()) && old.value.state != JobState::Failed {
+                return json(
+                    StatusCode::ACCEPTED,
+                    &view(&edge, &access, &old.value, Vec::new(), None),
+                );
+            }
+            let mut next = old.value.clone();
+            next.state = JobState::Running;
+            next.finished_ms = None;
+            next.heartbeat_ms = edge.now();
+            next.worker = Uuid::now_v7();
+            db.save_restore(&next, Some(&old)).await
+        } else {
+            if job.preview.is_some() && edge.now().saturating_sub(source.value.at_ms) >= HOUR_MS {
+                return Err(invalid_preview());
+            }
+            let source = match db.retain_restore_picks(&source, job.at_ms).await {
+                Ok(source) => source,
+                Err(StateError::Conflict) => continue,
+                Err(e) => return Err(state_error(e)),
+            };
+            if job.preview.is_some() && edge.now().saturating_sub(source.value.at_ms) >= HOUR_MS {
+                return Err(invalid_preview());
+            }
+            db.start_followup(&source, &job).await
+        };
+        match attempt {
+            Ok(current) => {
+                let reply = view(&edge, &access, &current.value, Vec::new(), None);
+                start(&edge, &access, current, work);
+                return json(StatusCode::ACCEPTED, &reply);
+            }
+            Err(StateError::Conflict) => continue,
+            Err(e) => return Err(state_error(e)),
+        }
+    }
+    Err(ApiError::unavailable(2))
 }
 
 pub(super) async fn get_job(
@@ -488,6 +511,7 @@ async fn run(
             tokio::select! {
                 p = results.next() => match p {
                     Some(p) => {
+                        let p = p?;
                         totals.add(&p);
                         picks.push(p);
                     }
@@ -518,8 +542,8 @@ async fn store_ids(
     work: &Work,
 ) -> Result<Vec<StoreId>, ApiError> {
     let mut ids = match work {
-        Work::Preview | Work::Execute(_) => access.stores(edge).await?,
-        Work::Undo(_) => Vec::new(),
+        Work::Preview => access.stores(edge).await?,
+        Work::Execute(_) | Work::Undo(_) => Vec::new(),
     };
     if let Work::Execute(preview) | Work::Undo(preview) = work {
         // A store that left the scope also gets an outcome. An undo visits only stores
@@ -569,6 +593,7 @@ fn skipped(store: StoreId, reason: &str) -> ScopePick {
         state: PickState::Skipped,
         reason: Some(reason.into()),
         restore: None,
+        keeper: None,
     }
 }
 
@@ -582,6 +607,7 @@ fn error_pick(store: StoreId, e: ApiError) -> ScopePick {
                 "deleted"
                     | "shared"
                     | "restore_in_progress"
+                    | "restored_again"
                     | "would_undo_forget"
                     | "changed_since_preview"
             )
@@ -628,6 +654,7 @@ impl ScopeSelection {
             return skipped(id, "restore_in_progress");
         }
 
+        let mut keeper = None;
         let name = match self.target {
             ScopeTarget::At(ms) => match pick_at(
                 record,
@@ -641,16 +668,17 @@ impl ScopeSelection {
             },
             ScopeTarget::Set(set) => {
                 let floor = record.floor_at(now).and_then(Newest::name);
-                let Some(name) = record
-                    .marks
-                    .iter()
-                    .find(|m| live(m, now).any(|k| k.by == KeeperId::Set(set)))
-                    .and_then(|m| m.name.name())
-                    .filter(|n| floor.is_none_or(|f| *n >= f))
-                    .filter(|n| complete_restore_point(&restore_files(files), *n, floor))
-                else {
+                let Some((name, held_by)) = record.marks.iter().find_map(|m| {
+                    let held_by = live(m, now).find(|k| k.by == KeeperId::Set(set))?;
+                    let name = m.name.name()?;
+                    (floor.is_none_or(|f| name >= f)
+                        && !record.snapshot_removed(m.name, now)
+                        && complete_restore_point(&restore_files(files), name, floor))
+                    .then_some((name, *held_by))
+                }) else {
                     return skipped(id, "not_in_set");
                 };
+                keeper = Some(held_by);
                 name
             }
         };
@@ -675,6 +703,7 @@ impl ScopeSelection {
             state,
             reason,
             restore: None,
+            keeper,
         }
     }
 }
@@ -689,20 +718,26 @@ struct ScopedStore<'a> {
 }
 
 impl ScopedStore<'_> {
-    async fn process(&self, work: &Work) -> ScopePick {
+    async fn process(&self, work: &Work) -> Result<ScopePick, ApiError> {
         let result = match work {
             Work::Preview => self.current_pick().await.map(|(_, p, _)| p),
             Work::Execute(preview) => self.execute(*preview).await,
             Work::Undo(original) => self.undo(*original).await,
         };
-        result.unwrap_or_else(|e| error_pick(self.id, e))
+        match result {
+            Err(e) if e.reason == Some("restore_write_unconfirmed") => Err(e),
+            result => Ok(result.unwrap_or_else(|e| error_pick(self.id, e))),
+        }
     }
 
     async fn current_pick(&self) -> Result<(Acting, ScopePick, bool), ApiError> {
-        let a = self.access.store(self.edge, self.id).await?;
+        let before = self.access.store(self.edge, self.id).await?.store.value;
         let unsaved = self.place.unsaved(self.id).await?;
         let files = self.place.files(self.id).await?;
-        let a = self.access.store(self.edge, a.store.value.id).await?;
+        let a = self.access.store(self.edge, self.id).await?;
+        if a.store.value.holder != before.holder || a.store.value.newest != before.newest {
+            return Err(ApiError::unavailable(2));
+        }
         let selection = ScopeSelection {
             scope: self.job.scope,
             target: self.job.target,
@@ -715,30 +750,7 @@ impl ScopedStore<'_> {
     }
 
     async fn execute(&self, preview: Uuid) -> Result<ScopePick, ApiError> {
-        if let Some(pick) = self
-            .db
-            .pick(self.job.id, self.id)
-            .await
-            .map_err(state_error)?
-        {
-            if pick.state == PickState::Waiting {
-                let a = self.access.store(self.edge, self.id).await?;
-                if let Some(last) = a
-                    .store
-                    .value
-                    .last_restore
-                    .as_ref()
-                    .filter(|r| Some(r.id) == pick.restore)
-                {
-                    return self
-                        .drive(
-                            pick,
-                            last.undo_forgets && a.store.value.holds_forgotten(last.target),
-                        )
-                        .await;
-                }
-                return Ok(skipped(self.id, "restored_again"));
-            }
+        if let Some(pick) = self.resume_pick(false).await? {
             return Ok(pick);
         }
         let expected = self.db.pick(preview, self.id).await.map_err(state_error)?;
@@ -773,24 +785,111 @@ impl ScopedStore<'_> {
             undoes: None,
             scope_restore: Some(self.job.id),
         };
-        let now = self.edge.now();
+        let changed = || {
+            conflict("The store changed since the preview.").with_reason("changed_since_preview")
+        };
+        let set = match self.job.target {
+            ScopeTarget::Set(id) => Some(
+                self.db
+                    .set(self.job.scope, id)
+                    .await
+                    .map_err(state_error)?
+                    .filter(|s| s.value.state == SetState::Done)
+                    .ok_or_else(changed)?,
+            ),
+            ScopeTarget::At(_) => None,
+        };
         pick.restore = Some(id);
         pick.state = PickState::Waiting;
-        self.write(&a, &pick, AppAction::RestoreStarted, |record| {
-            if record.newest != a.store.value.newest
-                || record.forget_epoch != a.store.value.forget_epoch
-                || (record.newest == Some(target) && !unsaved)
+        let result = self
+            .write(
+                &a,
+                &pick,
+                AppAction::RestoreStarted,
+                set.as_ref(),
+                |record| {
+                    let now = self.edge.now();
+                    if record.newest != a.store.value.newest
+                        || record.forget_epoch != a.store.value.forget_epoch
+                        || record.holder != a.store.value.holder
+                        || (record.newest == Some(target) && !unsaved)
+                        || record.holds_forgotten(target) != pick.forgotten
+                    {
+                        return Err(changed());
+                    }
+                    if set.is_some()
+                        && (!record.marks.iter().any(|m| {
+                            m.name == target && live(m, now).any(|k| Some(*k) == pick.keeper)
+                        }) || record.snapshot_removed(target, now)
+                            || record.floor_at(now).is_some_and(|floor| floor > target))
+                    {
+                        return Err(changed());
+                    }
+                    record.begin_restore(&ask, now).map_err(begin_refused)
+                },
+            )
+            .await;
+        if let Err(error) = result {
+            if matches!(error.reason, Some("shared" | "deleted"))
+                || self
+                    .edge
+                    .inner()
+                    .stores
+                    .get(self.id)
+                    .await
+                    .is_ok_and(|record| {
+                        record.is_none_or(|record| self.access.check_record(&record.value).is_err())
+                    })
             {
-                return Err(conflict("The store changed since the preview.")
-                    .with_reason("changed_since_preview"));
+                return Err(changed());
             }
-            record.begin_restore(&ask, now).map_err(begin_refused)
-        })
-        .await?;
+            if let Some(set) = &set
+                && self
+                    .db
+                    .set(set.value.scope, set.value.id)
+                    .await
+                    .is_ok_and(|record| record.is_none_or(|current| current.version != set.version))
+            {
+                return Err(changed());
+            }
+            return Err(error);
+        }
         self.drive(pick, false).await
     }
 
+    async fn resume_pick(&self, eager: bool) -> Result<Option<ScopePick>, ApiError> {
+        let Some(pick) = self
+            .db
+            .pick(self.job.id, self.id)
+            .await
+            .map_err(state_error)?
+        else {
+            return Ok(None);
+        };
+        match pick.state {
+            PickState::Waiting => self.drive(pick, eager).await.map(Some),
+            PickState::Cancelled if eager => {
+                self.end_cancelled(&pick).await?;
+                Ok(Some(pick))
+            }
+            _ => Ok(Some(pick)),
+        }
+    }
+
+    async fn end_cancelled(&self, pick: &ScopePick) -> Result<(), ApiError> {
+        let a = self.access.store(self.edge, self.id).await?;
+        if a.store.value.last_restore.as_ref().is_some_and(|last| {
+            Some(last.id) == pick.restore && last.state == RestoreState::Cancelled
+        }) {
+            self.place.restore_ended(self.id).await;
+        }
+        Ok(())
+    }
+
     async fn undo(&self, original: Uuid) -> Result<ScopePick, ApiError> {
+        if let Some(pick) = self.resume_pick(true).await? {
+            return Ok(pick);
+        }
         let a = self.access.store(self.edge, self.id).await?;
         let record = &a.store.value;
         let expected = self
@@ -812,7 +911,8 @@ impl ScopedStore<'_> {
                 let mut p = skipped(self.id, "cancelled");
                 p.state = PickState::Cancelled;
                 p.reason = None;
-                self.write(&a, &p, AppAction::RestoreCancelled, |r| {
+                p.restore = Some(last.id);
+                self.write(&a, &p, AppAction::RestoreCancelled, None, |r| {
                     if !r
                         .last_restore
                         .as_ref()
@@ -825,7 +925,7 @@ impl ScopedStore<'_> {
                     Ok(())
                 })
                 .await?;
-                self.place.restore_ended(self.id).await;
+                self.end_cancelled(&p).await?;
                 Ok(p)
             }
             RestoreState::Done => {
@@ -844,6 +944,7 @@ impl ScopedStore<'_> {
                     state: PickState::Waiting,
                     reason: None,
                     restore: Some(id),
+                    keeper: None,
                 };
                 let ask = RestoreAsk {
                     id,
@@ -855,8 +956,17 @@ impl ScopedStore<'_> {
                     undoes: Some(last.id),
                     scope_restore: Some(self.job.id),
                 };
-                self.write(&a, &p, AppAction::RestoreUndone, |r| {
-                    r.begin_restore(&ask, now).map_err(begin_refused)
+                self.write(&a, &p, AppAction::RestoreUndone, None, |r| {
+                    if !r
+                        .last_restore
+                        .as_ref()
+                        .is_some_and(|l| l.id == last.id && l.state == RestoreState::Done)
+                    {
+                        return Err(conflict("The store has been restored again.")
+                            .with_reason("restored_again"));
+                    }
+                    r.begin_restore(&ask, self.edge.now())
+                        .map_err(begin_refused)
                 })
                 .await?;
                 self.drive(p, true).await
@@ -871,13 +981,15 @@ impl ScopedStore<'_> {
         a: &Acting,
         pick: &ScopePick,
         action: AppAction,
+        set: Option<&Versioned<SnapshotSet>>,
         mut apply: impl FnMut(&mut StoreRecord) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
         let caller = self.access.caller_now(self.edge).await?;
         let auth = knoggin_state::Users::guard(&caller.user);
         let worker = self.db.restore_guard(self.job).await.map_err(state_error)?;
         let detail = serde_json::json!({ "restore": pick.restore, "scopeRestore": self.job.id });
-        self.edge
+        let written = self
+            .edge
             .change_noted_with(
                 &a.store.value,
                 |_, _| {
@@ -893,11 +1005,12 @@ impl ScopedStore<'_> {
                 },
                 |r| {
                     self.access.check_record(r)?;
+                    r.drop_expired_set_keepers(self.edge.now());
                     apply(r)?;
                     Ok(())
                 },
                 |_, _| {
-                    Ok(vec![
+                    let mut writes = vec![
                         auth.clone(),
                         worker.clone(),
                         SnapshotScopes::pick_write(
@@ -905,11 +1018,30 @@ impl ScopedStore<'_> {
                             pick,
                             Some(self.edge.now().saturating_add(30 * MILLIS_PER_DAY)),
                         )?,
-                    ])
+                    ];
+                    writes.extend(set.map(SnapshotScopes::set_guard));
+                    Ok(writes)
                 },
             )
-            .await?;
-        Ok(())
+            .await;
+        match written {
+            Ok(_) => Ok(()),
+            Err(e) if matches!(e.code, Code::Unavailable | Code::Internal) => {
+                // A failed reply can follow a committed transaction. Leave the job
+                // resumable if we cannot confirm this exact child and its outcome.
+                if self
+                    .db
+                    .pick(self.job.id, self.id)
+                    .await
+                    .is_ok_and(|stored| stored.as_ref() == Some(pick))
+                {
+                    Ok(())
+                } else {
+                    Err(e.with_reason("restore_write_unconfirmed"))
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     async fn drive(&self, mut pick: ScopePick, eager: bool) -> Result<ScopePick, ApiError> {

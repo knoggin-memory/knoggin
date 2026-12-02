@@ -81,6 +81,7 @@ impl RouterPlace {
         self.fleet
             .status(id, peer, None, STATUS_LIMIT)
             .await
+            .filter(|status| status.slot == Some(slot) && status.generation == Some(l.generation))
             .map(Some)
             .ok_or_else(|| ApiError::unavailable(2))
     }
@@ -222,28 +223,26 @@ impl SnapshotPlace for RouterPlace {
 
     async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError> {
         let record = self.record(store).await?;
-        let Some(lease) = self
-            .fleet
-            .leases
-            .get(record.slot())
-            .await
-            .map_err(db_error)?
-            .filter(|l| l.value.state == LeaseState::Warm)
-        else {
-            return Ok(false);
-        };
-        let l = &lease.value;
-        let (Some(id), Some(peer)) = (
-            l.container_id,
-            peer_of(l.address.as_deref(), l.cert_sha256.as_deref()),
-        ) else {
-            return Ok(false);
-        };
-        Ok(self
-            .fleet
-            .status(id, peer, None, STATUS_LIMIT)
-            .await
-            .is_some_and(|s| s.stores.iter().any(|r| r.store_id == store && r.unsaved)))
+        for slot in self.slots(&record).await? {
+            let Some(status) = self.store_status(slot).await? else {
+                continue;
+            };
+            if status
+                .stores
+                .iter()
+                .any(|r| r.store_id == store && r.unsaved)
+            {
+                return Ok(true);
+            }
+            if status.opening.contains(&store) {
+                return Err(ApiError::unavailable(2));
+            }
+        }
+        let after = self.record(store).await?;
+        if record.slot() != after.slot() || record.holder != after.holder {
+            return Err(ApiError::unavailable(2));
+        }
+        Ok(false)
     }
 
     async fn is_open(&self, store: StoreId) -> Result<bool, ApiError> {

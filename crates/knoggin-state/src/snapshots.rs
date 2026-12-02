@@ -8,7 +8,7 @@ use knoggin_core::{Sensitive, StoreId, UserId, snapshot::HOUR_MS, time::MILLIS_P
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::record::{Actor, Newest, Record, Versioned, cond_of, decode, decode_plain};
+use crate::record::{Actor, Keeper, Newest, Record, Versioned, cond_of, decode, decode_plain};
 use crate::{Cond, FieldKeys, StateDb, StateError, Write, keys, typed};
 
 /// The scope recorded by a set or restore.
@@ -69,10 +69,17 @@ pub struct SnapshotSet {
     pub state: SetState,
     /// Number of stores that have a point.
     pub stores: u64,
-    /// Store IDs whose operation failed.
+    /// Store IDs saved by older set writers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failed: Vec<StoreId>,
-    /// Number of failed stores, including ones beyond the returned sample.
+    /// Number of failed stores.
     pub failed_count: u64,
+    /// The current operation's failure rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_run: Option<Uuid>,
+    /// The requested keep mode until capture or editing has finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_keep: Option<bool>,
 }
 
 impl Record for SnapshotSet {
@@ -85,6 +92,17 @@ impl SnapshotSet {
         self.state != SetState::Done && now_ms.saturating_sub(self.changed_ms) < 5 * 60_000
     }
 }
+
+/// A single failed store in a set operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetFailure {
+    /// The store that could not be changed.
+    pub store: StoreId,
+    /// The reason the operation was refused.
+    pub reason: String,
+}
+
+impl Record for SetFailure {}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct SetGate {
@@ -175,7 +193,7 @@ pub struct ScopeRestore {
     pub preview: Option<Uuid>,
     /// The execution this job undoes.
     pub undoes: Option<Uuid>,
-    /// The first execution of this preview, also used for safe retries.
+    /// The execution of this preview or the undo of this execution.
     pub execution: Option<Uuid>,
     /// The current worker's fence, replaced if it stops heartbeating.
     pub worker: Uuid,
@@ -228,6 +246,9 @@ pub struct ScopePick {
     pub reason: Option<String>,
     /// The restore written to this store.
     pub restore: Option<Uuid>,
+    /// The exact keeper that authorized a set pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keeper: Option<Keeper>,
 }
 
 impl Record for ScopePick {}
@@ -263,6 +284,44 @@ impl SnapshotScopes {
     /// The state database and its field keys.
     pub fn new(db: Arc<dyn StateDb>, fields: Arc<FieldKeys>) -> Self {
         Self { db, fields }
+    }
+
+    /// Store IDs that may still have a keeper, including stores pending deletion.
+    pub async fn cleanup_stores(&self, scope: SnapshotScope) -> Result<Vec<StoreId>, StateError> {
+        let mut ids = Vec::new();
+        match scope {
+            SnapshotScope::User(user) => {
+                for item in typed::read_all(&*self.db, &keys::user_stores(user), "").await? {
+                    ids.push(store_id(&item.sk)?);
+                }
+            }
+            SnapshotScope::Server => {
+                // The store ID index does not move when the owner changes.
+                let mut after: Option<(String, String)> = None;
+                loop {
+                    let page = self
+                        .db
+                        .scan(
+                            after.as_ref().map(|(pk, sk)| (pk.as_str(), sk.as_str())),
+                            100,
+                        )
+                        .await?;
+                    for item in &page {
+                        if item.sk == keys::ONE
+                            && let Some(id) = item.pk.strip_prefix(keys::STORE_PREFIX)
+                        {
+                            ids.push(store_id(id)?);
+                        }
+                    }
+                    if page.len() < 100 {
+                        break;
+                    }
+                    after = page.into_iter().last().map(|item| (item.pk, item.sk));
+                }
+            }
+        }
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     /// The live sets of a scope.
@@ -343,20 +402,21 @@ impl SnapshotScopes {
         Err(StateError::Unavailable("The set list kept changing".into()).into())
     }
 
+    fn set_expiry(set: &SnapshotSet) -> Option<i64> {
+        match set.state {
+            SetState::Running if !set.kept && set.pending_keep != Some(true) => {
+                Some(set.until_ms.max(set.at_ms.saturating_add(HOUR_MS)))
+            }
+            SetState::Done if !set.kept => Some(set.until_ms),
+            _ => None,
+        }
+    }
+
     fn set_write(
         &self,
         set: &SnapshotSet,
         previous: Option<&Versioned<SnapshotSet>>,
     ) -> Result<Write, StateError> {
-        // A stale creation remains visible long enough to inspect or remove. Edits retain
-        // the record until retried, even if the original retention date has passed.
-        let expires = match set.state {
-            SetState::Running if !set.kept => {
-                Some(set.until_ms.max(set.at_ms.saturating_add(HOUR_MS)))
-            }
-            SetState::Done if !set.kept => Some(set.until_ms),
-            _ => None,
-        };
         typed::put(
             Some(&self.fields),
             keys::snapshot_sets(set.scope),
@@ -364,7 +424,7 @@ impl SnapshotScopes {
             set,
             previous,
             cond_of(previous),
-            expires,
+            Self::set_expiry(set),
         )
     }
 
@@ -380,8 +440,125 @@ impl SnapshotScopes {
         Ok(after)
     }
 
+    /// Saves a bounded batch of failures with its set's progress.
+    pub async fn save_set_batch(
+        &self,
+        set: &SnapshotSet,
+        previous: &Versioned<SnapshotSet>,
+        failures: &[SetFailure],
+    ) -> Result<Versioned<SnapshotSet>, StateError> {
+        let header = self.set_write(set, Some(previous))?;
+        let after = typed::after_put(set.clone(), &header, Some(previous.version));
+        let mut writes = vec![header];
+        let run = set
+            .failure_run
+            .ok_or(StateError::Invalid("missing set operation"))?;
+        for failure in failures {
+            writes.push(typed::put(
+                None,
+                keys::set_failures(set.scope),
+                format!("{}/{run}/{}", set.id, failure.store),
+                failure,
+                None,
+                Cond::Any,
+                after.expires_ms,
+            )?);
+        }
+        self.db.write(writes).await?;
+        Ok(after)
+    }
+
+    /// A page of failures from the set's most recent operation.
+    pub async fn set_failures(
+        &self,
+        set: &SnapshotSet,
+        after: Option<StoreId>,
+        limit: usize,
+    ) -> Result<Vec<SetFailure>, StateError> {
+        let Some(run) = set.failure_run else {
+            let mut failed = set.failed.clone();
+            failed.sort_unstable();
+            return Ok(failed
+                .into_iter()
+                .filter(|id| after.is_none_or(|a| *id > a))
+                .take(limit)
+                .map(|store| SetFailure {
+                    store,
+                    reason: "unknown".into(),
+                })
+                .collect());
+        };
+        let prefix = format!("{}/{run}/", set.id);
+        let cursor = after.map(|id| format!("{prefix}{id}"));
+        self.db
+            .query(
+                &keys::set_failures(set.scope),
+                &prefix,
+                limit,
+                cursor.as_deref(),
+            )
+            .await?
+            .into_iter()
+            .map(|item| decode_plain(item).map(|record: Versioned<SetFailure>| record.value))
+            .collect()
+    }
+
+    /// Clears an obsolete operation's failure rows while the new worker holds the set.
+    pub async fn clear_set_failures(
+        &self,
+        current: &Versioned<SnapshotSet>,
+        old: Uuid,
+    ) -> Result<(), StateError> {
+        self.change_failure_rows(current, &format!("{}/{old}/", current.value.id), None)
+            .await
+    }
+
+    /// Finishes the operation and applies the set's deadline to its outcome rows.
+    pub async fn finish_set(
+        &self,
+        set: &SnapshotSet,
+        current: &Versioned<SnapshotSet>,
+    ) -> Result<Versioned<SnapshotSet>, StateError> {
+        if let Some(run) = set.failure_run
+            && let Some(expires) = Self::set_expiry(set)
+        {
+            self.change_failure_rows(current, &format!("{}/{run}/", set.id), Some(expires))
+                .await?;
+        }
+        self.save_set(set, current).await
+    }
+
+    async fn change_failure_rows(
+        &self,
+        current: &Versioned<SnapshotSet>,
+        prefix: &str,
+        expires: Option<i64>,
+    ) -> Result<(), StateError> {
+        let pk = keys::set_failures(current.value.scope);
+        let limit = crate::MAX_WRITES - 1;
+        let mut cursor = None;
+        loop {
+            let rows = self.db.query(&pk, prefix, limit, cursor.as_deref()).await?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            cursor = rows.last().map(|i| i.sk.clone());
+            let mut writes = vec![Self::set_guard(current)];
+            writes.extend(rows.into_iter().map(|item| {
+                let cond = Cond::Version(item.version);
+                match expires {
+                    Some(expires) => Write::put(item.expiring(Some(expires)), cond),
+                    None => Write::delete(item.pk, item.sk, cond),
+                }
+            }));
+            self.db.write(writes).await?;
+        }
+    }
+
     /// Removes the set after its keeper entries have been removed.
     pub async fn remove_set(&self, set: &Versioned<SnapshotSet>) -> Result<(), StateError> {
+        self.change_failure_rows(set, &format!("{}/", set.value.id), None)
+            .await?;
         self.db
             .write(vec![Write::delete(
                 keys::snapshot_sets(set.value.scope),
@@ -431,11 +608,13 @@ impl SnapshotScopes {
         job: &ScopeRestore,
         previous: Option<&Versioned<ScopeRestore>>,
     ) -> Result<Write, StateError> {
-        let expires = if job.dry_run {
+        let expires = if job.execution.is_some() {
+            job.heartbeat_ms.saturating_add(30 * MILLIS_PER_DAY)
+        } else if job.dry_run {
             job.at_ms.saturating_add(HOUR_MS)
         } else {
             job.finished_ms
-                .unwrap_or(job.heartbeat_ms)
+                .unwrap_or(job.at_ms)
                 .saturating_add(30 * MILLIS_PER_DAY)
         };
         typed::put(
@@ -461,18 +640,68 @@ impl SnapshotScopes {
         Ok(after)
     }
 
-    /// Creates one execution and associates it with the preview in the same write.
-    pub async fn start_restore(
+    /// Retains an immutable source plan for a confirmed run or undo. Each page is fenced
+    /// against the source changing while its rows are copied to the longer lifetime.
+    pub async fn retain_restore_picks(
         &self,
-        preview: &Versioned<ScopeRestore>,
+        source: &Versioned<ScopeRestore>,
+        now_ms: i64,
+    ) -> Result<Versioned<ScopeRestore>, StateError> {
+        let mut cursor = None;
+        let part = keys::restore_picks(source.value.id);
+        let limit = crate::MAX_WRITES - 1;
+        let expires = now_ms.saturating_add(30 * MILLIS_PER_DAY);
+        // Retain the source first so account erasure can find its results even if
+        // preparation stops before the follow-up is linked.
+        let source = if source.expires_ms.is_some_and(|current| current < expires) {
+            let Write::Put { item, cond } = Self::job_write(&source.value, Some(source))? else {
+                return Err(StateError::Internal);
+            };
+            let header = Write::put(item.expiring(Some(expires)), cond);
+            let after = typed::after_put(source.value.clone(), &header, Some(source.version));
+            self.db.write(vec![header]).await?;
+            after
+        } else {
+            source.clone()
+        };
+        loop {
+            let rows = self.db.query(&part, "", limit, cursor.as_deref()).await?;
+            let n = rows.len();
+            if n == 0 {
+                break;
+            }
+            cursor = rows.last().map(|item| item.sk.clone());
+            let mut writes = vec![Write::check(
+                keys::scope_restores(source.value.scope),
+                source.value.id.to_string(),
+                source.cond(),
+            )];
+            writes.extend(rows.into_iter().map(|item| {
+                let cond = Cond::Version(item.version);
+                let deadline = item.expires_ms.unwrap_or(expires).max(expires);
+                Write::put(item.expiring(Some(deadline)), cond)
+            }));
+            self.db.write(writes).await?;
+            if n < limit {
+                break;
+            }
+        }
+        Ok(source)
+    }
+
+    /// Creates one follow-up and links it to its source in the same write.
+    pub async fn start_followup(
+        &self,
+        source: &Versioned<ScopeRestore>,
         run: &ScopeRestore,
     ) -> Result<Versioned<ScopeRestore>, StateError> {
-        let mut confirmed = preview.value.clone();
+        let mut confirmed = source.value.clone();
         confirmed.execution = Some(run.id);
+        confirmed.heartbeat_ms = run.at_ms;
         let w = Self::job_write(run, None)?;
         let after = typed::after_put(run.clone(), &w, None);
         self.db
-            .write(vec![Self::job_write(&confirmed, Some(preview))?, w])
+            .write(vec![Self::job_write(&confirmed, Some(source))?, w])
             .await?;
         Ok(after)
     }
@@ -594,6 +823,12 @@ impl SnapshotScopes {
     }
 }
 
+fn store_id(id: &str) -> Result<StoreId, StateError> {
+    id.parse()
+        .map(StoreId::from_uuid)
+        .map_err(|_| StateError::Corrupt("a store ID"))
+}
+
 /// Erases a user scope's sets, jobs and per-store results without opening field-sealed data.
 pub(crate) async fn erase_user_scope(db: &dyn StateDb, user: UserId) -> Result<(), StateError> {
     async fn clear(db: &dyn StateDb, part: &str) -> Result<(), StateError> {
@@ -616,5 +851,6 @@ pub(crate) async fn erase_user_scope(db: &dyn StateDb, user: UserId) -> Result<(
         clear(db, &keys::restore_picks(&job.sk)).await?;
     }
     clear(db, &jobs).await?;
+    clear(db, &keys::set_failures(user)).await?;
     clear(db, &keys::snapshot_sets(user)).await
 }

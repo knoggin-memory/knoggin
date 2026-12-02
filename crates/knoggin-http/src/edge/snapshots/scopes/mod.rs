@@ -7,7 +7,7 @@ pub(crate) mod sets;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt, stream};
 use knoggin_state::record::StoreKind;
 use knoggin_state::snapshots::{
     JobState, PickState, ScopePick, ScopeRestore, ScopeTarget, SnapshotScope, SnapshotScopes,
@@ -166,8 +166,9 @@ impl ScopeAccess {
                 conflict("Restore the shared app from its own screen.").with_reason("shared")
             );
         }
-        let a = edge.acting(&caller, id, Act::Manage).await?;
+        let mut a = edge.acting(&caller, id, Act::Manage).await?;
         self.check_record(&a.store.value)?;
+        a.operator = self.operator();
         Ok(a)
     }
 
@@ -335,10 +336,10 @@ async fn list(edge: EdgeState, access: ScopeAccess) -> Answer {
         StatusCode::OK,
         &ScopeSnapshots {
             items: stream::iter(items)
-                .map(|s| sets::view(&edge, &access, s.value))
+                .map(|s| sets::view(&edge, &access, s.value, None))
                 .buffered(BATCH)
-                .collect()
-                .await,
+                .try_collect()
+                .await?,
             restores,
             stores,
         },
@@ -428,19 +429,23 @@ pub(crate) async fn account_new(
 }
 
 #[utoipa::path(get, path = "/v1/account/snapshots/{setId}", tag = "snapshots",
-    params(("setId" = Uuid, Path)),
+    params(("setId" = Uuid, Path), ("failureCursor" = Option<Uuid>, Query)),
     responses((status = 200, body = sets::SetView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
 pub(crate) async fn account_set(
     State(edge): Edge,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
-    q: QueryMap,
+    mut q: QueryMap,
 ) -> Answer {
+    let cursor = q
+        .text("failureCursor")?
+        .map(|id| parse_id("failureCursor", &id).map(StoreId::from_uuid))
+        .transpose()?;
     q.finish()?;
     let scope = SnapshotScope::User(c.user.value.id);
     let access = ScopeAccess::new(&edge, c, scope, false)?;
     let id = parse_id("setId", &id)?;
-    sets::get_set(edge, access, id).await
+    sets::get_set(edge, access, id, cursor).await
 }
 
 #[utoipa::path(patch, path = "/v1/account/snapshots/{setId}", tag = "snapshots",
@@ -558,19 +563,23 @@ pub(crate) async fn user_new(
 }
 
 #[utoipa::path(get, path = "/v1/users/{user}/snapshots/{setId}", tag = "snapshots",
-    params(("user" = Uuid, Path), ("setId" = Uuid, Path)),
+    params(("user" = Uuid, Path), ("setId" = Uuid, Path), ("failureCursor" = Option<Uuid>, Query)),
     responses((status = 200, body = sets::SetView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
 pub(crate) async fn user_set(
     State(edge): Edge,
     Extension(c): Extension<Caller>,
     Path((user, id)): Path<(String, String)>,
-    q: QueryMap,
+    mut q: QueryMap,
 ) -> Answer {
+    let cursor = q
+        .text("failureCursor")?
+        .map(|id| parse_id("failureCursor", &id).map(StoreId::from_uuid))
+        .transpose()?;
     q.finish()?;
     let scope = SnapshotScope::User(UserId::from_uuid(parse_id("user", &user)?));
     let access = ScopeAccess::new(&edge, c, scope, true)?;
     let id = parse_id("setId", &id)?;
-    sets::get_set(edge, access, id).await
+    sets::get_set(edge, access, id, cursor).await
 }
 
 #[utoipa::path(patch, path = "/v1/users/{user}/snapshots/{setId}", tag = "snapshots",
@@ -686,19 +695,23 @@ pub(crate) async fn server_new(
 }
 
 #[utoipa::path(get, path = "/v1/admin/snapshots/{setId}", tag = "snapshots",
-    params(("setId" = Uuid, Path)),
+    params(("setId" = Uuid, Path), ("failureCursor" = Option<Uuid>, Query)),
     responses((status = 200, body = sets::SetView), (status = "default", body = crate::edge::openapi::ErrorEnvelope)))]
 pub(crate) async fn server_set(
     State(edge): Edge,
     Extension(c): Extension<Caller>,
     Path(id): Path<String>,
-    q: QueryMap,
+    mut q: QueryMap,
 ) -> Answer {
+    let cursor = q
+        .text("failureCursor")?
+        .map(|id| parse_id("failureCursor", &id).map(StoreId::from_uuid))
+        .transpose()?;
     q.finish()?;
     let scope = SnapshotScope::Server;
     let access = ScopeAccess::new(&edge, c, scope, true)?;
     let id = parse_id("setId", &id)?;
-    sets::get_set(edge, access, id).await
+    sets::get_set(edge, access, id, cursor).await
 }
 
 #[utoipa::path(patch, path = "/v1/admin/snapshots/{setId}", tag = "snapshots",
