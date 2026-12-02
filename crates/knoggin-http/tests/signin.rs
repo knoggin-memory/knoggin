@@ -5227,7 +5227,7 @@ async fn sharing_settles_private_keeps_atomically_and_preserves_other_holds_thro
     assert_eq!(added.status, StatusCode::CREATED, "{}", added.json);
     let alice_id = id_of(&s, &alice).await;
     let handed = s.hand_over(&bob, &app, &alice_id, false).await;
-    assert_eq!(handed.status, StatusCode::OK, "{}", handed.json);
+    assert_eq!(handed.status, StatusCode::NO_CONTENT, "{}", handed.json);
     let released = s
         .cookie(&bob, Method::PATCH, &private, Some(json!({"kept": false})))
         .await;

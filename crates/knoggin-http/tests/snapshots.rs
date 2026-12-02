@@ -3878,7 +3878,34 @@ async fn refused_keep_is_not_kept_and_failed_names_are_pageable() {
             .await
             .unwrap();
     }
-    let set = take_set(&env, false).await;
+    // Wait on the header before asking the API to resolve the names in its first page.
+    use knoggin_state::snapshots::{SetState, SnapshotScope, SnapshotScopes};
+    let taken = scope_call(
+        &env,
+        Method::POST,
+        "snapshots",
+        Some(json!({"keep": false})),
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::ACCEPTED, "{}", taken.json);
+    let id = taken.json["id"].as_str().unwrap().parse().unwrap();
+    let scopes = SnapshotScopes::new(env.db.clone(), env.fields.clone());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = scopes
+                .set(SnapshotScope::User(env.user), id)
+                .await
+                .unwrap()
+                .unwrap();
+            if current.value.state == SetState::Done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let set = finished_scope(&env, "snapshots", &taken.json["id"]).await;
     assert_eq!(set["failed"], 101, "{set}");
     assert_eq!(set["failedStores"].as_array().unwrap().len(), 100);
     let path = format!("snapshots/{}", set["id"].as_str().unwrap());
