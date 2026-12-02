@@ -148,6 +148,10 @@ impl SnapshotPlace for HookedPlace {
         self.inner.unsaved(store).await
     }
 
+    async fn is_open(&self, store: StoreId) -> Result<bool, ApiError> {
+        self.inner.is_open(store).await
+    }
+
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
         if verb == StoreVerb::Save {
             self.saves.fetch_add(1, Ordering::SeqCst);

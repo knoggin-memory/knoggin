@@ -795,3 +795,55 @@ fn restore_brings_back_a_store_whose_newest_snapshot_cannot_be_read() {
     );
     assert_eq!(memories(&home, Some(&app)), ["first"]);
 }
+
+#[test]
+fn snapshot_sets_and_restore_all_from_the_command_line() {
+    let home = Home::new();
+    let _d = home.daemon();
+    let write = |summary: &str| {
+        let r = home.sock(
+            "POST",
+            "/v1/memories",
+            &[],
+            Some(&json!({ "summary": summary })),
+        );
+        assert_eq!(r.status, 201);
+    };
+    write("one");
+    let set = home.json(&["snapshots", "now", "--all", "--name", "Before cleanup"]);
+    let id = set["id"].as_str().unwrap();
+    assert_eq!(set["stores"], 1);
+    assert_eq!(set["kept"], false);
+    let list = home.json(&["snapshots", "list", "--all"]);
+    assert_eq!(list["items"][0]["name"], "Before cleanup");
+    assert_eq!(home.json(&["snapshots", "keep", id, "--all"])["kept"], true);
+    assert_eq!(
+        home.json(&["snapshots", "release", id, "--all"])["kept"],
+        false
+    );
+    assert_eq!(
+        home.json(&["snapshots", "rename", id, "--all", "--name", "Earlier"])["name"],
+        "Earlier"
+    );
+
+    write("two");
+    let dry = home.json(&["restore", id, "--all", "--dry-run"]);
+    assert_eq!(dry["target"]["set"], id);
+    assert_eq!(dry["totals"]["ready"], 1);
+    let refusal = home.run(&["restore", id, "--all"]);
+    assert_eq!(refusal.code, 1);
+    assert!(refusal.stdout.contains("Nothing was restored."));
+    let done = home.json(&["restore", id, "--all", "--yes"]);
+    assert_eq!(done["totals"]["restored"], 1);
+    let undo = home.json(&["restore", "--all", "--undo"]);
+    assert_eq!(undo["undoes"], done["id"]);
+    assert_eq!(undo["totals"]["restored"], 1);
+    assert_eq!(
+        home.json(&["snapshots", "delete", id, "--all"])["deleted"],
+        id
+    );
+    assert_eq!(
+        home.json(&["snapshots", "list", "--all"])["items"],
+        json!([])
+    );
+}

@@ -55,6 +55,15 @@ pub(crate) fn store_events(store: impl Display) -> String {
 pub(crate) fn snapshot_texts(store: impl Display) -> String {
     format!("snapshots#{store}")
 }
+pub(crate) fn snapshot_sets(scope: impl Display) -> String {
+    format!("snapshot-sets#{scope}")
+}
+pub(crate) fn scope_restores(scope: impl Display) -> String {
+    format!("restores#{scope}")
+}
+pub(crate) fn restore_picks(restore: impl Display) -> String {
+    format!("restore-picks#{restore}")
+}
 pub(crate) fn session(hash: &str) -> String {
     format!("session#{hash}")
 }

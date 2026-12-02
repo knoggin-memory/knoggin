@@ -245,3 +245,63 @@ test('a crafted store link builds no request, folds belong to their store, and s
   await ask.getByRole('button', { name: 'Cancel' }).click();
   expect(asked.filter((p) => p.includes('/v1/stores/') && !p.startsWith(`/v1/stores/${A}`) && !p.startsWith(`/v1/stores/${B}`) && /\/snapshots|\/restore/.test(p))).toEqual([]);
 });
+
+test('scope restore previews a set and requires the exact confirmation', async ({ page }) => {
+  test.setTimeout(120_000);
+  const d = daemon();
+  const appName = `Scope notes ${run}`;
+  const app = (await api<{ id: string }>(d, 'POST', '/v1/stores', { name: appName })).body.id;
+  const headers = { 'Knoggin-Store': app };
+  await api(d, 'POST', '/v1/memories', { summary: `Before the set ${run}` }, headers);
+  const newest = async () => (await api<List>(d, 'GET', `/v1/stores/${app}/snapshots`)).body.items[0]?.id;
+  await expect.poll(newest, { timeout: 20_000 }).toBeTruthy();
+  const before = await newest();
+  const after = `After the set ${run}`;
+
+  await open(page, `/snapshots?store=${app}`);
+  const scope = page.getByRole('group', { name: 'Snapshot scope' });
+  await expect(scope.getByRole('button', { name: 'Whole server' })).toHaveCount(0);
+  await scope.getByRole('button', { name: 'All my stores' }).click();
+  const stores = page.getByRole('region', { name: 'Stores' });
+  await expect(stores.getByRole('link', { name: appName })).toHaveAttribute('href', `/snapshots?store=${app}`);
+  await page.getByRole('button', { name: 'Snapshot now' }).click();
+  const take = page.getByRole('dialog', { name: 'Snapshot now' });
+  const setName = `Before the changes ${run}`;
+  await take.getByLabel('Name').fill(setName);
+  await take.getByRole('button', { name: 'Snapshot now' }).click();
+  await expect(take).toBeHidden();
+  const sets = page.getByRole('region', { name: 'Snapshots of all stores' });
+  await expect(sets.getByText(setName)).toBeVisible();
+  await expect(sets.getByText('Taking snapshots…')).toHaveCount(0);
+
+  await api(d, 'POST', '/v1/memories', { summary: after }, headers);
+  await expect.poll(newest, { timeout: 20_000 }).not.toBe(before);
+  await page.getByRole('button', { name: 'Restore to a time…' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Restore to a time' });
+  await expect(dialog.getByLabel('Date and time')).toHaveAttribute('min', /T/);
+  await expect(dialog.getByRole('button', { name: 'Preview' })).toBeDisabled();
+  await dialog.getByLabel('Snapshot set').selectOption({ label: setName });
+  await dialog.getByRole('button', { name: 'Preview' }).click();
+  const preview = dialog.getByRole('table', { name: 'Restore preview' });
+  await expect(preview.getByRole('row', { name: new RegExp(appName) })).toBeVisible();
+  await dialog.getByRole('button', { name: 'Continue' }).click();
+
+  const confirmation = dialog.getByRole('textbox', { name: 'Type restore to confirm' });
+  const apply = dialog.getByRole('button', { name: 'Restore 1 store', exact: true });
+  await expect(apply).toBeDisabled();
+  await confirmation.fill('Restore');
+  await expect(apply).toBeDisabled();
+  await confirmation.fill('restore ');
+  await expect(apply).toBeDisabled();
+  await confirmation.fill('restore');
+  await expect(apply).toBeEnabled();
+  await apply.click();
+  await expect(dialog).toBeHidden();
+  const results = page.getByRole('region', { name: 'Restores' });
+  await expect(results.getByText(/1 restored · 0 waiting .* 0 failed/).last()).toBeVisible({ timeout: 25_000 });
+  const summaries = async () => (await api<Memories>(d, 'GET', '/v1/memories', undefined, headers)).body.items.map((m) => m.summary);
+  await expect.poll(summaries).not.toContain(after);
+  await results.getByRole('button', { name: 'Undo restore' }).click();
+  await page.getByRole('alertdialog', { name: 'Undo restore?' }).getByRole('button', { name: 'Undo restore' }).click();
+  await expect.poll(summaries, { timeout: 25_000 }).toContain(after);
+});

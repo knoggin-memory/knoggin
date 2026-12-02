@@ -29,6 +29,9 @@ use uuid::Uuid;
 use crate::launcher::{LaunchHandle, Launcher};
 use crate::storage::{ObjectStorage, SignedRequest, StorageError, names};
 
+mod scopes;
+pub use scopes::ScopeOperation;
+
 /// How long `restore` waits for the owner's lease to be parked.
 pub const RESTORE_WAIT: Duration = Duration::from_secs(150);
 
@@ -138,6 +141,7 @@ pub struct Admin {
     pub storage: Arc<dyn ObjectStorage>,
     /// The time.
     pub clock: Clock,
+    scopes: knoggin_state::snapshots::SnapshotScopes,
 }
 
 impl std::fmt::Debug for Admin {
@@ -165,6 +169,7 @@ impl Admin {
         clock: Clock,
     ) -> Self {
         Self {
+            scopes: knoggin_state::snapshots::SnapshotScopes::new(db.clone(), fields.clone()),
             stores: Stores::new(db.clone(), fields.clone()),
             members: Members::new(db.clone(), fields),
             db,
@@ -188,12 +193,24 @@ impl Admin {
         decide: impl FnMut(&mut StoreRecord) -> Result<R, AdminError>,
         events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent>,
     ) -> Result<R, AdminError> {
+        self.update_with_notes(user, store, decide, events, Vec::new())
+            .await
+    }
+
+    async fn update_with_notes<R>(
+        &self,
+        user: UserId,
+        store: StoreId,
+        decide: impl FnMut(&mut StoreRecord) -> Result<R, AdminError>,
+        events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent>,
+        extra: Vec<knoggin_state::Write>,
+    ) -> Result<R, AdminError> {
         let noted = Mutex::new(Vec::new());
         let (done, _) = self
             .stores
             .update_with(user, store, decide, |old, new| {
                 let found = events(&old.value, new);
-                let writes = if old.value.shared || new.shared {
+                let mut writes = if old.value.shared || new.shared {
                     found
                         .iter()
                         .map(|e| self.members.event_write(store, e))
@@ -201,6 +218,7 @@ impl Admin {
                 } else {
                     Vec::new()
                 };
+                writes.extend(extra.iter().cloned());
                 *noted.lock().unwrap_or_else(PoisonError::into_inner) = found;
                 Ok(writes)
             })

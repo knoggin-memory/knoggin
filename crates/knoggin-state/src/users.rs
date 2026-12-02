@@ -59,6 +59,12 @@ impl Users {
         read(&*self.db, Some(&self.keys), &keys::user(id), ONE).await
     }
 
+    /// Requires the user's record, including deletion and administrator identity, to
+    /// still be as read when a background operation writes another record.
+    pub fn guard(user: &Versioned<User>) -> Write {
+        Write::check(keys::user(user.value.id), ONE, user.cond())
+    }
+
     /// The user of a sign-in identity, through the sign-in index.
     pub async fn find(
         &self,

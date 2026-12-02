@@ -1,0 +1,976 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use knoggin_state::snapshots::ScopeTotals;
+
+use super::*;
+
+const HEARTBEAT_MS: i64 = 10_000;
+const INTERRUPTED_MS: i64 = 60_000;
+
+#[derive(Deserialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ScopeRestoreRequest {
+    #[ts(optional)]
+    set: Option<Uuid>,
+    #[ts(optional)]
+    at: Option<Timestamp>,
+    #[ts(optional)]
+    dry_run: Option<bool>,
+    #[ts(optional)]
+    preview: Option<Uuid>,
+    #[ts(optional)]
+    undo_forgets: Option<bool>,
+}
+
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScopeRestoreTarget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    set: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    at: Option<Timestamp>,
+}
+
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScopeRestoreTotals {
+    stores: u64,
+    restored: u64,
+    waiting: u64,
+    ready: u64,
+    unchanged: u64,
+    skipped: u64,
+    skipped_by_reason: BTreeMap<String, u64>,
+    failed: u64,
+}
+
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScopeRestoreStore {
+    store_id: StoreId,
+    name: String,
+    snapshot: Option<RestorePick>,
+    state: &'static str,
+    reason: Option<String>,
+    brings_back_forgotten: bool,
+}
+
+#[derive(Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+#[schema(as = ScopeRestore)]
+#[ts(rename = "ScopeRestore")]
+pub(crate) struct JobView {
+    id: Uuid,
+    scope: SnapshotScopeView,
+    target: ScopeRestoreTarget,
+    dry_run: bool,
+    /// `running`, `done`, `failed` or `interrupted`.
+    state: &'static str,
+    reason: Option<&'static str>,
+    requested_by: WhoView,
+    requested_at: Timestamp,
+    finished_at: Option<Timestamp>,
+    undoes: Option<Uuid>,
+    preview: Option<Uuid>,
+    brings_back_forgotten: bool,
+    totals: ScopeRestoreTotals,
+    stores: Vec<ScopeRestoreStore>,
+    next_cursor: Option<StoreId>,
+}
+
+pub(super) fn view(
+    edge: &EdgeState,
+    access: &ScopeAccess,
+    job: &ScopeRestore,
+    stores: Vec<ScopeRestoreStore>,
+    next_cursor: Option<StoreId>,
+) -> JobView {
+    let totals = &job.totals;
+    JobView {
+        id: job.id,
+        scope: job.scope.into(),
+        target: match job.target {
+            ScopeTarget::At(at) => ScopeRestoreTarget {
+                at: Some(Timestamp::from_millis(at)),
+                set: None,
+            },
+            ScopeTarget::Set(set) => ScopeRestoreTarget {
+                at: None,
+                set: Some(set),
+            },
+        },
+        dry_run: job.dry_run,
+        state: match job.state {
+            JobState::Running if interrupted(job, edge.now()) => "interrupted",
+            JobState::Running => "running",
+            JobState::Done => "done",
+            JobState::Failed => "failed",
+        },
+        reason: (job.state == JobState::Failed).then_some("job_failed"),
+        requested_by: sets::who(edge, access, job.by),
+        requested_at: Timestamp::from_millis(job.at_ms),
+        finished_at: job.finished_ms.map(Timestamp::from_millis),
+        undoes: job.undoes,
+        preview: job.preview,
+        brings_back_forgotten: job.undo_forgets,
+        totals: ScopeRestoreTotals {
+            stores: totals.stores,
+            restored: totals.restored,
+            waiting: totals.waiting,
+            ready: totals.ready,
+            unchanged: totals.unchanged,
+            skipped: totals.skipped.values().sum(),
+            skipped_by_reason: totals.skipped.clone(),
+            failed: totals.failed,
+        },
+        stores,
+        next_cursor,
+    }
+}
+
+async fn load(
+    edge: &EdgeState,
+    access: &ScopeAccess,
+    id: Uuid,
+) -> Result<Versioned<ScopeRestore>, ApiError> {
+    db(edge)
+        .restore(access.scope, id)
+        .await
+        .map_err(state_error)?
+        .ok_or_else(|| ApiError::not_found("No such restore"))
+}
+
+fn interrupted(job: &ScopeRestore, now: i64) -> bool {
+    job.state == JobState::Running && now.saturating_sub(job.heartbeat_ms) >= INTERRUPTED_MS
+}
+
+fn make_job(
+    edge: &EdgeState,
+    access: &ScopeAccess,
+    target: ScopeTarget,
+    undo_forgets: bool,
+    dry_run: bool,
+) -> ScopeRestore {
+    let now = edge.now();
+    ScopeRestore {
+        id: Uuid::now_v7(),
+        scope: access.scope,
+        target,
+        at_ms: now,
+        by: access.actor(edge),
+        dry_run,
+        undo_forgets,
+        preview: None,
+        undoes: None,
+        execution: None,
+        worker: Uuid::now_v7(),
+        heartbeat_ms: now,
+        state: JobState::Running,
+        finished_ms: None,
+        totals: ScopeTotals::default(),
+    }
+}
+
+pub(super) async fn request(
+    edge: EdgeState,
+    access: ScopeAccess,
+    body: ScopeRestoreRequest,
+) -> Answer {
+    owner_only(&edge, &access.caller)?;
+    edge.place()?;
+    let target = match (body.set, body.at) {
+        (Some(id), None) => ScopeTarget::Set(id),
+        (None, Some(at)) => ScopeTarget::At(at.millis()),
+        _ => return Err(ApiError::invalid_argument("set", "send either set or at")),
+    };
+    let dry_run = body.dry_run.unwrap_or_default();
+    let undo_forgets = body.undo_forgets.unwrap_or_default();
+    let db = db(&edge);
+    let mut job = make_job(&edge, &access, target, undo_forgets, dry_run);
+
+    if dry_run {
+        if body.preview.is_some() {
+            return Err(ApiError::invalid_argument(
+                "preview",
+                "a preview cannot confirm another preview",
+            ));
+        }
+        if let ScopeTarget::Set(id) = target {
+            let set = db
+                .set(access.scope, id)
+                .await
+                .map_err(state_error)?
+                .ok_or_else(|| ApiError::not_found("No such snapshot set"))?;
+            if set.value.state != knoggin_state::snapshots::SetState::Done {
+                return Err(conflict("The snapshot set is still changing."));
+            }
+        }
+        access.check_target(&edge).await?;
+        let current = db.save_restore(&job, None).await.map_err(state_error)?;
+        if access.scope != SnapshotScope::Server {
+            let done = run(&edge, &access, current, Work::Preview).await?;
+            let mut picks = Vec::new();
+            loop {
+                let page = db
+                    .picks(
+                        done.value.id,
+                        picks.last().map(|p: &ScopePick| p.store),
+                        PAGE,
+                    )
+                    .await
+                    .map_err(state_error)?;
+                let n = page.len();
+                picks.extend(page);
+                if n < PAGE {
+                    break;
+                }
+            }
+            let stores = rows(&edge, &access, picks).await;
+            return json(
+                StatusCode::OK,
+                &view(&edge, &access, &done.value, stores, None),
+            );
+        }
+        start(&edge, &access, current, Work::Preview);
+        return json(
+            StatusCode::ACCEPTED,
+            &view(&edge, &access, &job, Vec::new(), None),
+        );
+    }
+
+    let id = body
+        .preview
+        .ok_or_else(|| ApiError::invalid_argument("preview", "preview the restore first"))?;
+    let mut preview = load(&edge, &access, id).await?;
+    if !preview.value.dry_run
+        || preview.value.state != JobState::Done
+        || preview.value.target != target
+        || preview.value.undo_forgets != undo_forgets
+        || preview.value.by != job.by
+        || edge.now().saturating_sub(preview.value.at_ms) >= HOUR_MS
+    {
+        return Err(ApiError::invalid_argument(
+            "preview",
+            "use a completed preview for this restore",
+        ));
+    }
+    access.check_target(&edge).await?;
+    job.preview = Some(id);
+    let current = loop {
+        if let Some(previous) = preview.value.execution {
+            let old = load(&edge, &access, previous).await?;
+            if !interrupted(&old.value, edge.now()) && old.value.state != JobState::Failed {
+                return json(
+                    StatusCode::ACCEPTED,
+                    &view(&edge, &access, &old.value, Vec::new(), None),
+                );
+            }
+            job = old.value.clone();
+            job.state = JobState::Running;
+            job.finished_ms = None;
+            job.heartbeat_ms = edge.now();
+            job.worker = Uuid::now_v7();
+            match db.save_restore(&job, Some(&old)).await {
+                Ok(resumed) => break resumed,
+                Err(StateError::Conflict) => continue,
+                Err(e) => return Err(state_error(e)),
+            }
+        }
+        match db.start_restore(&preview, &job).await {
+            Ok(created) => break created,
+            Err(StateError::Conflict) => preview = load(&edge, &access, id).await?,
+            Err(e) => return Err(state_error(e)),
+        }
+    };
+    start(&edge, &access, current, Work::Execute(id));
+    json(
+        StatusCode::ACCEPTED,
+        &view(&edge, &access, &job, Vec::new(), None),
+    )
+}
+
+pub(super) async fn undo(edge: EdgeState, access: ScopeAccess, id: Uuid) -> Answer {
+    owner_only(&edge, &access.caller)?;
+    edge.place()?;
+    let original = load(&edge, &access, id).await?;
+    if original.value.dry_run || original.value.state != JobState::Done {
+        return Err(conflict("This restore cannot be undone yet."));
+    }
+    let mut job = make_job(&edge, &access, original.value.target, false, false);
+    job.undoes = Some(id);
+    let db = db(&edge);
+    let current = db.save_restore(&job, None).await.map_err(state_error)?;
+    start(&edge, &access, current, Work::Undo(id));
+    json(
+        StatusCode::ACCEPTED,
+        &view(&edge, &access, &job, Vec::new(), None),
+    )
+}
+
+pub(super) async fn get_job(
+    edge: EdgeState,
+    access: ScopeAccess,
+    id: Uuid,
+    cursor: Option<String>,
+) -> Answer {
+    edge.place()?;
+    let mut job = load(&edge, &access, id).await?.value;
+    if job.dry_run && job.by != access.actor(&edge) {
+        return Err(ApiError::not_found("No such restore"));
+    }
+    let cursor = cursor
+        .as_deref()
+        .map(|s| parse_id("cursor", s).map(StoreId::from_uuid))
+        .transpose()?;
+    let db = db(&edge);
+    let mut picks = db.picks(id, cursor, PAGE + 1).await.map_err(state_error)?;
+    let next = if picks.len() > PAGE {
+        picks.truncate(PAGE);
+        picks.last().map(|p| p.store)
+    } else {
+        None
+    };
+    if job.totals.waiting > 0 {
+        job.totals = live_totals(&edge, id).await?;
+        for p in &mut picks {
+            refresh_pick(&edge, p).await;
+        }
+    }
+    let stores = rows(&edge, &access, picks).await;
+    json(StatusCode::OK, &view(&edge, &access, &job, stores, next))
+}
+
+async fn rows(
+    edge: &EdgeState,
+    access: &ScopeAccess,
+    picks: Vec<ScopePick>,
+) -> Vec<ScopeRestoreStore> {
+    stream::iter(picks)
+        .map(|p| async move {
+            let name = access.store_name(edge, p.store).await;
+            ScopeRestoreStore {
+                store_id: p.store,
+                name,
+                snapshot: p.point.and_then(Newest::name).map(|n| RestorePick {
+                    id: n.to_string(),
+                    taken_at: p.taken_ms.map(Timestamp::from_millis),
+                }),
+                state: match p.state {
+                    PickState::Ready => "ready",
+                    PickState::Unchanged => "unchanged",
+                    PickState::Skipped => "skipped",
+                    PickState::Waiting => "waiting",
+                    PickState::Done => "done",
+                    PickState::Cancelled => "cancelled",
+                    PickState::Failed => "failed",
+                },
+                reason: p.reason,
+                brings_back_forgotten: p.forgotten,
+            }
+        })
+        .buffered(BATCH)
+        .collect()
+        .await
+}
+
+async fn live_totals(edge: &EdgeState, job: Uuid) -> Result<ScopeTotals, ApiError> {
+    let db = db(edge);
+    let mut after = None;
+    let mut totals = ScopeTotals::default();
+    loop {
+        let picks = db.picks(job, after, PAGE).await.map_err(state_error)?;
+        let n = picks.len();
+        after = picks.last().map(|p| p.store);
+        let mut pending = stream::iter(picks)
+            .map(|mut p| async move {
+                refresh_pick(edge, &mut p).await;
+                p
+            })
+            .buffer_unordered(BATCH);
+        while let Some(p) = pending.next().await {
+            totals.add(&p);
+        }
+        if n < PAGE {
+            return Ok(totals);
+        }
+    }
+}
+
+async fn refresh_pick(edge: &EdgeState, p: &mut ScopePick) {
+    if p.state != PickState::Waiting {
+        return;
+    }
+    match edge.inner().stores.get(p.store).await {
+        Ok(Some(record)) => match record.value.last_restore {
+            Some(last) if Some(last.id) == p.restore => {
+                p.state = match last.state {
+                    RestoreState::Done | RestoreState::Undone => PickState::Done,
+                    RestoreState::Cancelled => PickState::Cancelled,
+                    RestoreState::Failed | RestoreState::Expired => PickState::Failed,
+                    RestoreState::Waiting | RestoreState::Running => PickState::Waiting,
+                };
+                p.reason = last.reason;
+            }
+            _ => {
+                p.state = PickState::Skipped;
+                p.reason = Some("restored_again".into());
+            }
+        },
+        Ok(None) => {
+            p.state = PickState::Skipped;
+            p.reason = Some("deleted".into());
+        }
+        Err(_) => {}
+    }
+}
+
+enum Work {
+    Preview,
+    Execute(Uuid),
+    Undo(Uuid),
+}
+
+fn start(edge: &EdgeState, access: &ScopeAccess, current: Versioned<ScopeRestore>, work: Work) {
+    let (edge, access) = (edge.clone(), access.clone());
+    tokio::spawn(async move {
+        let id = current.value.id;
+        if let Err(e) = run(&edge, &access, current, work).await {
+            tracing::warn!(restore_id = %id, error = ?e, "a scope restore job stopped");
+            // The last heartbeat makes this run visible as interrupted, with its
+            // committed store results intact for an explicit retry.
+        }
+    });
+}
+
+async fn run(
+    edge: &EdgeState,
+    access: &ScopeAccess,
+    mut current: Versioned<ScopeRestore>,
+    work: Work,
+) -> Result<Versioned<ScopeRestore>, ApiError> {
+    let db = db(edge);
+    let place = edge.place()?;
+    let job = current.value.clone();
+    let mut ids = match work {
+        Work::Preview | Work::Execute(_) => access.stores(edge).await?,
+        Work::Undo(_) => Vec::new(),
+    };
+    if let Work::Execute(preview) | Work::Undo(preview) = work {
+        // A store that left the scope also gets an outcome. An undo visits only stores
+        // for which the original run recorded results.
+        let mut after = None;
+        loop {
+            let picks = db.picks(preview, after, PAGE).await.map_err(state_error)?;
+            let n = picks.len();
+            after = picks.last().map(|p| p.store);
+            ids.extend(
+                picks
+                    .into_iter()
+                    .filter(|p| !matches!(work, Work::Undo(_)) || p.restore.is_some())
+                    .map(|p| p.store),
+            );
+            if n < PAGE {
+                break;
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let mut totals = ScopeTotals::default();
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(HEARTBEAT_MS as u64));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+    for batch in ids.chunks(BATCH) {
+        let mut results = stream::iter(batch.iter().copied())
+            .map(|id| {
+                let task = ScopedStore {
+                    edge,
+                    access,
+                    place: place.as_ref(),
+                    db: &db,
+                    job: &job,
+                    id,
+                };
+                let work = &work;
+                async move { task.process(work).await }
+            })
+            .buffer_unordered(BATCH);
+        let mut picks = Vec::new();
+        loop {
+            tokio::select! {
+                p = results.next() => match p {
+                    Some(p) => {
+                        totals.add(&p);
+                        picks.push(p);
+                    }
+                    None => break,
+                },
+                _ = heartbeat.tick() => {
+                    current = update(&db, edge, &current, &totals, &picks).await?;
+                    picks.clear();
+                }
+            }
+        }
+        current = update(&db, edge, &current, &totals, &picks).await?;
+    }
+    let mut done = current.value.clone();
+    done.heartbeat_ms = edge.now();
+    done.totals = totals;
+    done.finished_ms = Some(done.heartbeat_ms);
+    done.state = JobState::Done;
+    db.finish_restore(&done, &current)
+        .await
+        .map_err(state_error)
+}
+
+async fn update(
+    db: &SnapshotScopes,
+    edge: &EdgeState,
+    current: &Versioned<ScopeRestore>,
+    totals: &ScopeTotals,
+    picks: &[ScopePick],
+) -> Result<Versioned<ScopeRestore>, ApiError> {
+    let mut next = current.value.clone();
+    next.heartbeat_ms = edge.now();
+    next.totals = totals.clone();
+    db.save_batch(&next, current, picks)
+        .await
+        .map_err(state_error)
+}
+
+fn skipped(store: StoreId, reason: &str) -> ScopePick {
+    ScopePick {
+        store,
+        point: None,
+        taken_ms: None,
+        forgotten: false,
+        state: PickState::Skipped,
+        reason: Some(reason.into()),
+        restore: None,
+    }
+}
+
+fn error_pick(store: StoreId, e: ApiError) -> ScopePick {
+    let reason = e.reason.unwrap_or_else(|| e.code.as_str());
+    let mut pick = skipped(store, reason);
+    if !matches!(e.code, Code::PermissionDenied | Code::NotFound)
+        && !matches!(
+            e.reason,
+            Some(
+                "deleted"
+                    | "shared"
+                    | "restore_in_progress"
+                    | "would_undo_forget"
+                    | "changed_since_preview"
+            )
+        )
+    {
+        pick.state = PickState::Failed;
+    }
+    pick
+}
+
+/// Scope selection rules shared by the router, daemon and direct operator commands.
+#[derive(Debug, Clone, Copy)]
+pub struct ScopeSelection {
+    /// Store membership boundary.
+    pub scope: SnapshotScope,
+    /// Snapshot set or time to restore.
+    pub target: ScopeTarget,
+    /// Whether the person confirmed undoing forgets.
+    pub undo_forgets: bool,
+    /// Retention configuration when reading the listing.
+    pub retention_days: u32,
+    /// Time at which to check purges and timed keepers.
+    pub now_ms: i64,
+}
+
+impl ScopeSelection {
+    /// Decide using only the supplied listing, record and live-store observation. Preview
+    /// and execution run this same plan and execution compares the result before writing.
+    pub fn pick(&self, record: &StoreRecord, files: &[SnapshotObject], unsaved: bool) -> ScopePick {
+        let now = self.now_ms;
+        let id = record.id;
+        if record.deleted_at_ms.is_some() {
+            return skipped(id, "deleted");
+        }
+        if let SnapshotScope::User(user) = self.scope {
+            if record.user_id != user {
+                return skipped(id, "permission_denied");
+            }
+            if record.shared {
+                return skipped(id, "shared");
+            }
+        }
+        if record.restore.is_some() {
+            return skipped(id, "restore_in_progress");
+        }
+
+        let name = match self.target {
+            ScopeTarget::At(ms) => match pick_at(
+                record,
+                files,
+                Timestamp::from_millis(ms),
+                self.retention_days,
+                now,
+            ) {
+                Ok(name) => name,
+                Err(_) => return skipped(id, "no_snapshot_before"),
+            },
+            ScopeTarget::Set(set) => {
+                let floor = record.floor_at(now).and_then(Newest::name);
+                let Some(name) = record
+                    .marks
+                    .iter()
+                    .find(|m| live(m, now).any(|k| k.by == KeeperId::Set(set)))
+                    .and_then(|m| m.name.name())
+                    .filter(|n| floor.is_none_or(|f| *n >= f))
+                    .filter(|n| complete_restore_point(&restore_files(files), *n, floor))
+                else {
+                    return skipped(id, "not_in_set");
+                };
+                name
+            }
+        };
+        let point = Newest::from(name);
+        let taken_ms = files
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.last_modified.millis());
+        let forgotten = record.holds_forgotten(point);
+        let (state, reason) = if forgotten && !self.undo_forgets {
+            (PickState::Skipped, Some("would_undo_forget".into()))
+        } else if record.newest == Some(point) && !unsaved {
+            (PickState::Unchanged, None)
+        } else {
+            (PickState::Ready, None)
+        };
+        ScopePick {
+            store: id,
+            point: Some(point),
+            taken_ms,
+            forgotten,
+            state,
+            reason,
+            restore: None,
+        }
+    }
+}
+
+struct ScopedStore<'a> {
+    edge: &'a EdgeState,
+    access: &'a ScopeAccess,
+    place: &'a dyn SnapshotPlace,
+    db: &'a SnapshotScopes,
+    job: &'a ScopeRestore,
+    id: StoreId,
+}
+
+impl ScopedStore<'_> {
+    async fn process(&self, work: &Work) -> ScopePick {
+        let result = match work {
+            Work::Preview => self.current_pick().await.map(|(_, p, _)| p),
+            Work::Execute(preview) => self.execute(*preview).await,
+            Work::Undo(original) => self.undo(*original).await,
+        };
+        result.unwrap_or_else(|e| error_pick(self.id, e))
+    }
+
+    async fn current_pick(&self) -> Result<(Acting, ScopePick, bool), ApiError> {
+        let a = self.access.store(self.edge, self.id).await?;
+        let unsaved = self.place.unsaved(self.id).await?;
+        let files = self.place.files(self.id).await?;
+        let a = self.access.store(self.edge, a.store.value.id).await?;
+        let selection = ScopeSelection {
+            scope: self.job.scope,
+            target: self.job.target,
+            undo_forgets: self.job.undo_forgets,
+            retention_days: self.edge.inner().config.retention_days,
+            now_ms: self.edge.now(),
+        };
+        let p = selection.pick(&a.store.value, &files, unsaved);
+        Ok((a, p, unsaved))
+    }
+
+    async fn execute(&self, preview: Uuid) -> Result<ScopePick, ApiError> {
+        if let Some(pick) = self
+            .db
+            .pick(self.job.id, self.id)
+            .await
+            .map_err(state_error)?
+        {
+            if pick.state == PickState::Waiting {
+                let a = self.access.store(self.edge, self.id).await?;
+                if let Some(last) = a
+                    .store
+                    .value
+                    .last_restore
+                    .as_ref()
+                    .filter(|r| Some(r.id) == pick.restore)
+                {
+                    return self
+                        .drive(
+                            pick,
+                            last.undo_forgets && a.store.value.holds_forgotten(last.target),
+                        )
+                        .await;
+                }
+                return Ok(skipped(self.id, "restored_again"));
+            }
+            return Ok(pick);
+        }
+        let expected = self.db.pick(preview, self.id).await.map_err(state_error)?;
+        let (a, mut pick, unsaved) = match self.current_pick().await {
+            Ok(found) => found,
+            Err(e) => {
+                let p = error_pick(self.id, e);
+                return Ok(
+                    if expected.as_ref() == Some(&p) || p.state == PickState::Failed {
+                        p
+                    } else {
+                        skipped(self.id, "changed_since_preview")
+                    },
+                );
+            }
+        };
+        if expected.as_ref() != Some(&pick) {
+            return Ok(skipped(self.id, "changed_since_preview"));
+        }
+        if pick.state != PickState::Ready {
+            return Ok(pick);
+        }
+        let target = pick.point.ok_or_else(ApiError::internal)?;
+        let id = Uuid::now_v7();
+        let ask = RestoreAsk {
+            id,
+            target,
+            by: a.actor,
+            person: a.person,
+            undo_forgets: self.job.undo_forgets,
+            below_floor: false,
+            undoes: None,
+            scope_restore: Some(self.job.id),
+        };
+        let now = self.edge.now();
+        pick.restore = Some(id);
+        pick.state = PickState::Waiting;
+        self.write(&a, &pick, AppAction::RestoreStarted, |record| {
+            if record.newest != a.store.value.newest
+                || record.forget_epoch != a.store.value.forget_epoch
+                || (record.newest == Some(target) && !unsaved)
+            {
+                return Err(conflict("The store changed since the preview.")
+                    .with_reason("changed_since_preview"));
+            }
+            record.begin_restore(&ask, now).map_err(begin_refused)
+        })
+        .await?;
+        self.drive(pick, false).await
+    }
+
+    async fn undo(&self, original: Uuid) -> Result<ScopePick, ApiError> {
+        let a = self.access.store(self.edge, self.id).await?;
+        let record = &a.store.value;
+        let expected = self
+            .db
+            .pick(original, self.id)
+            .await
+            .map_err(state_error)?
+            .and_then(|p| p.restore);
+        let Some(last) = record
+            .last_restore
+            .as_ref()
+            .filter(|l| l.scope_restore == Some(original) && Some(l.id) == expected)
+        else {
+            return Ok(skipped(self.id, "restored_again"));
+        };
+        let now = self.edge.now();
+        match last.state {
+            RestoreState::Waiting => {
+                let mut p = skipped(self.id, "cancelled");
+                p.state = PickState::Cancelled;
+                p.reason = None;
+                self.write(&a, &p, AppAction::RestoreCancelled, |r| {
+                    if !r
+                        .last_restore
+                        .as_ref()
+                        .is_some_and(|l| l.id == last.id && l.state == RestoreState::Waiting)
+                    {
+                        return Err(conflict("The store started restoring.")
+                            .with_reason("restore_in_progress"));
+                    }
+                    r.cancel_restore(Some(now));
+                    Ok(())
+                })
+                .await?;
+                self.place.restore_ended(self.id).await;
+                Ok(p)
+            }
+            RestoreState::Done => {
+                let target = last.before.ok_or_else(snapshot_gone)?;
+                let name = target.name().ok_or_else(snapshot_gone)?;
+                let files = self.place.files(self.id).await?;
+                let Some(file) = files.iter().find(|f| f.name == name) else {
+                    return Err(snapshot_gone());
+                };
+                let id = Uuid::now_v7();
+                let p = ScopePick {
+                    store: self.id,
+                    point: Some(target),
+                    taken_ms: Some(file.last_modified.millis()),
+                    forgotten: record.holds_forgotten(target),
+                    state: PickState::Waiting,
+                    reason: None,
+                    restore: Some(id),
+                };
+                let ask = RestoreAsk {
+                    id,
+                    target,
+                    by: a.actor,
+                    person: a.person,
+                    undo_forgets: false,
+                    below_floor: false,
+                    undoes: Some(last.id),
+                    scope_restore: Some(self.job.id),
+                };
+                self.write(&a, &p, AppAction::RestoreUndone, |r| {
+                    r.begin_restore(&ask, now).map_err(begin_refused)
+                })
+                .await?;
+                self.drive(p, true).await
+            }
+            RestoreState::Running => Ok(skipped(self.id, "restore_in_progress")),
+            _ => Ok(skipped(self.id, "nothing_to_undo")),
+        }
+    }
+
+    async fn write(
+        &self,
+        a: &Acting,
+        pick: &ScopePick,
+        action: AppAction,
+        mut apply: impl FnMut(&mut StoreRecord) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let caller = self.access.caller_now(self.edge).await?;
+        let auth = knoggin_state::Users::guard(&caller.user);
+        let worker = self.db.restore_guard(self.job).await.map_err(state_error)?;
+        let detail = serde_json::json!({ "restore": pick.restore, "scopeRestore": self.job.id });
+        self.edge
+            .change_noted_with(
+                &a.store.value,
+                |_, _| {
+                    let mut events = vec![a.event(self.edge, action, Some(detail.clone()))];
+                    if pick.forgotten && self.job.undo_forgets {
+                        events.push(a.event(
+                            self.edge,
+                            AppAction::ForgetUndone,
+                            Some(detail.clone()),
+                        ));
+                    }
+                    events
+                },
+                |r| {
+                    self.access.check_record(r)?;
+                    apply(r)?;
+                    Ok(())
+                },
+                |_, _| {
+                    Ok(vec![
+                        auth.clone(),
+                        worker.clone(),
+                        SnapshotScopes::pick_write(
+                            self.job.id,
+                            pick,
+                            Some(self.edge.now().saturating_add(30 * MILLIS_PER_DAY)),
+                        )?,
+                    ])
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn drive(&self, mut pick: ScopePick, eager: bool) -> Result<ScopePick, ApiError> {
+        let Some(id) = pick.restore else {
+            return Ok(pick);
+        };
+        refresh_pick(self.edge, &mut pick).await;
+        if pick.state != PickState::Waiting {
+            return Ok(pick);
+        }
+
+        let result = async {
+            let a = self.access.store(self.edge, self.id).await?;
+            if !a
+                .store
+                .value
+                .waiting_restore()
+                .is_some_and(|(current, _)| current == id)
+            {
+                return Ok(());
+            }
+            let files = self.place.files(self.id).await?;
+            let floor = a
+                .store
+                .value
+                .floor_at(self.edge.now())
+                .and_then(Newest::name);
+            let target = pick
+                .point
+                .and_then(Newest::name)
+                .ok_or_else(snapshot_gone)?;
+            if floor.is_some_and(|f| target < f)
+                || !complete_restore_point(&restore_files(&files), target, floor)
+            {
+                return Err(snapshot_gone());
+            }
+            let open = self.place.is_open(self.id).await?;
+            if open {
+                self.place.call(self.id, StoreVerb::Close).await?;
+            }
+            if open || eager || pick.forgotten {
+                let _permit = self
+                    .edge
+                    .inner()
+                    .scope_open
+                    .acquire()
+                    .await
+                    .map_err(|_| ApiError::internal())?;
+                let latest = self.access.store(self.edge, self.id).await?;
+                if latest
+                    .store
+                    .value
+                    .waiting_restore()
+                    .is_some_and(|(current, _)| current == id)
+                {
+                    self.place.call(self.id, StoreVerb::Open).await?;
+                }
+            }
+            Ok::<_, ApiError>(())
+        }
+        .await;
+        if let Err(e) = result {
+            let reason = e.reason.unwrap_or_else(|| e.code.as_str());
+            self.edge
+                .finish_change(
+                    self.id,
+                    |_, _| Vec::new(),
+                    |r| {
+                        if r.waiting_restore()
+                            .is_some_and(|(restore, _)| restore == id)
+                        {
+                            r.fail_restore(reason, Some(self.edge.now()));
+                        }
+                    },
+                )
+                .await?;
+            self.place.restore_ended(self.id).await;
+            pick.state = PickState::Failed;
+            pick.reason = Some(reason.into());
+        } else {
+            refresh_pick(self.edge, &mut pick).await;
+        }
+        Ok(pick)
+    }
+}

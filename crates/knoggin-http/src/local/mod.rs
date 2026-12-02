@@ -194,6 +194,10 @@ impl SnapshotPlace for LocalPlace {
         Ok(self.host.has_unsaved(store))
     }
 
+    async fn is_open(&self, store: StoreId) -> Result<bool, ApiError> {
+        Ok(self.host.is_open(store))
+    }
+
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
         let saved = match verb {
             StoreVerb::Save => self.host.save(store).await,

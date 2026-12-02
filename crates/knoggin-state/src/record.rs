@@ -648,12 +648,11 @@ impl Mark {
         self.keepers.iter().any(|k| k.live_at(now_ms))
     }
 
-    /// Whether the snapshot counts toward its account's storage at `now_ms`: someone who is
-    /// not a server operator keeps it. An operator's keep counts against nobody.
+    /// Whether an indefinite, non-operator keep counts toward its account's storage.
     pub fn counts_at(&self, now_ms: i64) -> bool {
         self.keepers
             .iter()
-            .any(|k| !k.operator && k.live_at(now_ms))
+            .any(|k| !k.operator && k.until_ms.is_none() && k.live_at(now_ms))
     }
 
     /// Saves this actor's keeper and its charge so a failed replacement can restore them.

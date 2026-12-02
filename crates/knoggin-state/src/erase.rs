@@ -310,6 +310,7 @@ where
                 }
             }
             if user_due && left == 0 && user_marks.issuer != LOCAL_IDENTITY {
+                crate::snapshots::erase_user_scope(&*db, user).await?;
                 let sessions = read_all(&*db, &keys::user_sessions(user), "").await?;
                 delete_session_pairs(&*db, user, sessions.into_iter().map(|i| i.sk)).await?;
                 // The person's memberships, both copies of each.

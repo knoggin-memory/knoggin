@@ -695,3 +695,112 @@ async fn every_store_route_states_a_role() {
         assert!(patterns.iter().any(|p| p == pattern), "{pattern}");
     }
 }
+
+#[tokio::test]
+async fn a_server_preview_is_async_and_a_closed_store_restore_waits() {
+    use knoggin_core::snapshot::SnapshotName;
+    use knoggin_state::record::{Newest, RestoreState};
+    use knoggin_state::{StateError, Stores};
+    use serde_json::{Value, json};
+
+    async fn request(a: &App, method: Method, path: &str, body: Value) -> (StatusCode, Value) {
+        let r = call(
+            a,
+            CLIENT,
+            req(method, path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
+        (r.status(), self::json(r).await)
+    }
+
+    async fn finish(a: &App, job: &Value) -> Value {
+        let path = format!("/v1/admin/restores/{}", job["id"].as_str().unwrap());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (status, v) = request(a, Method::GET, &path, Value::Null).await;
+                assert_eq!(status, StatusCode::OK, "{v}");
+                if v["state"] == "done" {
+                    break v;
+                }
+                assert_eq!(v["state"], "running", "{v}");
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    let a = app(wide(), wide()).await;
+    let stores = Stores::new(a.db.clone(), a.fields.clone());
+    let now = a.clock.now();
+    let point = SnapshotName::new(1, 1).unwrap();
+    let newest = SnapshotName::new(1, 2).unwrap();
+    for (name, time) in [(point, now - 3_600_000), (newest, now)] {
+        a.storage.insert(
+            &names::snapshot_key(a.store, name),
+            vec![1u8; 10],
+            Timestamp::from_millis(time),
+        );
+    }
+    stores
+        .update(a.user, a.store, |r| {
+            r.newest = Some(Newest::from(newest));
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let at = Timestamp::from_millis(now - 1_800_000);
+    let (status, preview) = request(
+        &a,
+        Method::POST,
+        "/v1/admin/restores",
+        json!({"at": at, "dryRun": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{preview}");
+    assert_eq!(preview["state"], "running");
+    let preview = finish(&a, &preview).await;
+    assert_eq!(preview["totals"]["ready"], 1);
+    assert_eq!(preview["stores"][0]["snapshot"]["id"], point.to_string());
+
+    let body = json!({"at": at, "preview": preview["id"]});
+    let (status, run) = request(&a, Method::POST, "/v1/admin/restores", body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    let done = finish(&a, &run).await;
+    assert_eq!(done["totals"]["waiting"], 1, "{done}");
+    assert_eq!(a.launcher.handles().len(), 0);
+    let waiting = stores
+        .get(a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .last_restore
+        .unwrap();
+    assert_eq!(waiting.state, RestoreState::Waiting);
+    assert_eq!(waiting.target, Newest::from(point));
+    a.clock.advance(10 * 60_000);
+    knoggin_http::edge::snapshots::drive_waiting_restores(&a.edge).await;
+    assert_eq!(a.launcher.handles().len(), 0, "scope waits for a claim");
+    let (status, repeat) = request(&a, Method::POST, "/v1/admin/restores", body).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(repeat["id"], run["id"]);
+
+    let (status, undo) = request(
+        &a,
+        Method::POST,
+        &format!("/v1/admin/restores/{}/undo", run["id"].as_str().unwrap()),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{undo}");
+    let undo = finish(&a, &undo).await;
+    assert_eq!(undo["stores"][0]["state"], "cancelled");
+    assert_eq!(a.launcher.handles().len(), 0);
+    let record = stores.get(a.store).await.unwrap().unwrap().value;
+    assert!(record.restore.is_none());
+    assert_eq!(record.last_restore.unwrap().state, RestoreState::Cancelled);
+}

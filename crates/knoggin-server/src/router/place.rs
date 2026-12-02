@@ -14,7 +14,7 @@ use knoggin_http::edge::snapshots::{SnapshotPlace, StoreVerb};
 use knoggin_state::record::{LeaseState, Slot, StoreRecord};
 
 use crate::lease::{Fleet, StoreCallFailed, db_error, peer_of};
-use crate::link::api::{StoreCallState, StoreVerb as LinkVerb};
+use crate::link::api::{StatusAnswer, StoreCallState, StoreVerb as LinkVerb};
 use crate::storage::names;
 
 /// How long a Snapshot now waits for a parking container to save the store.
@@ -58,6 +58,31 @@ impl RouterPlace {
         Ok(lease
             .filter(|l| l.value.state == LeaseState::Warm)
             .map(|l| l.value.generation))
+    }
+
+    async fn store_status(&self, slot: Slot) -> Result<Option<StatusAnswer>, ApiError> {
+        let Some(lease) = self
+            .fleet
+            .leases
+            .get(slot)
+            .await
+            .map_err(db_error)?
+            .filter(|l| l.value.state == LeaseState::Warm)
+        else {
+            return Ok(None);
+        };
+        let l = &lease.value;
+        let (Some(id), Some(peer)) = (
+            l.container_id,
+            peer_of(l.address.as_deref(), l.cert_sha256.as_deref()),
+        ) else {
+            return Err(ApiError::unavailable(2));
+        };
+        self.fleet
+            .status(id, peer, None, STATUS_LIMIT)
+            .await
+            .map(Some)
+            .ok_or_else(|| ApiError::unavailable(2))
     }
 
     /// Waits up to `limit` until the slot's lease is no longer warm under `generation`
@@ -219,6 +244,18 @@ impl SnapshotPlace for RouterPlace {
             .status(id, peer, None, STATUS_LIMIT)
             .await
             .is_some_and(|s| s.stores.iter().any(|r| r.store_id == store && r.unsaved)))
+    }
+
+    async fn is_open(&self, store: StoreId) -> Result<bool, ApiError> {
+        let record = self.record(store).await?;
+        for slot in self.slots(&record).await? {
+            if self.store_status(slot).await?.is_some_and(|s| {
+                s.opening.contains(&store) || s.stores.iter().any(|r| r.store_id == store)
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {

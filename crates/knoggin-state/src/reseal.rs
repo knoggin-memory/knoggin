@@ -15,6 +15,7 @@ use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::record::{ApiKey, AppEvent, Record, SnapshotText, StoreKey, StoreRecord, User};
 use crate::seal::FieldKeys;
+use crate::snapshots::SnapshotSet;
 use crate::typed::PAGE;
 
 /// What the walk did.
@@ -109,6 +110,13 @@ const TABLE: &[Row] = &[
         "SnapshotText",
         Action::Reseal(SnapshotText::SEALED),
     ),
+    row(
+        "snapshot-sets",
+        "SnapshotSet",
+        Action::Reseal(SnapshotSet::SEALED),
+    ),
+    row("restores", "ScopeRestore", Action::Rewrite),
+    row("restore-picks", "ScopePick", Action::Rewrite),
     row("store-members", "Member", Action::Rewrite),
     row("user-apps", "Member", Action::Rewrite),
     row("store-events", "AppEvent", Action::Reseal(AppEvent::SEALED)),
@@ -394,6 +402,10 @@ mod tests {
         assert_eq!(at("store#1", ONE), Some("UserRef"));
         assert_eq!(at("store#1", keys::SNAPSHOT_GRANTS), Some("SnapshotGrants"));
         assert_eq!(at("store#1", "unknown"), None);
+        assert_eq!(at("snapshot-sets#server", "3"), Some("SnapshotSet"));
+        assert_eq!(at("snapshot-sets#server", "-"), Some("SnapshotSet"));
+        assert_eq!(at("restores#server", "3"), Some("ScopeRestore"));
+        assert_eq!(at("restore-picks#3", "1"), Some("ScopePick"));
         assert_eq!(at("user-store-names#1", "ab"), Some("StoreRef"));
         assert_eq!(at("user-emails#ab", "1"), Some("UserRef"));
         assert_eq!(at("store-members#1", "2"), Some("Member"));

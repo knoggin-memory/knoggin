@@ -132,6 +132,7 @@
                 <span role="cell" class="val num"><button type="button" class="link" aria-label="Stores for {w.text}" onclick={() => ((viewing = u), (storesOpen = true))}>{u.appCount}</button></span>
                 <span role="cell" class="val">{dayLabel(u.lastActiveOn)}</span>
                 <span role="cell" class="end">
+                  <a href="/snapshots?user={u.id}">Snapshots</a>
                   {#if removed}
                     <button type="button" class="btn-secondary btn-small" disabled={busy} onclick={() => ((error = null), (restoring = u), (restoreOpen = true))}>Restore</button>
                   {:else if u.id !== me}

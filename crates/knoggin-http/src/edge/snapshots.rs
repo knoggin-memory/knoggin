@@ -46,6 +46,9 @@ use crate::ctx::RequestContext;
 use crate::error::{ApiError, Code};
 use crate::store_api::extract::{JsonBody, QueryMap};
 use knoggin_state::record::Permission;
+pub use scopes::restores::ScopeSelection;
+
+pub(crate) mod scopes;
 
 /// Manual snapshots one store may hold that nobody keeps.
 pub const MANUAL_PER_STORE: usize = 20;
@@ -80,6 +83,8 @@ pub trait SnapshotPlace: Send + Sync {
     }
     /// Whether the store is open with changes no snapshot holds yet.
     async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError>;
+    /// Whether a container or the daemon currently has the store open.
+    async fn is_open(&self, store: StoreId) -> Result<bool, ApiError>;
     /// One call. Once `Save` or `Close` answers, the store's record names its newest
     /// snapshot.
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError>;
@@ -734,16 +739,30 @@ impl EdgeState {
         events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent>,
         decide: impl FnMut(&mut StoreRecord) -> Result<R, Refused>,
     ) -> Result<(R, Versioned<StoreRecord>), ApiError> {
+        self.change_noted_with(record, events, decide, |_, _| Ok(Vec::new()))
+            .await
+    }
+
+    async fn change_noted_with<R>(
+        &self,
+        record: &StoreRecord,
+        events: impl Fn(&StoreRecord, &StoreRecord) -> Vec<AppEvent>,
+        decide: impl FnMut(&mut StoreRecord) -> Result<R, Refused>,
+        extra: impl Fn(
+            &Versioned<StoreRecord>,
+            &StoreRecord,
+        ) -> Result<Vec<knoggin_state::Write>, StateError>,
+    ) -> Result<(R, Versioned<StoreRecord>), ApiError> {
         let noted = Mutex::new(Vec::new());
+        let note = self.noting_with(&noted, events);
         let done = self
             .inner()
             .stores
-            .update_with(
-                record.user_id,
-                record.id,
-                decide,
-                self.noting_with(&noted, events),
-            )
+            .update_with(record.user_id, record.id, decide, move |old, new| {
+                let mut writes = note(old, new)?;
+                writes.extend(extra(old, new)?);
+                Ok(writes)
+            })
             .await
             .map_err(|r: Refused| r.0)?;
         audit_noted(record.id, noted);
@@ -1708,30 +1727,11 @@ pub(crate) async fn snapshot_now_selected(
     take(&edge, &c, ctx.store_id, q, body).await
 }
 
-/// Snapshot now.
-async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: SnapshotNow) -> Answer {
-    q.finish()?;
-    let a = edge.acting(c, id, Act::Take).await?;
-    let keep = body.keep == Some(true);
-    if keep {
-        // Keeping is managing.
-        edge.acting(c, id, Act::Manage).await?;
-    }
-    a.may_name(body.name.is_some() || body.note.is_some())?;
-    if a.store.value.deleted_at_ms.is_some() {
-        return Err(conflict("Undo the deletion first."));
-    }
-    let own_name = body
-        .name
-        .as_deref()
-        .map(|n| checked_text("name", n))
-        .transpose()?;
-    let note = body
-        .note
-        .as_deref()
-        .map(|n| checked_text("note", n))
-        .transpose()?;
-    let place = edge.place()?;
+async fn force_save(
+    edge: &EdgeState,
+    place: &dyn SnapshotPlace,
+    id: StoreId,
+) -> Result<(), ApiError> {
     // A save is forced at most once a minute per store; with nothing unsaved the newest
     // snapshot already is the store.
     let forced = place.unsaved(id).await?;
@@ -1760,6 +1760,34 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
         m.retain(|_, t| now - *t < FORCED_SAVE_GAP_MS);
         m.insert(id, now);
     }
+    Ok(())
+}
+
+/// Snapshot now.
+async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: SnapshotNow) -> Answer {
+    q.finish()?;
+    let a = edge.acting(c, id, Act::Take).await?;
+    let keep = body.keep == Some(true);
+    if keep {
+        // Keeping is managing.
+        edge.acting(c, id, Act::Manage).await?;
+    }
+    a.may_name(body.name.is_some() || body.note.is_some())?;
+    if a.store.value.deleted_at_ms.is_some() {
+        return Err(conflict("Undo the deletion first."));
+    }
+    let own_name = body
+        .name
+        .as_deref()
+        .map(|n| checked_text("name", n))
+        .transpose()?;
+    let note = body
+        .note
+        .as_deref()
+        .map(|n| checked_text("note", n))
+        .transpose()?;
+    let place = edge.place()?;
+    force_save(edge, &*place, id).await?;
     let now = edge.now();
     let until = now.saturating_add(edge.retention_ms());
     let keeper = a.keeper(now);
@@ -2100,7 +2128,13 @@ async fn restore_to(
             .then_some(name)
             .ok_or_else(no_snapshot)?
         }
-        (None, Some(at)) => pick_at(edge, record, &files, at)?,
+        (None, Some(at)) => pick_at(
+            record,
+            &files,
+            at,
+            edge.inner().config.retention_days,
+            edge.now(),
+        )?,
         _ => {
             return Err(ApiError::invalid_argument(
                 "snapshot",
@@ -2140,13 +2174,13 @@ fn complete_restore_point(
 
 /// The newest point at or before `at`.
 fn pick_at(
-    edge: &EdgeState,
     record: &StoreRecord,
     files: &[SnapshotObject],
     at: Timestamp,
+    retention_days: u32,
+    now: i64,
 ) -> Result<SnapshotName, ApiError> {
-    let now = edge.now();
-    let labels = labels(record, files, edge.inner().config.retention_days, now);
+    let labels = labels(record, files, retention_days, now);
     let paths = restore_files(files);
     let floor = record.floor_at(now).and_then(Newest::name);
     let mut retained: Vec<&SnapshotObject> = files
@@ -2495,6 +2529,7 @@ pub async fn drive_waiting_restores(edge: &EdgeState) {
             .filter(|l| {
                 l.state == RestoreState::Waiting
                     && l.by != Actor::Operator
+                    && l.scope_restore.is_none()
                     && now - l.at_ms >= RESTORE_REDRIVE_MS
             })
             .map(|l| l.id)

@@ -259,6 +259,8 @@ pub(crate) struct Inner {
     pub(crate) db: Arc<dyn knoggin_state::StateDb>,
     /// The restores whose open a task of this process drives.
     pub(crate) driving: std::sync::Mutex<std::collections::HashSet<uuid::Uuid>>,
+    /// Eager store opens for scoped restores.
+    pub(crate) scope_open: tokio::sync::Semaphore,
 }
 
 /// Asks a slot's container to park. The last argument is true if the request was already
@@ -379,6 +381,7 @@ impl EdgeState {
             forced: std::sync::Mutex::default(),
             db: parts.db.clone(),
             driving: std::sync::Mutex::default(),
+            scope_open: tokio::sync::Semaphore::new(4),
             config,
         })))
     }
@@ -461,6 +464,7 @@ pub fn edge_layer(edge: EdgeState, store_routes: Router, mode_routes: Router) ->
     let control = control::routes(edge.clone())
         .merge(signin::routes(edge.clone()))
         .merge(snapshots::routes(edge.clone()))
+        .merge(snapshots::scopes::routes(edge.clone()))
         .merge(members::routes(edge.clone()))
         .merge(mode_routes)
         .layer(DefaultBodyLimit::max(DEFAULT_BODY_BYTES))

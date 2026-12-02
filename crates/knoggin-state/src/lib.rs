@@ -18,6 +18,7 @@ pub mod removal;
 pub mod reseal;
 pub mod seal;
 pub mod sessions;
+pub mod snapshots;
 pub mod stores;
 pub mod testing;
 mod typed;

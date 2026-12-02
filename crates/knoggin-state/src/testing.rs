@@ -2594,6 +2594,10 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
     keys: &Arc<FieldKeys>,
     clock: &TestClock,
 ) {
+    use crate::snapshots::{
+        JobState, PickState, ScopePick, ScopeRestore, ScopeTarget, ScopeTotals, SetState,
+        SnapshotScope, SnapshotScopes, SnapshotSet,
+    };
     let members = Members::new(db.clone(), keys.clone());
     let users = Users::new(db.clone(), keys.clone());
     let now = clock.now();
@@ -2615,6 +2619,83 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
         .unwrap();
     let user_pk = keys::user(di);
     assert_eq!(raw(&**db, &user_pk, keys::OWNER_ALLOWANCE).await, json!({}));
+    let scope = SnapshotScope::User(di);
+    let scopes = SnapshotScopes::new(db.clone(), keys.clone());
+    let set = SnapshotSet {
+        id: Uuid::now_v7(),
+        scope,
+        name: Some(s("A private set")),
+        note: Some(s("Private note")),
+        by: crate::record::Actor::User(di),
+        at_ms: now,
+        changed_ms: now,
+        until_ms: now + MILLIS_PER_DAY,
+        kept: true,
+        state: SetState::Running,
+        stores: 0,
+        failed: Vec::new(),
+        failed_count: 0,
+    };
+    scopes.start_set(&set, 10, 60_000).await.unwrap();
+    let doc = raw(&**db, &keys::snapshot_sets(scope), &set.id.to_string()).await;
+    assert_ne!(doc["name"], "A private set");
+    assert_ne!(doc["note"], "Private note");
+    assert!(
+        SnapshotScopes::new(
+            db.clone(),
+            Arc::new(FieldKeys::new(&DataKey::from_bytes([87; 32])))
+        )
+        .set(scope, set.id)
+        .await
+        .is_err()
+    );
+    let read = scopes.set(scope, set.id).await.unwrap().unwrap();
+    assert_eq!(read.value.name.as_ref().unwrap().expose(), "A private set");
+    assert_eq!(read.value.note.as_ref().unwrap().expose(), "Private note");
+    let mut set = set;
+    set.state = SetState::Done;
+    scopes.save_set(&set, &read).await.unwrap();
+
+    let mut job = ScopeRestore {
+        id: Uuid::now_v7(),
+        scope,
+        target: ScopeTarget::Set(set.id),
+        by: set.by,
+        at_ms: now,
+        dry_run: true,
+        undo_forgets: false,
+        preview: None,
+        undoes: None,
+        execution: None,
+        worker: Uuid::now_v7(),
+        heartbeat_ms: now,
+        state: JobState::Running,
+        finished_ms: None,
+        totals: ScopeTotals::default(),
+    };
+    let pick = ScopePick {
+        store: app,
+        point: None,
+        taken_ms: None,
+        forgotten: false,
+        state: PickState::Skipped,
+        reason: Some("shared".into()),
+        restore: None,
+    };
+    let previous = scopes.save_restore(&job, None).await.unwrap();
+    scopes
+        .save_batch(&job, &previous, std::slice::from_ref(&pick))
+        .await
+        .unwrap();
+    assert_eq!(scopes.pick(job.id, app).await.unwrap(), Some(pick.clone()));
+    clock.advance(knoggin_core::snapshot::HOUR_MS);
+    assert!(scopes.restore(scope, job.id).await.unwrap().is_none());
+    assert!(scopes.pick(job.id, app).await.unwrap().is_none());
+    job.id = Uuid::now_v7();
+    job.dry_run = false;
+    job.heartbeat_ms = clock.now();
+    let previous = scopes.save_restore(&job, None).await.unwrap();
+    scopes.save_batch(&job, &previous, &[pick]).await.unwrap();
     members
         .add(
             &member_of(app, di, MemberRole::Viewer, owner, now),
@@ -2650,6 +2731,9 @@ async fn erasing_a_user_removes_their_memberships_sets_and_email_index(
             .unwrap()
             .is_none()
     );
+    assert!(scopes.set(scope, set.id).await.unwrap().is_none());
+    assert!(scopes.restore(scope, job.id).await.unwrap().is_none());
+    assert!(scopes.pick(job.id, app).await.unwrap().is_none());
     assert!(members.apps_of(di).await.unwrap().is_empty());
     assert!(members.get(app, di).await.unwrap().is_none());
     assert!(
