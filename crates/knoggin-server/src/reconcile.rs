@@ -2,7 +2,7 @@
 //! The reconcile loop: one router at a time leads,
 //! through the record `leader/reconcile`, taken when absent or expired or when this
 //! router's build is newer than the holder's, and renewed every 10 seconds. Every 30
-//! seconds the leader runs one pass of fourteen steps, each safe to repeat, and then, with
+//! seconds the leader runs one pass of fifteen steps, each safe to repeat, and then, with
 //! a WorkOS API key, the identity provider's event sync. When the launcher cannot be
 //! reached, the steps that need it are skipped.
 
@@ -256,7 +256,7 @@ impl Fleet {
     /// run; (3) strays; (4) stuck starts; (5) stuck claims; (6) leases without a
     /// container; (7) park requests; (8) lifetime; (9) draining hosts; (10) rollout;
     /// (11) the pool; (12) counters; (13) cleanup; (14) once an hour, the shared apps of
-    /// removed people that were not handed on. The step docs below use these numbers.
+    /// removed people that were not handed on; (15) forget clean-up status and full-copy jobs.
     pub async fn pass(self: &Arc<Self>, state: &mut Reconciler) -> Result<(), StateError> {
         // 1. List.
         let pass = self.read_pass().await?;
