@@ -5649,7 +5649,8 @@
           "version",
           "mode",
           "backends",
-          "users"
+          "users",
+          "forgetCleanupOverdue"
         ],
         "properties": {
           "backends": {
@@ -5667,6 +5668,11 @@
               "string",
               "null"
             ]
+          },
+          "forgetCleanupOverdue": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
           },
           "imageDigest": {
             "type": [
@@ -6518,6 +6524,13 @@
         "type": "object",
         "description": "The body of Snapshot now.",
         "properties": {
+          "full": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "On a local install, save a full copy."
+          },
           "keep": {
             "type": [
               "boolean",
@@ -6965,6 +6978,39 @@
           },
           "hour": {
             "$ref": "#/components/schemas/Timestamp"
+          }
+        }
+      },
+      "ForgetCleanup": {
+        "type": "object",
+        "description": "When older snapshots go after a forget, and whether the work is delayed.",
+        "required": [
+          "pending",
+          "overdue"
+        ],
+        "properties": {
+          "overdue": {
+            "type": "boolean"
+          },
+          "pending": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`upload_budget`, `storage_unavailable`, `store_locked`, `waiting_for_store` or `unknown`."
+          },
+          "removesOlderAt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -10458,6 +10504,7 @@
         "required": [
           "items",
           "folded",
+          "forgetCleanup",
           "limits"
         ],
         "properties": {
@@ -10467,6 +10514,9 @@
               "$ref": "#/components/schemas/FoldedHour"
             },
             "description": "Per hour, the points retained only because a later point is built on them; `?hour=`\nlists them."
+          },
+          "forgetCleanup": {
+            "$ref": "#/components/schemas/ForgetCleanup"
           },
           "items": {
             "type": "array",
@@ -11432,7 +11482,8 @@
         "description": "`GET /v1/stores/{id}/status`.",
         "required": [
           "state",
-          "full"
+          "full",
+          "forgetCleanup"
         ],
         "properties": {
           "embedding": {
@@ -11444,6 +11495,9 @@
                 "type": "null"
               }
             ]
+          },
+          "forgetCleanup": {
+            "$ref": "#/components/schemas/ForgetCleanup"
           },
           "full": {
             "type": "boolean"

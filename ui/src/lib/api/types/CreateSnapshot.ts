@@ -8,4 +8,8 @@ export type CreateSnapshot = { name?: string, note?: string,
 /**
  * Also keep it.
  */
-keep?: boolean, };
+keep?: boolean, 
+/**
+ * On a local install, save a full copy.
+ */
+full?: boolean, };

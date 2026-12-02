@@ -29,4 +29,4 @@ pool: JsonValue | null,
 /**
  * `{ claimBuild, desiredBuild }` on a server.
  */
-rollout: JsonValue | null, users: UserCounts, retireBefore: string | null, };
+rollout: JsonValue | null, users: UserCounts, retireBefore: string | null, forgetCleanupOverdue: number, };
