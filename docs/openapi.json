@@ -118,6 +118,34 @@
         }
       }
     },
+    "/v1/account/removal-preview": {
+      "get": {
+        "tags": [
+          "account"
+        ],
+        "operationId": "account_removal_preview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedAppRemovalList"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/account/undelete": {
       "post": {
         "tags": [
@@ -4235,6 +4263,44 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/User"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/users/{id}/removal-preview": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "operationId": "user_removal_preview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedAppRemovalList"
                 }
               }
             }
@@ -8635,6 +8701,73 @@
           }
         }
       },
+      "SharedAppRemoval": {
+        "type": "object",
+        "description": "What removal would do to one shared app owned by the person.",
+        "required": [
+          "id",
+          "name"
+        ],
+        "properties": {
+          "id": {
+            "$ref": "#/components/schemas/StoreId"
+          },
+          "name": {
+            "type": "string"
+          },
+          "successor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StoreOwner",
+                "description": "The person who would take over, or `null` when the app is scheduled for deletion."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SharedAppRemovalList": {
+        "type": "object",
+        "description": "A list that is not paged.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "description": "What removal would do to one shared app owned by the person.",
+              "required": [
+                "id",
+                "name"
+              ],
+              "properties": {
+                "id": {
+                  "$ref": "#/components/schemas/StoreId"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "successor": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/StoreOwner",
+                      "description": "The person who would take over, or `null` when the app is scheduled for deletion."
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "The items."
+          }
+        }
+      },
       "SimilarHit": {
         "type": "object",
         "description": "One similar memory (without `fullText`).",
@@ -8934,6 +9067,15 @@
               }
             ]
           },
+          "people": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The number of people affected by a restore, for a shared app only.",
+            "minimum": 0
+          },
           "restore": {
             "oneOf": [
               {
@@ -9131,6 +9273,13 @@
               }
             ]
           },
+          "addedByName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name of the person who added the caller, when available."
+          },
           "createdAt": {
             "$ref": "#/components/schemas/Timestamp"
           },
@@ -9160,6 +9309,13 @@
           "isolated": {
             "type": "boolean",
             "description": "Served by a container of its own on a server."
+          },
+          "keysStopped": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "On a shared app's overview, whether the allow-list stops its owner's keys."
           },
           "kind": {
             "$ref": "#/components/schemas/Kind"
@@ -9217,6 +9373,13 @@
               }
             ]
           },
+          "recoverableByAdmin": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "On the admin's store list, whether this app was deleted along with its owner\nand is still within its recovery period."
+          },
           "role": {
             "$ref": "#/components/schemas/StoreRole",
             "description": "What the caller is in the store."
@@ -9224,6 +9387,15 @@
           "shared": {
             "type": "boolean",
             "description": "Shared with other people."
+          },
+          "sharedAppLimit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "On an owner's app overview, the configured allowance if it is shared.",
+            "minimum": 0
           },
           "snapshotBytes": {
             "type": "integer",
@@ -9233,6 +9405,13 @@
           },
           "status": {
             "$ref": "#/components/schemas/Status"
+          },
+          "unsharingExceedsQuota": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "On a shared app's overview, whether stopping sharing would exceed the owner's quota."
           }
         }
       },
@@ -9334,6 +9513,13 @@
                     }
                   ]
                 },
+                "addedByName": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The name of the person who added the caller, when available."
+                },
                 "createdAt": {
                   "$ref": "#/components/schemas/Timestamp"
                 },
@@ -9363,6 +9549,13 @@
                 "isolated": {
                   "type": "boolean",
                   "description": "Served by a container of its own on a server."
+                },
+                "keysStopped": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "On a shared app's overview, whether the allow-list stops its owner's keys."
                 },
                 "kind": {
                   "$ref": "#/components/schemas/Kind"
@@ -9420,6 +9613,13 @@
                     }
                   ]
                 },
+                "recoverableByAdmin": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "On the admin's store list, whether this app was deleted along with its owner\nand is still within its recovery period."
+                },
                 "role": {
                   "$ref": "#/components/schemas/StoreRole",
                   "description": "What the caller is in the store."
@@ -9427,6 +9627,15 @@
                 "shared": {
                   "type": "boolean",
                   "description": "Shared with other people."
+                },
+                "sharedAppLimit": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "int64",
+                  "description": "On an owner's app overview, the configured allowance if it is shared.",
+                  "minimum": 0
                 },
                 "snapshotBytes": {
                   "type": "integer",
@@ -9436,6 +9645,13 @@
                 },
                 "status": {
                   "$ref": "#/components/schemas/Status"
+                },
+                "unsharingExceedsQuota": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ],
+                  "description": "On a shared app's overview, whether stopping sharing would exceed the owner's quota."
                 }
               }
             },
@@ -9635,7 +9851,7 @@
               "string",
               "null"
             ],
-            "description": "`GET /v1/stores/{id}` only: the owner's name, or `null`."
+            "description": "The owner's name, or `null` when they gave none."
           }
         }
       },

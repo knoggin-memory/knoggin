@@ -42,6 +42,10 @@ owner: StoreOwner,
  */
 addedBy: UserId | null, 
 /**
+ * The name of the person who added the caller, when available.
+ */
+addedByName?: string, 
+/**
  * When the caller was added; `null` for the owner.
  */
 addedAt: string | null, 
@@ -49,4 +53,21 @@ addedAt: string | null,
  * `GET /v1/stores/{id}` of a shared app only: how many people are in it, the owner
  * included.
  */
-people?: number, };
+people?: number, 
+/**
+ * On an owner's app overview, the configured allowance if it is shared.
+ */
+sharedAppLimit?: number, 
+/**
+ * On a shared app's overview, whether stopping sharing would exceed the owner's quota.
+ */
+unsharingExceedsQuota?: boolean, 
+/**
+ * On a shared app's overview, whether the allow-list stops its owner's keys.
+ */
+keysStopped?: boolean, 
+/**
+ * On the admin's store list, whether this app was deleted along with its owner
+ * and is still within its recovery period.
+ */
+recoverableByAdmin?: boolean, };

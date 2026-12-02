@@ -26,4 +26,8 @@ pendingForget: PendingForget | null,
 /**
  * The store's last restore.
  */
-restore: Restore | null, limits: SnapshotLimits, };
+restore: Restore | null, limits: SnapshotLimits, 
+/**
+ * The number of people affected by a restore, for a shared app only.
+ */
+people?: number, };

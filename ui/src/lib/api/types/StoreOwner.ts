@@ -7,6 +7,6 @@ import type { UserId } from "./UserId";
  */
 export type StoreOwner = { id: UserId, 
 /**
- * `GET /v1/stores/{id}` only: the owner's name, or `null`.
+ * The owner's name, or `null` when they gave none.
  */
 name?: string | null, };
