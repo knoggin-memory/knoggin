@@ -384,7 +384,7 @@ async fn a_key_taken_from_one_container_opens_nothing_the_next_one_writes() {
             a.slot(),
             Method::POST,
             &knoggin_server::broker::api::paths::open(a.store),
-            "",
+            r#"{"chainOpen":true}"#,
         )
         .await;
     assert_eq!(status, StatusCode::OK);
@@ -1700,6 +1700,246 @@ async fn a_pending_snapshot_survives_the_owner_changing_during_its_commit() {
     let mut seen = memories_of(&body);
     seen.sort();
     assert_eq!(seen, ["committed", "pending"]);
+}
+
+#[tokio::test]
+async fn a_standalone_container_cannot_reopen_but_can_save_and_park_its_loaded_store() {
+    use knoggin_server::broker::api::paths as broker_paths;
+    use knoggin_state::StateError;
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let mut c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    assert_eq!(
+        c.claim(a.slot(), g, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let save = serde_json::json!({"storeId": a.store, "verb": "save"}).to_string();
+    assert_eq!(
+        c.save(a, "loaded before rollout").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        c.call(Method::POST, paths::STORE, save.clone(), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    rig.stores
+        .update(a.user, a.store, |r| {
+            // A record last written by the standalone router had neither field.
+            r.snapshot_writer = None;
+            r.chain = None;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let before = rig.stores.get(a.store).await.unwrap().unwrap();
+    let lists = rig.storage.lists();
+    for body in [
+        "{}".to_owned(),
+        serde_json::json!({"after": {"generation": g, "sequence": 1}}).to_string(),
+    ] {
+        let (status, _, reply) = rig
+            .broker_call(
+                c.id,
+                a.slot(),
+                Method::POST,
+                &broker_paths::open(a.store),
+                body,
+            )
+            .await;
+        let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(reply["error"]["reason"], "chain_open_required");
+    }
+    let after = rig.stores.get(a.store).await.unwrap().unwrap();
+    assert_eq!((after.version, after.value), (before.version, before.value));
+    assert_eq!(rig.storage.lists(), lists);
+    assert!(rig.asked.lock().unwrap().is_empty());
+
+    // A small store saves a standalone full copy over the unchanged upload/commit wire.
+    assert_eq!(c.save(a, "saved during rollout").await, StatusCode::CREATED);
+    assert_eq!(
+        c.call(Method::POST, paths::STORE, save.clone(), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(snapshots(&rig, a.store).len(), 2);
+    assert!(
+        snapshots(&rig, a.store)
+            .iter()
+            .all(|key| key.ends_with(".kgs"))
+    );
+    c.park(ParkReason::Drain).await;
+    assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
+
+    let next = rig.container(quick()).await;
+    rig.clock.advance(5000);
+    let generation = rig.generation();
+    rig.lease(a.slot(), &next, generation).await;
+    assert_eq!(
+        next.claim(a.slot(), generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let (status, _, body) = next
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut loaded = memories_of(&body);
+    loaded.sort();
+    assert_eq!(loaded, ["loaded before rollout", "saved during rollout"]);
+    assert_eq!(
+        next.save(a, "saved after rollout").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        next.call(Method::POST, paths::STORE, save, None).await.0,
+        StatusCode::OK
+    );
+    let newest = rig
+        .stores
+        .get(a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .newest
+        .unwrap();
+    assert_eq!((newest.generation, newest.sequence), (generation, 1));
+}
+
+#[tokio::test]
+async fn a_reopened_store_saves_after_an_earlier_commit_was_refused() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let mut c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(a.slot(), &c, g).await;
+    assert_eq!(
+        c.claim(a.slot(), g, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let call = |verb| serde_json::json!({"storeId": a.store, "verb": verb}).to_string();
+    let (status, _, body) = c
+        .forward(
+            a.user,
+            a.store,
+            Method::POST,
+            "/v1/memories",
+            r#"{"summary":"acknowledged"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let memory: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let id = memory["id"].as_str().unwrap();
+    assert_eq!(
+        c.call(Method::POST, paths::STORE, call("save"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let first = rig
+        .stores
+        .get(a.store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .newest
+        .unwrap();
+    assert_eq!(first.sequence, 1);
+
+    // This read changes only bookkeeping. The host may close when its final commit
+    // is refused for quota, leaving the upload in the bucket and the commit pending.
+    rig.clock.advance(1000);
+    assert_eq!(
+        c.forward(
+            a.user,
+            a.store,
+            Method::GET,
+            &format!("/v1/memories/{id}"),
+            Body::empty()
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    rig.quota_commit
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (status, _, closed) = c
+        .call(Method::POST, paths::STORE, call("close"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{closed:?}");
+    assert_eq!(snapshots(&rig, a.store).len(), 2);
+    assert_eq!(
+        rig.stores.get(a.store).await.unwrap().unwrap().value.newest,
+        Some(first)
+    );
+
+    let (status, _, reopened) = c
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(memories_of(&reopened), ["acknowledged"]);
+    let reopened = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    let writer = reopened.snapshot_writer.unwrap();
+    assert_eq!(writer.first.sequence, 3);
+    assert!(
+        rig.broker_calls
+            .lock()
+            .unwrap()
+            .contains(&knoggin_server::broker::api::paths::opened(a.store))
+    );
+    // A same-generation open schedules a full copy. Let that finish before the client
+    // write so the normal save has its own commit and neither can hide the other.
+    assert!(
+        eventually(SECONDS, || async {
+            let r = rig.stores.get(a.store).await.unwrap().unwrap().value;
+            r.newest
+                .is_some_and(|n| n.generation == g && n.sequence == 3)
+                && r.memory_count == 1
+        })
+        .await
+    );
+    assert_eq!(c.save(a, "after reopening").await, StatusCode::CREATED);
+    assert_eq!(
+        c.call(Method::POST, paths::STORE, call("save"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let saved = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!((saved.newest.unwrap().sequence, saved.memory_count), (4, 2));
+    let commits_to_two = rig
+        .broker_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.ends_with("/2/commit"))
+        .count();
+    assert_eq!(commits_to_two, 1, "the superseded commit was not retried");
+
+    c.park(ParkReason::Drain).await;
+    assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
+    let next = rig.container(quick()).await;
+    rig.clock.advance(5000);
+    let generation = rig.generation();
+    rig.lease(a.slot(), &next, generation).await;
+    assert_eq!(
+        next.claim(a.slot(), generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let (status, _, loaded) = next
+        .forward(a.user, a.store, Method::GET, "/v1/memories", Body::empty())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut memories = memories_of(&loaded);
+    memories.sort();
+    assert_eq!(memories, ["acknowledged", "after reopening"]);
 }
 
 /// A forget answers once its snapshot is committed, and each commit carries the store's

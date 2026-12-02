@@ -81,6 +81,9 @@ impl KeyProvider for CountingKeys {
 pub struct HookedPlace {
     inner: LocalPlace,
     pub after_files: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub after_listing: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
+    pub fail_listing: std::sync::atomic::AtomicBool,
+    pub saves: AtomicUsize,
     pub refuse_close: Mutex<Option<ApiError>>,
     /// How many opens to answer `unavailable` before one goes through.
     pub refuse_opens: Mutex<u32>,
@@ -103,6 +106,9 @@ impl HookedPlace {
                 backend: backend.clone(),
             },
             after_files: Mutex::new(None),
+            after_listing: Mutex::new(None),
+            fail_listing: std::sync::atomic::AtomicBool::new(false),
+            saves: AtomicUsize::new(0),
             refuse_close: Mutex::new(None),
             refuse_opens: Mutex::new(0),
             refuse_open: Mutex::new(None),
@@ -115,10 +121,17 @@ impl HookedPlace {
 #[async_trait::async_trait]
 impl SnapshotPlace for HookedPlace {
     async fn files(&self, store: StoreId) -> Result<Vec<SnapshotObject>, ApiError> {
+        if self.fail_listing.swap(false, Ordering::SeqCst) {
+            return Err(ApiError::unavailable(2));
+        }
         let files = self.inner.files(store).await;
         let hook = self.after_files.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
+        }
+        let hook = self.after_listing.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook.await;
         }
         files
     }
@@ -128,6 +141,9 @@ impl SnapshotPlace for HookedPlace {
     }
 
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError> {
+        if verb == StoreVerb::Save {
+            self.saves.fetch_add(1, Ordering::SeqCst);
+        }
         if verb == StoreVerb::Close
             && let Some(e) = self.refuse_close.lock().unwrap().take()
         {

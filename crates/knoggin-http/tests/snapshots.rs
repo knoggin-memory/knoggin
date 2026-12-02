@@ -1205,6 +1205,235 @@ async fn a_repeated_keep_over_the_allowance_keeps_the_first_keep() {
     assert_eq!(item(&env, &first).await.unwrap()["kept"], true);
 }
 
+async fn record_chain_file(env: &EdgeEnv, file: SnapshotFile, size: usize, path_bytes: u64) {
+    let dir = env.backend.store_dir(env.personal);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(file.file_name()), vec![1; size]).unwrap();
+    env.stores
+        .update(env.user, env.personal, |r| {
+            r.newest = Some(file.name.into());
+            r.snapshot_bytes = path_bytes;
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn short_chain_for_keep(env: &EdgeEnv) -> (SnapshotFile, SnapshotFile) {
+    let base = SnapshotName::new(1, 1).unwrap();
+    let middle = SnapshotFile {
+        name: SnapshotName::new(1, 2).unwrap(),
+        prev: Some(base),
+    };
+    let tip = SnapshotFile {
+        name: SnapshotName::new(1, 3).unwrap(),
+        prev: Some(middle.name),
+    };
+    record_chain_file(
+        env,
+        SnapshotFile {
+            name: base,
+            prev: None,
+        },
+        100,
+        100,
+    )
+    .await;
+    record_chain_file(env, middle, 101, 201).await;
+    let r = patch(env, &middle.name.to_string(), json!({"kept": true})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(
+        env.stores
+            .get(env.personal)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .kept_bytes,
+        201
+    );
+    (middle, tip)
+}
+
+#[tokio::test]
+async fn snapshot_now_and_release_refresh_a_listing_after_the_record_advances() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let env = std::sync::Arc::new(EdgeEnv::clocked(|c| c.stored_bytes_per_user = Some(710)).await);
+    let (middle, tip) = short_chain_for_keep(&env).await;
+    let e = env.clone();
+    *env.place.after_listing.lock().unwrap() = Some(Box::pin(async move {
+        record_chain_file(&e, tip, 102, 303).await;
+    }));
+    let r = snapshot_now(&env, json!({"keep": true})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    assert_eq!(r.json["id"], tip.name.to_string());
+    assert_eq!(env.place.saves.load(SeqCst), 1);
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!((record.used_bytes(), record.kept_bytes), (606, 303));
+    assert_eq!(
+        record
+            .marks
+            .iter()
+            .map(|m| m.counted_bytes)
+            .collect::<Vec<_>>(),
+        [201, 102]
+    );
+
+    let e = env.clone();
+    *env.place.after_listing.lock().unwrap() = Some(Box::pin(async move {
+        let next = SnapshotFile {
+            name: SnapshotName::new(1, 4).unwrap(),
+            prev: Some(tip.name),
+        };
+        record_chain_file(&e, next, 103, 406).await;
+    }));
+    let r = patch(&env, &middle.name.to_string(), json!({"kept": false})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!((record.used_bytes(), record.kept_bytes), (709, 303));
+    assert_eq!(
+        record
+            .marks
+            .iter()
+            .find(|m| m.name == tip.name.into())
+            .unwrap()
+            .counted_bytes,
+        303
+    );
+}
+
+#[tokio::test]
+async fn a_failed_allowance_listing_and_an_over_cap_retry_leave_the_earlier_keep_intact() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let env = std::sync::Arc::new(EdgeEnv::clocked(|c| c.stored_bytes_per_user = Some(550)).await);
+    let (middle, tip) = short_chain_for_keep(&env).await;
+    let e = env.clone();
+    *env.place.after_listing.lock().unwrap() = Some(Box::pin(async move {
+        record_chain_file(&e, tip, 102, 303).await;
+        e.place.fail_listing.store(true, SeqCst);
+    }));
+    let check = || async {
+        let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+        assert_eq!((record.used_bytes(), record.kept_bytes), (504, 201));
+        assert_eq!(record.marks.len(), 1);
+        assert_eq!(record.marks[0].name, middle.name.into());
+        assert_eq!(record.marks[0].keepers.len(), 1);
+    };
+    let r = snapshot_now(&env, json!({"keep": true})).await;
+    assert_eq!(r.error(), Code::Unavailable, "{}", r.json);
+    assert_eq!(env.place.saves.load(SeqCst), 1);
+    check().await;
+
+    // The coherent listing is enough to refuse the keep. A second listing would fail
+    // here, including any attempt to look up a path after writing a rejected charge.
+    let e = env.clone();
+    *env.place.after_listing.lock().unwrap() = Some(Box::pin(async move {
+        e.place.fail_listing.store(true, SeqCst);
+    }));
+    let r = snapshot_now(&env, json!({"keep": true})).await;
+    assert_eq!(r.error(), Code::ResourceExhausted, "{}", r.json);
+    assert_eq!(r.json["error"]["reason"], "quota");
+    assert!(env.place.fail_listing.swap(false, SeqCst));
+    check().await;
+}
+
+#[tokio::test]
+async fn a_deleted_chain_point_cannot_be_picked_while_its_bytes_are_still_needed() {
+    use knoggin_core::Timestamp;
+    use std::time::UNIX_EPOCH;
+
+    let env = env().await;
+    let base = SnapshotFile {
+        name: SnapshotName::new(1, 1).unwrap(),
+        prev: None,
+    };
+    let middle = SnapshotFile {
+        name: SnapshotName::new(1, 2).unwrap(),
+        prev: Some(base.name),
+    };
+    let tip = SnapshotFile {
+        name: SnapshotName::new(1, 3).unwrap(),
+        prev: Some(middle.name),
+    };
+    let now = env.clock.now();
+    let dir = env.backend.store_dir(env.personal);
+    for (file, ago) in [(base, 3 * HOUR), (middle, 2 * HOUR), (tip, HOUR)] {
+        record_chain_file(&env, file, 100, file.name.sequence() * 100).await;
+        std::fs::File::options()
+            .write(true)
+            .open(dir.join(file.file_name()))
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_millis((now - ago).try_into().unwrap()))
+            .unwrap();
+    }
+    let id = middle.name.to_string();
+    let base_keep = patch(&env, &base.name.to_string(), json!({"kept": true})).await;
+    assert_eq!(base_keep.status, StatusCode::OK, "{}", base_keep.json);
+    let at = Timestamp::from_millis(now - 2 * HOUR).to_rfc3339().unwrap();
+    let drop_middle = || async {
+        let r = patch(&env, &id, json!({"deleted": true})).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    };
+    drop_middle().await;
+    let undo = patch(&env, &id, json!({"deleted": false})).await;
+    assert_eq!(undo.status, StatusCode::OK, "{}", undo.json);
+    drop_middle().await;
+    env.clock.advance(24 * HOUR);
+    for extra in [0, 2 * HOUR] {
+        env.clock.advance(extra);
+        env.stores
+            .update(env.user, env.personal, |r| {
+                r.drop_spent_marks(env.clock.now());
+                Ok::<_, knoggin_state::StateError>(())
+            })
+            .await
+            .unwrap();
+        thin(&env).await;
+        assert!(dir.join(middle.file_name()).exists());
+        assert!(dir.join(tip.file_name()).exists());
+        assert!(item(&env, &id).await.is_none());
+        let hour = at.replace(':', "%3A");
+        let folded = env
+            .local(
+                Method::GET,
+                &format!("{}?hour={hour}", snapshots(&env)),
+                None,
+            )
+            .await;
+        assert_eq!(folded.status, StatusCode::OK, "{}", folded.json);
+        assert!(
+            !folded.json["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == id)
+        );
+        let direct = env
+            .local(
+                Method::POST,
+                &restore_path(&env),
+                Some(json!({"snapshot": id, "dryRun": true})),
+            )
+            .await;
+        assert_eq!(direct.error(), Code::NotFound, "{}", direct.json);
+        let timed = env
+            .local(
+                Method::POST,
+                &restore_path(&env),
+                Some(json!({"at": at, "dryRun": true})),
+            )
+            .await;
+        assert_eq!(timed.status, StatusCode::OK, "{}", timed.json);
+        assert_eq!(timed.json["target"]["snapshot"], base.name.to_string());
+        for body in [json!({"kept": true}), json!({"deleted": false})] {
+            let r = patch(&env, &id, body).await;
+            assert_eq!(r.json["error"]["reason"], "snapshot_gone", "{}", r.json);
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_keep_that_races_thinning_is_undone() {
     let env = env().await;

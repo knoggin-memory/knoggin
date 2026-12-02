@@ -302,9 +302,7 @@ impl Admin {
                 label.is_some()
                     && path(&files, o.name)
                         .is_some_and(|chain| floor.is_none_or(|f| chain[0].name >= f))
-                    && !record.marks.iter().any(|m| {
-                        m.name == o.name.into() && m.delete_due_ms.is_some_and(|t| t <= self.now())
-                    })
+                    && !record.snapshot_removed(o.name.into(), self.now())
             })
             .map(|(o, _)| o)
             .collect();
@@ -709,6 +707,9 @@ pub fn restore_checks(
     ask: &RestoreAsk,
     now_ms: i64,
 ) -> Result<(), AdminError> {
+    if r.snapshot_removed(ask.target, now_ms) {
+        return Err(AdminError::Refused("That snapshot was removed.".into()));
+    }
     r.begin_restore(ask, now_ms).map_err(|why| {
         AdminError::Refused(
             match why {

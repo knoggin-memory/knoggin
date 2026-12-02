@@ -484,10 +484,21 @@ fn marks_that_protect_nothing_are_dropped() {
         r.marks.iter().map(|m| m.name).collect::<Vec<_>>(),
         [n(1, 6)]
     );
-    // A deleted mark stays an hour past its time, for the pass that removes the snapshot.
+    // The grace hour protects an in-flight delete. A file on a retained path still
+    // needs its marker after that hour, even though it no longer represents a point.
+    r.drop_missing_delete_marks(&[], T0 + DAY + HOUR);
     r.drop_spent_marks(T0 + DAY + HOUR);
     assert_eq!(r.marks.len(), 1);
     r.drop_spent_marks(T0 + DAY + HOUR + 1);
+    let file = knoggin_core::snapshot::SnapshotObject {
+        name: n(1, 6).name().unwrap(),
+        prev: Some(n(1, 5).name().unwrap()),
+        last_modified: knoggin_core::Timestamp::from_millis(T0),
+        size_bytes: 1,
+    };
+    r.drop_missing_delete_marks(&[file], T0 + DAY + HOUR + 1);
+    assert!(r.snapshot_removed(n(1, 6), T0 + DAY + HOUR + 1));
+    r.drop_missing_delete_marks(&[], T0 + DAY + HOUR + 1);
     assert!(r.marks.is_empty());
 }
 

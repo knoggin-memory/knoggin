@@ -514,6 +514,10 @@ async fn open(
     if record.value.slot() != checked.caller.slot {
         return Err(BrokerError::api(Code::NotFound));
     }
+    let request: OpenRequest = body(request_body).await?;
+    if !request.chain_open {
+        return Err(named_conflict("chain_open_required"));
+    }
     let me = checked.me();
     if let Some(holder) = record.value.holder
         && holder != me
@@ -524,7 +528,6 @@ async fn open(
         (broker.config.ask_park)(holder.slot, ParkReason::Moved).await;
         return Err(BrokerError::unavailable());
     }
-    let request: OpenRequest = body(request_body).await?;
     let after = match request.after {
         Some(a) => {
             Some(SnapshotName::new(a.generation, a.sequence).map_err(|_| BrokerError::invalid())?)
@@ -540,6 +543,7 @@ async fn open(
         .await
         .map_err(state_failed)?;
     let prefix = names::snapshot_prefix(store_id);
+    let listed_at_ms = (broker.config.clock)();
     let listed: Vec<_> = broker
         .config
         .storage
@@ -611,6 +615,7 @@ async fn open(
     // land, what this open writes is its own (never part of an abandoned range), and a
     // restore this open loads notes where its uploads begin.
     let mut next = record.value.clone();
+    next.drop_missing_delete_marks(&listed, listed_at_ms);
     next.holder = Some(me);
     if let Some(why) = dropped {
         next.drop_restore(why, Some(now_ms));

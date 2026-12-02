@@ -15,7 +15,7 @@ use crate::record::{
     SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef, Versioned, decode,
 };
 use crate::seal::FieldKeys;
-use crate::typed::{self, RETRIES, after_put, put, read, read_all};
+use crate::typed::{RETRIES, after_put, put, read, read_all, write_update};
 use crate::users::{NewStore, Users};
 
 /// A user has at most this many apps, counting those that are scheduled for deletion.
@@ -325,31 +325,107 @@ impl Stores {
         decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
         extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
     ) -> Result<(R, Versioned<StoreRecord>), E> {
+        self.update_with_allowance(user, id, decide, extra, |_, _| None)
+            .await
+    }
+
+    /// Updates a store and optionally checks its candidate account usage against a limit.
+    /// `allowance` supplies a limit and the error to return if the candidate exceeds it.
+    pub async fn update_with_allowance<R, E: From<StateError>>(
+        &self,
+        user: UserId,
+        id: StoreId,
+        mut decide: impl FnMut(&mut StoreRecord) -> Result<R, E>,
+        extra: impl Fn(&Versioned<StoreRecord>, &StoreRecord) -> Result<Vec<Write>, StateError>,
+        allowance: impl Fn(&StoreRecord, &StoreRecord) -> Option<(u64, E)>,
+    ) -> Result<(R, Versioned<StoreRecord>), E> {
         // The item version can start over if ownership moves away and then back.
         let index = self.owned_index(user, id).await?;
-        typed::update_with(
-            &*self.db,
-            Some(&self.keys),
-            &keys::user_stores(user),
-            &id.to_string(),
-            decide,
-            |current, new| {
-                let old = &current.value;
-                if old.id != new.id
-                    || old.user_id != new.user_id
-                    || old.kind != new.kind
-                    || old.name != new.name
-                {
-                    return Err(StateError::Invalid(
-                        "a store's identity or name changed outside rename",
-                    ));
-                }
-                let mut writes = extra(current, new)?;
-                writes.push(Write::check(keys::store(id), ONE, index.cond()));
-                Ok(writes)
-            },
-        )
-        .await
+        let pk = keys::user_stores(user);
+        let sk = id.to_string();
+        for _ in 0..RETRIES {
+            let current = self.get_of(user, id).await?.ok_or(StateError::NotFound)?;
+            let old = &current.value;
+            let mut new = old.clone();
+            let result = decide(&mut new)?;
+            if old.id != new.id
+                || old.user_id != new.user_id
+                || old.kind != new.kind
+                || old.name != new.name
+            {
+                return Err(StateError::Invalid(
+                    "a store's identity or name changed outside rename",
+                )
+                .into());
+            }
+            let allowance = allowance(old, &new);
+            let mut writes = extra(&current, &new)?;
+            writes.push(Write::check(keys::store(id), ONE, index.cond()));
+            writes.extend(
+                self.owner_growth_guard(old, &new, allowance.is_some())
+                    .await?,
+            );
+            let mut usage = new.used_bytes();
+            if let Account::Owner(owner) = new.account()
+                && allowance.is_some()
+            {
+                usage = self
+                    .list(owner)
+                    .await?
+                    .iter()
+                    .filter(|r| r.value.id != id && r.value.account() == Account::Owner(owner))
+                    .map(|r| r.value.used_bytes())
+                    .fold(usage, u64::saturating_add);
+            }
+            if let Some((limit, refused)) = allowance
+                && usage > limit
+            {
+                return Err(refused);
+            }
+            match write_update(
+                &*self.db,
+                Some(&self.keys),
+                (&pk, &sk),
+                &current,
+                new,
+                writes,
+            )
+            .await
+            {
+                Ok(after) => return Ok((result, after)),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StateError::Unavailable("the record kept changing".into()).into())
+    }
+
+    /// An owner's stores share an allowance. Read its directory item before summing
+    /// usage and advance its version in the same write as any increase. Another store
+    /// that grows between the read and write forces a retry.
+    async fn owner_growth_guard(
+        &self,
+        old: &StoreRecord,
+        new: &StoreRecord,
+        checking_allowance: bool,
+    ) -> Result<Option<Write>, StateError> {
+        let Account::Owner(owner) = new.account() else {
+            return Ok(None);
+        };
+        if !checking_allowance
+            && old.account() == new.account()
+            && new.used_bytes() <= old.used_bytes()
+        {
+            return Ok(None);
+        }
+        match self.db.get(keys::USERS, &owner.to_string()).await? {
+            Some(item) => {
+                let cond = Cond::Version(item.version);
+                Ok(Some(Write::put(item, cond)))
+            }
+            None if checking_allowance => Err(StateError::NotFound),
+            None => Ok(None),
+        }
     }
 
     /// Marks the store deleted at `at`, keeping an earlier mark, and gives back the room
@@ -429,6 +505,9 @@ impl Stores {
             }
             value.name = name.clone();
             let more = extra(&current, &value)?;
+            let guard = self
+                .owner_growth_guard(&current.value, &value, false)
+                .await?;
             let w = put(
                 Some(&self.keys),
                 keys::user_stores(user),
@@ -441,6 +520,7 @@ impl Stores {
             let after = after_put(value, &w, Some(current.version));
             let mut writes = vec![w, Write::check(keys::store(id), ONE, index.cond())];
             writes.extend(more);
+            writes.extend(guard);
             if old_hash != new_hash {
                 writes.push(Write::delete(&names, &old_hash, Cond::Any));
                 writes.push(put(

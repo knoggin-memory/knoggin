@@ -102,6 +102,9 @@ impl TryFrom<NameParts> for SnapshotName {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenRequest {
+    /// The container requires and can read the chain open answer.
+    #[serde(default)]
+    pub chain_open: bool,
     /// The newest snapshot below this name, because this one could not be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<NameParts>,
@@ -467,13 +470,14 @@ mod tests {
         assert!(serde_json::from_str::<SnapshotsRequest>(r#"{"sequence":1}"#).is_err());
         assert_eq!(
             serde_json::to_value(OpenRequest {
+                chain_open: true,
                 after: Some(NameParts {
                     generation: 1,
                     sequence: 2
                 })
             })
             .unwrap(),
-            serde_json::json!({"after": {"generation": 1, "sequence": 2}})
+            serde_json::json!({"chainOpen": true, "after": {"generation": 1, "sequence": 2}})
         );
         assert_eq!(BrokerCode::LeaseLost.as_str(), "lease_lost");
         assert_eq!(

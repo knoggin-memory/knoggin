@@ -2045,8 +2045,33 @@ impl StoreRecord {
         Some(())
     }
 
-    /// Drops the marks that protect nothing at `now_ms`: below the floor; deleted more than
-    /// an hour ago; or not deleted, kept by nobody, and past their keep-until time. Keepers
+    /// Whether a removal deadline has passed, even when a later point still uses the file.
+    pub fn snapshot_removed(&self, name: Newest, now_ms: i64) -> bool {
+        self.marks
+            .iter()
+            .any(|m| m.name == name && m.delete_due_ms.is_some_and(|due| due <= now_ms))
+    }
+
+    /// Clears old removal markers once a snapshot listing confirms the file is gone.
+    /// `listed_at_ms` is the time before the listing was requested.
+    pub fn drop_missing_delete_marks(&mut self, objects: &[SnapshotObject], listed_at_ms: i64) {
+        let mut freed = 0u64;
+        self.marks.retain(|m| {
+            let gone = m.delete_due_ms.is_some_and(|due| {
+                listed_at_ms > due.saturating_add(HOUR_MS)
+                    && !objects.iter().any(|o| Newest::from(o.name) == m.name)
+            });
+            if gone {
+                freed = freed.saturating_add(m.counted_bytes);
+            }
+            !gone
+        });
+        self.kept_bytes = self.kept_bytes.saturating_sub(freed);
+    }
+
+    /// Drops the marks that protect nothing at `now_ms`: below the floor, or kept by
+    /// nobody and past their keep-until time. A removal marker stays while its file exists,
+    /// since a later point may still use that file. Keepers
     /// whose time is over are dropped, and a mark that no longer counts (`Mark::counts_at`:
     /// nobody, or only a server operator, keeps it) no longer counts toward `kept_bytes`.
     /// Every writer of the record calls it.
@@ -2055,17 +2080,18 @@ impl StoreRecord {
         let mut freed = 0u64;
         self.marks.retain_mut(|m| {
             m.keepers.retain(|k| k.live_at(now_ms));
-            let protects = !floor.is_some_and(|f| m.name < f)
-                && match m.delete_due_ms {
-                    Some(t) => now_ms <= t.saturating_add(HOUR_MS),
-                    None => !m.keepers.is_empty() || m.keep_until_ms.is_some_and(|t| now_ms < t),
-                };
+            let below_floor = floor.is_some_and(|f| m.name < f);
+            if below_floor {
+                m.keepers.clear();
+            }
+            let protects = !below_floor
+                && (!m.keepers.is_empty() || m.keep_until_ms.is_some_and(|t| now_ms < t));
             if !protects || !m.counts_at(now_ms) {
                 freed = freed.saturating_add(m.counted_bytes);
                 m.counted_bytes = 0;
                 m.owner_charge_id = None;
             }
-            protects
+            protects || m.delete_due_ms.is_some()
         });
         self.kept_bytes = self.kept_bytes.saturating_sub(freed);
     }

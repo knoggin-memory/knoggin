@@ -581,6 +581,7 @@ impl StoreBackend for RouterBackend {
     ) -> Result<OpenedStore, BackendError> {
         self.may_ask(store)?;
         let request = OpenRequest {
+            chain_open: true,
             after: after.map(Into::into),
         };
         // The broker answers a store outside this container's slot `not_found`; marked
@@ -618,6 +619,25 @@ impl StoreBackend for RouterBackend {
             })
             .collect::<Result<_, _>>()?;
         let chain = self.sources(store, &answer, &read_keys)?;
+        let restore = answer
+            .restore
+            .as_ref()
+            .map(|r| {
+                Ok::<_, BackendError>(RestoreRef {
+                    id: r.id,
+                    from: r.from.parse().map_err(|_| BackendError::Unavailable)?,
+                })
+            })
+            .transpose()?;
+        let first = SnapshotName::new(answer.generation, answer.next_sequence)
+            .map_err(|_| BackendError::Unavailable)?;
+        // The broker's new writer range supersedes any earlier pending commit. Its
+        // authoritative open already selected the recoverable uploads for this range.
+        let mut pending = self.pending();
+        if pending.get(&store).is_some_and(|p| p.name < first) {
+            pending.remove(&store);
+        }
+        drop(pending);
         let mut confirm = crate::lock(&self.confirm);
         if answer.confirm_recovered {
             confirm.insert(store);
@@ -630,16 +650,7 @@ impl StoreBackend for RouterBackend {
             wrapped,
             generation: answer.generation,
             next_sequence: answer.next_sequence,
-            restore: answer
-                .restore
-                .as_ref()
-                .map(|r| {
-                    Ok::<_, BackendError>(RestoreRef {
-                        id: r.id,
-                        from: r.from.parse().map_err(|_| BackendError::Unavailable)?,
-                    })
-                })
-                .transpose()?,
+            restore,
             forget_epoch: answer.forget_epoch,
             quota_limit: answer.quota_limit_bytes,
             chain,

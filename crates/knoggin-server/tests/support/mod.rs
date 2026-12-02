@@ -39,7 +39,7 @@ use knoggin_server::link::{
     ServerIdentity, fetch_unpinned, forwarding_client, new_internal_cert, router_client, serve_tls,
     server_config, write_container_call, write_router_call,
 };
-use knoggin_server::storage::MemoryStorage;
+use knoggin_server::storage::{MemoryStorage, ObjectStorage, names};
 use knoggin_state::record::{ContainerState, Holder, Lease, LeaseState, ParkReason, Slot};
 use knoggin_state::testing::TestClock;
 use knoggin_state::{
@@ -155,6 +155,10 @@ pub struct Rig {
     pub keys_down: Arc<std::sync::atomic::AtomicBool>,
     /// While above zero, each commit is answered 503 and counts it down.
     pub fail_commits: Arc<std::sync::atomic::AtomicUsize>,
+    /// Refuse the next commit after its upload, as an account over quota would.
+    pub quota_commit: Arc<std::sync::atomic::AtomicBool>,
+    /// Serve the previous standalone-snapshot open wire instead of the broker's open.
+    pub standalone_open: Arc<std::sync::atomic::AtomicBool>,
     /// The body of every commit that reached the broker, in order.
     pub commits: Arc<Mutex<Vec<serde_json::Value>>>,
     /// When set, the next download of that store through the blob route first makes the
@@ -308,6 +312,11 @@ impl Rig {
         let seen = broker_calls.clone();
         let fail_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failing = fail_commits.clone();
+        let quota_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let quota = quota_commit.clone();
+        let standalone_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let standalone = standalone_open.clone();
+        let bucket = storage.clone();
         let commits = Arc::new(Mutex::new(Vec::new()));
         let committed = commits.clone();
         let holder_before_download = Arc::new(Mutex::new(None::<(StoreId, Holder)>));
@@ -328,12 +337,21 @@ impl Rig {
                             )
                             .is_ok();
                     let committed = committed.clone();
+                    let over_quota = path.ends_with("/commit") && quota.swap(false, std::sync::atomic::Ordering::SeqCst);
                     let moved = (req.method() == Method::GET
                         && path.starts_with(knoggin_server::broker::api::paths::BLOB_PREFIX))
                     .then(|| moving.lock().unwrap().take())
                     .flatten();
                     let records = records.clone();
+                    let previous_open = standalone.load(std::sync::atomic::Ordering::SeqCst)
+                        && path.ends_with("/open");
+                    let bucket = bucket.clone();
                     async move {
+                        if previous_open {
+                            let uuid = path.trim_end_matches("/open").rsplit('/').next().unwrap().parse().unwrap();
+                            let store = StoreId::from_uuid(uuid);
+                            return standalone_open_answer(&records, &bucket, store, req.into_body()).await;
+                        }
                         if let Some((store, holder)) = moved {
                             let user = records.get(store).await.unwrap().unwrap().value.user_id;
                             records
@@ -348,6 +366,12 @@ impl Rig {
                             return axum::response::IntoResponse::into_response(
                                 StatusCode::SERVICE_UNAVAILABLE,
                             );
+                        }
+                        if over_quota {
+                            use axum::response::IntoResponse;
+                            return (StatusCode::INSUFFICIENT_STORAGE, axum::Json(serde_json::json!({
+                                "error": {"code": "resource_exhausted", "reason": "quota", "message": "Storage full"}
+                            }))).into_response();
                         }
                         if !path.ends_with("/commit") {
                             return next.run(req).await;
@@ -389,6 +413,8 @@ impl Rig {
             asked,
             keys_down,
             fail_commits,
+            quota_commit,
+            standalone_open,
             commits,
             holder_before_download,
             client: router_client(identity.pin(), None).unwrap(),
@@ -599,6 +625,70 @@ impl Rig {
         let bytes = answer.into_body().collect().await.unwrap().to_bytes();
         (status, headers, bytes)
     }
+}
+
+/// The previous wire accepted only `after`, and could select only standalone files at
+/// or above the recorded newest. The successful fixture is its empty-store answer.
+async fn standalone_open_answer(
+    records: &Stores,
+    bucket: &MemoryStorage,
+    store: StoreId,
+    body: Body,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use knoggin_core::snapshot::SnapshotName;
+    use knoggin_server::broker::api::NameParts;
+
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct StandaloneOpenRequest {
+        #[serde(default)]
+        after: Option<NameParts>,
+    }
+
+    let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+    let Ok(request) = serde_json::from_slice::<StandaloneOpenRequest>(if bytes.is_empty() {
+        b"{}"
+    } else {
+        &bytes
+    }) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": {"code": "invalid_argument", "message": "The broker refused the call"}
+            })),
+        )
+            .into_response();
+    };
+    let floor = records
+        .get(store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .newest
+        .and_then(|n| n.name());
+    let prefix = names::snapshot_prefix(store);
+    let listed = bucket.list(&prefix).await.unwrap();
+    let after = request.after.map(|a| SnapshotName::try_from(a).unwrap());
+    assert!(
+        !listed
+            .iter()
+            .filter_map(|o| o.key.strip_prefix(&prefix))
+            .filter_map(|key| key.strip_suffix(".kgs"))
+            .filter_map(|key| key.parse::<SnapshotName>().ok())
+            .any(|n| floor.is_none_or(|f| n >= f) && after.is_none_or(|a| n < a)),
+        "the fixture only serves a store with no eligible standalone copy"
+    );
+    if floor.is_some() || after.is_some() {
+        return (StatusCode::LOCKED, axum::Json(serde_json::json!({
+            "error": {"code": "store_locked", "reason": "snapshot_unreadable", "message": "The broker refused the call"}
+        }))).into_response();
+    }
+    axum::Json(serde_json::json!({
+        "generation": 1, "nextSequence": 1, "dataKey": DataKey::from_bytes([1; 32]).to_base64url().as_str(),
+        "wrappedKey": "", "kekId": "test", "readKey": null, "snapshot": null, "forgetEpoch": 0
+    })).into_response()
 }
 
 /// One running container role, seen from the router.

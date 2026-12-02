@@ -14,7 +14,7 @@ use knoggin_state::{PostgresDb, StateDb, StateError, erase, thin_targets};
 use tokio::sync::watch;
 
 use crate::settings::RetentionSettings;
-use crate::storage::{ObjectStorage, StorageError, names};
+use crate::storage::{DELETE_BATCH, ObjectStorage, StorageError, names};
 
 /// What one run did, in counts.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -143,21 +143,22 @@ impl Lifecycle {
                 .map(|((key, o), _)| (o.name, o.prev, key))
                 .collect();
             doomed.sort_by_key(|d| std::cmp::Reverse(d.0));
-            let parents: std::collections::BTreeSet<_> =
-                doomed.iter().filter_map(|d| d.1).collect();
             let mut batches = Vec::new();
             let mut batch = Vec::new();
-            for (name, _, key) in doomed {
-                if parents.contains(&name) && !batch.is_empty() {
+            let mut parents = std::collections::BTreeSet::new();
+            for (name, prev, key) in doomed {
+                if batch.len() == DELETE_BATCH || parents.contains(&name) {
                     batches.push(std::mem::take(&mut batch));
+                    parents.clear();
                 }
+                parents.extend(prev);
                 batch.push(key);
             }
             if !batch.is_empty() {
                 batches.push(batch);
             }
             for batch in batches {
-                if !target.still_current(&*self.db).await? {
+                if !target.still_current(&*self.db, now.millis()).await? {
                     break;
                 }
                 delete(&*self.storage, &batch).await?;

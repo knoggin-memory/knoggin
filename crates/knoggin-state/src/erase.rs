@@ -95,8 +95,6 @@ pub struct ThinTarget {
     grants: Vec<SnapshotGrant>,
     #[serde(default)]
     snapshot_writer: Option<SnapshotWriter>,
-    #[serde(skip)]
-    version: u64,
     deleted_at_ms: Option<i64>,
 }
 
@@ -149,12 +147,20 @@ impl ThinTarget {
         )
     }
 
-    /// Whether the record used for this thinning decision is still current.
-    pub async fn still_current(&self, db: &dyn StateDb) -> Result<bool, StateError> {
-        Ok(self
-            .read_again(db)
-            .await?
-            .is_some_and(|current| &current == self))
+    /// Whether the fields and upload receipts used for thinning are still current.
+    pub async fn still_current(&self, db: &dyn StateDb, now_ms: i64) -> Result<bool, StateError> {
+        Ok(self.read_again(db).await?.is_some_and(|current| {
+            current.newest == self.newest
+                && current.restore.map(|r| r.target) == self.restore.map(|r| r.target)
+                && current.purge_below == self.purge_below
+                && current.pending_purges == self.pending_purges
+                && current.floor_again == self.floor_again
+                && current.abandoned == self.abandoned
+                && current.thin_marks(now_ms) == self.thin_marks(now_ms)
+                && current.holder == self.holder
+                && current.grants == self.grants
+                && current.snapshot_writer == self.snapshot_writer
+        }))
     }
 
     /// The same store's record read again, for a decision right before a delete: `None`
@@ -167,7 +173,6 @@ impl ThinTarget {
             return Ok(None);
         };
         let mut target: Self = marks(&item)?;
-        target.version = item.version;
         if let Some((holder, writer)) = target.holder.zip(target.snapshot_writer.as_ref()) {
             target.grants = read_snapshot_grants(db, target.store, holder, writer.first).await?;
         }

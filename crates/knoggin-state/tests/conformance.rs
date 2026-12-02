@@ -56,3 +56,81 @@ async fn the_walk_on_a_state_file() {
     );
     walk_conformance(db.clone(), db, &clock).await;
 }
+
+#[tokio::test]
+async fn an_allowance_checks_owner_stores_together_and_a_shared_app_alone() {
+    use knoggin_core::{Sensitive, StoreId, UserId};
+    use knoggin_state::record::Account;
+    use knoggin_state::testing::test_field_keys;
+    use knoggin_state::{NewStore, NewUser, StateError, Stores, Users};
+    use uuid::Uuid;
+
+    let clock = TestClock::new();
+    let db = Arc::new(LocalFileDb::in_memory(clock.clock()));
+    let keys = Arc::new(test_field_keys());
+    let users = Users::new(db.clone(), keys.clone());
+    let stores = Stores::new(db, keys);
+    let user = UserId::from_uuid(Uuid::now_v7());
+    let app = |name: &str| NewStore {
+        id: StoreId::from_uuid(Uuid::now_v7()),
+        name: Sensitive::new(name.to_owned()),
+    };
+    let personal = app("Personal");
+    let first = personal.id;
+    users
+        .create(
+            NewUser {
+                id: user,
+                issuer: "test".into(),
+                subject: Sensitive::new("owner".into()),
+                email: None,
+                email_verified: false,
+                name: None,
+            },
+            personal,
+            clock.now(),
+        )
+        .await
+        .unwrap();
+    let other = app("Other");
+    let second = other.id;
+    stores.create_app(user, other, clock.now()).await.unwrap();
+    let charge = |id, bytes| {
+        stores.update_with_allowance(
+            user,
+            id,
+            move |r| {
+                r.kept_bytes = bytes;
+                Ok(())
+            },
+            |_, _| Ok(Vec::new()),
+            |_, _| Some((10, StateError::LimitReached)),
+        )
+    };
+    let (a, b) = tokio::join!(charge(first, 7), charge(second, 7));
+    assert_ne!(a.is_ok(), b.is_ok());
+    let loser = if a.is_ok() { second } else { first };
+    assert_eq!(stores.used(Account::Owner(user)).await.unwrap(), 7);
+    let record = stores.get(loser).await.unwrap().unwrap();
+    assert_eq!((record.version, record.value.kept_bytes), (1, 0));
+    let shared = app("Shared");
+    let shared_id = shared.id;
+    stores.create_app(user, shared, clock.now()).await.unwrap();
+    stores
+        .update(user, shared_id, |r| {
+            r.shared = true;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    charge(shared_id, 10).await.unwrap();
+    assert!(matches!(
+        charge(shared_id, 11).await,
+        Err(StateError::LimitReached)
+    ));
+    assert_eq!(stores.used(Account::Owner(user)).await.unwrap(), 7);
+    assert_eq!(
+        stores.used(Account::SharedApp(shared_id)).await.unwrap(),
+        10
+    );
+}
