@@ -20,8 +20,10 @@ use knoggin_core::embed::EmbeddingProvider;
 use knoggin_core::ops::{GetMemory, StoreMemory};
 use knoggin_core::snapshot::{SnapshotFile, SnapshotName};
 use knoggin_core::testing::FakeProvider;
+use knoggin_http::edge::snapshots::SnapshotPlace;
 use knoggin_http::error::{Code, LockReason};
 use knoggin_http::host::{HostConfig, StoreState, request_hash};
+use knoggin_http::local::LocalPlace;
 use knoggin_http::testing::{TestHost, fake_config};
 use knoggin_http::{Permissions, RequestContext};
 use knoggin_state::record::{BeginRefused, RestoreRefused, RestoreState};
@@ -543,6 +545,35 @@ async fn a_caller_that_gives_up_does_not_cancel_the_load() {
         1,
         "one load"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_snapshot_place_distinguishes_a_closed_store_from_an_opening_store() {
+    let env = Env::new(false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let store = env.t.store;
+    let place = LocalPlace {
+        host: env.t.host.clone(),
+        backend: env.t.backend.clone(),
+    };
+    save(&env, &ctx, "saved before opening again").await;
+    place.host.close(store).await.unwrap();
+    assert!(!place.unsaved(store).await.unwrap());
+
+    *env.counting.open_delay.lock().unwrap() = Duration::from_secs(5);
+    let host = place.host.clone();
+    let opening = tokio::spawn(async move { host.open(store).await });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(place.host.store_status(store).state, StoreState::Waking);
+    assert_eq!(
+        place.unsaved(store).await.unwrap_err().code,
+        Code::Unavailable
+    );
+    opening.await.unwrap().unwrap();
+    save(&env, &ctx, "new unsaved change").await;
+    assert!(place.unsaved(store).await.unwrap());
+    place.host.save(store).await.unwrap();
+    assert!(!place.unsaved(store).await.unwrap());
 }
 
 /// Another host over the same files and records, its backend counted.

@@ -83,7 +83,8 @@ pub trait SnapshotPlace: Send + Sync {
     async fn snapshot_exists(&self, store: StoreId, name: SnapshotName) -> Result<bool, ApiError> {
         Ok(self.files(store).await?.iter().any(|o| o.name == name))
     }
-    /// Whether the store is open with changes no snapshot holds yet.
+    /// Whether the store has changes no snapshot holds yet. A confirmed closed store
+    /// returns false. An opening store whose dirty state is still unknown returns an error.
     async fn unsaved(&self, store: StoreId) -> Result<bool, ApiError>;
     /// Whether a container or the daemon currently has the store open.
     async fn is_open(&self, store: StoreId) -> Result<bool, ApiError>;
