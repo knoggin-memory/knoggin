@@ -11,7 +11,7 @@
 mod backend;
 mod routes;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::pin;
@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
+use knoggin_core::StoreId;
 use knoggin_core::embed::{EmbeddingProvider, ModelIdentity};
 use knoggin_core::ops::{ModelState, ModelStatus};
 use knoggin_core::testing::FakeProvider;
@@ -27,6 +28,7 @@ use knoggin_state::record::Slot;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, OnceCell, Semaphore, watch};
 use tokio::time::Instant;
+use uuid::Uuid;
 
 pub use backend::RouterBackend;
 
@@ -263,6 +265,8 @@ struct Claim {
 struct Activity {
     in_flight: u64,
     last: Instant,
+    maintenance: u64,
+    jobs: HashMap<Uuid, StoreId>,
 }
 
 /// The role's state, shared by its routes and its main loop.
@@ -307,6 +311,21 @@ impl Drop for ActivityGuard {
     }
 }
 
+struct MaintenanceGuard {
+    activity: ActivityGuard,
+    job: Option<Uuid>,
+}
+
+impl Drop for MaintenanceGuard {
+    fn drop(&mut self) {
+        let mut a = lock(&self.activity.0.activity);
+        a.maintenance -= 1;
+        if let Some(job) = self.job {
+            a.jobs.remove(&job);
+        }
+    }
+}
+
 impl Shared {
     fn phase(&self) -> Phase {
         *lock(&self.phase)
@@ -322,6 +341,25 @@ impl Shared {
         a.last = Instant::now();
         drop(a);
         ActivityGuard(self.clone())
+    }
+
+    fn begin_maintenance(
+        self: &Arc<Self>,
+        job: Option<Uuid>,
+        store: StoreId,
+    ) -> Option<MaintenanceGuard> {
+        let activity = self.begin();
+        let mut a = lock(&self.activity);
+        if let Some(job) = job {
+            match a.jobs.entry(job) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(store);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => return None,
+            }
+        }
+        a.maintenance += 1;
+        Some(MaintenanceGuard { activity, job })
     }
 
     /// Requests in flight, and when one last started or finished.
@@ -534,6 +572,8 @@ fn build(config: ServeConfig) -> Option<(Arc<Shared>, Arc<rustls::ServerConfig>)
         claim: OnceLock::new(),
         activity: Mutex::new(Activity {
             in_flight: 0,
+            maintenance: 0,
+            jobs: HashMap::new(),
             last: Instant::now(),
         }),
         bodies: Arc::new(Semaphore::new(BODY_BYTES_IN_FLIGHT as usize)),
@@ -643,8 +683,16 @@ async fn park(s: &Arc<Shared>, claim: &Claim, stopping: bool) -> bool {
             () = tokio::time::sleep_until(deadline) => {}
         }
     }
+    // Maintenance can be waiting for an open that survives its HTTP request. Save
+    // only after that load and any copy have settled, or resume service and try again.
+    if !stopping && lock(&s.activity).maintenance > 0 {
+        return false;
+    }
     if s.activity().0 > 0 {
         s.cut.send_replace(true);
+    }
+    while lock(&s.activity).maintenance > 0 {
+        s.wake.notified().await;
     }
     let mut pause = Duration::from_secs(1);
     loop {

@@ -373,6 +373,7 @@ pub fn broker_router(mut config: BrokerConfig) -> Result<Router, LinkError> {
         .route(paths::FULL_COPY, post(full_copy))
         .route(paths::FULL_COPY_WRITE_FAILED, post(full_copy_write_failed))
         .route(paths::SYSTEM_JOB_FINISHED, post(system_job_finished))
+        .route(paths::SYSTEM_JOB_START, post(system_job_start))
         .route(paths::ROOM, post(room))
         .route(paths::RESTORE_FAILED, post(restore_failed))
         .route(paths::PARKED, post(parked));
@@ -680,6 +681,7 @@ async fn open(
         recovered,
         recovered_verified,
         candidates,
+        rejected_change: None,
     });
     let limit = broker.limit_of(record.value.account());
     let committed = record
@@ -1157,6 +1159,15 @@ async fn snapshots(
             .map_err(|_| BrokerError::invalid())?,
     };
     let prefix = names::snapshot_prefix(record.value.id);
+    if record
+        .value
+        .snapshot_writer
+        .as_ref()
+        .and_then(|w| w.rejected_change)
+        == Some(name.into())
+    {
+        return Err(named_conflict(NAME_TAKEN));
+    }
     let names = match broker
         .config
         .storage
@@ -1277,6 +1288,25 @@ async fn system_job_finished(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn system_job_start(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path((job, store)): Path<(Uuid, StoreId)>,
+    req: Request,
+) -> Result<StatusCode, BrokerError> {
+    let checked = check_call(&broker, peer, req.headers(), false).await?;
+    if !broker
+        .config
+        .meta
+        .start_system_job(job, checked.caller.container_id, store)
+        .await
+        .map_err(state_failed)?
+    {
+        return Err(BrokerError::api(Code::Conflict));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn full_copy(
     State(broker): State<Arc<Broker>>,
     Extension(peer): Extension<PeerAddr>,
@@ -1310,6 +1340,7 @@ async fn full_copy(
             };
             let result = FullCopyResult::Done {
                 committed: Some(point),
+                verified: true,
             };
             if request.result == Some(result) {
                 return Ok(());
@@ -1433,9 +1464,6 @@ async fn commit(
     // A change has a registered upload. Under a cap, a commit without its object
     // would never count it. A purge also needs proof of a durable object.
     let present = real.is_some();
-    if (limit.is_some() || file.prev.is_some()) && restored.is_none() && !present {
-        return Err(BrokerError::invalid());
-    }
     let real = real.unwrap_or(0);
     let now_ms = (broker.config.clock)();
     let retention_days = broker.config.retention_days;
@@ -1460,15 +1488,28 @@ async fn commit(
                 if r.abandoned(Newest::from(name)) {
                     return Err(CommitError::RestoreChanged);
                 }
+                let point = Newest::from(name);
+                let rejected = r.snapshot_writer.as_ref().and_then(|w| w.rejected_change);
+                let replay = r.newest.and_then(name_of).is_some_and(|n| n >= name);
+                if rejected.is_some_and(|n| point == n || (!replay && point < n)) {
+                    return if file.prev.is_some() {
+                        Ok(Committed::QuotaRejected)
+                    } else {
+                        Err(CommitError::Rejected(named_conflict(NAME_TAKEN)))
+                    };
+                }
                 if !present
                     && restored.is_none()
-                    && (r.rebase.is_some() || request.forget_epoch > r.forget_epoch)
+                    && (limit.is_some()
+                        || file.prev.is_some()
+                        || r.rebase.is_some()
+                        || request.forget_epoch > r.forget_epoch)
                 {
                     return Err(CommitError::Rejected(BrokerError::invalid()));
                 }
                 let outcome = 'commit: {
-                    match restored {
-                        Some((id, from)) => match r.restore_commit_check(id, from.into(), now_ms) {
+                    if let Some((id, from)) = restored {
+                        match r.restore_commit_check(id, from.into(), now_ms) {
                             Ok(()) if present => {}
                             Ok(()) => {
                                 return Err(CommitError::Rejected(BrokerError::unavailable()));
@@ -1483,18 +1524,13 @@ async fn commit(
                                 r.drop_restore(why, Some(now_ms));
                                 break 'commit Committed::Dropped(why.as_str());
                             }
-                        },
-                        // Even when the name is not above `newest`: a late commit still holds
-                        // the forget it carries.
-                        None => r.note_forget(
-                            Newest::from(name),
-                            request.forget_epoch,
-                            now_ms,
-                            file.prev.is_none(),
-                        ),
+                        }
                     }
                     // Only ever raise `newest`; a lower name is answered as done.
-                    if r.newest.and_then(name_of).is_some_and(|n| n >= name) {
+                    if replay {
+                        if restored.is_none() {
+                            r.note_forget(point, request.forget_epoch, now_ms, file.prev.is_none());
+                        }
                         break 'commit Committed::Done(false);
                     }
                     let parent =
@@ -1523,7 +1559,17 @@ async fn commit(
                         None => r.counted_bytes(),
                     };
                     if limit.is_some() && path_bytes > spared {
+                        if raised
+                            && file.prev.is_some()
+                            && let Some(writer) = &mut r.snapshot_writer
+                        {
+                            writer.rejected_change = Some(point);
+                            return Ok(Committed::QuotaRejected);
+                        }
                         return Err(CommitError::Grew(path_bytes));
+                    }
+                    if restored.is_none() {
+                        r.note_forget(point, request.forget_epoch, now_ms, file.prev.is_none());
                     }
                     let before = r
                         .snapshot_writer
@@ -1587,7 +1633,10 @@ async fn commit(
         match (updated, limit) {
             // Raised once and lowered again since by the holder itself: refused.
             (Err(CommitError::Grew(needed)), Some(limit)) if !raised => {
-                raise_counted(&broker, &record.value, me, needed, limit).await?;
+                match raise_counted(&broker, &record.value, me, needed, limit).await {
+                    Err(e) if file.prev.is_some() && e.reason == Some(QUOTA) => {}
+                    other => other?,
+                }
                 raised = true;
             }
             (updated, _) => {
@@ -1597,6 +1646,13 @@ async fn commit(
         }
     };
     let undid = match outcome {
+        Committed::QuotaRejected => {
+            let mut response = over_quota().into_response();
+            response
+                .headers_mut()
+                .insert(api::COMMIT_REJECTED, HeaderValue::from_static(QUOTA));
+            return Ok(response);
+        }
         Committed::Done(undid) => {
             if restored.is_some() {
                 counted_restore("done");
@@ -1675,6 +1731,8 @@ fn commit_failed(e: CommitError) -> BrokerError {
 
 /// What a commit's record update did.
 enum Committed {
+    /// The update fenced an uploaded change without committing it.
+    QuotaRejected,
     /// Done; `true` when it completed a restore that undid a forget.
     Done(bool),
     /// A restore commit dropped (`expired`, `forgot_meanwhile`): written, and answered
@@ -1875,6 +1933,7 @@ mod chain_write_tests {
             recovered: None,
             recovered_verified: false,
             candidates: Vec::new(),
+            rejected_change: None,
         };
         record.snapshot_writer = Some(writer);
         let change = SnapshotFile {

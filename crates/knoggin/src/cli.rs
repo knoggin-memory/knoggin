@@ -848,7 +848,7 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 };
                 items.push(match result {
-                    FullCopyResult::Done { committed } => json!({
+                    FullCopyResult::Done { committed, .. } => json!({
                         "storeId": id, "state": "done",
                         "snapshot": committed.and_then(|n| n.name()).map(|n| n.to_string()),
                         "reason": null,

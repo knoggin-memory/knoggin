@@ -1335,12 +1335,9 @@ impl Fleet {
         ))
     }
 
-    async fn release_system_job(&self, id: Uuid, reaped: bool) -> Result<(), StateError> {
+    async fn release_system_job(&self, id: Uuid) -> Result<(), StateError> {
         self.edit_system_jobs(|r| {
-            let i = r
-                .jobs
-                .iter()
-                .position(|j| j.id == id && (reaped || !j.reaping))?;
+            let i = r.jobs.iter().position(|j| j.id == id)?;
             r.jobs.remove(i);
             Some(())
         })
@@ -1356,8 +1353,10 @@ impl Fleet {
             if job.until_ms > self.now() {
                 continue;
             }
-            let changed = self
-                .edit_system_jobs(|r| {
+            let container = if job.reaping {
+                job.container
+            } else {
+                self.edit_system_jobs(|r| {
                     let i = r
                         .jobs
                         .iter()
@@ -1370,20 +1369,50 @@ impl Fleet {
                     }
                     Some(container)
                 })
-                .await?;
-            if let Some(Some(container)) = changed {
-                match self
-                    .mark_gone(container, Some(StopReason::Unresponsive), Caller::Request)
-                    .await
-                {
-                    Ok(Marked::Gone) => self.release_system_job(job.id, true).await?,
-                    Ok(Marked::Running | Marked::Unknown) => {}
-                    Err(e) => tracing::warn!(container_id = %container, error = %e,
-                        "the expired system job could not be fenced"),
-                }
+                .await?
+                .flatten()
+            };
+            if let Some(container) = container
+                && self.system_job_settled(container, job).await?
+            {
+                self.release_system_job(job.id).await?;
             }
         }
         Ok(())
+    }
+
+    async fn system_job_settled(
+        &self,
+        container: Uuid,
+        job: SystemJob,
+    ) -> Result<bool, StateError> {
+        // The admission is already fenced in state. A delayed call must register locally
+        // before it can receive permission to run, so absence now settles the exact job.
+        if let Some(record) = self.containers.get(container).await?
+            && record.value.state == ContainerState::Claimed
+            && let Some(peer) = peer_of(
+                record.value.address.as_deref(),
+                record.value.cert_sha256.as_deref(),
+            )
+        {
+            let path = api::paths::system_job(job.id, job.store);
+            match self
+                .call::<()>(container, peer, Method::GET, &path, None, CLAIM_LIMIT, true)
+                .await
+            {
+                Ok((StatusCode::NO_CONTENT, _, _)) => return Ok(true),
+                Ok((StatusCode::OK, _, _)) => return Ok(false),
+                _ => {}
+            }
+        }
+        match self.mark_gone(container, None, Caller::Request).await {
+            Ok(marked) => Ok(matches!(marked, Marked::Gone)),
+            Err(e) => {
+                tracing::warn!(container_id = %container, error = %e,
+                    "the expired system job's worker could not be checked");
+                Ok(false)
+            }
+        }
     }
 
     /// The store call: save and close use an existing claim. An open or compact
@@ -1467,6 +1496,7 @@ impl Fleet {
                 store,
                 container: None,
                 until_ms: self.now().saturating_add(JOB_RESERVATION_MS),
+                started: false,
                 reaping: false,
             });
             Some(())
@@ -1480,6 +1510,7 @@ impl Fleet {
         } else if cold {
             path.push_str("&cold=true");
         }
+        let mut dispatched = false;
         let run = async {
             let lease = self
                 .acquire_as(slot, owner, Instant::now() + verb.limit(), true)
@@ -1536,13 +1567,15 @@ impl Fleet {
             {
                 return Err(busy().into());
             }
+            dispatched = true;
             self.send_store_call(slot, store, verb, &lease.value, &path, Some(id))
                 .await
         }
         .await;
-        // A link timeout is ambiguous: the container may still be working.
-        if !matches!(&run, Err(StoreCallFailed::Refused(e)) if e.reason == Some(STORE_CALL_UNANSWERED))
-            && let Err(e) = self.release_system_job(id, false).await
+        // An ordinary store answer also settles legacy workers. Without that answer,
+        // the bound worker or the reaper must determine what actually happened.
+        if (!dispatched || run.is_ok())
+            && let Err(e) = self.release_system_job(id).await
         {
             tracing::warn!(store_id = %store, error = %e, "the system job could not be released");
         }

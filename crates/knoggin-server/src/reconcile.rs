@@ -570,7 +570,10 @@ impl Fleet {
                         p.result = Some(FullCopyResult::Failed(reason));
                     }
                     return Ok(match p.result {
-                        Some(FullCopyResult::Done { committed: Some(_) }) => "done",
+                        Some(FullCopyResult::Done {
+                            committed: Some(_),
+                            verified: true,
+                        }) => "done",
                         Some(_) => "failed",
                         None => "pending",
                     });

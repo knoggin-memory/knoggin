@@ -1813,6 +1813,132 @@ async fn a_standalone_container_cannot_reopen_but_can_save_and_park_its_loaded_s
 }
 
 #[tokio::test]
+async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
+    use knoggin_server::broker::api::{COMMIT_REJECTED, paths as broker_paths};
+    use knoggin_server::broker::hard_line;
+    use knoggin_state::StateError;
+    use knoggin_state::record::Newest;
+
+    let limit = 8 << 20;
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(limit),
+        ..Options::default()
+    })
+    .await;
+    let a = rig.account().await;
+    let sibling = rig.app(a.user, "other store").await;
+    let c = rig.container(quick()).await;
+    let generation = rig.generation();
+    rig.lease(a.slot(), &c, generation).await;
+    assert_eq!(
+        c.claim(a.slot(), generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let call = |verb| serde_json::json!({"storeId": a.store, "verb": verb}).to_string();
+    let mut forget = String::new();
+    for i in 0..12 {
+        let (status, body) = save_big(&c, a.user, a.store, i).await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+        forget = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    assert_eq!(
+        c.call(Method::POST, paths::STORE, call("save"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let before = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(before.memory_count, 12);
+    assert_eq!(before.newest.unwrap().sequence, 1);
+    let (change, commit_change) = rig.pause_next_commit();
+    let hit_quota = async {
+        tokio::time::timeout(SECONDS, change)
+            .await
+            .unwrap()
+            .unwrap();
+        let uploaded = snapshots(&rig, a.store);
+        assert_eq!(uploaded.len(), 2);
+        assert!(uploaded.iter().any(|key| key.ends_with(".kgc")));
+        assert_eq!(
+            rig.commits.lock().unwrap().last().unwrap()["prev"]["sequence"],
+            1
+        );
+        // Model a reservation released after the link was granted and consumed by a sibling.
+        rig.stores
+            .update(a.user, a.store, |r| {
+                r.reserved_bytes = 0;
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+        rig.stores
+            .update(a.user, sibling, |r| {
+                r.snapshot_bytes = hard_line(limit) - before.snapshot_bytes;
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+
+        let (full, commit_full) = rig.pause_next_commit();
+        commit_change.send(()).unwrap();
+        tokio::time::timeout(SECONDS, full).await.unwrap().unwrap();
+        let fenced = rig.stores.get(a.store).await.unwrap().unwrap().value;
+        assert_eq!(fenced.newest, before.newest);
+        assert_eq!(fenced.chain, before.chain);
+        assert_eq!(fenced.forget_epoch, before.forget_epoch);
+        assert_eq!(fenced.pending_purges, before.pending_purges);
+        assert_eq!(fenced.memory_count, before.memory_count);
+        assert_eq!(fenced.counted_bytes(), before.snapshot_bytes);
+        assert_eq!(
+            fenced.snapshot_writer.unwrap().rejected_change,
+            Some(Newest {
+                generation,
+                sequence: 2
+            })
+        );
+        assert!(rig.commits.lock().unwrap().last().unwrap()["prev"].is_null());
+        commit_full.send(()).unwrap();
+    };
+    let memory = format!("/v1/memories/{forget}");
+    let (forgot, ()) = tokio::join!(
+        c.forward(a.user, a.store, Method::DELETE, &memory, Body::empty()),
+        hit_quota
+    );
+    assert_eq!(forgot.0, StatusCode::OK, "{:?}", forgot.2);
+    let saved = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(saved.newest.unwrap().sequence, 3);
+    assert_eq!(saved.chain.unwrap().change_files, 0);
+    assert_eq!(saved.memory_count, 11);
+    assert!(saved.snapshot_bytes <= before.snapshot_bytes);
+    assert_eq!(saved.forget_epoch, before.forget_epoch + 1);
+    assert_eq!(saved.rebase, None);
+    let refused = rig.commits.lock().unwrap()[1].to_string();
+    let (status, headers, _) = rig
+        .broker_call(
+            c.id,
+            a.slot(),
+            Method::POST,
+            &broker_paths::commit(a.store, 2),
+            refused,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(headers[COMMIT_REJECTED], "quota");
+    assert_eq!(
+        rig.broker_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| **path == broker_paths::open(a.store))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn a_reopened_store_saves_after_an_earlier_commit_was_refused() {
     let rig = Rig::start(Options::default()).await;
     let a = rig.account().await;

@@ -905,12 +905,21 @@ pub struct FlakyDb {
     /// How many queries (listings) were made.
     pub queries: AtomicUsize,
     pause_query: Mutex<Option<PausedQuery>>,
+    pause_item: Mutex<Option<PausedItem>>,
 }
 
 #[derive(Debug)]
 struct PausedQuery {
     partition: String,
     read: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[derive(Debug)]
+struct PausedItem {
+    key: (String, String),
+    writes: Option<usize>,
+    reached: oneshot::Sender<()>,
     resume: oneshot::Receiver<()>,
 }
 
@@ -922,6 +931,7 @@ impl FlakyDb {
             fail: Mutex::new(None),
             queries: AtomicUsize::new(0),
             pause_query: Mutex::new(None),
+            pause_item: Mutex::new(None),
         })
     }
 
@@ -939,12 +949,48 @@ impl FlakyDb {
         });
         (reached, release)
     }
+
+    /// Pauses after an item read (`None`) or the given number of successful item writes.
+    pub fn pause_after_item(
+        &self,
+        pk: impl Into<String>,
+        sk: impl Into<String>,
+        writes: Option<usize>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, wait) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.pause_item.lock().unwrap() = Some(PausedItem {
+            key: (pk.into(), sk.into()),
+            writes,
+            reached,
+            resume,
+        });
+        (wait, release)
+    }
+
+    async fn pause_item(&self, written: bool, contains: impl FnOnce(&str, &str) -> bool) {
+        let pause = self.pause_item.lock().unwrap().take_if(|p| {
+            if !contains(&p.key.0, &p.key.1) || written != p.writes.is_some() {
+                return false;
+            }
+            if let Some(n) = &mut p.writes {
+                *n = n.saturating_sub(1);
+            }
+            p.writes.is_none_or(|n| n == 0)
+        });
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
+    }
 }
 
 #[async_trait]
 impl StateDb for FlakyDb {
     async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
-        self.inner.get(pk, sk).await
+        let item = self.inner.get(pk, sk).await?;
+        self.pause_item(false, |p, s| p == pk && s == sk).await;
+        Ok(item)
     }
 
     async fn query(
@@ -974,6 +1020,15 @@ impl StateDb for FlakyDb {
         {
             return Err(StateError::Unavailable("a test's fault".into()));
         }
-        self.inner.write(writes).await
+        let key = self.pause_item.lock().unwrap().as_ref().and_then(|p| {
+            let key = (p.key.0.as_str(), p.key.1.as_str());
+            (p.writes.is_some() && writes.iter().any(|w| w.key() == key)).then(|| p.key.clone())
+        });
+        self.inner.write(writes).await?;
+        if let Some(key) = key {
+            self.pause_item(true, |p, s| (key.0.as_str(), key.1.as_str()) == (p, s))
+                .await;
+        }
+        Ok(())
     }
 }

@@ -117,6 +117,10 @@ impl Listing {
                 // Standalone files written before upload provenance was recorded.
                 None => object.prev.is_none(),
                 Some(w) => {
+                    if object.prev.is_some() && w.rejected_change.is_some_and(|n| signed.name <= n)
+                    {
+                        continue;
+                    }
                     w.recovered == Some(signed)
                         || grants.contains(&signed)
                         || w.candidates.contains(&signed)

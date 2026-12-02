@@ -312,9 +312,14 @@ impl Admin {
                 AdminError::Refused(format!("a newer full copy was requested for {store}"))
             })?;
         Ok(match pending.result {
-            Some(FullCopyResult::Done { committed: None }) => {
-                Some(FullCopyResult::Failed(CleanupReason::Unknown))
-            }
+            Some(
+                FullCopyResult::Done {
+                    verified: false, ..
+                }
+                | FullCopyResult::Done {
+                    committed: None, ..
+                },
+            ) => Some(FullCopyResult::Failed(CleanupReason::Unknown)),
             result => result,
         })
     }

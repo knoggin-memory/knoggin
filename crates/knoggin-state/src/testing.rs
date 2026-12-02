@@ -2530,6 +2530,7 @@ async fn erasing_a_store_removes_members_events_and_snapshot_text(
                 recovered: None,
                 recovered_verified: false,
                 candidates: Vec::new(),
+                rejected_change: None,
             });
             Ok::<_, StateError>(())
         })

@@ -39,13 +39,18 @@ pub struct ProviderCursor {
 impl Record for ProviderCursor {}
 
 /// One admission that is reserved before its container is known, then bound before
-/// execution. An expired bound job remains occupied until its worker is fenced.
+/// execution. An expired bound job holds its permit until it is settled or the worker
+/// is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemJob {
     pub id: Uuid,
     pub store: StoreId,
     pub container: Option<Uuid>,
     pub until_ms: i64,
+    /// The worker claimed this admission before starting the store operation.
+    #[serde(default)]
+    pub started: bool,
+    /// Once set, an undelivered call can no longer start.
     pub reaping: bool,
 }
 
@@ -328,6 +333,40 @@ impl Meta {
         self.db.write(vec![w]).await
     }
 
+    /// Claims an exact bound admission before its worker starts the store operation.
+    pub async fn start_system_job(
+        &self,
+        id: Uuid,
+        container: Uuid,
+        store: StoreId,
+    ) -> Result<bool, StateError> {
+        for _ in 0..crate::typed::RETRIES {
+            let Some(read) = self.system_jobs().await? else {
+                return Ok(false);
+            };
+            let mut jobs = read.value.clone();
+            let Some(job) = jobs
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == id && j.container == Some(container) && j.store == store)
+            else {
+                return Ok(false);
+            };
+            if job.started || job.reaping {
+                return Ok(false);
+            }
+            job.started = true;
+            match self.put_system_jobs(&jobs, read.cond()).await {
+                Ok(()) => return Ok(true),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable(
+            "the system jobs kept changing".into(),
+        ))
+    }
+
     /// Releases a bound job only when its authenticated worker has completed the call.
     pub async fn finish_system_job(&self, id: Uuid, container: Uuid) -> Result<(), StateError> {
         for _ in 0..crate::typed::RETRIES {
@@ -336,7 +375,7 @@ impl Meta {
             };
             let mut jobs = read.value.clone();
             jobs.jobs
-                .retain(|j| j.id != id || j.container != Some(container) || j.reaping);
+                .retain(|j| j.id != id || j.container != Some(container));
             if jobs == read.value {
                 return Ok(());
             }

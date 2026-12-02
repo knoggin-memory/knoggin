@@ -22,7 +22,7 @@ use fleet_support::{Deployment, eventually, json, local_user, peer, save, summar
 use futures_util::StreamExt;
 use knoggin_core::{StoreId, UserId};
 use knoggin_server::admin::{Admin, RestoreFlags, RestoreOutcome};
-use knoggin_server::lease::{Caller, Marked};
+use knoggin_server::lease::{Caller, Marked, SYSTEM_JOBS};
 use knoggin_server::reconcile::Reconciler;
 use knoggin_server::router::run_router;
 use knoggin_server::storage::{Fault, ObjectStorage, names};
@@ -35,6 +35,272 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 const LIMIT: Duration = Duration::from_secs(20);
+
+async fn job_target(d: &Deployment, owner: UserId) -> StoreId {
+    let id = StoreId::from_uuid(Uuid::now_v7());
+    d.stores()
+        .await
+        .create_app(
+            owner,
+            knoggin_state::NewStore {
+                id,
+                name: knoggin_core::Sensitive::new(id.to_string()),
+            },
+            (d.clock)(),
+        )
+        .await
+        .unwrap();
+    id
+}
+
+async fn worker_call(
+    d: &Deployment,
+    worker: Uuid,
+    method: http::Method,
+    path: &str,
+    body: String,
+) -> http::StatusCode {
+    use axum::body::Body;
+    use knoggin_server::link::{InternalSecret, router_client, write_router_call};
+
+    let at = peer(&d.containers().get(worker).await.unwrap().unwrap().value);
+    let mut request = http::Request::builder()
+        .method(method)
+        .uri(format!("https://{}{path}", at.address))
+        .body(Body::from(body))
+        .unwrap();
+    write_router_call(
+        request.headers_mut(),
+        &InternalSecret::from_bytes(d.secret)
+            .launch_secret(worker)
+            .router_token(),
+    );
+    let client = router_client(at.pin, None).unwrap();
+    tokio::time::timeout(LIMIT, client.request(request))
+        .await
+        .unwrap()
+        .unwrap()
+        .status()
+}
+
+#[tokio::test]
+async fn a_stopped_coordinator_leaves_a_fenced_undelivered_job_and_a_live_sibling() {
+    use knoggin_server::link::api::{StoreVerb, paths};
+    use knoggin_state::testing::TestClock;
+
+    let clock = TestClock::new();
+    clock.advance(knoggin_state::system_clock()() - clock.now());
+    let d = Deployment::with_clock(false, "0.1.0", clock.clock()).await;
+    let r = d.router("0.1.0").await;
+    assert_eq!(save(&r, None, "buffered sibling").await.0, 201);
+    let (user, personal) = local_user(&d).await;
+    let slot = Slot::User(user);
+    let worker = d.lease(user).await.container_id.unwrap();
+    let target = job_target(&d, user).await;
+    let endpoint = format!("https://{}", r.internal);
+    let a = d.fleet("0.1.0", true, &endpoint).await;
+    let b = d.fleet("0.1.1", true, &endpoint).await;
+    d.lead(&a).await;
+    let (bound, never_send) = d.flaky.pause_after_item("meta", "system-jobs", Some(2));
+    let caller = {
+        let a = a.clone();
+        tokio::spawn(async move { a.store_call(slot, user, target, StoreVerb::Open).await })
+    };
+    tokio::time::timeout(LIMIT, bound).await.unwrap().unwrap();
+    let meta = Meta::new(d.db.clone());
+    let job = meta.system_jobs().await.unwrap().unwrap().value.jobs[0];
+    assert_eq!(
+        (job.container, job.store, job.started),
+        (Some(worker), target, false)
+    );
+    a.shutdown().await;
+    assert!(caller.await.unwrap().is_err());
+    assert!(never_send.send(()).is_err());
+
+    clock.advance(job.until_ms - clock.now() + 1);
+    assert!(b.take_leadership().await.unwrap());
+    b.store_call(slot, user, personal, StoreVerb::Open)
+        .await
+        .unwrap();
+    assert!(
+        meta.system_jobs()
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .jobs
+            .is_empty()
+    );
+    // Deliver the exact old request after recovery. It must be fenced at the worker.
+    assert_eq!(
+        worker_call(
+            &d,
+            worker,
+            http::Method::POST,
+            &format!("{}?job={}", paths::STORE, job.id),
+            json!({"storeId": target, "verb": "open"}).to_string()
+        )
+        .await,
+        http::StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(
+        d.stores()
+            .await
+            .get(target)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .holder
+            .is_none()
+    );
+    assert_eq!(save(&r, None, "still serving").await.0, 201);
+    assert_eq!(d.lease(user).await.container_id, Some(worker));
+    b.store_call(slot, user, personal, StoreVerb::Save)
+        .await
+        .unwrap();
+    assert_eq!(
+        d.stores()
+            .await
+            .get(personal)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .memory_count,
+        2
+    );
+}
+
+#[tokio::test]
+async fn a_lost_job_reply_and_receipt_recover_on_the_same_warm_worker() {
+    use knoggin_server::link::api::{ContainerPhase, StoreVerb};
+    use knoggin_state::meta::SystemJob;
+    use knoggin_state::testing::TestClock;
+
+    let clock = TestClock::new();
+    clock.advance(knoggin_state::system_clock()() - clock.now());
+    let d = Deployment::with_clock(false, "0.1.0", clock.clock()).await;
+    let r = d.router("0.1.0").await;
+    assert_eq!(save(&r, None, "buffered sibling").await.0, 201);
+    let (user, personal) = local_user(&d).await;
+    let slot = Slot::User(user);
+    let worker = d.lease(user).await.container_id.unwrap();
+    let at = peer(&d.containers().get(worker).await.unwrap().unwrap().value);
+    let target = job_target(&d, user).await;
+    let fifth = job_target(&d, user).await;
+    let endpoint = format!("https://{}", r.internal);
+    let a = d.fleet("0.1.0", true, &endpoint).await;
+    let b = d.fleet("0.1.1", true, &endpoint).await;
+    d.lead(&a).await;
+    let (started, allow_start) = d.flaky.pause_after_item("meta", "system-jobs", Some(3));
+    let caller = {
+        let a = a.clone();
+        tokio::spawn(async move { a.store_call(slot, user, target, StoreVerb::Open).await })
+    };
+    tokio::time::timeout(LIMIT, started).await.unwrap().unwrap();
+    let (loading, load) = d
+        .flaky
+        .pause_after_item(format!("store#{target}"), "-", None);
+    allow_start.send(()).unwrap();
+    tokio::time::timeout(LIMIT, loading).await.unwrap().unwrap();
+    let meta = Meta::new(d.db.clone());
+    let read = meta.system_jobs().await.unwrap().unwrap();
+    let job = read.value.jobs[0];
+    assert_eq!(
+        (job.container, job.store, job.started),
+        (Some(worker), target, true)
+    );
+    let mut occupied = read.value.clone();
+    for _ in 1..SYSTEM_JOBS {
+        occupied.jobs.push(SystemJob {
+            id: Uuid::now_v7(),
+            store: job_target(&d, user).await,
+            container: None,
+            until_ms: job.until_ms + 60_000,
+            started: false,
+            reaping: false,
+        });
+    }
+    meta.put_system_jobs(&occupied, read.cond()).await.unwrap();
+    a.shutdown().await;
+    assert!(caller.await.unwrap().is_err());
+    clock.advance(job.until_ms - clock.now() + 1);
+    assert!(b.take_leadership().await.unwrap());
+    assert!(
+        b.store_call(slot, user, fifth, StoreVerb::Open)
+            .await
+            .is_err()
+    );
+    let held = meta.system_jobs().await.unwrap().unwrap().value.jobs;
+    assert_eq!(held.len(), SYSTEM_JOBS);
+    assert!(
+        held.iter()
+            .any(|j| j.id == job.id && j.reaping && j.started)
+    );
+    let status = b.status(worker, at, Some(personal), LIMIT).await.unwrap();
+    assert_eq!(status.state, ContainerPhase::Claimed);
+    assert_eq!(status.idle_seconds, 0);
+    assert!(status.opening.contains(&target));
+    assert!(
+        status
+            .stores
+            .iter()
+            .any(|s| s.store_id == personal && s.unsaved)
+    );
+    assert_eq!(save(&r, None, "during maintenance").await.0, 201);
+
+    // Lose the worker's completion write as well as the coordinator's answer.
+    *d.flaky.fail.lock().unwrap() = Some("meta");
+    load.send(()).unwrap();
+    let path = format!("/internal/v1/system-jobs/{}/{target}", job.id);
+    assert!(
+        eventually(LIMIT, || async {
+            worker_call(&d, worker, http::Method::GET, &path, String::new()).await
+                == http::StatusCode::NO_CONTENT
+        })
+        .await
+    );
+    assert!(
+        meta.system_jobs()
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .jobs
+            .iter()
+            .any(|j| j.id == job.id)
+    );
+    assert!(
+        b.status(worker, at, Some(target), LIMIT)
+            .await
+            .unwrap()
+            .stores
+            .iter()
+            .any(|s| s.store_id == target)
+    );
+    *d.flaky.fail.lock().unwrap() = None;
+    b.store_call(slot, user, fifth, StoreVerb::Open)
+        .await
+        .unwrap();
+    let after = meta.system_jobs().await.unwrap().unwrap().value.jobs;
+    assert_eq!(after, occupied.jobs[1..]);
+    assert_eq!(d.lease(user).await.container_id, Some(worker));
+    b.store_call(slot, user, personal, StoreVerb::Save)
+        .await
+        .unwrap();
+    assert_eq!(
+        d.stores()
+            .await
+            .get(personal)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .memory_count,
+        2
+    );
+}
 
 #[tokio::test(start_paused = true)]
 async fn a_router_retires_its_overdue_gauge_when_a_newer_leader_takes_over() {
@@ -104,7 +370,7 @@ async fn a_router_retires_its_overdue_gauge_when_a_newer_leader_takes_over() {
 #[tokio::test]
 async fn system_jobs_stay_bounded_through_leader_handoff_and_worker_loss() {
     use knoggin_core::Sensitive;
-    use knoggin_server::lease::{SYSTEM_JOBS, StoreCallFailed};
+    use knoggin_server::lease::StoreCallFailed;
     use knoggin_server::link::api::StoreVerb;
     use knoggin_server::testing::Behaviour;
     use knoggin_state::{testing::TestClock, users::NewStore};
@@ -206,6 +472,8 @@ async fn system_jobs_stay_bounded_through_leader_handoff_and_worker_loss() {
 
 #[tokio::test]
 async fn an_old_open_reply_cannot_complete_a_full_copy_request() {
+    use knoggin_state::record::{CleanupReason, FullCopyResult};
+
     let d = Deployment::new(false).await;
     let control = Arc::new(StubControl::default());
     d.launcher.set_runner(stub_runner("0.1.0", true, control));
@@ -224,6 +492,10 @@ async fn an_old_open_reply_cannot_complete_a_full_copy_request() {
         d.clock.clone(),
     );
     let request = admin.request_full_copies(Some(store)).await.unwrap()[0].1;
+    assert_eq!(
+        admin.request_full_copies(Some(store)).await.unwrap()[0].1,
+        request
+    );
     fleet.pass(&mut Reconciler::default()).await.unwrap();
     assert_eq!(admin.full_copy_result(store, request).await.unwrap(), None);
     assert!(
@@ -234,6 +506,29 @@ async fn an_old_open_reply_cannot_complete_a_full_copy_request() {
             .value
             .jobs
             .is_empty()
+    );
+
+    // An earlier build wrote the same result for a reported change or a proved copy.
+    d.stores()
+        .await
+        .update(user, store, |r| {
+            r.full_copy_request.as_mut().unwrap().result = Some(
+                serde_json::from_value(json!({
+                    "Done": {"committed": {"generation": 1, "sequence": 2}}
+                }))
+                .unwrap(),
+            );
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        admin.full_copy_result(store, request).await.unwrap(),
+        Some(FullCopyResult::Failed(CleanupReason::Unknown))
+    );
+    assert_ne!(
+        admin.request_full_copies(Some(store)).await.unwrap()[0].1,
+        request
     );
 }
 
@@ -560,7 +855,8 @@ async fn a_forgets_full_copy_exceeding_the_upload_budget_is_visible_and_retries(
     assert_eq!(
         admin.full_copy_result(id, retry).await.unwrap(),
         Some(FullCopyResult::Done {
-            committed: armed.newest
+            committed: armed.newest,
+            verified: true,
         })
     );
     time.advance(30_000);

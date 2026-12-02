@@ -36,6 +36,8 @@ pub mod paths {
         "/internal/v1/stores/{store_id}/full-copy/write-failed";
     /// A holder reports that its system store call returned.
     pub const SYSTEM_JOB_FINISHED: &str = "/internal/v1/system-jobs/{job}/finished";
+    /// A worker claims its bound job before opening the store.
+    pub const SYSTEM_JOB_START: &str = "/internal/v1/system-jobs/{job}/start/{store}";
 
     /// `POST` [`super::RoomRequest`], answers [`super::RoomAnswer`].
     pub const ROOM: &str = "/internal/v1/stores/{store_id}/room";
@@ -79,6 +81,10 @@ pub mod paths {
     /// Reports that a system store operation returned.
     pub fn system_job_finished(job: uuid::Uuid) -> String {
         format!("/internal/v1/system-jobs/{job}/finished")
+    }
+
+    pub(crate) fn system_job_start(job: uuid::Uuid, store: StoreId) -> String {
+        format!("/internal/v1/system-jobs/{job}/start/{store}")
     }
 
     /// The `room` path of one store.
@@ -405,6 +411,9 @@ pub const NAME_TAKEN: &str = "name_taken";
 
 /// The broker requires a full copy at this point.
 pub const REBASE_REQUIRED: &str = "rebase_required";
+
+/// On a quota answer with a fenced, uncommitted change, allowing a standalone retry.
+pub const COMMIT_REJECTED: &str = "knoggin-commit-rejected";
 
 /// The reason of a 429 when the hourly upload budget is used up.
 pub const UPLOAD_BUDGET: &str = "upload_budget";

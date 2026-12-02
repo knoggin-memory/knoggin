@@ -865,6 +865,10 @@ pub struct SnapshotWriter {
     /// Other completed uploads seen at open, eligible for bounded corruption fallback.
     #[serde(default)]
     pub candidates: Vec<SnapshotGrant>,
+    /// Uploaded changes through this name cannot be committed or recovered after a
+    /// commit-time quota refusal. A standalone copy takes a later sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_change: Option<Newest>,
 }
 
 /// A full copy that a forget waits for.
@@ -940,7 +944,12 @@ pub struct FullCopyRequest {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FullCopyResult {
-    Done { committed: Option<Newest> },
+    /// The selected point and whether the broker verified its standalone object.
+    Done {
+        committed: Option<Newest>,
+        #[serde(default)]
+        verified: bool,
+    },
     Failed(CleanupReason),
 }
 

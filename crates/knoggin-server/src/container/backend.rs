@@ -29,10 +29,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::broker::api::{
-    BrokerCode, ChainLink, CommitRequest, ErrorBody, ErrorEnvelope, FORGET_REBASE, FullCopyProof,
-    NAME_TAKEN, OpenAnswer, OpenPoint, OpenRequest, REBASE_REQUIRED, RESTORE_CHANGED,
-    RestoreFailedRequest, RestoreLink, RoomAnswer, RoomRequest, SnapshotsRequest, UPLOAD_BUDGET,
-    UploadLink, paths,
+    BrokerCode, COMMIT_REJECTED, ChainLink, CommitRequest, ErrorBody, ErrorEnvelope, FORGET_REBASE,
+    FullCopyProof, NAME_TAKEN, OpenAnswer, OpenPoint, OpenRequest, REBASE_REQUIRED,
+    RESTORE_CHANGED, RestoreFailedRequest, RestoreLink, RoomAnswer, RoomRequest, SnapshotsRequest,
+    UPLOAD_BUDGET, UploadLink, paths,
 };
 use crate::link::{
     LaunchSecret, MAX_ANSWER_BYTES, RouterClient, TRANSFER_IDLE, write_container_call,
@@ -114,6 +114,20 @@ fn error_of(body: &[u8]) -> Option<ErrorBody> {
         .map(|e| e.error)
 }
 
+struct BrokerCallError {
+    error: BackendError,
+    quota_rejected_commit: bool,
+}
+
+impl From<BackendError> for BrokerCallError {
+    fn from(error: BackendError) -> Self {
+        Self {
+            error,
+            quota_rejected_commit: false,
+        }
+    }
+}
+
 impl Link {
     fn is_lost(&self) -> bool {
         *self.lost.borrow()
@@ -139,6 +153,7 @@ impl Link {
         self.call_with_headers(slot, path, body, not_found)
             .await
             .map(|(_, body)| body)
+            .map_err(|e| e.error)
     }
 
     async fn call_with_headers(
@@ -147,11 +162,11 @@ impl Link {
         path: &str,
         body: Vec<u8>,
         not_found: BackendError,
-    ) -> Result<(http::HeaderMap, Zeroizing<Vec<u8>>), BackendError> {
+    ) -> Result<(http::HeaderMap, Zeroizing<Vec<u8>>), BrokerCallError> {
         let mut pause = Duration::from_millis(250);
         for _ in 0..BUSY_TRIES {
             if self.is_lost() {
-                return Err(BackendError::LeaseLost);
+                return Err(BackendError::LeaseLost.into());
             }
             let url = format!("{}{path}", self.router_url);
             let mut req = self
@@ -175,7 +190,7 @@ impl Link {
             let Ok(Some((status, headers, bytes))) = tokio::time::timeout(CALL_TIMEOUT, read).await
             else {
                 tracing::warn!(kind = "broker", "a broker call failed");
-                return Err(BackendError::Unavailable);
+                return Err(BackendError::Unavailable.into());
             };
             if status.is_success() {
                 return Ok((headers, bytes));
@@ -193,15 +208,21 @@ impl Link {
                 .as_ref()
                 .is_some_and(|e| e.code == Code::NotFound.as_str())
             {
-                return Err(not_found);
+                return Err(not_found.into());
             }
             let failure = refusal(self, error);
             if matches!(failure, BackendError::RebaseRequired) && status != StatusCode::CONFLICT {
-                return Err(BackendError::Unavailable);
+                return Err(BackendError::Unavailable.into());
             }
-            return Err(failure);
+            let quota_rejected_commit = failure == BackendError::OverQuota
+                && status == StatusCode::INSUFFICIENT_STORAGE
+                && headers.get(COMMIT_REJECTED).is_some_and(|v| v == QUOTA);
+            return Err(BrokerCallError {
+                error: failure,
+                quota_rejected_commit,
+            });
         }
-        Err(BackendError::Unavailable)
+        Err(BackendError::Unavailable.into())
     }
 
     /// `parked`: tried 3 times within 10 seconds (each try and each pause at most
@@ -495,7 +516,7 @@ impl RouterBackend {
         crate::lock(&self.pending)
     }
 
-    async fn commit(&self, store: StoreId, pending: Pending) -> Result<(), BackendError> {
+    async fn commit(&self, store: StoreId, pending: Pending) -> Result<(), BrokerCallError> {
         let path = paths::commit(store, pending.name.sequence());
         // The original body is retained until this commit is resolved.
         match self
@@ -520,10 +541,9 @@ impl RouterBackend {
                 Ok(())
             }
             Err(e) => {
-                // Both broker builds answer this conflict before committing a change.
-                // A replay of a committed name answers success, including after response loss.
-                if matches!(e, BackendError::Deleted | BackendError::LeaseLost)
-                    || (pending.change && matches!(e, BackendError::RebaseRequired))
+                if matches!(e.error, BackendError::Deleted | BackendError::LeaseLost)
+                    || (pending.change
+                        && (e.error == BackendError::RebaseRequired || e.quota_rejected_commit))
                 {
                     self.pending().remove(&store);
                 }
@@ -759,6 +779,7 @@ impl StoreBackend for RouterBackend {
         let leftover = self.pending().get(&store).cloned();
         if let Some(pending) = leftover {
             let same_name = pending.name == snapshot.name;
+            let change = pending.change;
             match self.commit(store, pending).await {
                 Ok(()) if same_name => {
                     // That name holds the older upload, now committed; the newer changes
@@ -766,8 +787,12 @@ impl StoreBackend for RouterBackend {
                     return Err(BackendError::NameTaken);
                 }
                 Ok(()) => {}
-                Err(BackendError::RebaseRequired) if snapshot.prev.is_none() => {}
-                Err(e) => return Err(e),
+                Err(e)
+                    if snapshot.prev.is_none()
+                        && change
+                        && (e.error == BackendError::RebaseRequired || e.quota_rejected_commit) => {
+                }
+                Err(e) => return Err(e.error),
             }
         }
         let SealedSnapshot {
@@ -893,7 +918,7 @@ impl StoreBackend for RouterBackend {
             body: to_json(&commit)?,
         };
         self.pending().insert(store, pending.clone());
-        self.commit(store, pending).await?;
+        self.commit(store, pending).await.map_err(|e| e.error)?;
         if let Some(lock) = lock {
             lock.committed();
         }

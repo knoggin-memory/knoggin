@@ -2105,6 +2105,7 @@ async fn a_full_copy_proof_requires_both_the_committed_base_and_its_object() {
     }
     let expected = Some(FullCopyResult::Done {
         committed: Some(at(g, 1)),
+        verified: true,
     });
     assert_eq!(
         record_of(&rig, a).await.full_copy_request.unwrap().result,

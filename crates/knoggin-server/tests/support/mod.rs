@@ -158,6 +158,7 @@ pub struct Rig {
     pub fail_commits: Arc<std::sync::atomic::AtomicUsize>,
     /// Refuse the next commit after its upload, as an account over quota would.
     pub quota_commit: Arc<std::sync::atomic::AtomicBool>,
+    before_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
     /// Serve the previous standalone-snapshot open wire instead of the broker's open.
     pub standalone_open: Arc<std::sync::atomic::AtomicBool>,
     /// The body of every commit that reached the broker, in order.
@@ -317,6 +318,8 @@ impl Rig {
         let losing = lose_full_copy_reply.clone();
         let quota_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let quota = quota_commit.clone();
+        let before_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
+        let commit_hook = before_commit.clone();
         let standalone_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let standalone = standalone_open.clone();
         let bucket = storage.clone();
@@ -340,6 +343,7 @@ impl Rig {
                             )
                             .is_ok();
                     let committed = committed.clone();
+                    let hook = path.ends_with("/commit").then(|| commit_hook.lock().unwrap().take()).flatten();
                     let lost = path.ends_with("/full-copy")
                         && losing.swap(false, std::sync::atomic::Ordering::SeqCst);
                     let over_quota = path.ends_with("/commit") && quota.swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -395,6 +399,9 @@ impl Rig {
                         if let Ok(v) = serde_json::from_slice(&bytes) {
                             committed.lock().unwrap().push(v);
                         }
+                        if let Some(hook) = hook {
+                            hook.await;
+                        }
                         next.run(Request::from_parts(parts, Body::from(bytes)))
                             .await
                     }
@@ -429,12 +436,24 @@ impl Rig {
             lose_full_copy_reply,
             fail_commits,
             quota_commit,
+            before_commit,
             standalone_open,
             commits,
             holder_before_download,
             client: router_client(identity.pin(), None).unwrap(),
             _stop: stop,
         }
+    }
+
+    /// Holds the next commit on the wire before sending it to the real broker.
+    pub fn pause_next_commit(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.before_commit.lock().unwrap() = Some(Box::pin(async move {
+            let _ = arrived.send(());
+            let _ = resume.await;
+        }));
+        (reached, release)
     }
 
     /// A new user with a personal store.
