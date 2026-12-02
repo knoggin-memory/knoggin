@@ -4091,6 +4091,9 @@ async fn a_set_only_keep_is_named_and_a_one_store_release_does_not_claim_it() {
     );
     assert_eq!(release.json["canReleaseKeep"], false);
     assert_eq!(release.json["releasedKeep"], false);
+    let set_id = set.json["id"].as_str().unwrap();
+    let charged_bytes = release.json["restoreBytes"].as_u64().unwrap();
+    assert!(charged_bytes > 0);
     let independent = env
         .local(Method::PATCH, &path, Some(json!({"kept": true})))
         .await;
@@ -4101,6 +4104,13 @@ async fn a_set_only_keep_is_named_and_a_one_store_release_does_not_claim_it() {
     assert_eq!(release.json["kept"], true);
     assert_eq!(release.json["canReleaseKeep"], false);
     assert_eq!(release.json["releasedKeep"], true);
+    assert_eq!(release.json["releaseRemoves"], false);
+    assert_eq!(release.json["setIds"], json!([set_id]));
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    assert_eq!(record.kept_bytes, charged_bytes);
+    let keepers: Vec<_> = record.marks.iter().flat_map(|m| &m.keepers).collect();
+    assert_eq!(keepers.len(), 1);
+    assert_eq!(keepers[0].by, KeeperId::Set(set_id.parse().unwrap()));
 }
 
 #[tokio::test]

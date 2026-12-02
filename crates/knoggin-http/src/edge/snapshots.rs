@@ -547,6 +547,31 @@ enum Act {
     Manage,
 }
 
+impl Act {
+    fn check_credential(self, c: &Caller) -> Result<(), ApiError> {
+        let may = match (&c.credential, self) {
+            (_, Self::Look) => true,
+            (Credential::ApiKey(k, _), act) => {
+                let has = |p| k.value.permissions.contains(&p);
+                has(Permission::Write) && (act != Self::Manage || has(Permission::ManageSnapshots))
+            }
+            (Credential::Oauth(_), Self::Manage) => false,
+            _ => true,
+        };
+        if may {
+            return Ok(());
+        }
+        let what = if self == Self::Take {
+            "take snapshots"
+        } else {
+            "change snapshots or restore"
+        };
+        Err(ApiError::permission_denied(format!(
+            "This credential cannot {what}."
+        )))
+    }
+}
+
 /// Who acts on a store's snapshots, and the store.
 struct Acting {
     store: Versioned<StoreRecord>,
@@ -554,6 +579,8 @@ struct Acting {
     keeper: KeeperId,
     /// A server admin with no role in the store.
     operator: bool,
+    /// The caller can manage snapshots, even when the current request only lists them.
+    can_manage: bool,
     /// Who asks for a restore.
     actor: Actor,
     /// A person: signed in, or the local owner. Never a key or an access token.
@@ -619,36 +646,12 @@ impl Acting {
 impl EdgeState {
     /// The store `id` and who acts on it for `act`, after the checks of the route.
     async fn acting(&self, c: &Caller, id: StoreId, act: Act) -> Result<Acting, ApiError> {
-        let denied = |what: &str| {
-            Err(ApiError::permission_denied(format!(
-                "This credential cannot {what}."
-            )))
-        };
-        let what = match act {
-            Act::Look => "",
-            Act::Take => "take snapshots",
-            Act::Manage => "change snapshots or restore",
-        };
-        match &c.credential {
-            Credential::ApiKey(k, _) => {
-                let has = |p| k.value.permissions.contains(&p);
-                let may = match act {
-                    Act::Look => true,
-                    Act::Take => has(Permission::Write),
-                    Act::Manage => has(Permission::Write) && has(Permission::ManageSnapshots),
-                };
-                if !may {
-                    return denied(what);
-                }
-            }
-            Credential::Oauth(_) if act == Act::Manage => return denied(what),
-            _ => {}
-        }
+        act.check_credential(c)?;
         let least = match act {
             Act::Look => StoreRole::Viewer,
             Act::Take | Act::Manage => StoreRole::Admin,
         };
-        let (store, _, operator) = self.access_as(c, id, least).await?;
+        let (store, role, operator) = self.access_as(c, id, least).await?;
         if act != Act::Look {
             owner_only(self, c)?;
         }
@@ -663,6 +666,9 @@ impl EdgeState {
         Ok(Acting {
             operator,
             store,
+            can_manage: (role >= StoreRole::Admin || c.server_admin_route)
+                && Act::Manage.check_credential(c).is_ok()
+                && owner_only(self, c).is_ok(),
             may_name_server_sets: person && c.is_admin,
             keeper,
             actor,
@@ -875,43 +881,33 @@ fn labels(
     record.thin_snapshots(files, retention_days, Timestamp::from_millis(now))
 }
 
-/// Whose keeps of snapshot `at` go when `by` stops keeping it. A keep is the app's, not one
-/// person's: stopping it, which needs the owner or an app admin, releases every person's
-/// keep, also that of someone who has left the app, after sharing was turned off too (a
-/// server admin's keep stays).
-fn released_with(record: &StoreRecord, at: Newest, by: KeeperId, operator: bool) -> Vec<KeeperId> {
+/// A caller allowed to stop keeping `at` releases their own hold and all independent
+/// person holds, including those of former members. Sets and other operators retain their holds.
+fn released_with(record: &StoreRecord, at: Newest, by: KeeperId) -> Vec<KeeperId> {
     record
         .marks
         .iter()
         .filter(|m| m.name == at)
         .flat_map(|m| &m.keepers)
-        .filter(|k| {
-            keeps(k)
-                && (k.by == by
-                    || (!operator
-                        && matches!(by, KeeperId::User(_))
-                        && !k.operator
-                        && matches!(k.by, KeeperId::User(_))))
-        })
+        .filter(|k| keeps(k) && (k.by == by || (!k.operator && matches!(k.by, KeeperId::User(_)))))
         .map(|k| k.by)
         .collect()
 }
 
-/// Whether thinning holds `files[i]` no more once `by` stops keeping it: stopping then
+/// Whether thinning holds `files[i]` no more after removing these keepers: stopping then
 /// removes it 24 hours later.
 fn unheld_after_release(
     record: &StoreRecord,
     files: &[SnapshotObject],
     i: usize,
-    by: KeeperId,
-    operator: bool,
+    release: &[KeeperId],
     retention_days: u32,
     now: i64,
 ) -> bool {
     let mut r = record.clone();
     let at = Newest::from(files[i].name);
-    for k in released_with(record, at, by, operator) {
-        r.release(at, k, now);
+    for k in release {
+        r.release(at, *k, now);
     }
     labels(&r, files, retention_days, now)[i].is_none()
 }
@@ -1320,7 +1316,7 @@ struct Listing<'a> {
     texts: &'a [(SnapshotName, Versioned<SnapshotText>)],
     /// Who the caller keeps snapshots as.
     by: KeeperId,
-    operator: bool,
+    can_manage: bool,
     sets: BTreeMap<Uuid, String>,
     now: i64,
 }
@@ -1343,7 +1339,7 @@ impl<'a> Listing<'a> {
             labels,
             texts: if a.operator { &[] } else { texts },
             by: a.keeper,
-            operator: a.operator,
+            can_manage: a.can_manage,
             sets,
             now,
         }
@@ -1431,7 +1427,12 @@ impl<'a> Listing<'a> {
                 self.forget_at(name),
             )
         };
-        let can_release_keep = !released_with(record, name, self.by, self.operator).is_empty();
+        let release = if self.can_manage {
+            released_with(record, name, self.by)
+        } else {
+            Vec::new()
+        };
+        let can_release_keep = !release.is_empty();
         let release_removes = can_release_keep
             && self
                 .files
@@ -1442,8 +1443,7 @@ impl<'a> Listing<'a> {
                         record,
                         self.files,
                         i,
-                        self.by,
-                        self.operator,
+                        &release,
                         self.edge.inner().config.retention_days,
                         now,
                     )
@@ -2089,11 +2089,11 @@ async fn change_marks(
                 Some(false) => {
                     // Nothing else retains it: it goes 24 hours from now, and can be kept
                     // again until then.
-                    let release = released_with(r, at, keeper.by, keeper.operator);
+                    let release = released_with(r, at, keeper.by);
                     released = !release.is_empty();
                     let unheld = released
                         && files.iter().position(|o| o.name == name).is_some_and(|i| {
-                            unheld_after_release(r, files, i, keeper.by, keeper.operator, days, now)
+                            unheld_after_release(r, files, i, &release, days, now)
                         });
                     for by in release {
                         r.release(at, by, now);

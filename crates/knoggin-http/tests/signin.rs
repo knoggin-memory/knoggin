@@ -2580,6 +2580,22 @@ async fn an_access_token_lists_and_takes_snapshots_only() {
         )
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    let r = s.token(&token, Method::GET, "/v1/snapshots", None).await;
+    let item = &r.json["items"][0];
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(item["id"], id.as_str());
+    assert_eq!(item["kept"], true);
+    assert_eq!(item["canReleaseKeep"], false);
+    assert_eq!(item["releaseRemoves"], false);
+    let refused = s
+        .token(
+            &token,
+            Method::PATCH,
+            &format!("/v1/snapshots/{id}"),
+            Some(json!({ "kept": false })),
+        )
+        .await;
+    assert_eq!(refused.error(), Code::PermissionDenied, "{}", refused.json);
 }
 
 // ---- shared apps ----
@@ -5139,6 +5155,208 @@ async fn snapshot_app(s: &S, who: &str, app: &str, content: &str) -> String {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("the app's snapshot was not saved")
+}
+
+#[tokio::test]
+async fn authorized_independent_releases_preserve_set_and_other_operator_holds() {
+    use knoggin_state::record::{KeeperId, Newest};
+
+    let s = S::build(
+        Role::Server,
+        PUBLIC,
+        |o| o.admin_subjects = vec!["root".into(), "second-root".into()],
+        |_| {},
+        true,
+    )
+    .await;
+    let t = team_on(s).await;
+    let s = &t.s;
+    let point = snapshot_app(s, &t.bob, &t.app, "the app's first point").await;
+    let set = finished_set(
+        s,
+        &t.root,
+        "/v1/admin/snapshots",
+        json!({"keep": true, "name": "Server archive"}),
+    )
+    .await;
+    let set_id = set.rsplit('/').next().unwrap();
+    let set_keeper = KeeperId::Set(set_id.parse().unwrap());
+    let operator = s.sign_in("second-root").await.unwrap();
+    let operator_id = knoggin_core::UserId::from_uuid(id_of(s, &operator).await.parse().unwrap());
+    let operator_keeper = KeeperId::User(operator_id);
+    let named = format!("/v1/stores/{}/snapshots", t.app);
+    let one = format!("{named}/{point}");
+    let selected = "/v1/snapshots";
+    let one_selected = format!("{selected}/{point}");
+    let mark = |kept| Some(json!({"kept": kept}));
+    let record = || async {
+        s.e.stores
+            .get(store_id(&t.app))
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+    };
+    let mut credentials = Vec::new();
+    for (name, permissions) in [
+        ("writer", json!(["memory:read", "memory:write"])),
+        (
+            "manager",
+            json!(["memory:read", "memory:write", "snapshots:manage"]),
+        ),
+    ] {
+        let key = s
+            .cookie(
+                &t.bob,
+                Method::POST,
+                &format!("/v1/stores/{}/keys", t.app),
+                Some(json!({"name": name, "permissions": permissions})),
+            )
+            .await;
+        assert_eq!(key.status, StatusCode::CREATED, "{}", key.json);
+        credentials.push(key.json);
+    }
+    let writer = credentials[0]["secret"].as_str().unwrap();
+    let manager = credentials[1]["secret"].as_str().unwrap();
+    let manager_id = &credentials[1]["key"]["id"];
+    let outside = s.cookie(&operator, Method::PATCH, &one, mark(true)).await;
+    assert_eq!(outside.status, StatusCode::OK, "{}", outside.json);
+    assert_eq!(outside.json["canReleaseKeep"], true);
+
+    // The same handlers serve the named person routes and the key's selected route.
+    let request = |actor, method, path: &str, body| {
+        let path = path.to_owned();
+        async move {
+            if let Some(cookie) = actor {
+                s.cookie(cookie, method, &path, body).await
+            } else {
+                s.token(manager, method, &path, body).await
+            }
+        }
+    };
+    let before = record().await;
+    assert_eq!(before.kept_bytes, 0, "operator holds are uncharged");
+    let target = Newest::from(
+        point
+            .parse::<knoggin_core::snapshot::SnapshotName>()
+            .unwrap(),
+    );
+    let surviving_holds = &before
+        .marks
+        .iter()
+        .find(|m| m.name == target)
+        .unwrap()
+        .keepers;
+    assert_eq!(surviving_holds.len(), 2);
+    assert!(
+        surviving_holds
+            .iter()
+            .any(|k| k.by == set_keeper && k.operator && k.until_ms.is_none())
+    );
+    assert!(
+        surviving_holds
+            .iter()
+            .any(|k| k.by == operator_keeper && k.operator && k.until_ms.is_none())
+    );
+
+    for (actor, list, path) in [
+        (Some(t.root.as_str()), named.as_str(), one.as_str()),
+        (None, selected, one_selected.as_str()),
+        (Some(t.alice.as_str()), named.as_str(), one.as_str()),
+    ] {
+        let own = s.cookie(&t.bob, Method::PATCH, &one, mark(true)).await;
+        assert_eq!(own.status, StatusCode::OK, "{}", own.json);
+        let bytes = own.json["restoreBytes"].as_u64().unwrap();
+        assert!(bytes > 0);
+        let held = record().await;
+        assert_eq!(held.kept_bytes, bytes);
+
+        let listed = request(actor, Method::GET, list, None).await;
+        assert_eq!(listed.status, StatusCode::OK, "{}", listed.json);
+        let item = &listed.json["items"][0];
+        assert_eq!(item["id"], point.as_str());
+        assert_eq!(item["kept"], true);
+        assert_eq!(item["canReleaseKeep"], true);
+        assert_eq!(item["releaseRemoves"], false);
+        assert!(item.get("releasedKeep").is_none());
+
+        let viewer = s.cookie(&t.dave, Method::GET, &named, None).await;
+        let read_key = s.token(writer, Method::GET, selected, None).await;
+        for viewed in [viewer, read_key] {
+            assert_eq!(viewed.status, StatusCode::OK, "{}", viewed.json);
+            let item = &viewed.json["items"][0];
+            assert_eq!(item["id"], point.as_str());
+            assert_eq!(item["kept"], true);
+            assert_eq!(item["canReleaseKeep"], false);
+            assert_eq!(item["releaseRemoves"], false);
+        }
+        for refused in [
+            s.cookie(&t.dave, Method::PATCH, &one, mark(false)).await,
+            s.token(writer, Method::PATCH, &one_selected, mark(false))
+                .await,
+        ] {
+            assert_eq!(refused.error(), Code::PermissionDenied, "{}", refused.json);
+        }
+        assert_eq!(record().await, held);
+
+        // Also release any hold made by the caller, using the same request.
+        let own = request(actor, Method::PATCH, path, mark(true)).await;
+        assert_eq!(own.status, StatusCode::OK, "{}", own.json);
+        let released = request(actor, Method::PATCH, path, mark(false)).await;
+        assert_eq!(released.status, StatusCode::OK, "{}", released.json);
+        assert_eq!(released.json["kept"], true);
+        assert_eq!(released.json["keptBy"]["kind"], "set");
+        assert_eq!(released.json["setIds"], json!([set_id]));
+        assert_eq!(released.json["canReleaseKeep"], false);
+        assert_eq!(released.json["releasedKeep"], true);
+        assert_eq!(released.json["releaseRemoves"], false);
+        let after = record().await;
+        assert_eq!(after.kept_bytes, 0);
+        assert_eq!(
+            &after
+                .marks
+                .iter()
+                .find(|m| m.name == target)
+                .unwrap()
+                .keepers,
+            surviving_holds
+        );
+        let repeated = request(actor, Method::PATCH, path, mark(false)).await;
+        assert_eq!(repeated.status, StatusCode::OK, "{}", repeated.json);
+        assert_eq!(repeated.json["releasedKeep"], false);
+    }
+
+    let changes = s
+        .cookie(
+            &t.bob,
+            Method::GET,
+            &format!("/v1/stores/{}/changes", t.app),
+            None,
+        )
+        .await;
+    assert_eq!(changes.status, StatusCode::OK, "{}", changes.json);
+    let releases: Vec<_> = changes.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["action"] == "snapshot_released")
+        .map(|event| {
+            json!([
+                event["actor"],
+                event["actorKey"],
+                event["asServerAdmin"],
+                event["detail"]["snapshot"]
+            ])
+        })
+        .collect();
+    assert_eq!(
+        releases,
+        [
+            json!([id_of(s, &t.root).await, null, true, point]),
+            json!([null, manager_id, false, point]),
+            json!([t.alice_id, null, false, point]),
+        ]
+    );
 }
 
 #[tokio::test]
