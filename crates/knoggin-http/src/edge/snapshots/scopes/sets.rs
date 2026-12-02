@@ -672,9 +672,22 @@ async fn run_change(
 ) -> Result<BatchResult, ApiError> {
     let mut batch = BatchResult::default();
     let mut results = stream::iter(ids.iter().copied())
-        .map(|id| async move { (id, change(edge, access, place, current, id, op).await) })
+        .map(|id| async move {
+            let result = change(edge, access, place, current, id, op).await;
+            // The recheck shares the state database with sibling writes. Keep polling
+            // them while reading the keeper so a write can release its database lock.
+            let permanent = if result.is_err() && !matches!(op, Change::Remove) {
+                has_keeper(edge, id, current.value.id, true).await?
+            } else {
+                false
+            };
+            Ok::<_, ApiError>((id, result, permanent))
+        })
         .buffer_unordered(BATCH);
-    while let Some((id, result)) = results.next().await {
+    while let Some(outcome) = results.next().await {
+        let (id, result, permanent) = outcome?;
+        // An inconclusive path check can leave an approved keeper in place.
+        batch.permanent |= permanent;
         match result {
             Ok(true) if matches!(op, Change::Capture) => {
                 batch.captured += 1;
@@ -683,10 +696,6 @@ async fn run_change(
             Ok(true) if matches!(op, Change::Keep(true)) => batch.permanent = true,
             Ok(_) => {}
             Err(e) => {
-                if !matches!(op, Change::Remove) {
-                    // An inconclusive path check can leave an approved keeper in place.
-                    batch.permanent |= has_keeper(edge, id, current.value.id, true).await?;
-                }
                 batch.failures.push(SetFailure {
                     store: id,
                     reason: e.reason.unwrap_or_else(|| e.code.as_str()).into(),
