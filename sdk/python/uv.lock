@@ -20,9 +20,9 @@ resolution-markers = [
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra == 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai'",
     "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform == 'emscripten' and extra != 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai'",
+    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and extra != 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai'",
     "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and extra != 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai') or (python_full_version < '3.12' and extra != 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')",
     "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and extra != 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai') or (python_full_version < '3.12' and extra != 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai')",
-    "python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and extra != 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai'",
     "python_full_version < '3.12' and extra != 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai'",
     "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and extra != 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai') or (python_full_version < '3.12' and extra != 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai')",
     "(python_full_version >= '3.12' and python_full_version < '3.14' and sys_platform != 'emscripten' and extra == 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai') or (python_full_version < '3.12' and extra == 'group-7-knoggin-google-adk' and extra != 'group-7-knoggin-langchain' and extra != 'group-7-knoggin-litellm' and extra != 'group-7-knoggin-openai-agents' and extra != 'group-7-knoggin-pydantic-ai')",
@@ -602,6 +602,18 @@ wheels = [
 ]
 
 [[package]]
+name = "casbin"
+version = "1.43.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "simpleeval" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ad/df/ff2aa55cf0d7c14622ce4f9252cdc34c828c81d4213965d73207ac5434ae/casbin-1.43.0.tar.gz", hash = "sha256:d2e90ce8e72f912877851e94d37999f32c558c6ba7aba0437d483275262e86e0", size = 425727, upload-time = "2025-05-10T06:57:18.902Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/08/07/facef6abd81378e6153b757dc1848621675d971fbc88ebb5d182ebc1c37f/casbin-1.43.0-py3-none-any.whl", hash = "sha256:63a3d1228870250e859ccd94133fe478821093f71dd37f05e0baa0c6fea26623", size = 475059, upload-time = "2025-05-10T06:57:16.89Z" },
+]
+
+[[package]]
 name = "certifi"
 version = "2026.10.23"
 source = { registry = "https://pypi.org/simple" }
@@ -1059,7 +1071,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "oauthlib" },
-    { name = "pydantic", extra = ["email"], marker = "extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "pydantic", extra = ["email"], marker = "extra == 'group-7-knoggin-litellm' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
     { name = "pyjwt" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ec/22/cbe208936aa09345e4b7855d3397792dc15b0b72a479aa5a3b4866ba15ad/fastapi_sso-0.23.0.tar.gz", hash = "sha256:be2858b30603a6337ad59aba82049099f5536ebc1eb41b036ad498a95f06ce29", size = 21387, upload-time = "2026-09-21T13:21:11.227Z" }
@@ -1072,7 +1084,7 @@ name = "fastmcp"
 version = "4.2.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "fastmcp-slim", extra = ["client", "server"], marker = "extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "fastmcp-slim", extra = ["client", "server"], marker = "extra == 'group-7-knoggin-langchain' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/af/1d/dde86c523e3242e7d143e75478dc1604046da57665cf615f58d197e529f2/fastmcp-4.2.4.tar.gz", hash = "sha256:9039b0eb7cde12353ae60396015e9bf8bedd278ed7b6196ee4a8eb4b63d84b06", size = 41568706, upload-time = "2026-11-21T05:29:57.495Z" }
 wheels = [
@@ -1086,7 +1098,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "mcp-types" },
     { name = "platformdirs" },
-    { name = "pydantic", extra = ["email"], marker = "extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "pydantic", extra = ["email"], marker = "extra == 'group-7-knoggin-langchain' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
     { name = "pydantic-settings" },
     { name = "python-dotenv" },
     { name = "rich", version = "15.0.0", source = { registry = "https://pypi.org/simple" } },
@@ -1105,7 +1117,7 @@ client = [
     { name = "httpx2" },
     { name = "mcp" },
     { name = "opentelemetry-api" },
-    { name = "py-key-value-aio", extra = ["filetree", "memory"], marker = "extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "py-key-value-aio", extra = ["filetree", "memory"], marker = "extra == 'group-7-knoggin-langchain' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
     { name = "starlette" },
 ]
 server = [
@@ -1124,7 +1136,7 @@ server = [
     { name = "openapi-pydantic" },
     { name = "opentelemetry-api" },
     { name = "packaging" },
-    { name = "py-key-value-aio", extra = ["filetree", "memory"], marker = "extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "py-key-value-aio", extra = ["filetree", "memory"], marker = "extra == 'group-7-knoggin-langchain' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
     { name = "pyperclip" },
     { name = "python-multipart" },
     { name = "pyyaml" },
@@ -1325,7 +1337,7 @@ wheels = [
 
 [[package]]
 name = "google-adk"
-version = "2.15.0"
+version = "2.15.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiosqlite" },
@@ -1353,9 +1365,9 @@ dependencies = [
     { name = "watchdog" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/02/5f/cf1b1cbd525ea2622f7f2d62a8e375bf351d4fff29288d1f3af21ecfce75/google_adk-2.15.0.tar.gz", hash = "sha256:fc481d9e978c6e9e7b69c18d8032818c3005598557ed786c4c1295e7bd0ec065", size = 4572437, upload-time = "2026-11-20T00:30:39.751Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/c5/df9b8deab8dfbe9b81d7916e21b0b595baaac38ea203a7a42263794787e2/google_adk-2.15.1.tar.gz", hash = "sha256:526574826e3b0e569f707f0c4f0ace64f5da00952b044f380a12b7f3210ff13d", size = 4572209, upload-time = "2026-11-25T01:45:21.621Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/34/49/02317f6b039b1c818281a31fbeb4cf70fd6a086638cf67ed099ab37120c4/google_adk-2.15.0-py3-none-any.whl", hash = "sha256:0b50fcc59d6fdd336d4772aad8ab8f01af6bf3dcd901a50eaa4e1e7f379e3b94", size = 5303266, upload-time = "2026-11-20T00:30:35.991Z" },
+    { url = "https://files.pythonhosted.org/packages/a8/3b/a148a02cfa740664fe66fd06b2829b12dd2f1af18e99ce6793cae1bdcfc8/google_adk-2.15.1-py3-none-any.whl", hash = "sha256:566ed7ed606bda63302b05b070eda1a195add902abe57956265ca11450feaaf3", size = 5303768, upload-time = "2026-11-25T01:45:19.649Z" },
 ]
 
 [[package]]
@@ -2087,21 +2099,21 @@ dev = [
     { name = "ruff" },
 ]
 google-adk = [
-    { name = "knoggin", extra = ["google-adk"], marker = "extra == 'group-7-knoggin-google-adk' or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "knoggin", extra = ["google-adk"], marker = "extra == 'group-7-knoggin-google-adk' or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
 ]
 langchain = [
-    { name = "knoggin", extra = ["langchain"], marker = "extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
-    { name = "langchain", extra = ["mcp"], marker = "extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "knoggin", extra = ["langchain"], marker = "extra == 'group-7-knoggin-langchain' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
+    { name = "langchain", extra = ["mcp"], marker = "extra == 'group-7-knoggin-langchain' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
 ]
 litellm = [
-    { name = "knoggin", extra = ["litellm"], marker = "extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
-    { name = "litellm", extra = ["proxy"], marker = "extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "knoggin", extra = ["litellm"], marker = "extra == 'group-7-knoggin-litellm' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
+    { name = "litellm", extra = ["proxy"], marker = "extra == 'group-7-knoggin-litellm' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
 ]
 openai-agents = [
-    { name = "knoggin", extra = ["openai-agents"], marker = "extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "knoggin", extra = ["openai-agents"], marker = "extra == 'group-7-knoggin-openai-agents' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai')" },
 ]
 pydantic-ai = [
-    { name = "knoggin", extra = ["pydantic-ai"], marker = "extra == 'group-7-knoggin-pydantic-ai' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents') or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents') or extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents'" },
+    { name = "knoggin", extra = ["pydantic-ai"], marker = "extra == 'group-7-knoggin-pydantic-ai' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents')" },
 ]
 
 [package.metadata]
@@ -2396,7 +2408,7 @@ wheels = [
 
 [[package]]
 name = "litellm"
-version = "1.110.2"
+version = "1.111.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2421,15 +2433,15 @@ dependencies = [
     { name = "tokenizers" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/31/f4/613cbb97aa1482653ccfad1f79ff18c0c3bec7180008193854023d179213/litellm-1.110.2.tar.gz", hash = "sha256:a483c8d3078c1bd27a9fe9c831ac2ce09d41b728a7ea6e9a3ce48db276edeef5", size = 25954106, upload-time = "2026-11-20T04:05:49.184Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c1/91/9d3d12f83c11db550c8c8551ac67d4827702522c7f7dd963ae591e2fb4ff/litellm-1.111.0.tar.gz", hash = "sha256:8299dd2b83ff5994269c3dbd6be73b63df58b20857154a6e08e9e7d82f2a9fad", size = 27698881, upload-time = "2026-11-25T01:42:16.696Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/07/38/01927037d254660c4b8962a69f2defd13b3dfa6806477a5c56965300dc16/litellm-1.110.2-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:b219de9b88c483fe40ebe0ec580a1cd3ada8417e5b18118fb0af59f0fd4071b0", size = 43308025, upload-time = "2026-11-20T04:05:22.369Z" },
-    { url = "https://files.pythonhosted.org/packages/90/44/a7e7fb165af1ab8713dd47c5f56dc0db2c25a29f0e838ccd8dc12f985dc1/litellm-1.110.2-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:a002de994ff50f9b72443e8a78b0731783f8bb14898dc6b473acba89128eb769", size = 42465352, upload-time = "2026-11-20T04:05:26.416Z" },
-    { url = "https://files.pythonhosted.org/packages/a6/29/0cf887d925dae801ee42cd06319d454dadd409bb1744f3b1c5fa2ddd05d0/litellm-1.110.2-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:4e877371f0bb90623f112731c55a2d71acc3fbccbc57bfc7ef9346bd1af0f214", size = 43059564, upload-time = "2026-11-20T04:05:30.458Z" },
-    { url = "https://files.pythonhosted.org/packages/d3/51/825f430f07bf864ade5f58462816437bbfaa22c229f5bb474073352bffc4/litellm-1.110.2-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:9d94d1c7d524b6fd10c14f9c8c6c4f0ac31705f9964ac59dcfd8337c046d8917", size = 43842416, upload-time = "2026-11-20T04:05:34.365Z" },
-    { url = "https://files.pythonhosted.org/packages/73/b1/fd1d5e306de1ac528a9344a38d528dab9e13f7c96c3f197acbcfb5375567/litellm-1.110.2-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:4a60695eb840bcb040f09ff2c67581f7b4bd0386cf568c282b532924225719cf", size = 43172399, upload-time = "2026-11-20T04:05:38.138Z" },
-    { url = "https://files.pythonhosted.org/packages/8f/77/c815b917e038eaa723f164360cccb3c4cc597bc9867b123057ac3a6ae9bb/litellm-1.110.2-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:507fe440514f4234434b3e4cc60952b5253058c8f0c20afaa462f583260a9a24", size = 44121927, upload-time = "2026-11-20T04:05:42.018Z" },
-    { url = "https://files.pythonhosted.org/packages/69/2b/f3e05ed9014c3f6fb54b3a9d338401eac8407b8e156e6395a0c6b5c2f725/litellm-1.110.2-cp310-abi3-win_amd64.whl", hash = "sha256:7db952ab951f6fd59d7b88706f0a5794d2d3b4fde7a47f0bdc7e1effd4d61502", size = 45273032, upload-time = "2026-11-20T04:05:45.873Z" },
+    { url = "https://files.pythonhosted.org/packages/95/ed/c4ec8fd1e6f36ee9f08e3457d5e3bbbf2a75cd3300ea9de2ff9e32b4c930/litellm-1.111.0-cp310-abi3-macosx_10_12_x86_64.whl", hash = "sha256:715d457d60248b78d3b27585f94240572088b6fba9fa1eda78bf37f3219a38df", size = 47630360, upload-time = "2026-11-25T01:41:45.813Z" },
+    { url = "https://files.pythonhosted.org/packages/cc/36/fbe796938e78c0e238c4662de430bd847fc49761ed70c8e4d1f6eee39504/litellm-1.111.0-cp310-abi3-macosx_11_0_arm64.whl", hash = "sha256:222489ee8f70c862912dbf9b66d95af22aaa8ba39711ca3a1801f2abb305fd09", size = 45836259, upload-time = "2026-11-25T01:41:50.528Z" },
+    { url = "https://files.pythonhosted.org/packages/69/87/e987b1e116e2abc36ee5fcac75d5c7b073237ee55d0c9132c52c757e1b12/litellm-1.111.0-cp310-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:7917ffae9bc2f1d3082698fbb2400d64e49651b58a811f8787421d84c8bc6cf2", size = 47083656, upload-time = "2026-11-25T01:41:54.871Z" },
+    { url = "https://files.pythonhosted.org/packages/b8/46/002fa55be553dc7052a7a7f3ef8d9ede35a255f51b5fbd0afd5003c1806f/litellm-1.111.0-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:f6f23a70ea524c7ee6ba497c714c99247d7cd02782b54fdb0c2b8663fed6c351", size = 48326246, upload-time = "2026-11-25T01:41:59.379Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/19/3dd40d18cb81e8244f20ba316e0fa6da5de2ad4edd018163f2e22726f7ed/litellm-1.111.0-cp310-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:1c741e162ce1df830ca45e1cd740ec5d6dc82cb7b6c17ee9f2cf5ed6d2234c38", size = 47255066, upload-time = "2026-11-25T01:42:04.025Z" },
+    { url = "https://files.pythonhosted.org/packages/f7/ec/2ff9522336345e359ab69035a05b4c8e0c4bafc1e3915cde21e45d103231/litellm-1.111.0-cp310-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:7e9df2e232ce61f2d159e6de3e31abdc15472a109243bfbc66337c0ab53335a8", size = 48535649, upload-time = "2026-11-25T01:42:08.272Z" },
+    { url = "https://files.pythonhosted.org/packages/4b/bb/d238dba18ddbd55f535d40c7cab62dd928c26631b6cc0b2c6f9b5631d890/litellm-1.111.0-cp310-abi3-win_amd64.whl", hash = "sha256:86bc07117680b851ce802318d58ba380b0649624e975eaa3a4058e4cfcd4bf56", size = 49608478, upload-time = "2026-11-25T01:42:12.57Z" },
 ]
 
 [package.optional-dependencies]
@@ -2440,6 +2452,7 @@ proxy = [
     { name = "backoff" },
     { name = "backports-zstd", marker = "python_full_version < '3.14'" },
     { name = "boto3" },
+    { name = "casbin" },
     { name = "cryptography" },
     { name = "expression" },
     { name = "fastapi" },
@@ -2468,6 +2481,7 @@ proxy = [
     { name = "soundfile" },
     { name = "starlette" },
     { name = "tomlkit" },
+    { name = "tzdata" },
     { name = "uvicorn" },
     { name = "uvloop", marker = "sys_platform != 'win32'" },
     { name = "websockets" },
@@ -2475,38 +2489,38 @@ proxy = [
 
 [[package]]
 name = "litellm-enterprise"
-version = "0.1.83.post1"
+version = "0.1.86.post1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/e2/7c/3310a2dda13562cdf61c86ebd8e5af7c8f76f07932fa8c4a5ec42e25a716/litellm_enterprise-0.1.83.post1.tar.gz", hash = "sha256:f7cef3db7b260c29dde85fb551e1002d07109a61183d51acc4e1837ace8c4ad9", size = 116995, upload-time = "2026-11-18T01:35:11.152Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ce/64/5bda01a72b6e3ec9460a3fccba267a04f9c3f2d8e23278df5ebc9ebe84f8/litellm_enterprise-0.1.86.post1.tar.gz", hash = "sha256:969bf5dc347f4cd7cc0a4884b19c671ec3a2f9d02a0fecc05e5fce4dc68ae502", size = 118562, upload-time = "2026-11-25T01:41:23.018Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/92/e6/ab520e4ec7059140071915140005b7ecc20a26016896d547dfba3aacefd0/litellm_enterprise-0.1.83.post1-py3-none-any.whl", hash = "sha256:b33e1e8b82a72707f8a4bf9885fbd536bcb30e51d18e0f2d8050e0d98d5623f4", size = 187549, upload-time = "2026-11-18T01:34:46.175Z" },
+    { url = "https://files.pythonhosted.org/packages/da/72/23f7621145fbd4058686d4da8a4fa31467a18391a97ec302cf68fd7f53f7/litellm_enterprise-0.1.86.post1-py3-none-any.whl", hash = "sha256:4ad7a8299fc98a500c2767b709d0eaa3aa8fd40806181243a8e795c12fbb870e", size = 189241, upload-time = "2026-11-25T01:41:02.58Z" },
 ]
 
 [[package]]
 name = "litellm-proxy"
-version = "1.110.2"
+version = "1.111.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c1/8d/e6062942b9493125fc83b96be1a7fcffa43b37dfe6917dfa4dab3ff3b3dc/litellm_proxy-1.110.2-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:6c6d478da58ed2354f4114a1ffa75841994b09b03bfea0d8c933fb895bb9cebc", size = 13734905, upload-time = "2026-11-20T04:04:43.949Z" },
-    { url = "https://files.pythonhosted.org/packages/39/b8/c9d1b103864bc67c1e6189ec8538a51293aa24ea235ea751fb670aba439d/litellm_proxy-1.110.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:b79995c08a39775345af25e956d86a8da7fbd5b988224d542148e9de8f05ad9e", size = 12958191, upload-time = "2026-11-20T04:04:46.497Z" },
-    { url = "https://files.pythonhosted.org/packages/85/76/36782f3fd9a1234933ed05cc30cd5b0317db2072c3cf84285d9bc32aff50/litellm_proxy-1.110.2-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:fbee25dbb4f56e5f8e7a98b65b0d300363adc0c34c490fba49f68652f45a2639", size = 13409957, upload-time = "2026-11-20T04:04:48.787Z" },
-    { url = "https://files.pythonhosted.org/packages/ce/53/06a8261a0952fb3f10b9622ad89e31b2a278f0b685774cb4f25db8ae9e5f/litellm_proxy-1.110.2-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:e17c8a881d5dac01e535cff7a307c530d31180810f725861cc3ab9a8d501bc55", size = 14134775, upload-time = "2026-11-20T04:04:51.212Z" },
-    { url = "https://files.pythonhosted.org/packages/9b/91/2d4d075b58e696e8ef8cf02a26acbe66fce215dad7f1c022df7cda550a89/litellm_proxy-1.110.2-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:57b4d3b276a314fbeeacb85c5beae465504f07d1321868ac281b03627b2fe220", size = 13321934, upload-time = "2026-11-20T04:04:53.451Z" },
-    { url = "https://files.pythonhosted.org/packages/15/90/a77d3790beca189d5321fc6c6a0564ec52dd5095dd8e2d286f92f234ae64/litellm_proxy-1.110.2-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:c0875ded21ad3ac6ce791d53853777b448eb83363f50e28ab067e039b0cf746c", size = 14227207, upload-time = "2026-11-20T04:04:55.899Z" },
-    { url = "https://files.pythonhosted.org/packages/ef/b5/4cc51f9e3770027dd68869401ec056dae221fc30166d9da50c6c0c97071f/litellm_proxy-1.110.2-py3-none-win_amd64.whl", hash = "sha256:bf6ba2bab45abdddc2503878eaa93a542d84709faefafd03062431ebac1a0eb0", size = 14940153, upload-time = "2026-11-20T04:04:58.019Z" },
+    { url = "https://files.pythonhosted.org/packages/a3/6b/060deae159a360709d145439797f3c83c44f2ae49f9934d3bbb4d142a904/litellm_proxy-1.111.0-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:a7aef897bbb990e7c7ed86100c3b5b68655750211f906ca7f46bb1796b44df45", size = 15708790, upload-time = "2026-11-25T01:41:04.44Z" },
+    { url = "https://files.pythonhosted.org/packages/6b/db/83495a5bd9981240e17d303482916d20d68630e02823473d0b4f5eaf0419/litellm_proxy-1.111.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:737bc630f8688a222102ab7245bd057195edf4cf11f05c474881235971275792", size = 14849277, upload-time = "2026-11-25T01:41:07.093Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/ed/ff5ca6cf3eab466b89e2b529ac79fdace71fb1a7d3cb8cd28a94b232fda0/litellm_proxy-1.111.0-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:a30b5f73ae513d56b32732ef6e56547f90d13f6b1303707c0f55b51bdcc9875c", size = 15337170, upload-time = "2026-11-25T01:41:09.428Z" },
+    { url = "https://files.pythonhosted.org/packages/f6/48/f93df9f96493961492b790f5a9a552ba0e796c5c7cb9ec27a6a90d2a7371/litellm_proxy-1.111.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:35de5813178cbcc201928057c9e26785643a14413c6c9cf3ac897edebc9bbbc5", size = 16176587, upload-time = "2026-11-25T01:41:11.914Z" },
+    { url = "https://files.pythonhosted.org/packages/36/ef/6fe5dcaaf64ae8a11f63b11e7eef1c4954231ac4fbd0ef3a45f08831383a/litellm_proxy-1.111.0-py3-none-musllinux_1_2_aarch64.whl", hash = "sha256:6a6e7d9c3cd023510754d722c8d76c9a9bb6bf492222cb09c1fce47e93500e7f", size = 15212186, upload-time = "2026-11-25T01:41:14.511Z" },
+    { url = "https://files.pythonhosted.org/packages/96/8a/bf1ec70a1113eb9e47d4cab2ac708984efdf3c5a399df58720253c92cfc2/litellm_proxy-1.111.0-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:b47d5be2dff4cfb0b0306b740aa0c6c799a6f59b322b126512eef1fed334e24e", size = 16291602, upload-time = "2026-11-25T01:41:16.717Z" },
+    { url = "https://files.pythonhosted.org/packages/0d/5c/40ec256e5da4fda93cb1a7124740d3ebd0596d5608a4448127f6810d032c/litellm_proxy-1.111.0-py3-none-win_amd64.whl", hash = "sha256:28b0c315f312b5930940cde02751df20fc8f4155a78708411325b667811e5675", size = 17035974, upload-time = "2026-11-25T01:41:19.098Z" },
 ]
 
 [[package]]
 name = "litellm-proxy-extras"
-version = "0.4.114.post1"
+version = "0.4.118.post1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "psycopg" },
     { name = "psycopg-binary" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6e/12/216fb9d1d655588501ade508fb601e437be922c76bb4dc304b5be8190e58/litellm_proxy_extras-0.4.114.post1.tar.gz", hash = "sha256:46a2e2173bce2956bbcf3c6f4e996d5dc408883d696895cd43b64e1a75471368", size = 102667, upload-time = "2026-11-18T01:35:12.17Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9b/09/92276f7464e325215d33ccab8f92ccec3cfc026516bb2ae497152df475f2/litellm_proxy_extras-0.4.118.post1.tar.gz", hash = "sha256:7636cbbc1da265ec383e33d6123a8cc0c50798650f514e49e562e322690dc5d0", size = 108594, upload-time = "2026-11-25T01:41:24.016Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/68/05/4eaa56f68a49c7d1b5fe39bd62627675ced2cb28b87b55e94b63cba06d8d/litellm_proxy_extras-0.4.114.post1-py3-none-any.whl", hash = "sha256:26210d41acb98d8e6b3cb4a053f7f1bd9f875fc7263ef8cb449ada73900e225f", size = 244420, upload-time = "2026-11-18T01:35:09.544Z" },
+    { url = "https://files.pythonhosted.org/packages/96/3e/db079126358eba7dd571f4c9e40e83ba5d4cecce6e0ca2f086b208428a79/litellm_proxy_extras-0.4.118.post1-py3-none-any.whl", hash = "sha256:20c2cdd6af46107705d3cd5fb522ed969a07cb898153b17e6dd039ef3d2aa7f6", size = 262189, upload-time = "2026-11-25T01:41:21.516Z" },
 ]
 
 [[package]]
@@ -2711,7 +2725,7 @@ version = "1.39.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
-    { name = "pyjwt", extra = ["crypto"], marker = "extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "pyjwt", extra = ["crypto"], marker = "extra == 'group-7-knoggin-litellm' or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
     { name = "requests" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/bb/85/747d28986a44b715cc51cf57aa021c8fd94e9614064261ceec77320e8b0b/msal-1.39.0.tar.gz", hash = "sha256:6ab7de335e6d7f5717e2c7e1dbf86e4dda2f6acf3c56773b78dc53ebc6395b5f", size = 205360, upload-time = "2026-09-17T16:07:45.1Z" }
@@ -3156,7 +3170,7 @@ wheels = [
 
 [[package]]
 name = "openai-agents"
-version = "0.25.0"
+version = "0.26.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "certifi" },
@@ -3173,9 +3187,9 @@ dependencies = [
     { name = "urllib3" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/83/b9/54f5b995f6f2250aede84020d64c17f6628455ff8773f3bf7c33e357b424/openai_agents-0.25.0.tar.gz", hash = "sha256:15c303e6afee6046f10230c4b4bc3fa5d37444ec0372149116e19f408da9b221", size = 7076973, upload-time = "2026-11-18T00:39:21.319Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/66/93/41d8ece20097ab178602d2e6339c29332a86e614df66878c6e6a5a7c42d0/openai_agents-0.26.0.tar.gz", hash = "sha256:7f2337683002266002a487dcd9098120672a471c9c9d2d2184216b0ca89070ae", size = 7105795, upload-time = "2026-11-24T03:24:13.262Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f9/e6/336033d51a98b213fa7e38b3133a6e882d3173d1de5c82aae07ac6ec38e6/openai_agents-0.25.0-py3-none-any.whl", hash = "sha256:09a02b815842b498647749a8d9e4c101b0bd69d2a81a8f91e8ec3ac0f2c54150", size = 1234447, upload-time = "2026-11-18T00:39:18.805Z" },
+    { url = "https://files.pythonhosted.org/packages/d6/4a/22b7cd22aff1046dd067db549f44db1f4e78ed9b6d6b7b352cede39b11bc/openai_agents-0.26.0-py3-none-any.whl", hash = "sha256:c3f9545035e46a5a17c88eec789e2301efe26eca230fccab0fc4a6961c0f02e1", size = 1237597, upload-time = "2026-11-24T03:24:11.153Z" },
 ]
 
 [[package]]
@@ -3714,7 +3728,7 @@ email = [
 
 [[package]]
 name = "pydantic-ai-slim"
-version = "2.71.0"
+version = "2.75.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -3724,11 +3738,12 @@ dependencies = [
     { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "pydantic-graph" },
+    { name = "truststore", marker = "sys_platform != 'emscripten'" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/37/06/b74b16f7f031dc8fe8d585be6e24da39367689c6e9693f2d464fc8744565/pydantic_ai_slim-2.71.0.tar.gz", hash = "sha256:4336f45268c13453c131d9a018a77d1b5900f8f6ac04415fa9188479c162f1b9", size = 2698094, upload-time = "2026-11-19T02:46:10.097Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/83/eb/9116a780abeddce11ea2b5fa3ca8e8a1280650f039b07ee942ab4e573871/pydantic_ai_slim-2.75.0.tar.gz", hash = "sha256:343ed2f1dfa675b64d3cad3ed5d67a9325c50086fb598c366f2d2f732e70445d", size = 2795925, upload-time = "2026-11-25T18:44:10.51Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/dd/72/39d146efd165d43f6b7e3d37ac171d86428b52ff96f18f920a92b1b72e78/pydantic_ai_slim-2.71.0-py3-none-any.whl", hash = "sha256:9ad364aff7bbf9c97919d037c6193de97d7d6392284ccb7e856ac8cc37a22d85", size = 3096931, upload-time = "2026-11-19T02:45:48.601Z" },
+    { url = "https://files.pythonhosted.org/packages/cd/b8/d13d2e32f4c63080d7c8cb4d62cee6f16e5bacebc6a257d85cf169b2526a/pydantic_ai_slim-2.75.0-py3-none-any.whl", hash = "sha256:eb51d50faf201ea63c8a0243523e21286d535c5cbc956628d6a3eac4afbf429f", size = 3200691, upload-time = "2026-11-25T18:43:58.53Z" },
 ]
 
 [[package]]
@@ -3869,7 +3884,7 @@ wheels = [
 
 [[package]]
 name = "pydantic-graph"
-version = "2.71.0"
+version = "2.75.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
@@ -3877,9 +3892,9 @@ dependencies = [
     { name = "pydantic" },
     { name = "typing-inspection" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/83/f7/1b815c073366077990c3b562312fcbac38f0af63437f265f0dd7d94a47c1/pydantic_graph-2.71.0.tar.gz", hash = "sha256:14efd1d194cf3590162c25d2e74c994dc44397d2dd6a04a970d30768ddaf2e8b", size = 47718, upload-time = "2026-11-19T02:46:14.327Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/12/e0/53bccd2dbbfe28be45edea5eaadb09eabb1bef3c682381942a3df03bb056/pydantic_graph-2.75.0.tar.gz", hash = "sha256:f5db1e6d31664227564bb936d75f89d9e22b4de0faa567c2c4d3b4e53c336d73", size = 47716, upload-time = "2026-11-25T18:44:13.943Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/20/c2/4d541c4c29c5e79e6947ce6a8816b4bf0c9f14caa661c59be5e4e2e54721/pydantic_graph-2.71.0-py3-none-any.whl", hash = "sha256:5fc631ff115b2b7c6debc0ed5e4d748f393a9d21cffe52f8b0c97bd5b2231677", size = 54878, upload-time = "2026-11-19T02:46:03.45Z" },
+    { url = "https://files.pythonhosted.org/packages/c5/34/3be28e71d7f2380c39107922a71fcee9667f884919778220992dd518bf98/pydantic_graph-2.75.0-py3-none-any.whl", hash = "sha256:ef4b16e54b7e7613b54dfb3c8d47307833de920c9469576960befea7c12316a9", size = 54878, upload-time = "2026-11-25T18:44:02.771Z" },
 ]
 
 [[package]]
@@ -4575,6 +4590,15 @@ wheels = [
 ]
 
 [[package]]
+name = "simpleeval"
+version = "1.0.8"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/89/3e/25326f373871a34e78cac231c0d3c18a0a5c3a80aa4813b50b9f26a5d460/simpleeval-1.0.8.tar.gz", hash = "sha256:b417f869c11f2de034eb919820a825f35d12ce99f63a43971947ce73679eb9ba", size = 31846, upload-time = "2026-09-12T10:16:08.103Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/12/33/d1ecd9f4f5f272b36ad7b268e307ba0a59c109d8ad134a231cda780baac9/simpleeval-1.0.8-py3-none-any.whl", hash = "sha256:c9c4ff42879ebf0c05f6562cb81031869948916be343bcc950b81fcc081fe9ce", size = 18925, upload-time = "2026-09-12T10:16:06.862Z" },
+]
+
+[[package]]
 name = "six"
 version = "1.17.0"
 source = { registry = "https://pypi.org/simple" }
@@ -4598,8 +4622,8 @@ version = "0.14.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cffi" },
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12' and extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
-    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12' and extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-google-adk' and (extra == 'group-7-knoggin-langchain' or extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-langchain' and (extra == 'group-7-knoggin-litellm' or extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-litellm' and (extra == 'group-7-knoggin-openai-agents' or extra == 'group-7-knoggin-pydantic-ai') or extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai'" },
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.12' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
+    { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version >= '3.12' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-langchain') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-google-adk' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-litellm') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-langchain' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-openai-agents') or (extra == 'group-7-knoggin-litellm' and extra == 'group-7-knoggin-pydantic-ai') or (extra == 'group-7-knoggin-openai-agents' and extra == 'group-7-knoggin-pydantic-ai')" },
     { name = "typing-extensions" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/d2/db/949331952a6fb1c5b12e9de80fd08747966c2039d1a61db4764fbd3981c2/soundfile-0.14.0.tar.gz", hash = "sha256:ba1c1a2d618bca5c406647c83b89f07cc8810fa506a50622a6993ba130c1de11", size = 47842, upload-time = "2026-06-06T08:58:47.869Z" }
