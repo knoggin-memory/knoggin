@@ -120,6 +120,8 @@ The chart sets these for you from its values. Set one by hand in the router's co
 
 **Upgrade** with `helm upgrade`. Routers roll one at a time. A user's pod never changes build in place: it parks, and the next request gets a pod of the new build ([Operations](operations.md#upgrades-and-rollout)). Run `helm test` afterwards.
 
+Ordinary forgets continue to save full snapshots during and after the roll. Deferred hosted forgets and explicit full-copy requests stay off. If you provision separate state preparation and runtime identities, use [initialized-only startup](operations.md#startup-with-prepared-state) with compatible builds and prepared state.
+
 **Admin commands** run in a router pod. The image has no shell, so `exec` runs the program itself:
 
 ```sh

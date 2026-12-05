@@ -51,14 +51,13 @@ The `local-s3` profile runs SeaweedFS for trials. Its S3 interface needs the key
 on the `bucket` network, which only the lifecycle task and `s3-gate` join. The router
 reaches the bundled bucket only through that gate (`s3-gate.Caddyfile`), which passes
 reads and create-only uploads and refuses deletes and overwrites. Only the lifecycle task
-deletes snapshots. A snapshot from before a forget waits 24 to 25 hours before it goes, so
-that a restore can undo the forget for a day; the bucket keeps no old versions, so after
-that the delete is final. For
-real use, point `[storage]` at your own S3-compatible bucket, remove
+deletes snapshots. A forget saves a full snapshot and starts the [undo window](../../docs/operations.md#forgets).
+Older snapshots become eligible for deletion when the window ends. The bundled bucket
+keeps current objects only. For real use, point `[storage]` at your own S3-compatible bucket, remove
 `KNOGGIN_STORAGE__ENDPOINT_URL` from the router in `compose.yaml`, give the router a key
 that cannot delete and the lifecycle task (`s3_credentials_lifecycle`) its own, and drop
-`local-s3` from `COMPOSE_PROFILES`. A bucket-side undelete is optional; it adds its days
-to how long a forgotten memory stays in the bucket.
+`local-s3` from `COMPOSE_PROFILES`. Bucket-side undelete can retain deleted snapshots
+that still contain forgotten memories.
 
 ## Networks and metrics
 

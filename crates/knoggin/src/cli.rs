@@ -206,7 +206,7 @@ enum SnapshotsCommand {
         /// Also keep it until you release it.
         #[arg(long)]
         keep: bool,
-        /// Write a standalone full copy.
+        /// On a local install, write a standalone full copy.
         #[arg(long)]
         full: bool,
     },
@@ -383,7 +383,7 @@ enum AdminCommand {
         #[arg(long)]
         all: bool,
     },
-    /// Ask the running router to write a full copy for one or all stores.
+    /// Request a hosted full copy (unavailable in this release).
     FullCopy {
         #[arg(long)]
         store: Option<String>,

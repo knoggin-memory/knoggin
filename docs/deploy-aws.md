@@ -66,6 +66,8 @@ A user's open stores must fit in the container's memory. Raise `container_memory
 
 The routers roll over one at a time. Running containers keep their build until they park; new claims use the new build once one of its containers is ready. Watch `knoggin_claims_total` by `outcome` and `knoggin_rollout_stalled` during a rollout ([Operations](operations.md)). To move everyone sooner, run `admin retire-before now` (below). Do not skip a release whose notes say it changes the internal protocol.
 
+Keep each router's worker task definition on the matching image during the roll. Ordinary hosted forgets save a full snapshot in this release. Deferred hosted forgets and explicit full-copy requests stay off throughout and after the upgrade. See [Operations](operations.md#upgrades-and-rollout).
+
 To roll back, apply the previous digest. An older router does not take the rollout back by itself; set `rollout.allow_downgrade` only if you mean to.
 
 ## Admin commands
@@ -81,17 +83,19 @@ aws ecs run-task --cluster <cluster_name> --task-definition <name>-router --laun
 
 Replace `["admin","selftest"]` with the command you need. The output is in the router's log group. [Operations](operations.md) lists the commands.
 
+If you provision separate preparation and runtime identities, initialize the DynamoDB table and its keys with the privileged router before configuring initialized-only startup on compatible tasks. See [Startup with prepared state](operations.md#startup-with-prepared-state).
+
 **Rotating keys:** run `admin retire-before now` until no lease is active, scale the router service to 0 and wait for a running lifecycle task to end (one that starts during the rotation refuses to start), then run `["admin","rotate-master-key"]` as above. It replaces the `state-key` item's key and the field key and seals every item again; KMS rotates the master key's own material. While it runs, the `state-key` item also holds the key before; the command removes it at the end. If it stops part-way, the router does not start; run it again. Then scale the router back up. [Operations](operations.md#rotating-keys) has the details.
 
 ## Restore
 
-**One store from an older snapshot:** list its snapshots with `admin snapshots --store <id>` (or the web UI's Server status page), then run `admin restore --store <id> --snapshot <generation>-<sequence>`. The container that serves the store parks, and the next open loads that snapshot. A snapshot from before a forget needs `--undo-forgets`, and only for the day after the forget: then the older snapshots are removed. [Operations](operations.md#restoring-a-store) has the details.
+**One store from an older snapshot:** list its snapshots with `admin snapshots --store <id>` (or the web UI's Server status page), then run `admin restore --store <id> --snapshot <generation>-<sequence>`. The container that serves the store parks, and the next open loads that snapshot. A snapshot from before a forget needs `--undo-forgets` within the scheduled undo window. See [Restoring a store](operations.md#restoring-a-store).
 
 **The state database:** DynamoDB point-in-time recovery is on, so AWS can restore the table as of a past moment, into a new table. Putting that table in place of the module's is a manual step the module does not automate. A restored table brings back what was true then: API keys revoked since then work again, ended sessions and removed users return. Revoke those keys and remove those users again afterwards. The table holds one item `state-key`, the key that seals every other item, wrapped by the KMS key. Never delete it, and restore it together with the table: without it nothing in the table can be read, and the router, the lifecycle task and admin commands do not start.
 
 **The bucket** has versioning off by default: Knoggin's own 24-hour window is the undo, and an erased store must stay erased. Snapshots are the backup. A bucket policy of denies only keeps the router from deleting or overwriting a snapshot and keeps both Knoggin roles from changing the bucket's rules.
 
-For a second safety net, set `undelete_days` (1 to 30). The bucket then keeps a deleted snapshot as an old version for about that many days to one more (S3 expires on its own schedule), readable only with operator credentials; a forgotten memory or an erased store stays there that long too. [Operations](operations.md#bring-a-deleted-snapshot-back-from-bucket-versions) shows how to bring one back. S3 cannot return a bucket to unversioned: once `undelete_days` was above 0, an apply with 0 fails and also removes the rule that expires old versions, so they stay in the bucket for good. If that happens, apply 1 or more at once to put the rule back. To shorten the window, use 1, not 0.
+For a second safety net, set `undelete_days` (1 to 30). Deleted snapshots remain as older versions until the bucket's expiry rules remove them. Operators can read those versions, which can still contain forgotten memories or erased stores. See [Recovering a deleted snapshot](operations.md#bring-a-deleted-snapshot-back-from-bucket-versions). S3 cannot return a bucket to unversioned: once `undelete_days` was above 0, an apply with 0 fails and also removes the rule that expires old versions, so they stay in the bucket for good. If that happens, apply 1 or more at once to put the rule back. To shorten the window, use 1.
 
 Knoggin thins snapshots by their restore paths. Leave current objects under `stores/` free of age-based expiration rules so a change file can still reach its full copy.
 

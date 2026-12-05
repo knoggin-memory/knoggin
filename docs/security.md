@@ -20,7 +20,7 @@ To report a vulnerability, see [SECURITY.md](../SECURITY.md): report privately t
 - **Narrow credentials.** An API key reaches one store, read-only or read-write, and expires when its maker chose, at most `limits.key_max_days` (365) after it was made. An access token reaches only the address it was issued for, or a narrower one ([Sign-in](sign-in.md#setting-up-a-server)). An agent's sign-in token reaches only memories, never keys, apps, the account or admin pages.
 - **Storage caps.** On a server each person may store 256 MiB, and each shared app 256 MiB of its own. Container code cannot pass the cap by much: the router checks every upload against a line a little above it ([Operations](operations.md#storage-per-account)).
 - **Snapshots the router cannot delete.** The router proves at every start that its bucket key cannot delete, and refuses to start otherwise (unless `storage.router_may_delete` is set, for buckets whose keys cannot tell writing from deleting). Only the lifecycle task removes snapshots.
-- **Forgets.** A forget answers only once a snapshot without the memory is saved, so a crash cannot bring it back. The older snapshots that still hold the memory are removed a day later ([Forgotten memories](#forgotten-memories)).
+- **Forgets.** A forget reports success once a snapshot without the memory is saved, so a crash cannot bring it back. Older snapshots can still hold the memory during the undo window. See [Forgotten memories](#forgotten-memories).
 - **Removal.** Removing a person ends their sessions and stops the keys of their own stores at once. With WorkOS, the router can follow deletions there by itself ([Sign-in](sign-in.md#removing-someone)).
 - **The local socket.** Your own programs reach the local daemon through a Unix socket that only your account can open. There is no token file for another program to steal. The daemon opens no TCP port unless `server.bind` asks for one.
 - **An older copy of the local data folder** locks the daemon instead of bringing back API keys you revoked ([Local install](local-install.md)).
@@ -44,13 +44,13 @@ A data key taken from a container opens only the snapshots that container wrote:
 
 ### A compromised router
 
-A compromised router reads everything: it holds the keys, and every request and answer passes through it. Its bucket key cannot delete, which it proves at every start (unless `storage.router_may_delete` is set), and on one host the router reaches the bundled bucket only through a gate that refuses deletes. It still holds the state key: by writing removal times, or a newest snapshot of its own, into the state database, it can have a store's snapshots removed by the lifecycle task at its next pass, within about 10 minutes. On AWS, `undelete_days` keeps deleted snapshots as old versions out of its reach. On AWS every open of a store is a KMS call with the store's ID in its encryption context, recorded in CloudTrail; together with the stores used through it and those whose containers were running, that lists what it read ([After a router compromise](operations.md#after-a-router-compromise)).
+A compromised router reads everything: it holds the keys, and every request and answer passes through it. Its bucket key cannot delete, which it proves at every start (unless `storage.router_may_delete` is set), and on one host the router reaches the bundled bucket only through a gate that refuses deletes. It still holds the state key: by writing removal times, or a newest snapshot of its own, into the state database, it can have a store's snapshots removed by the lifecycle task on a subsequent successful pass. On AWS, `undelete_days` keeps deleted snapshots as old versions out of its reach. On AWS every open of a store is a KMS call with the store's ID in its encryption context, recorded in CloudTrail; together with the stores used through it and those whose containers were running, that lists what it read ([After a router compromise](operations.md#after-a-router-compromise)).
 
 ### Forgotten memories
 
-A person who may restore the store can bring back a forgotten memory. This requires a person's credential. The 24 to 25 hour undo window starts when the store commits a full copy without the forgotten memory. After that window, the lifecycle task's next pass removes the older snapshots. On a local install the daemon's minute task removes them.
+A person with permission to restore the store can bring back a forgotten memory during the undo window. A hosted forget commits a full copy before it reports success. A local forget can first save a change file and wait for the full copy. The full copy starts the undo window, which runs until the end of the UTC hour containing the 24-hour mark after the save. The lifecycle task or local daemon removes eligible older snapshots on a successful pass.
 
-The day to undo a forget does not hold against someone who has taken over the router: they can have older snapshots removed at the lifecycle task's next pass. On AWS, `undelete_days` keeps deleted snapshots as old versions out of every Knoggin role's reach for that many days, for operators who rank that higher, at the price of a longer forget bound: a forgotten memory then stays that many days more in the bucket ([Deploy on AWS](deploy-aws.md#restore)).
+A compromised router can have older snapshots removed on the lifecycle task's next successful pass. On AWS, `undelete_days` retains deleted objects as versions accessible to operators. Bucket expiry and any external backups determine how long those copies persist. See [Deploy on AWS](deploy-aws.md#restore).
 
 The day is measured by the routers' clocks and carried out by the lifecycle task's. Keep them in sync ([Operations](operations.md#forgets)).
 
@@ -58,11 +58,11 @@ A restore is not a forget. If a restore drops a memory that newer snapshots hold
 
 ### Kept snapshots
 
-Keeping a snapshot holds it against thinning, nothing more. It does not stop a forget: when the forget's day is over, every older snapshot goes, kept ones included. It does not stop deleting the app or the account. It is not a legal hold: someone who has taken over the router can still have it removed.
+Keeping a snapshot holds it against ordinary thinning. The forget schedule applies to kept snapshots too, as do the removal rules for deleted apps and accounts. A compromised router can still have a kept snapshot removed.
 
 ### Deleted accounts and apps
 
-A deleted account or app can be brought back for `retention.soft_delete_days` (7 days by default), then it is erased. On AWS a deleted snapshot stays for `undelete_days` more as an old version in the bucket, so the bound is `soft_delete_days` plus `undelete_days`. A bucket's own backups keep objects for as long as they last.
+A deleted account or app can be brought back during `retention.soft_delete_days` (7 days by default). After that it is eligible for erasure by the lifecycle task or local daemon. On AWS, `undelete_days` can retain older versions after deletion. Bucket backups keep their own copies until they expire.
 
 ### People who leave
 
