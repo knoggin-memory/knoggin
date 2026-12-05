@@ -76,9 +76,8 @@ pub enum StoreVerb {
     Compact,
 }
 
-/// Why a hosted deployment in mixed mode refuses explicit full copies.
-pub const HOSTED_FULL_COPY_UNAVAILABLE: &str =
-    "Hosted full copy is unavailable while older writers are eligible.";
+/// Why this release refuses explicit hosted full copies.
+pub const HOSTED_FULL_COPY_UNAVAILABLE: &str = "Hosted full copy is unavailable in this release.";
 
 /// Where a mode keeps a store's snapshots, and how it saves, closes and opens one store.
 #[async_trait]

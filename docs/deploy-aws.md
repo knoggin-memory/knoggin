@@ -72,7 +72,7 @@ To roll back, apply the previous digest. An older router does not take the rollo
 
 ## Admin commands
 
-Admin commands run as a one-off task with the router's task definition, so they have its role and settings:
+In a stock deployment, admin commands run as a one-off task with the router's task definition, so they have its role and settings:
 
 ```sh
 aws ecs run-task --cluster <cluster_name> --task-definition <name>-router --launch-type FARGATE \
@@ -85,7 +85,11 @@ Replace `["admin","selftest"]` with the command you need. The output is in the r
 
 If you provision separate preparation and runtime identities, initialize the DynamoDB table and its keys with the privileged router before configuring initialized-only startup on compatible tasks. See [Startup with prepared state](operations.md#startup-with-prepared-state).
 
-**Rotating keys:** run `admin retire-before now` until no lease is active, scale the router service to 0 and wait for a running lifecycle task to end (one that starts during the rotation refuses to start), then run `["admin","rotate-master-key"]` as above. It replaces the `state-key` item's key and the field key and seals every item again; KMS rotates the master key's own material. While it runs, the `state-key` item also holds the key before; the command removes it at the end. If it stops part-way, the router does not start; run it again. Then scale the router back up. [Operations](operations.md#rotating-keys) has the details.
+**Rotating keys.** Run `admin retire-before now` and wait until no lease is active. Scale the router service to 0 and wait for its tasks to stop. Suspend the lifecycle schedule and wait for any running lifecycle pass to finish before starting the rotation.
+
+For a stock deployment, run `["admin","rotate-master-key"]` as a one-off task with the router's task definition as above. If the runtime identity is restricted, run `knoggin admin rotate-master-key` in your authorized privileged offline task with the deployment's DynamoDB table and KMS key.
+
+The command replaces the `state-key` item's key and the field key and seals every item again. It keeps the previous state key in the item until it finishes. KMS rotates the master key's own material. If the command stops part-way, rerun it offline to finish. After success, scale the router back up and resume the lifecycle schedule. See [Rotating keys](operations.md#rotating-keys).
 
 ## Restore
 

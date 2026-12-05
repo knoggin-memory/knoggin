@@ -141,11 +141,12 @@ kubectl -n <namespace> exec deploy/<name>-router -- knoggin admin <command>
 
 1. Park everyone: `kubectl -n <namespace> exec deploy/<name>-router -- knoggin admin retire-before now --wait 300`.
 2. Suspend the lifecycle CronJob with `helm upgrade <release> <chart> --reuse-values --set lifecycle.suspend=true`, and wait for a lifecycle pass that is already running to end. A value, unlike `kubectl patch`, is not undone by a GitOps tool.
-3. Run `helm upgrade <release> <chart> --reuse-values --set router.replicas=0 --set-json 'admin.args=["admin","<command>"]'`. The chart then runs `knoggin <args>` as a Job with the routers' config and Secret.
-4. Wait for the Job and read its log.
-5. Run `helm upgrade <release> <chart> --reuse-values --set router.replicas=2 --set-json 'admin.args=[]'`, then resume the CronJob with `--set lifecycle.suspend=false`.
+3. Run `helm upgrade <release> <chart> --reuse-values --set router.replicas=0` and wait for the router pods to stop.
+4. For a stock release, run `helm upgrade <release> <chart> --reuse-values --set-json 'admin.args=["admin","<command>"]'`. The chart runs `knoggin <args>` as a Job with the routers' config and Secret. If you separated state preparation from a restricted runtime identity, run the rotation in your authorized privileged offline Job with the deployment's state configuration and key files.
+5. Wait for the Job and read its log. If a rotation stops part-way, resume it offline.
+6. After success, restore the router replica count (for example, `helm upgrade <release> <chart> --reuse-values --set router.replicas=2 --set-json 'admin.args=[]'`). Then resume the CronJob with `--set lifecycle.suspend=false`.
 
-Under Argo CD or Flux, commit the change, sync, then revert it. The Secret is read-only in that Job, so key rotation uses its two steps, `--prepare` and `--prepared`. Two Secrets hold keys: the router's Secret (the master key and the state key) and the lifecycle Secret (`state_key`). Put the new master key file into the router's Secret and the new state key into both Secrets before `--prepared` runs. After it has finished, remove the replaced state keys it lists from both ([Operations](operations.md#rotating-keys)). A lifecycle job that keeps the old state key cannot open the state database.
+Under Argo CD or Flux, commit the change, sync, then revert it. The stock chart's Job mounts the Secret read-only. When the key files are read-only, use the two rotation steps `--prepare` and `--prepared`. Two Secrets hold keys: the router's Secret (the master key and the state key) and the lifecycle Secret (`state_key`). Put the new master key file into the router's Secret and the new state key into both Secrets before `--prepared` runs. After it has finished, remove the replaced state keys it lists from both ([Operations](operations.md#rotating-keys)). A lifecycle job that keeps the old state key cannot open the state database.
 
 ## Sizing
 

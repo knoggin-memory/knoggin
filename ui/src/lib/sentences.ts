@@ -141,13 +141,16 @@ export function restoreFailed(reason: string | null): string {
 
 /** Why the clean-up after a forget is delayed (`forgetCleanup.reason`). */
 export function cleanupDelayed(reason: string | null): string {
+  const delayed = 'Clean-up after a forget is delayed.';
+  if (reason === 'waiting_for_store') {
+    return `${delayed} The store is closed. The undo window starts when the full copy is saved. Older snapshots become eligible for removal when the window ends.`;
+  }
   const why: Record<string, string> = {
     upload_budget: 'This server has used its upload allowance for this hour.',
     storage_unavailable: 'Snapshot storage cannot be reached.',
     store_locked: 'This store cannot be opened.',
-    waiting_for_store: 'The store is closed. Knoggin opens it within the hour to finish.',
   };
-  return `Clean-up after a forget is delayed. ${why[reason ?? ''] ?? 'Knoggin keeps trying.'} Older snapshots still hold the forgotten memory until it finishes.`;
+  return `${delayed} ${why[reason ?? ''] ?? 'Knoggin keeps trying.'} Older snapshots still hold the forgotten memory until it finishes.`;
 }
 
 /** A sentence whose odd parts are names, shown in italics. Joined, it is the plain text. */

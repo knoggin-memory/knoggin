@@ -37,7 +37,7 @@ describe('fixed sentences', () => {
     expect(cleanupDelayed('upload_budget')).toBe(banner('This server has used its upload allowance for this hour.'));
     expect(cleanupDelayed('storage_unavailable')).toBe(banner('Snapshot storage cannot be reached.'));
     expect(cleanupDelayed('store_locked')).toBe(banner('This store cannot be opened.'));
-    expect(cleanupDelayed('waiting_for_store')).toBe(banner('The store is closed. Knoggin opens it within the hour to finish.'));
+    expect(cleanupDelayed('waiting_for_store')).toBe('Clean-up after a forget is delayed. The store is closed. The undo window starts when the full copy is saved. Older snapshots become eligible for removal when the window ends.');
     expect(cleanupDelayed(null)).toBe(banner('Knoggin keeps trying.'));
     expect(cleanupDelayed('anything_else')).toBe(banner('Knoggin keeps trying.'));
   });

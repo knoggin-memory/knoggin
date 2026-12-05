@@ -169,7 +169,7 @@ A restore itself deletes nothing, so you can undo it: `admin restore --store <id
 
 A set saves each store within the seconds the pass takes. Before restoring a set or a time, review the preview's actual point for each store and confirm within an hour. The run skips any store whose pick changed after the preview. Closed stores normally wait until they next open. If the router stops during the restore or its undo, use **Resume** in **Restores**. A confirmed run can resume with the same plan after the preview's confirmation window closes.
 
-Hosted snapshot requests with `full: true` return HTTP 400 `invalid_argument` for both a single store and a scope. Ordinary snapshot capture remains available.
+The hosted routers in this release refuse `full: true` for both a single store and a scope with HTTP 400 `invalid_argument`, field `full`, and the message “Hosted full copy is unavailable in this release.” During a roll, an older router can reject the field when it parses the request. Ordinary snapshot capture remains available.
 
 If the router is down, use `knoggin admin snapshots --user <id>` or `--all` to inspect the stored points and see which stores were skipped. `knoggin admin restore --user <id> --at <time>` and `knoggin admin restore --all --at <time>` schedule a restore for each eligible store. Use `--undo <restore id>` in place of `--at` to cancel waiting restores and undo completed ones that have had no later restore. The requests take effect when the stores next open. A scope restore that brings forgotten memories back needs to open the store immediately. The offline command reports those stores individually and directs you to the running server's Snapshots screen.
 
