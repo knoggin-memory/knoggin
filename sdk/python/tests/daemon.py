@@ -10,6 +10,8 @@ import signal
 import subprocess
 import tempfile
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -25,10 +27,28 @@ def binary() -> Path | None:
     return path if path.is_file() else None
 
 
+@contextmanager
+def key_socket_path(folder: Path | None = None) -> Generator[Path]:
+    """A short path under a trusted ancestor, outside the daemon's private home."""
+    base = folder or Path.home().resolve()
+    with tempfile.TemporaryDirectory(prefix="kgs", dir=base) as run:
+        path = Path(run)
+        if folder is not None:
+            path.chmod(0o755)
+        yield path / "key.sock"
+
+
 class Daemon:
     """`knoggin daemon` in the foreground, with a fake model and a key file, on a loopback port the system picks."""
 
-    def __init__(self, exe: Path) -> None:
+    def __init__(
+        self,
+        exe: Path,
+        *,
+        key_socket: Path | None = None,
+        public_url: str | None = None,
+        limits: dict[str, str] | None = None,
+    ) -> None:
         # A short path: the socket path must stay under 100 bytes.
         self.dir = Path(tempfile.mkdtemp(prefix="kg"))
         self.home = self.dir / "k"
@@ -38,8 +58,15 @@ class Daemon:
             "KNOGGIN_HOME": str(self.home),
             "KNOGGIN_TEST_MODE": "1",
             "KNOGGIN_LOCAL__MASTER_KEY": "key_file",
-            "KNOGGIN_SERVER__BIND": "127.0.0.1:0",
         }
+        if key_socket is None:
+            self.env["KNOGGIN_SERVER__BIND"] = "127.0.0.1:0"
+        else:
+            self.env["KNOGGIN_SERVER__KEY_SOCKET"] = str(key_socket)
+        if public_url is not None:
+            self.env["KNOGGIN_SERVER__PUBLIC_URL"] = public_url
+        for name, value in (limits or {}).items():
+            self.env[f"KNOGGIN_LIMITS__{name.upper()}"] = value
         self.err = (self.dir / "daemon.err").open("wb")
         self.proc = subprocess.Popen(
             [str(exe), "daemon"],
@@ -49,16 +76,26 @@ class Daemon:
             stdout=subprocess.DEVNULL,
             stderr=self.err,
         )
-        self._wait_ready()
+        try:
+            self._wait_ready()
+        except BaseException:
+            self.remove()
+            raise
 
     @property
     def socket(self) -> Path:
         return self.home / "run" / "daemon.sock"
 
     @property
-    def base_url(self) -> str:
+    def address(self) -> str | None:
         lock = json.loads((self.home / "run" / "daemon.lock").read_text())
-        return f"http://{lock['address']}"
+        address: str | None = lock.get("address")
+        return address
+
+    @property
+    def base_url(self) -> str:
+        assert self.address is not None
+        return f"http://{self.address}"
 
     def _wait_ready(self) -> None:
         deadline = time.monotonic() + 60

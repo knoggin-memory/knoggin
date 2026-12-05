@@ -17,6 +17,7 @@ from knoggin import Client
 from knoggin.openai_agents import TOOLS, mcp_server, memory_tools
 
 from ...contract.conftest import Live, Target
+from ...daemon import Daemon, binary, key_socket_path
 
 
 def server(live: Live, via: str, monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> Any:
@@ -94,3 +95,31 @@ def test_memory_tools_save_over_socket_and_address(live: Live, via: str, target:
         assert [m.namespace for m in client.for_user(user).memories.list()] == [f"u-{user}"]
     finally:
         client.forget_user(user)
+
+
+def test_mcp_over_the_actual_key_socket_lists_tools_and_reaches_the_keys_app(live: Live) -> None:
+    if live.daemon is None:
+        pytest.skip("needs a daemon this run started")
+    exe = binary()
+    assert exe is not None
+    with key_socket_path() as path:
+        daemon = Daemon(exe, key_socket=path)
+        try:
+            assert daemon.address is None
+            assert daemon.control("POST", "/v1/memories", {"summary": "Only in the owner's store"}).status_code == 201
+            _, _, key = daemon.app_key("mcp-key-socket")
+            with Client(socket_path=path, api_key=key) as app:
+                memory = app.memories.store("Only in the key's app")
+
+            async def read() -> None:
+                async with mcp_server(socket_path=path, api_key=key) as mcp:
+                    assert [tool.name for tool in await mcp.list_tools()] == list(TOOLS)
+                    result = await mcp.call_tool("list_memories", {})
+                    assert result.model_dump(by_alias=True)["isError"] is False
+                    (item,) = result.content
+                    assert item.type == "text"
+                    assert [m["id"] for m in json.loads(item.text)["items"]] == [memory.id]
+
+            asyncio.run(read())
+        finally:
+            daemon.remove()

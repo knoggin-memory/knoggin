@@ -622,16 +622,6 @@ impl Acting {
         }
     }
 
-    /// Only a person may send `undoForgets`.
-    fn may_undo_forgets(&self, asked: Option<bool>) -> Result<(), ApiError> {
-        if asked == Some(true) && !self.person {
-            return Err(ApiError::permission_denied(
-                "Only a person can bring back forgotten memories.",
-            ));
-        }
-        Ok(())
-    }
-
     /// Names and notes are for those who can read the store.
     fn may_name(&self, asked: bool) -> Result<(), ApiError> {
         if asked && self.operator {
@@ -641,6 +631,18 @@ impl Acting {
         }
         Ok(())
     }
+}
+
+/// Only a person may send `undoForgets`.
+fn may_undo_forgets(c: &Caller, asked: Option<bool>) -> Result<(), ApiError> {
+    if asked == Some(true) && matches!(c.credential, Credential::ApiKey(..) | Credential::Oauth(_))
+    {
+        return Err(ApiError::permission_denied(concat!(
+            "To bring back forgotten memories, sign in to the web UI or use ",
+            "knoggin restore --undo-forgets as the local owner."
+        )));
+    }
+    Ok(())
 }
 
 impl EdgeState {
@@ -2218,8 +2220,8 @@ async fn restore_to(
     body: RestoreRequest,
 ) -> Answer {
     q.finish()?;
+    may_undo_forgets(c, body.undo_forgets)?;
     let a = edge.acting(c, id, Act::Manage).await?;
-    a.may_undo_forgets(body.undo_forgets)?;
     let place = edge.place()?;
     let files = place.files(id).await?;
     let record = &edge.reread(&a.store.value).await?;
@@ -2756,8 +2758,8 @@ pub(crate) async fn undo_selected(
 
 async fn undo(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: UndoRestore) -> Answer {
     q.finish()?;
+    may_undo_forgets(c, body.undo_forgets)?;
     let a = edge.acting(c, id, Act::Manage).await?;
-    a.may_undo_forgets(body.undo_forgets)?;
     let place = edge.place()?;
     let record = &a.store.value;
     let before = record

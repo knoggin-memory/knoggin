@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Calls of several steps, each written once and driven by both clients: `extract` and `ingest`.
+"""Calls of several steps, each written once and driven by both clients.
 
 A flow is a generator. It yields what it needs next, a request (`Op`) or a call of the extraction model
 (`Ask`), and gets the answer back; an error is thrown back in where the step was yielded. `run` drives a
@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import math
 import re
 from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -22,10 +23,10 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
-from . import _fake, _ops, _render
+from . import _fake, _ops, _render, _transport
 from ._transport import Op
-from .errors import ConfigurationError, ConflictError, IngestError
-from .models import CompactHit, ExtractedMemory, FullHit, Recalled, StoredMemory
+from .errors import ConfigurationError, ConflictError, IngestError, NotFoundError, RestoreFailed
+from .models import CompactHit, ExtractedMemory, FullHit, Recalled, Restore, ScopeRestore, StoredMemory
 
 if TYPE_CHECKING:
     from ._async_client import AsyncClient
@@ -109,7 +110,13 @@ class Ask:
     messages: Messages
 
 
-Step = Op[Any] | Ask
+@dataclass(frozen=True)
+class _Poll:
+    op: Op[Any]
+    delay: float
+
+
+Step = Op[Any] | Ask | _Poll
 Flow = Generator[Step, Any, T]
 
 
@@ -331,6 +338,117 @@ def ingest(
     return saved
 
 
+def restore_status() -> Flow[Restore | None]:
+    try:
+        result: Restore = yield _ops.restore_status()
+    except NotFoundError:
+        return None
+    return result
+
+
+R = TypeVar("R", Restore, ScopeRestore)
+
+
+def _read_restore(status: Op[R], restore_id: str | None, *, poll: bool = False) -> Flow[R]:
+    try:
+        if poll:
+            result: R = yield _Poll(status, min(0.25, _transport.remaining(status.deadline)))
+        else:
+            result = yield status
+    except NotFoundError:
+        raise RestoreFailed("The restore is no longer available", reason="not_found") from None
+    if result.id != restore_id:
+        raise RestoreFailed("Another restore replaced this restore", reason="replaced")
+    return result
+
+
+def _require_done(result: Restore | ScopeRestore) -> None:
+    if result.state != "done":
+        raise RestoreFailed(f"The restore ended in state {result.state}", reason=result.reason or result.state)
+
+
+def _restore_wait(result: R, status: Op[R], *, exact: bool = False) -> Flow[R]:
+    restore_id = result.id
+    while exact or result.state in ("waiting", "running"):
+        result = yield from _read_restore(status, restore_id, poll=result.state in ("waiting", "running"))
+        exact = False
+    _require_done(result)
+    return result
+
+
+def _wait_for_restore(result: Restore | ScopeRestore, *, wait: bool, timeout: float) -> Flow[Restore | ScopeRestore]:
+    if not wait or result.dry_run:
+        return result
+    deadline = _transport.monotonic() + timeout
+    if isinstance(result, Restore):
+        return (yield from _restore_wait(result, replace(_ops.restore_status(), deadline=deadline)))
+
+    job_id = result.id
+    # An account acknowledgement, including a replay, omits the store rows.
+    status = replace(_ops.scope_restore_status(job_id), deadline=deadline)
+    page = yield from _restore_wait(result, status, exact=True)
+    stores = list(page.stores)
+    seen: set[str] = set()
+    while (cursor := page.next_cursor) is not None:
+        if cursor in seen:
+            raise RestoreFailed("The restore results repeated a page", reason="incomplete_results")
+        seen.add(cursor)
+        status = replace(_ops.scope_restore_status(job_id, cursor=cursor), deadline=deadline)
+        page = yield from _read_restore(status, job_id)
+        _require_done(page)
+        stores.extend(page.stores)
+    if len(stores) != page.totals.stores or len({row.store_id for row in stores}) != len(stores):
+        raise RestoreFailed("The restore results did not include every store", reason="incomplete_results")
+    _transport.remaining(deadline)
+    # Every status page reports the job-wide totals. Keep the latest view as waiting stores can finish.
+    return page.model_copy(update={"stores": stores})
+
+
+def _check_restore_timeout(wait: bool, timeout: float) -> None:
+    if wait and (not math.isfinite(timeout) or timeout <= 0):
+        raise ConfigurationError("timeout must be a positive, finite number of seconds")
+
+
+def restore(
+    id: str | None,
+    *,
+    at: datetime | None,
+    dry_run: bool,
+    undo_forgets: bool,
+    wait: bool,
+    timeout: float,
+    scope: _ops.SnapshotScope,
+) -> Flow[Restore | ScopeRestore]:
+    _check_restore_timeout(wait and not dry_run, timeout)
+    if _ops.account_scope(scope):
+        preview: ScopeRestore = yield _ops.scope_restore_start(id, at=at, undo_forgets=undo_forgets)
+        if dry_run:
+            return preview
+        if preview.state != "done":
+            raise RestoreFailed(
+                f"The restore preview ended in state {preview.state}", reason=preview.reason or preview.state
+            )
+        result: ScopeRestore = yield _ops.scope_restore_start(id, at=at, undo_forgets=undo_forgets, preview=preview.id)
+        return (yield from _wait_for_restore(result, wait=wait, timeout=timeout))
+    single: Restore = yield _ops.restore_start(id, at=at, dry_run=dry_run, undo_forgets=undo_forgets)
+    return (yield from _wait_for_restore(single, wait=wait, timeout=timeout))
+
+
+def undo_restore(*, wait: bool, timeout: float, scope: _ops.SnapshotScope) -> Flow[Restore | ScopeRestore]:
+    _check_restore_timeout(wait, timeout)
+    if _ops.account_scope(scope):
+        latest: ScopeRestore | None = yield _ops.scope_latest_restore()
+        if latest is None:
+            raise NotFoundError("The account has no restore to undo", code="not_found", status=404)
+        result: ScopeRestore = yield _ops.scope_restore_undo(latest.id)
+        return (yield from _wait_for_restore(result, wait=wait, timeout=timeout))
+    current = yield from restore_status()
+    if current is None or current.id is None:
+        raise NotFoundError("The store has no restore to undo", code="not_found", status=404)
+    single: Restore = yield _ops.restore_undo(current.id)
+    return (yield from _wait_for_restore(single, wait=wait, timeout=timeout))
+
+
 def run(client: Client, flow: Flow[T]) -> T:
     """Drives a flow with `Client`."""
     reply: Any = None
@@ -341,7 +459,12 @@ def run(client: Client, flow: Flow[T]) -> T:
         except StopIteration as done:
             return cast(T, done.value)
         try:
-            reply, error = (client._run(step) if isinstance(step, Op) else _answer(step)), None
+            if isinstance(step, _Poll):
+                _transport.sleep(step.delay)
+                reply = client._run(step.op)
+            else:
+                reply = client._run(step) if isinstance(step, Op) else _answer(step)
+            error = None
         except Exception as e:
             reply, error = None, e
 
@@ -356,7 +479,12 @@ async def arun(client: AsyncClient, flow: Flow[T]) -> T:
         except StopIteration as done:
             return cast(T, done.value)
         try:
-            reply, error = (await client._run(step) if isinstance(step, Op) else await _aanswer(step)), None
+            if isinstance(step, _Poll):
+                await _transport.async_sleep(step.delay)
+                reply = await client._run(step.op)
+            else:
+                reply = await client._run(step) if isinstance(step, Op) else await _aanswer(step)
+            error = None
         except Exception as e:
             reply, error = None, e
 

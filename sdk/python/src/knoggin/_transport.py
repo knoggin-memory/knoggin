@@ -5,17 +5,21 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 import time
 import uuid
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, wait
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
 import httpcore
 import httpx
+from httpx._utils import get_environment_proxies
 
 from ._config import NOT_RUNNING, Settings, check_key_socket, check_socket, is_loopback, peer_uid
 from .errors import (
@@ -30,6 +34,9 @@ from .errors import (
     WriteOutcomeUnknown,
 )
 from .models import Recalled
+
+if TYPE_CHECKING:
+    from ssl import SSLContext
 
 T = TypeVar("T")
 
@@ -46,6 +53,7 @@ BACKOFF_START = 0.5
 # Replaced in tests, so that retries do not wait.
 sleep: Callable[[float], None] = time.sleep
 async_sleep: Callable[[float], Any] = asyncio.sleep
+monotonic: Callable[[], float] = time.monotonic
 
 
 @dataclass
@@ -72,6 +80,81 @@ class Op(Generic[T]):
     """A read's answer for a namespace that does not exist yet."""
     empty_op: Callable[[str], Op[Any]] | None = None
     """Or the request to send instead, for an answer the client cannot make up alone."""
+    deadline: float | None = None
+    """A deadline shared with the operation waiting for this read."""
+    retry_ambiguous: bool = True
+    """Whether to retry a failure that leaves the request outcome unknown."""
+
+
+def remaining(deadline: float | None) -> float:
+    if deadline is None:
+        return float("inf")
+    seconds = deadline - monotonic()
+    if seconds <= 0:
+        raise KnogginTimeoutError("Timed out waiting for the restore")
+    return seconds
+
+
+async def async_status_request(
+    client: httpx.AsyncClient,
+    op: Op[Any],
+    headers: dict[str, str],
+    timeout: float,
+    *,
+    check: Callable[[], None] | None = None,
+) -> httpx.Response:
+    # HTTPX's phase timeouts can renew on every read. Bound the full request, including the body.
+    timer = asyncio.timeout(remaining(op.deadline))
+    try:
+        async with timer:
+            if check is not None:
+                await asyncio.to_thread(check)
+                remaining(op.deadline)
+            response = await client.request(
+                op.method, op.path, params=op.params, json=op.json, headers=headers, timeout=timeout
+            )
+    except TimeoutError:
+        if timer.expired():
+            raise KnogginTimeoutError("Timed out waiting for the restore") from None
+        raise
+    remaining(op.deadline)
+    return response
+
+
+def sync_status_request(
+    client: httpx.Client,
+    connection: SyncWire,
+    settings: Settings,
+    op: Op[Any],
+    headers: dict[str, str],
+    timeout: float,
+) -> httpx.Response:
+    """Run a waited status read with cancellable I/O, even on a thread already running an event loop."""
+    assert op.deadline is not None
+    result: Future[httpx.Response] = Future()
+
+    async def request() -> httpx.Response:
+        remaining(op.deadline)
+        connection.check(settings)
+        if client.is_closed:
+            raise RuntimeError("Cannot send a request, as the client has been closed.")
+        async with connection.status_client(settings, client) as reader:
+            return await async_status_request(reader, op, headers, timeout)
+
+    def read() -> None:
+        try:
+            result.set_result(asyncio.run(request()))
+        except BaseException as e:
+            result.set_exception(e)
+
+    # The worker owns and closes its client after cancellation. The caller need not wait
+    # for loop shutdown, which can wait for an operating-system DNS lookup to finish.
+    thread = threading.Thread(target=copy_context().run, args=(read,), daemon=True)
+    thread.start()
+    while not result.done():
+        wait((result,), timeout=min(remaining(op.deadline), threading.TIMEOUT_MAX))
+    remaining(op.deadline)
+    return result.result()
 
 
 def query(**values: Any) -> httpx.QueryParams:
@@ -115,10 +198,8 @@ def client_args(settings: Settings) -> dict[str, Any]:
 # The one seam between a client and the wire: `wire` and `async_wire`. Each client asks once,
 # when it is made, for its transport and for the check it runs before each send. Inside
 # `knoggin.testing.fake()` both come from the in-memory server; after `block_real_clients()`
-# a client made outside it is refused. Otherwise only an https address of another host uses httpx's own transport (None), which honours
-# HTTPS_PROXY and the other proxy settings. A plain http address (which may carry a key only
-# to loopback), any loopback address, the local daemon and the key-only socket get a transport
-# of their own: httpx then uses no proxy for them, whatever the environment or the system says.
+# a client made outside it is refused. Only an HTTPS address of another host honours HTTPS_PROXY
+# and the other proxy settings. Plain HTTP, loopback addresses and Unix sockets always connect directly.
 
 # httpx's own default pool size, which a pool made here keeps.
 _LIMITS: dict[str, Any] = {"max_connections": 100, "max_keepalive_connections": 20, "keepalive_expiry": 5.0}
@@ -152,6 +233,41 @@ class Wire(Generic[T]):
     check: Callable[[Settings], None]
 
 
+@dataclass(frozen=True)
+class SyncWire(Wire[httpx.BaseTransport]):
+    """The sync sender and its per-read async client share the trust and proxy settings resolved here."""
+
+    tls: SSLContext | None = None
+    proxies: Mapping[str, str | None] = field(default_factory=dict[str, str | None])
+
+    def _tcp_args(self, make_transport: type[httpx.HTTPTransport] | type[httpx.AsyncHTTPTransport]) -> dict[str, Any]:
+        if self.tls is None:
+            return {}
+        return {
+            "verify": self.tls,
+            "trust_env": False,
+            "mounts": {
+                pattern: None if url is None else make_transport(verify=self.tls, proxy=url, trust_env=False)
+                for pattern, url in self.proxies.items()
+            },
+        }
+
+    def client(self, settings: Settings) -> httpx.Client:
+        return httpx.Client(transport=self.transport, **client_args(settings), **self._tcp_args(httpx.HTTPTransport))
+
+    def status_client(self, settings: Settings, sender: httpx.Client) -> httpx.AsyncClient:
+        transport: httpx.AsyncBaseTransport | None = None
+        if isinstance(self.transport, httpx.MockTransport):
+            transport = self.transport
+        elif settings.base_url is None:
+            assert self.tls is not None
+            transport = async_transport(settings, verify=self.tls)
+        args = {**client_args(settings), "headers": sender.headers}
+        return httpx.AsyncClient(
+            transport=transport, cookies=sender.cookies.jar, **args, **self._tcp_args(httpx.AsyncHTTPTransport)
+        )
+
+
 def _no_check(settings: Settings) -> None:
     pass
 
@@ -169,10 +285,14 @@ def _double() -> Handler | None:
     return None
 
 
-def wire(settings: Settings) -> Wire[httpx.BaseTransport]:
+def wire(settings: Settings) -> SyncWire:
     if (handler := _double()) is not None:
-        return Wire(httpx.MockTransport(handler), _no_check)
-    return Wire(transport(settings), before_send)
+        return SyncWire(httpx.MockTransport(handler), _no_check)
+    tls = httpx.create_ssl_context()
+    if settings.base_url is None:
+        return SyncWire(transport(settings, verify=tls), before_send, tls)
+    proxies = {} if _direct(settings) else get_environment_proxies()
+    return SyncWire(None, before_send, tls, proxies)
 
 
 def async_wire(settings: Settings) -> Wire[httpx.AsyncBaseTransport]:
@@ -181,12 +301,12 @@ def async_wire(settings: Settings) -> Wire[httpx.AsyncBaseTransport]:
     return Wire(async_transport(settings), before_send)
 
 
-def transport(settings: Settings) -> httpx.BaseTransport | None:
+def transport(settings: Settings, *, verify: SSLContext | bool = True) -> httpx.BaseTransport | None:
     if not _direct(settings):
         return None
     if settings.base_url is not None:
-        return httpx.HTTPTransport()
-    t = httpx.HTTPTransport(uds=str(settings.socket))
+        return httpx.HTTPTransport(verify=verify)
+    t = httpx.HTTPTransport(uds=str(settings.socket), verify=verify)
     if settings.socket_path is not None:
         # httpx takes no network backend, so its pool is made again with one.
         if type(t._pool) is not httpcore.ConnectionPool:
@@ -195,12 +315,12 @@ def transport(settings: Settings) -> httpx.BaseTransport | None:
     return t
 
 
-def async_transport(settings: Settings) -> httpx.AsyncBaseTransport | None:
+def async_transport(settings: Settings, *, verify: SSLContext | bool = True) -> httpx.AsyncBaseTransport | None:
     if not _direct(settings):
         return None
     if settings.base_url is not None:
-        return httpx.AsyncHTTPTransport()
-    t = httpx.AsyncHTTPTransport(uds=str(settings.socket))
+        return httpx.AsyncHTTPTransport(verify=verify)
+    t = httpx.AsyncHTTPTransport(uds=str(settings.socket), verify=verify)
     if settings.socket_path is not None:
         if type(t._pool) is not httpcore.AsyncConnectionPool:
             raise ConfigurationError("socket_path does not work with this version of httpx")
@@ -352,7 +472,15 @@ class Attempt:
             h["Idempotency-Key"] = self.op.idempotency_key
         return h
 
-    def outcome(self, response: httpx.Response | None, error: KnogginError | None) -> tuple[bool, float]:
+    def no_response(self, error: httpx.TransportError, settings: Settings) -> tuple[bool, float]:
+        before_send = isinstance(
+            error, httpx.ConnectError | httpx.ConnectTimeout | httpx.PoolTimeout | httpx.ProxyError
+        )
+        return self.outcome(None, no_answer(error, settings), before_send=before_send)
+
+    def outcome(
+        self, response: httpx.Response | None, error: KnogginError | None, *, before_send: bool = False
+    ) -> tuple[bool, float]:
         """After one attempt: whether to try again, and how long to wait first."""
         if response is not None:
             note_expiry(response)
@@ -360,8 +488,13 @@ class Attempt:
         assert error is not None
         self.last = error
         retryable = isinstance(error, KnogginConnectionError | KnogginTimeoutError) or error.code in RETRIED_CODES
-        self.unanswered |= retryable and error.code not in REFUSED_BEFORE_START
-        if not retryable or self.number >= self.max_retries:
+        # A gateway can return a 5xx after the daemon accepted a write it cannot deduplicate.
+        unstructured_server_error = response is not None and response.is_server_error and not error.code
+        ambiguous = (retryable and error.code not in REFUSED_BEFORE_START) or (
+            not self.op.retry_ambiguous and unstructured_server_error
+        )
+        self.unanswered |= ambiguous and (self.op.retry_ambiguous or not before_send)
+        if not retryable or self.number >= self.max_retries or (self.unanswered and not self.op.retry_ambiguous):
             return False, 0.0
         self.number += 1
         wait = BACKOFF_START * 2 ** (self.number - 1) * random.uniform(0.5, 1.5)  # noqa: S311 - jitter, not a secret

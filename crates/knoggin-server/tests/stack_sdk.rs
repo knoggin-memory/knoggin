@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The Python SDK's contract tests against the one-host stack: the same calls the SDK tier makes
-//! against a daemon, here against the router, once with an app's API key and once with a user's
-//! OAuth access token. That is what "works against both versions" means. Needs `uv` on `PATH`; the
+//! against a daemon, here against the router, with an app's snapshot-managing key, a user's
+//! OAuth access token, and a read-only key. Needs `uv` on `PATH`; the
 //! tests run with `uv run --locked pytest tests/contract` in `sdk/python`, and the live tests of the
 //! Pydantic AI and OpenAI Agents adapters with their dependency groups, given the address as
 //! `KNOGGIN_TEST_URL` and the credential as `KNOGGIN_TEST_API_KEY`.
@@ -23,10 +23,6 @@ use reqwest::Method;
 use serde_json::json;
 
 use stack::{Cred, ROOT, Stack};
-
-fn contract_tests(stack: &Stack, credential: &str, what: &str) {
-    run_sdk_tests(stack, credential, what, &[], &[]);
-}
 
 fn run_sdk_tests(stack: &Stack, credential: &str, what: &str, only: &[&str], env: &[(&str, &str)]) {
     // The core contract tests, then the live tests of the two adapters that have them, each
@@ -94,14 +90,67 @@ async fn the_sdk_contract_tests_pass_against_the_one_host_stack() {
     let s = Stack::up().await;
     let ana = s.sign_in("ana").await;
     let app = s.app(&ana, "sdk-contract").await;
-    let (_, key) = s.key(&ana, &app, "sdk").await;
-    let Cred::Bearer(key) = key else {
-        unreachable!("a key is a bearer credential")
-    };
-    contract_tests(&s, &key, "an app's API key");
+    let changed = s
+        .call(
+            Method::PATCH,
+            &format!("/v1/stores/{app}"),
+            &ana.session,
+            &[],
+            Some(json!({ "shared": true })),
+        )
+        .await;
+    assert_eq!(changed.status, 200, "{}", changed.body);
+    let maker = s.sign_in("sam").await;
+    let added = s
+        .call(
+            Method::POST,
+            &format!("/v1/stores/{app}/members"),
+            &ana.session,
+            &[],
+            Some(json!({ "email": "sam@test.example", "role": "admin" })),
+        )
+        .await;
+    assert_eq!(added.status, 201, "{}", added.body);
+    let made = s
+        .call(
+            Method::POST,
+            &format!("/v1/stores/{app}/keys"),
+            &maker.session,
+            &[],
+            Some(json!({
+                "name": "sdk",
+                "permissions": ["memory:read", "memory:write", "snapshots:manage"],
+                "expiresInDays": 30,
+            })),
+        )
+        .await;
+    assert_eq!(made.status, 201, "{}", made.body);
+    let made = made.json();
+    let key = made["secret"].as_str().unwrap();
+    let expiry = made["key"]["expiresAt"].as_str().unwrap();
+    let removed = s
+        .call(
+            Method::DELETE,
+            &format!("/v1/stores/{app}/members/{}?revokeKeys=false", maker.id),
+            &ana.session,
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(removed.status, 204, "{}", removed.body);
+    run_sdk_tests(
+        &s,
+        key,
+        "a shared app's snapshot-managing key",
+        &[],
+        &[
+            ("KNOGGIN_TEST_SHARED_APP", "sdk-contract"),
+            ("KNOGGIN_TEST_KEY_EXPIRES_AT", expiry),
+        ],
+    );
     // A fresh token: the test issuer's tokens live 5 minutes.
     let token = s.token("ana").await;
-    contract_tests(&s, &token, "an OAuth access token");
+    run_sdk_tests(&s, &token, "an OAuth access token", &[], &[]);
     // A read-only key: every save is refused and recall works. The contract suite's read-only test
     // takes the writer key (to seed one memory) and the read-only key of the same fresh app.
     let reader = s.app(&ana, "sdk-read-only").await;

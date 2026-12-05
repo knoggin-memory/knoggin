@@ -12,7 +12,9 @@ from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import quote
 
+from ._config import UNSET, _Unset
 from ._transport import Op, body, items, query
+from .errors import ConfigurationError
 from .models import (
     BatchResult,
     Context,
@@ -27,11 +29,17 @@ from .models import (
     NewMemory,
     Recalled,
     Reinforced,
+    Restore,
+    ScopeRestore,
+    Session,
     SimilarHit,
+    Snapshot,
+    SnapshotSet,
     StoredMemory,
 )
 
 Strings = Sequence[str]
+SnapshotScope = Literal["account"] | None
 
 
 def _seg(value: str) -> str:
@@ -48,6 +56,135 @@ def _time(value: datetime | None, name: str) -> str | None:
 
 def _named(namespace: str | None) -> tuple[str, ...]:
     return (namespace,) if namespace else ()
+
+
+def session() -> Op[Session]:
+    """Reads the current connection's credential and store."""
+    return Op("GET", "/v1/session", Session.model_validate, role="read", touches=False)
+
+
+def snapshots_list() -> Op[list[Snapshot]]:
+    """Lists this store's snapshots, newest first."""
+    return Op(
+        "GET", "/v1/snapshots", lambda data: [Snapshot.model_validate(item) for item in items(data)], touches=False
+    )
+
+
+def snapshot_create(
+    name: str | None = None, note: str | None = None, *, keep: bool = False, scope: SnapshotScope = None
+) -> Op[Snapshot | SnapshotSet]:
+    """Captures a restore point, or starts a snapshot set for the account."""
+    payload = body(name=name, note=note, keep=keep or None)
+    if account_scope(scope):
+        # The server does not deduplicate snapshot sets by idempotency key.
+        return Op(
+            "POST",
+            "/v1/account/snapshots",
+            SnapshotSet.model_validate,
+            json=payload,
+            write=True,
+            touches=False,
+            retry_ambiguous=False,
+        )
+    return Op("POST", "/v1/snapshots", Snapshot.model_validate, json=payload, write=True, touches=False)
+
+
+def account_scope(scope: SnapshotScope) -> bool:
+    if scope is None:
+        return False
+    if scope != "account":  # pyright: ignore[reportUnnecessaryComparison]
+        raise ConfigurationError('scope must be "account" or None')
+    return True
+
+
+def _snapshot_patch(id: str, **values: Any) -> Op[Snapshot]:
+    return Op("PATCH", f"/v1/snapshots/{_seg(id)}", Snapshot.model_validate, json=values, write=True, touches=False)
+
+
+def snapshot_update(id: str, *, name: str | _Unset | None = UNSET, note: str | _Unset | None = UNSET) -> Op[Snapshot]:
+    """Edits the name or note. Pass None to restore the default name or clear the note."""
+    return _snapshot_patch(id, **{k: v for k, v in (("name", name), ("note", note)) if not isinstance(v, _Unset)})
+
+
+def snapshot_keep(id: str) -> Op[Snapshot]:
+    """Keeps a snapshot."""
+    return _snapshot_patch(id, kept=True)
+
+
+def snapshot_release(id: str) -> Op[Snapshot]:
+    """Stops keeping a snapshot."""
+    return _snapshot_patch(id, kept=False)
+
+
+def snapshot_undelete(id: str) -> Op[Snapshot]:
+    """Undoes a snapshot deletion within its undo window."""
+    return _snapshot_patch(id, deleted=False)
+
+
+def snapshot_delete(id: str) -> Op[None]:
+    """Deletes a snapshot, with a 24-hour undo window."""
+    return Op("DELETE", f"/v1/snapshots/{_seg(id)}", lambda _: None, write=True, touches=False)
+
+
+def restore_start(id: str | None, *, at: datetime | None, dry_run: bool, undo_forgets: bool) -> Op[Restore]:
+    return Op(
+        "POST",
+        "/v1/restore",
+        Restore.model_validate,
+        json=body(snapshot=id, at=_time(at, "at"), dryRun=dry_run or None, undoForgets=undo_forgets or None),
+        write=not dry_run,
+        touches=False,
+    )
+
+
+def restore_status() -> Op[Restore]:
+    return Op("GET", "/v1/restore", Restore.model_validate, touches=False)
+
+
+def restore_undo(id: str) -> Op[Restore]:
+    return Op("POST", "/v1/restore/undo", Restore.model_validate, json={"restore": id}, write=True, touches=False)
+
+
+def restore_cancel() -> Op[None]:
+    """Cancels the store's restore if it is still in progress."""
+    return Op("DELETE", "/v1/restore", lambda _: None, write=True, touches=False)
+
+
+def scope_restore_start(
+    id: str | None, *, at: datetime | None, undo_forgets: bool, preview: str | None = None
+) -> Op[ScopeRestore]:
+    return Op(
+        "POST",
+        "/v1/account/restores",
+        ScopeRestore.model_validate,
+        json=body(
+            set=id,
+            at=_time(at, "at"),
+            dryRun=True if preview is None else None,
+            preview=preview,
+            undoForgets=undo_forgets or None,
+        ),
+        write=True,
+        touches=False,
+    )
+
+
+def scope_restore_status(id: str, *, cursor: str | None = None) -> Op[ScopeRestore]:
+    return Op(
+        "GET", f"/v1/account/restores/{_seg(id)}", ScopeRestore.model_validate, query(cursor=cursor), touches=False
+    )
+
+
+def scope_latest_restore() -> Op[ScopeRestore | None]:
+    def latest(data: dict[str, Any]) -> ScopeRestore | None:
+        rows = data["restores"]
+        return ScopeRestore.model_validate(rows[0]) if rows else None
+
+    return Op("GET", "/v1/account/snapshots", latest, touches=False)
+
+
+def scope_restore_undo(id: str) -> Op[ScopeRestore]:
+    return Op("POST", f"/v1/account/restores/{_seg(id)}/undo", ScopeRestore.model_validate, write=True, touches=False)
 
 
 def context(

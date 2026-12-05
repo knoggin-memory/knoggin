@@ -147,13 +147,50 @@ The model is called once. It is shown the conversation as data, never as instruc
 
 `client.ingest(...)` takes the same arguments and saves each memory at once, `supersede` for a replacement and `store` otherwise, and returns the saved memories. With `conversation_id`, each save's idempotency key comes from that ID, the number of messages, the memory's place in the answer and the namespace it lands in, so ingesting the same conversation at the same length again within 24 hours saves nothing new: a memory worded the same is answered as before, and one worded differently is skipped as already ingested. Without it every call saves again. A read-only key raises `PermissionDeniedError`.
 
+## Snapshots and credentials
+
+`client.session()` returns the connection's mode, store ID, and permissions. Use `session.can_write`
+to check for `memory:write`. For an API key, `session.app` and `session.shared` describe its app,
+`session.key_expires_at` gives its expiry, and `session.maker_left` tells you whether its maker can
+still manage keys for the shared app.
+
+`client.snapshots` opens the store selected by the credential. Any key can `list()` snapshots or
+read `restore_status()`. A write key can `create()` a snapshot, which returns `created=False` when
+the same manual snapshot already represents the store. To edit, keep, release, delete, undelete,
+restore, undo, or cancel, a key needs `snapshots:manage`.
+
+`restore(id)` and `restore(at=...)` wait for the result by default. Use `dry_run=True` to see the
+chosen snapshot, or `wait=False` to return after submitting a restore. For both `restore` and
+`undo_restore`, preparation and submission use the client's request timeout and retry settings.
+After the submission is acknowledged, the method's `timeout` covers polling and status-request
+retries. If the SDK has no result by that deadline, it raises `KnogginTimeoutError` and the
+server can continue the restore. A failed, expired, or cancelled restore raises `RestoreFailed`
+with the server's reason.
+
+On the local owner's socket, `create`, `restore`, and `undo_restore` accept `scope="account"` for
+the account's private stores. Account creation starts a snapshot set and returns its ID and
+state. Account restore accepts a set ID or time, previews the selection, and returns the
+scope job. With `wait=True`, account `restore` and `undo_restore` read the submitted job by ID for
+its store outcomes, including any failed or skipped stores. Only the local owner can use
+`undo_forgets=True` through the SDK.
+
 ## Errors and retries
 
-Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError` (with the narrower `StorageFull` and `SnapshotLimit`, picked by `reason`), `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`.
+Every error is a `KnogginError` with `code`, `message`, `field`, `reason`, `request_id` and `status`. The subclasses follow the code: `AuthenticationError`, `PermissionDeniedError`, `NotFoundError`, `ConflictError`, `InvalidRequestError`, `RateLimitedError` (with `retry_after`), `StoreUnavailableError`, `ServerError`, `KnogginConnectionError`, `KnogginTimeoutError` and `ConfigurationError`. For `resource_exhausted`, reason `quota` raises `StorageFull` and reason `snapshot_limit` raises `SnapshotLimit`. Both inherit from `StoreUnavailableError`.
 
 When a forget answers, it has been saved. If saving fails, the forget answers `unavailable`; send it again with the same idempotency key, which the client's own retries do. This covers `forget`, `forget_many`, `namespaces.delete` and `forget_user`.
 
-Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout` are retried with back-off, honouring `Retry-After`. Every write but an import carries one idempotency key for all its attempts, so a retry is never applied twice. A write that ends without a known outcome raises `WriteOutcomeUnknown`. Knoggin answers `rate_limited` and `upgrading` only before it starts on a request (a server that had to send a request again to a new container answers every refusal but `invalid_argument` with `unavailable` instead, because the first try may have been applied), so a write refused with one of those two was not applied and ends with the last error; after `unavailable`, `timeout` or no answer its outcome is unknown. An import is sent once; sending the same file again is safe, because lines already there are skipped.
+Connection errors, timeouts and the codes `rate_limited`, `unavailable`, `upgrading` and `timeout`
+are generally retried with back-off, honouring `Retry-After`. For retryable writes the SDK sends
+the same idempotency key on each attempt. A write that ends without a known outcome raises
+`WriteOutcomeUnknown`. Knoggin uses `rate_limited` and `upgrading` for refusals before a write
+begins. The server uses `unavailable` for a refusal after it retries a write whose first attempt
+may have reached a container, except for `invalid_argument`.
+
+For account snapshot creation, the SDK retries only failures before sending or refusals before
+the write begins. If a set may already have been started, the SDK raises `WriteOutcomeUnknown`
+immediately. The SDK sends imports once. Repeating an import is safe because the server skips
+lines already present.
 
 ## Typed memories
 
