@@ -19,7 +19,9 @@ Everything lives under `~/.knoggin/`, or under `KNOGGIN_HOME` when that is set.
 
 The daemon refuses to start if another account can write to the home folder, the `run` or `data` folders, or the key file's folder.
 
-**Snapshots after a forget.** A forget answers once a snapshot without the memory is written, and that save records it at once. The older snapshot files, which still hold the memory, stay for a day and are then removed: 24 to 26 hours after the forget (the daemon looks once an hour, and at every save of that store), or at its next start if it was stopped then. If the newest file is damaged after a forget, the store is locked rather than opened from an older file that still holds the memory.
+**Snapshots after a forget.** The daemon reports success once it saves a snapshot without the forgotten memories. When the existing chain can take a change file, the daemon can save that file first. It schedules the full-copy attempt for 30 seconds after the latest saved forget or 10 minutes after the first waiting forget, whichever comes first. Closing the store or reaching a storage or chain limit can bring that attempt forward. After a restart, the daemon's startup and minute passes try to finish pending copies. Failed saves can delay completion.
+
+The full copy starts the undo window. Older files, including kept snapshots, become eligible for removal at the end of the UTC hour containing the 24-hour mark after that save. The daemon removes them on a successful maintenance pass. **Snapshots** can show a waiting copy or a cleanup delay and shows the scheduled removal time once the full copy is ready.
 
 **How agents reach it.** Your own programs talk to the daemon over the Unix socket `run/daemon.sock`, which only your account can open. That is the credential: `knoggin mcp`, the command line and the Python SDK need no key, and on this machine no address is needed. By default the daemon opens no TCP port for agents. For agents that can only connect by address, set `server.bind`; there every request needs an API key (see [Apps and API keys](apps-and-keys.md)). While Knoggin is stopped, another account on this machine can take that port and receive the keys sent to it, so use `knoggin mcp` where you can; the daemon logs a warning at start while the port is on. An agent that runs as another account on this machine, and a tunnel, use the key-only socket below. The web UI runs on a loopback port of its own that changes on every start.
 
@@ -31,7 +33,7 @@ The daemon refuses to start if another account can write to the home folder, the
 | `server.key_socket` | not set: off | The absolute path of the key-only socket (below) |
 | `local.master_key` | `auto` | `auto`, `keychain` or `key_file`. Read on the first run only |
 | `local.master_key_file` | `~/.config/knoggin/master.key` (with `KNOGGIN_HOME`: `<home>/master.key`) | The key file, when that source is used |
-| `retention.days` | 7 | Days of daily snapshots kept, and how long a manual snapshot stays. Snapshot files from before a forget go about a day after it, whatever this says |
+| `retention.days` | 7 | Days of daily snapshots kept, and how long a manual snapshot stays. Forgets follow their own removal schedule |
 | `limits.kept_snapshots_per_store` | 10 | Kept snapshots per store. `0` refuses new keeps; snapshots kept already stay kept |
 | `retention.soft_delete_days` | 7 | Days in which a deleted app or account can be undone |
 | `log.level` | `info` | `error`, `warn`, `info`, `debug` or `trace` |
@@ -114,7 +116,7 @@ Knoggin saves a snapshot of a store a few seconds after every change. As they ag
 
 ```sh
 knoggin snapshots list                       # newest first; --app <name> for an app
-knoggin snapshots now --name "Before the cleanup" --note "why" [--keep]
+knoggin snapshots now --name "Before the cleanup" --note "why" [--keep] [--full]
 knoggin snapshots keep <id>                  # until you release it
 knoggin snapshots release <id>
 knoggin snapshots rename <id> --name <text> --note <text>   # an empty name is the default again
@@ -122,9 +124,9 @@ knoggin snapshots delete <id>                # removed in 24 hours
 knoggin snapshots undelete <id>
 ```
 
-`snapshots now` saves the store at once if it changed and marks its newest snapshot **manual**. Nothing changed: no new snapshot is made, and it says so. A manual snapshot stays for `retention.days`. A store holds at most 20 manual snapshots that nobody keeps, and forces a save at most once a minute.
+`snapshots now` saves the store at once if it changed and marks its newest snapshot **manual**. If nothing changed, the command uses the newest snapshot. On a local install, add `--full` to save a standalone copy when the store has changes or its latest snapshot depends on earlier files. A manual snapshot stays for `retention.days`. A store holds at most 20 manual snapshots that nobody keeps, and forces a save at most once a minute.
 
-**Keep** holds a snapshot until you release it. Kept snapshots count toward `limits.stored_bytes_per_user` when that cap is set. Keeping does not stop a forget: a day after a forget, every older snapshot goes, kept ones included. Released, a snapshot that nothing else holds is removed 24 hours later, and can be kept again until then. **Delete** removes a snapshot 24 hours later; `undelete` takes that back. The newest snapshot, the one a restore is loading, and a kept one cannot be deleted. Deleting removes a restore point; it does not remove a memory. To remove a memory, forget it.
+**Keep** holds a snapshot until you release it. Kept snapshots count toward `limits.stored_bytes_per_user` when that cap is set. The forget's removal schedule applies to older snapshots, including keeps. Released, a snapshot that nothing else holds is removed 24 hours later, and can be kept again until then. **Delete** removes a snapshot 24 hours later; `undelete` takes that back. The newest snapshot, the one a restore is loading, and a kept one cannot be deleted. Deleting removes a restore point; it does not remove a memory. To remove a memory, forget it.
 
 ```sh
 knoggin restore <id>                 # the snapshot with that ID
@@ -136,19 +138,19 @@ knoggin restore --cancel             # a restore that is not finished
 
 `restore` shows the snapshot it goes back to and asks first; `--yes` does not ask, `--dry-run` only shows, and `--json` needs `--yes`. It waits until the store is restored, then says how to undo it. Each takes `--app <name>`. The store closes, loads the snapshot and saves it as its newest: changes made after that point leave the live store. They stay in a **before restore** snapshot for `retention.days` (the 3 newest are held), and `knoggin restore --undo` brings them back. Agents using the store wait a few seconds meanwhile. Keys, apps and their names do not change. A store is restored at most once in 5 minutes and 6 times an hour; an undo does not wait the 5 minutes.
 
-**Forgets.** For a day after a forget, a snapshot from before it still holds the forgotten memory. Restoring one is refused unless you add `--undo-forgets`: then the forgotten memories come back. An API key can never do that. Forgets in the same hour share one clean-up, so the point a restore can go back to is from before the first of them. A restore is not a forget: a memory that newer snapshots hold and the restore dropped thins out with them on the normal schedule. To be sure a memory is gone, forget it. A memory that a restore dropped cannot be forgotten (the forget answers `not_found`); it stays in the before-restore snapshot for `retention.days`, where `knoggin restore --undo` brings it back.
+**Forgets.** A snapshot from before a forget can still hold the memory while the full copy is pending and during the undo window. Add `--undo-forgets` to restore it and bring those memories back. Only a person can do that. Full copies saved in the same UTC hour share a scheduled removal time. A memory dropped by a restore follows normal snapshot retention and stays in the before-restore snapshot for `retention.days`. Use `knoggin restore --undo` to bring it back so you can forget it.
 
 **All my stores.** In Snapshots, switch to **All my stores** and choose **Snapshot now** to make a set. The snapshots are saved within the seconds the pass takes. An ordinary set expires after `retention.days`. Keeping the set holds the points it could keep until you release it. The set lists which stores could not be kept. `knoggin snapshots keep <set id> --all` reports those stores and exits with a nonzero status when a keep is refused. Removing a set releases its own keeps, so any separate keeps stay.
 
 ```sh
-knoggin snapshots now --all --name "Before cleanup"
+knoggin snapshots now --all --name "Before cleanup" [--full]
 knoggin snapshots list --all
 knoggin restore <set id> --all --dry-run
 knoggin restore --at "2026-11-26 09:12" --all --yes
 knoggin restore --undo --all
 ```
 
-The preview shows the point each store can go back to. Each store restores separately to its own point. A closed store may wait until its next open. Undo cancels restores still waiting and returns restored stores to the snapshots they left, as long as they have had no later restore.
+With `--full`, the set records the standalone copy selected for each store it captures. The preview shows the point each store can go back to. Each store restores separately to its own point. A closed store may wait until its next open. Undo cancels restores still waiting and returns restored stores to the snapshots they left, as long as they have had no later restore.
 
 **When a restore does not go through**, the store opens from its newest snapshot, unchanged, and `restore` says why. The reason, as the API gives it:
 

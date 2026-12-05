@@ -20,7 +20,7 @@
   import { store } from '$lib/store.svelte';
   import { session } from '$lib/session.svelte';
   import { ago, bytes, dayMonth, dayMonthTime, days, ms } from '$lib/format';
-  import { cleanupDelayed, restoreFailed, snapshotRefusal, SNAPSHOTS, type Named } from '$lib/sentences';
+  import { restoreFailed, snapshotRefusal, SNAPSHOTS, type Named } from '$lib/sentences';
   import { chips, controls, displayName, isStoreId, keptTitle, roleOf, staysText, whoText, withFolds } from '$lib/snapshots';
   import { restoreForEveryone } from '$lib/sharing';
 
@@ -51,7 +51,8 @@
       queryKey: ['snapshots', target],
       queryFn: () => get<SnapshotList>(`/v1/stores/${target}/snapshots`),
       enabled: !!target && !scoped,
-      refetchInterval: (q: { state: { data?: SnapshotList } }) => (running(q.state.data?.restore) ? 1_000 : false),
+      refetchInterval: (q: { state: { data?: SnapshotList } }) =>
+        running(q.state.data?.restore) ? 1_000 : q.state.data?.forgetCleanup?.pending ? 60_000 : false,
     };
   });
   const accessFailure = $derived.by(() => {
@@ -345,7 +346,7 @@
   </div>
 {/snippet}
 
-<Screen title="Snapshots">
+<Screen title="Snapshots" forgetCleanup={scoped ? null : id === store.id ? undefined : (data?.forgetCleanup ?? null)}>
   {#if maySeeAccount || (session.isAdmin && !session.local)}
     <div class="segmented scope-switch" role="group" aria-label="Snapshot scope">
       <button type="button" aria-pressed={!scoped} onclick={() => void goto(asked ? `/snapshots?store=${encodeURIComponent(asked)}` : '/snapshots')}>{storeName}</button>
@@ -397,10 +398,7 @@
       <Banner warn role="alert"><span>{@render named(SNAPSHOTS.expired(targetName))}</span>{@render finished(restore)}</Banner>
     {/if}
     {#if data.pendingForget}
-      <Banner warn text={SNAPSHOTS.forgetWaiting(forgottenAt, dayMonthTime(data.pendingForget.removesOlderAt))} />
-    {/if}
-    {#if data.forgetCleanup?.overdue}
-      <Banner warn text={cleanupDelayed(data.forgetCleanup.reason)} />
+      <Banner warn text={SNAPSHOTS.forgetWaiting(forgottenAt, data.pendingForget.estimated ? null : dayMonthTime(data.pendingForget.removesOlderAt))} />
     {/if}
     {#if data.limits.manual >= data.limits.manualMax}
       <Banner warn text={SNAPSHOTS.manualLimit(data.limits.manualMax, oldestManual ? dayMonth(oldestManual) : 'the oldest expires')} />

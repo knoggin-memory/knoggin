@@ -37,7 +37,7 @@ describe('fixed sentences', () => {
     expect(cleanupDelayed('upload_budget')).toBe(banner('This server has used its upload allowance for this hour.'));
     expect(cleanupDelayed('storage_unavailable')).toBe(banner('Snapshot storage cannot be reached.'));
     expect(cleanupDelayed('store_locked')).toBe(banner('This store cannot be opened.'));
-    expect(cleanupDelayed('waiting_for_store')).toBe(banner('The store is closed. Knoggin opens it within the hour to finish.'));
+    expect(cleanupDelayed('waiting_for_store')).toBe('Clean-up after a forget is delayed. The store is closed. The undo window starts when the full copy is saved. Older snapshots become eligible for removal when the window ends.');
     expect(cleanupDelayed(null)).toBe(banner('Knoggin keeps trying.'));
     expect(cleanupDelayed('anything_else')).toBe(banner('Knoggin keeps trying.'));
   });
@@ -57,6 +57,9 @@ describe('fixed sentences', () => {
       'A memory was forgotten on 27 Nov 14:05. Snapshots from before then are removed on 28 Nov 15:00, kept ones too. Restoring one before then brings the forgotten memory back.',
     );
     expect(SNAPSHOTS.forgetWaiting(null, '28 Nov 15:00')).toMatch(/^A memory was forgotten recently\. /);
+    expect(SNAPSHOTS.forgetWaiting(null, null)).toBe(
+      'A memory was forgotten recently. After a new snapshot is saved, older snapshots stay for the undo window, kept ones too. Restoring an older snapshot brings the forgotten memory back.',
+    );
     expect(SNAPSHOTS.manualLimit(20, '4 Dec')).toBe('This store already has 20 manual snapshots. Delete one, or wait until 4 Dec when the oldest expires.');
     expect(text(SNAPSHOTS.unchanged('Manual, 27 Nov 14:05'))).toBe('Nothing has changed since Manual, 27 Nov 14:05. No new snapshot was made.');
     expect(SNAPSHOTS.stopKeeping('28 Nov 14:05')).toBe('Nothing else holds this snapshot. It will be removed on 28 Nov 14:05. You can keep it again until then.');

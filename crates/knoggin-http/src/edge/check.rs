@@ -486,13 +486,13 @@ impl EdgeState {
                     Credential::ApiKey(k, _) => {
                         let stores = &inner.stores;
                         let store = match stores
-                            .get_of(k.value.user_id, k.value.store_id)
+                            .get_of_for_access(k.value.user_id, k.value.store_id)
                             .await
                             .map_err(state_error)?
                         {
                             Some(s) => s,
                             None => stores
-                                .get(k.value.store_id)
+                                .get_for_access(k.value.store_id)
                                 .await
                                 .map_err(state_error)?
                                 .ok_or_else(unauthenticated)?,
@@ -525,7 +525,7 @@ impl EdgeState {
         {
             let store = inner
                 .stores
-                .get(store.value.id)
+                .get_for_access(store.value.id)
                 .await
                 .map_err(state_error)?
                 .ok_or_else(unauthenticated)?;
@@ -720,7 +720,7 @@ impl EdgeState {
         let inner = self.inner();
         let personal = inner
             .stores
-            .get_of(user.value.id, user.value.personal_store_id)
+            .get_of_for_access(user.value.id, user.value.personal_store_id)
             .await
             .map_err(state_error)?;
         if personal.is_some() {

@@ -2,6 +2,7 @@
 //! Every record of the state database, field for field, and how a record becomes a sealed
 //! document. Field names are the JSON keys, in `snake_case`; a field that is not set is `null`.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::str::FromStr;
 
@@ -226,7 +227,7 @@ impl From<SnapshotName> for Newest {
 pub struct PendingPurge {
     /// The first forget snapshot of this hour. Anything below it is from before the forget.
     pub first: Newest,
-    /// The last forget snapshot of this hour. Everything below it is deleted when due.
+    /// The last forget while waiting, then the full copy. Everything below it goes when due.
     pub below: Newest,
     /// When the purge takes effect, in milliseconds; unset while it waits for its full copy.
     pub due_ms: Option<i64>,
@@ -312,6 +313,19 @@ impl AbandonedRange {
     fn holds(&self, name: Newest) -> bool {
         self.from < name && self.to.is_none_or(|to| name < to)
     }
+
+    /// A commit refusal uses a closed-off, evicted interval containing just its own
+    /// name. A restore's interval starts after the target it loaded.
+    fn rejected_change(&self) -> Option<Newest> {
+        (self.evicted
+            && self.from.generation == self.target.generation
+            && self.from.sequence.checked_add(1) == Some(self.target.sequence)
+            && self.to.is_some_and(|to| {
+                to.generation == self.target.generation
+                    && self.target.sequence.checked_add(1) == Some(to.sequence)
+            }))
+        .then_some(self.target)
+    }
 }
 
 /// At most this many ranges in `StoreRecord::left_behind`; past it the two oldest merge.
@@ -345,10 +359,64 @@ pub(crate) struct ForgetFields<'a> {
     pub(crate) pending: &'a [PendingPurge],
     pub(crate) floor_again: Option<PendingPurge>,
     pub(crate) abandoned: &'a [AbandonedRange],
+    pub(crate) refused: &'a BTreeSet<Newest>,
 }
 
 impl ForgetFields<'_> {
     pub(crate) fn thin_snapshots(
+        &self,
+        marks: &[Mark],
+        writer: Option<&SnapshotWriter>,
+        grants: &[SnapshotGrant],
+        objects: &[SnapshotObject],
+        retention_days: u32,
+        now: Timestamp,
+    ) -> Vec<Option<RetainedBecause>> {
+        let mut rejected: BTreeSet<_> = self
+            .abandoned
+            .iter()
+            .filter_map(AbandonedRange::rejected_change)
+            .chain(writer.and_then(|w| w.rejected_change))
+            .chain(self.refused.iter().copied())
+            .filter_map(Newest::name)
+            .collect();
+        if rejected.is_empty() {
+            return self.thin_eligible(marks, writer, grants, objects, retention_days, now);
+        }
+        // Propagate even from an absent parent, so a listing that skipped it does not
+        // promote a dependent file to a waiting point. Independent branches still thin
+        // normally, including branches with names on either side of a refusal.
+        let mut linked: Vec<_> = objects
+            .iter()
+            .filter_map(|o| Some((o.name, o.prev?)))
+            .collect();
+        linked.sort_unstable();
+        for (name, prev) in linked {
+            if prev < name && rejected.contains(&prev) {
+                rejected.insert(name);
+            }
+        }
+        let eligible: Vec<_> = objects
+            .iter()
+            .copied()
+            .filter(|o| !rejected.contains(&o.name))
+            .collect();
+        let mut labels = self
+            .thin_eligible(marks, writer, grants, &eligible, retention_days, now)
+            .into_iter();
+        objects
+            .iter()
+            .map(|o| {
+                if rejected.contains(&o.name) {
+                    None
+                } else {
+                    labels.next().flatten()
+                }
+            })
+            .collect()
+    }
+
+    fn thin_eligible(
         &self,
         marks: &[Mark],
         writer: Option<&SnapshotWriter>,
@@ -842,9 +910,19 @@ pub(crate) struct SnapshotGrants {
     pub holder: Holder,
     pub first: Newest,
     pub grants: Vec<SnapshotGrant>,
+    /// Standalone upload when a pre-existing writer still has eight live changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_full: Option<SnapshotGrant>,
 }
 
 impl Record for SnapshotGrants {}
+
+impl SnapshotGrants {
+    pub(crate) fn into_grants(mut self) -> Vec<SnapshotGrant> {
+        self.grants.extend(self.fallback_full);
+        self.grants
+    }
+}
 
 /// The broker's bounded write and recovery state. No key or signed address is stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -865,6 +943,10 @@ pub struct SnapshotWriter {
     /// Other completed uploads seen at open, eligible for bounded corruption fallback.
     #[serde(default)]
     pub candidates: Vec<SnapshotGrant>,
+    /// The last exact change this writer refused at commit. A durable abandoned marker
+    /// also fences each refused name across opens. A standalone copy takes a later sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_change: Option<Newest>,
 }
 
 /// A full copy that a forget waits for.
@@ -876,6 +958,77 @@ pub struct RebaseDue {
     pub attempts: u8,
     /// The job's next try.
     pub next_try_ms: i64,
+    /// Why the most recent attempt to make a full copy failed.
+    #[serde(default)]
+    pub reason: Option<CleanupReason>,
+}
+
+/// Reasons a forget is still waiting for its full copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupReason {
+    UploadBudget,
+    StorageUnavailable,
+    StoreLocked,
+    WaitingForStore,
+    Unknown,
+}
+
+impl CleanupReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::UploadBudget => "upload_budget",
+            Self::StorageUnavailable => "storage_unavailable",
+            Self::StoreLocked => "store_locked",
+            Self::WaitingForStore => "waiting_for_store",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl RebaseDue {
+    pub fn job_due(self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.since_ms) > HOUR_MS && now_ms >= self.next_try_ms
+    }
+
+    pub fn overdue(self, now_ms: i64) -> bool {
+        now_ms.saturating_sub(self.since_ms) >= 15 * 60_000
+    }
+
+    pub fn cleanup_reason(self, live: bool, locked: bool) -> CleanupReason {
+        if locked || self.reason == Some(CleanupReason::StoreLocked) {
+            CleanupReason::StoreLocked
+        } else if !live {
+            CleanupReason::WaitingForStore
+        } else {
+            self.reason.unwrap_or(CleanupReason::Unknown)
+        }
+    }
+
+    pub fn back_off(&mut self, now_ms: i64, reason: CleanupReason) {
+        let hours = (1_i64 << self.attempts.min(5)).min(24);
+        self.attempts = self.attempts.saturating_add(1);
+        self.next_try_ms = now_ms.saturating_add(hours * HOUR_MS);
+        self.reason = Some(reason);
+    }
+}
+
+/// An operator's request for the router to compact a store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FullCopyRequest {
+    pub id: Uuid,
+    pub result: Option<FullCopyResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FullCopyResult {
+    /// The selected point and whether the broker verified its standalone object.
+    Done {
+        committed: Option<Newest>,
+        #[serde(default)]
+        verified: bool,
+    },
+    Failed(CleanupReason),
 }
 
 /// The marks as thinning reads them at `now_ms`; a mark on a name no snapshot can have is
@@ -1039,6 +1192,15 @@ pub struct StoreRecord {
     /// Set while a forget waits for its full copy.
     #[serde(default)]
     pub rebase: Option<RebaseDue>,
+    /// The last time a router took the store's hourly clean-up alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_alerted_ms: Option<i64>,
+    /// The operator's most recent explicit full-copy request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_copy_request: Option<FullCopyRequest>,
+    // Projection of exact refusals in the store's snapshot partition.
+    #[serde(skip)]
+    pub(crate) refused_snapshots: BTreeSet<Newest>,
 }
 
 /// Whose storage allowance a store counts toward.
@@ -1088,6 +1250,9 @@ impl StoreRecord {
             chain: None,
             snapshot_writer: None,
             rebase: None,
+            cleanup_alerted_ms: None,
+            full_copy_request: None,
+            refused_snapshots: BTreeSet::new(),
         }
     }
 
@@ -1124,15 +1289,77 @@ impl StoreRecord {
     // The forget rules. Only the broker at commit and the local backend at save write
     // them; the lifecycle task reads them through `ThinTarget`.
 
+    /// The hosted mixed-mode rule: a forget is committed in a standalone copy,
+    /// so the undo window starts at that commit.
+    pub fn note_legacy_forget(&mut self, name: Newest, epoch: u64, now_ms: i64) {
+        if epoch > self.forget_epoch {
+            self.forget_epoch = epoch;
+            self.schedule_purge(name, now_ms);
+        }
+    }
+
     /// A committed snapshot `name` carries forget counter `epoch`. A counter above every
-    /// one committed before means it holds a new forget: everything below it goes 24 to 25
-    /// hours from now. A lower or equal counter changes nothing.
-    pub fn note_forget(&mut self, name: Newest, epoch: u64, now_ms: i64) {
-        if epoch <= self.forget_epoch {
+    /// one committed before means it holds a new forget. The undo window starts when a
+    /// durable full copy contains that forget.
+    pub fn note_forget(&mut self, name: Newest, epoch: u64, now_ms: i64, full: bool) {
+        if epoch > self.forget_epoch {
+            self.forget_epoch = epoch;
+            if full && self.rebase.is_none() {
+                self.schedule_purge(name, now_ms);
+            } else {
+                self.fold_due(now_ms);
+                if let Some(wait) = self.pending_purges.iter_mut().find(|p| p.due_ms.is_none()) {
+                    wait.first = wait.first.min(name);
+                    wait.below = wait.below.max(name);
+                    wait.last_epoch = epoch;
+                } else {
+                    self.pending_purges.push(PendingPurge {
+                        first: name,
+                        below: name,
+                        due_ms: None,
+                        last_epoch: epoch,
+                    });
+                }
+                self.rebase.get_or_insert(RebaseDue {
+                    since_ms: now_ms,
+                    attempts: 0,
+                    next_try_ms: now_ms,
+                    reason: None,
+                });
+            }
+        }
+        if full {
+            self.arm_purge(name, epoch, now_ms);
+        }
+    }
+
+    fn arm_purge(&mut self, name: Newest, epoch: u64, now_ms: i64) {
+        let Some(i) = self.pending_purges.iter().position(|p| p.due_ms.is_none()) else {
+            self.rebase = None;
+            return;
+        };
+        let waiting = self.pending_purges[i];
+        if name < waiting.below
+            || epoch < waiting.last_epoch
+            || self.newest.is_some_and(|n| name < n)
+        {
             return;
         }
-        self.forget_epoch = epoch;
-        self.schedule_purge(name, now_ms);
+        self.fold_due(now_ms);
+        self.pending_purges.retain(|p| p.due_ms.is_some());
+        let armed = self.purge_entry(name, now_ms);
+        armed.first = armed.first.min(waiting.first);
+        self.rebase = None;
+    }
+
+    /// The base below which writers may no longer build a change file.
+    pub fn newest_forget_full_copy(&self) -> Option<Newest> {
+        self.fields()
+            .purges()
+            .filter(|p| p.due_ms.is_some())
+            .map(|p| p.below)
+            .chain(self.purge_below)
+            .max()
     }
 
     /// Everything below `name` goes 24 to 25 hours from now; `name` is a forget snapshot.
@@ -1203,6 +1430,10 @@ impl StoreRecord {
         let target = self.restore.map(|r| r.target);
         let left_behind = &self.left_behind;
         self.abandoned.retain(|a| {
+            // A lowered floor or a later commit must not make a refused upload readable.
+            if a.rejected_change().is_some() {
+                return true;
+            }
             let Some(to) = a.to else {
                 return true;
             };
@@ -1242,6 +1473,7 @@ impl StoreRecord {
             pending: &self.pending_purges,
             floor_again: self.floor_again,
             abandoned: &self.abandoned,
+            refused: &self.refused_snapshots,
         }
     }
 
@@ -1249,6 +1481,61 @@ impl StoreRecord {
     /// uploaded it.
     pub fn abandoned(&self, name: Newest) -> bool {
         self.abandoned.iter().any(|a| a.holds(name))
+    }
+
+    /// Exact legacy refusals on the store document and writer.
+    fn legacy_refusals(&self) -> impl Iterator<Item = Newest> + '_ {
+        self.abandoned
+            .iter()
+            .filter_map(AbandonedRange::rejected_change)
+            .chain(
+                self.snapshot_writer
+                    .as_ref()
+                    .and_then(|w| w.rejected_change),
+            )
+    }
+
+    /// Whether an otherwise complete path includes a terminally refused upload.
+    pub fn snapshot_path_rejected(&self, names: impl IntoIterator<Item = SnapshotName>) -> bool {
+        names
+            .into_iter()
+            .any(|name| self.snapshot_rejected(name.into()))
+    }
+
+    pub(crate) fn snapshot_rejected(&self, point: Newest) -> bool {
+        self.refused_snapshots.contains(&point)
+            || self.legacy_refusals().any(|rejected| rejected == point)
+    }
+
+    pub(crate) fn refused_change_count(&self) -> usize {
+        let inline: BTreeSet<_> = self.legacy_refusals().collect();
+        self.refused_snapshots.union(&inline).count()
+    }
+
+    /// Enlists an exact terminal refusal in the store update. A bucket restore
+    /// can bring back the object after its active copy was removed.
+    pub fn remember_rejected_change(&mut self, point: Newest) {
+        self.refused_snapshots.insert(point);
+    }
+
+    /// Carries the current legacy writer's refusal and a batch of legacy ranges
+    /// to the side rows before replacing the writer.
+    pub fn separate_rejected_changes(&mut self) {
+        self.refused_snapshots.extend(
+            self.snapshot_writer
+                .as_ref()
+                .and_then(|w| w.rejected_change),
+        );
+        let room =
+            crate::cleanup::MAX_REJECTED_CHANGES.saturating_sub(self.refused_snapshots.len());
+        let batch: Vec<_> = self
+            .abandoned
+            .iter()
+            .filter_map(AbandonedRange::rejected_change)
+            .filter(|point| !self.refused_snapshots.contains(point))
+            .take(16.min(room))
+            .collect();
+        self.refused_snapshots.extend(batch);
     }
 
     /// What `name` holds for the forget rules: the target of the restore that may have
@@ -1272,6 +1559,9 @@ impl StoreRecord {
     /// Thinning's rule that keeps the highest name comes first, except for an abandoned
     /// upload.
     pub fn remove_at(&self, name: Newest, now_ms: i64) -> Option<i64> {
+        if self.refused_snapshots.contains(&name) {
+            return Some(now_ms);
+        }
         self.fields().remove_at(name, now_ms)
     }
 
@@ -1484,7 +1774,9 @@ impl StoreRecord {
                     ..w.first
                 })
                 .chain(w.candidates.iter().map(|g| g.name))
+                .chain(w.rejected_change)
             }))
+            .chain(self.refused_snapshots.iter().copied())
             .filter(|x| x.generation == generation)
             .map(|x| x.sequence);
         listed.into_iter().chain(named).max().map_or(1, |s| s + 1)
@@ -1541,6 +1833,7 @@ impl StoreRecord {
         self.pending_purges
             .retain(|p| p.first <= target || p.last_epoch > asked);
         self.forget_epoch = self.forget_epoch.max(epoch);
+        self.arm_purge(name, epoch, now_ms);
         if undid {
             self.remember_left_behind(target, name);
         }
@@ -1611,6 +1904,9 @@ impl StoreRecord {
     pub fn drop_evicted(&mut self, listed: &[SnapshotName], now_ms: i64, link_ttl_ms: i64) {
         let wait = link_ttl_ms.saturating_add(EVICTED_UPLOAD_MARGIN_MS);
         self.abandoned.retain_mut(|a| {
+            if let Some(point) = a.rejected_change() {
+                return !self.refused_snapshots.contains(&point);
+            }
             if !a.evicted {
                 return true;
             }

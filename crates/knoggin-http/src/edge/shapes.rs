@@ -558,6 +558,7 @@ pub(crate) struct StoreStatusView {
     pub(crate) embedding: Option<EmbeddingProgress>,
     /// The store's last restore; `null` when it has none.
     pub(crate) restore: Option<super::snapshots::RestoreView>,
+    pub(crate) forget_cleanup: super::snapshots::ForgetCleanup,
 }
 
 impl StoreStatusView {
@@ -575,6 +576,7 @@ impl StoreStatusView {
             model,
             embedding: status.embedding,
             restore: None,
+            forget_cleanup: Default::default(),
         }
     }
 }

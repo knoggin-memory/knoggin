@@ -249,6 +249,7 @@ pub(crate) struct Inner {
     /// Attempts to add someone to an app, per person asking: 30 in any hour.
     pub(crate) adds: members::AddLog,
     pub(crate) ready: AtomicBool,
+    initialized_readiness: OnceLock<Arc<dyn knoggin_crypto::KeyProvider>>,
     /// How a container is asked to park at once; the router sets it.
     pub(crate) ask_park: OnceLock<AskPark>,
     /// Where this process keeps snapshots (`set_snapshot_place`).
@@ -376,6 +377,7 @@ impl EdgeState {
             caps: Caps::default(),
             adds: members::AddLog::default(),
             ready: AtomicBool::new(true),
+            initialized_readiness: OnceLock::new(),
             ask_park: OnceLock::new(),
             snapshots: OnceLock::new(),
             forced: std::sync::Mutex::default(),
@@ -406,6 +408,30 @@ impl EdgeState {
     /// Sets what `/readyz` answers.
     pub fn set_ready(&self, ready: bool) {
         self.0.ready.store(ready, Ordering::Relaxed);
+    }
+
+    /// Requires initialized state to pass a read-only check on every readiness probe.
+    pub fn check_initialized_readiness(&self, keys: Arc<dyn knoggin_crypto::KeyProvider>) {
+        let _ = self.0.initialized_readiness.set(keys);
+    }
+
+    pub(super) async fn is_ready(&self) -> bool {
+        if !self.0.ready.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(keys) = self.0.initialized_readiness.get() else {
+            return true;
+        };
+        match knoggin_state::Meta::new(self.0.db.clone())
+            .initialized_field_keys(&**keys)
+            .await
+        {
+            Ok(_) => true,
+            Err(e) => {
+                tracing::debug!(kind = "state", error = %e, "initialized state is not ready");
+                false
+            }
+        }
     }
 
     /// Step 1 on the listeners that have an address bucket: the daemon's fixed bucket (its

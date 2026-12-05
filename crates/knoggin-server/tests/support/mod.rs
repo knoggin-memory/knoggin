@@ -53,6 +53,8 @@ use uuid::Uuid;
 /// How the rig's broker is set up.
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
+    /// The broker uses the shipped mixed-mode rules.
+    pub mixed: bool,
     /// Links point at the blob route.
     pub one_host: bool,
     /// Load a master key set that can unwrap old files and wraps with a new key.
@@ -72,6 +74,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            mixed: false,
             one_host: true,
             rotated_keys: false,
             upload_bytes_per_hour: u64::MAX,
@@ -154,9 +157,12 @@ pub struct Rig {
     /// While set, the key provider answers that the key service cannot be reached.
     pub keys_down: Arc<std::sync::atomic::AtomicBool>,
     /// While above zero, each commit is answered 503 and counts it down.
+    pub lose_full_copy_reply: Arc<std::sync::atomic::AtomicBool>,
     pub fail_commits: Arc<std::sync::atomic::AtomicUsize>,
     /// Refuse the next commit after its upload, as an account over quota would.
     pub quota_commit: Arc<std::sync::atomic::AtomicBool>,
+    before_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
+    after_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>>,
     /// Serve the previous standalone-snapshot open wire instead of the broker's open.
     pub standalone_open: Arc<std::sync::atomic::AtomicBool>,
     /// The body of every commit that reached the broker, in order.
@@ -289,6 +295,11 @@ impl Rig {
         };
         let peers = PeerLimits::new(clock.clock());
         let config = BrokerConfig {
+            maintenance: if options.mixed {
+                Default::default()
+            } else {
+                knoggin_server::testing::hosted_maintenance()
+            },
             secret: secret.clone(),
             leases: leases.clone(),
             meta: knoggin_state::Meta::new(db.clone()),
@@ -312,8 +323,14 @@ impl Rig {
         let seen = broker_calls.clone();
         let fail_commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let failing = fail_commits.clone();
+        let lose_full_copy_reply = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let losing = lose_full_copy_reply.clone();
         let quota_commit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let quota = quota_commit.clone();
+        let before_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
+        let commit_hook = before_commit.clone();
+        let after_commit: Arc<Mutex<Option<BoxFuture<'static, ()>>>> = Arc::default();
+        let answer_hook = after_commit.clone();
         let standalone_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let standalone = standalone_open.clone();
         let bucket = storage.clone();
@@ -337,6 +354,10 @@ impl Rig {
                             )
                             .is_ok();
                     let committed = committed.clone();
+                    let hook = path.ends_with("/commit").then(|| commit_hook.lock().unwrap().take()).flatten();
+                    let answer_hook = path.ends_with("/commit").then(|| answer_hook.lock().unwrap().take()).flatten();
+                    let lost = path.ends_with("/full-copy")
+                        && losing.swap(false, std::sync::atomic::Ordering::SeqCst);
                     let over_quota = path.ends_with("/commit") && quota.swap(false, std::sync::atomic::Ordering::SeqCst);
                     let moved = (req.method() == Method::GET
                         && path.starts_with(knoggin_server::broker::api::paths::BLOB_PREFIX))
@@ -373,6 +394,15 @@ impl Rig {
                                 "error": {"code": "resource_exhausted", "reason": "quota", "message": "Storage full"}
                             }))).into_response();
                         }
+                        if lost {
+                            use axum::response::IntoResponse;
+                            let written = next.run(req).await;
+                            assert_eq!(written.status(), StatusCode::OK);
+                            let failed = futures_util::stream::once(async {
+                                Err::<bytes::Bytes, _>(std::io::Error::other("reply lost"))
+                            });
+                            return (StatusCode::OK, Body::from_stream(failed)).into_response();
+                        }
                         if !path.ends_with("/commit") {
                             return next.run(req).await;
                         }
@@ -381,8 +411,14 @@ impl Rig {
                         if let Ok(v) = serde_json::from_slice(&bytes) {
                             committed.lock().unwrap().push(v);
                         }
-                        next.run(Request::from_parts(parts, Body::from(bytes)))
-                            .await
+                        if let Some(hook) = hook {
+                            hook.await;
+                        }
+                        let response = next.run(Request::from_parts(parts, Body::from(bytes))).await;
+                        if let Some(hook) = answer_hook {
+                            hook.await;
+                        }
+                        response
                     }
                 },
             ));
@@ -412,14 +448,39 @@ impl Rig {
             parked,
             asked,
             keys_down,
+            lose_full_copy_reply,
             fail_commits,
             quota_commit,
+            before_commit,
+            after_commit,
             standalone_open,
             commits,
             holder_before_download,
             client: router_client(identity.pin(), None).unwrap(),
             _stop: stop,
         }
+    }
+
+    /// Holds the next commit on the wire before sending it to the real broker.
+    pub fn pause_next_commit(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::pause_commit(&self.before_commit)
+    }
+
+    /// Holds the next real commit answer before the container can act on it.
+    pub fn pause_next_commit_answer(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        Self::pause_commit(&self.after_commit)
+    }
+
+    fn pause_commit(
+        hook: &Mutex<Option<BoxFuture<'static, ()>>>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrived, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *hook.lock().unwrap() = Some(Box::pin(async move {
+            let _ = arrived.send(());
+            let _ = resume.await;
+        }));
+        (reached, release)
     }
 
     /// A new user with a personal store.
@@ -895,6 +956,7 @@ pub fn quick() -> ServeTimings {
     ServeTimings {
         drain: Duration::from_millis(500),
         park_retry: Duration::from_millis(300),
+        ..ServeTimings::default()
     }
 }
 

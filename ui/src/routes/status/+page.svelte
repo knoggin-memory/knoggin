@@ -62,6 +62,9 @@
         </section>
       </div>
       <p class="caption"><a href="/snapshots">Snapshots have their own screen</a>.</p>
+      {#if s.forgetCleanupOverdue > 0}
+        <p class="caption"><a href="/snapshots?scope=server">{count(s.forgetCleanupOverdue)} {s.forgetCleanupOverdue === 1 ? 'store has' : 'stores have'} a delayed forget clean-up</a>.</p>
+      {/if}
     {/if}
   {/if}
 </Screen>

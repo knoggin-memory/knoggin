@@ -57,13 +57,11 @@ export function pick(s: {
   return null;
 }
 
-/** How long until the next status read: every 2 s while waking or downloading, 5 s while
- *  memories wait for vectors, 60 s while locked; otherwise none. */
+/** Poll the control route every minute for forget clean-up, faster while the store waits. */
 export function pollDelay(st: StoreStatus | null, slow: boolean): number | null {
   if (slow || st?.state === 'waking' || st?.model?.state === 'downloading') return 2_000;
-  if (st?.state === 'locked') return MINUTE;
   if ((st?.embedding?.pending ?? 0) > 0) return 5_000;
-  return null;
+  return st ? MINUTE : null;
 }
 
 class Status {
@@ -226,7 +224,15 @@ class Status {
       const st = await get<StoreStatus>(`/v1/stores/${id}/status`);
       if (store.id !== id) return;
       const wasBlocked = this.status?.state === 'locked' || this.status?.state === 'waking' || this.lockedByError;
+      const beforeCleanup = this.status?.forgetCleanup;
+      const cleanup = st.forgetCleanup;
       this.status = st;
+      if (beforeCleanup && cleanup && (
+        beforeCleanup.pending !== cleanup.pending ||
+        beforeCleanup.overdue !== cleanup.overdue ||
+        beforeCleanup.removesOlderAt !== cleanup.removesOlderAt ||
+        beforeCleanup.reason !== cleanup.reason
+      )) void queryClient.invalidateQueries({ queryKey: ['snapshots', id] });
       this.fullByWrite = false;
       if (!st.full) this.quotaMessage = null;
       if (st.state !== 'locked') this.lockedByError = null;

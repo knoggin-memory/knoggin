@@ -251,7 +251,7 @@ fn kept_paths_charge_each_file_once_and_transfers_released_charges() {
 #[test]
 fn only_a_person_brings_forgotten_memories_back() {
     let mut r = record();
-    r.note_forget(n(1, 5), 1, T0);
+    r.note_forget(n(1, 5), 1, T0, true);
     for by in [
         Actor::Key(Uuid::now_v7()),
         Actor::User(UserId::from_uuid(Uuid::now_v7())),
@@ -292,7 +292,7 @@ fn only_a_person_brings_forgotten_memories_back() {
 #[test]
 fn below_the_floor_is_refused_before_the_person_check() {
     let mut r = record();
-    r.note_forget(n(1, 5), 1, T0);
+    r.note_forget(n(1, 5), 1, T0, true);
     let key = RestoreAsk {
         person: false,
         ..ask(n(1, 3))
@@ -463,7 +463,7 @@ fn marks_that_protect_nothing_are_dropped() {
     // Deleted, due in a day; and kept below a forget.
     r.mark_of(n(1, 6), T0).unwrap().delete_due_ms = Some(T0 + DAY);
     r.keep(n(1, 4), keeper(user), 50, T0).unwrap();
-    r.note_forget(n(1, 5), 1, T0);
+    r.note_forget(n(1, 5), 1, T0, true);
     assert_eq!(r.kept_bytes, 50);
     let timed = r.marks.iter().find(|m| m.name == n(1, 2)).unwrap();
     assert!(timed.kept_at(T0));
@@ -644,7 +644,7 @@ fn an_undo_undoes_only_the_last_done_restore_back_to_its_before() {
 #[test]
 fn an_api_key_is_never_a_person() {
     let mut r = record();
-    r.note_forget(n(1, 5), 1, T0);
+    r.note_forget(n(1, 5), 1, T0, true);
     let key = RestoreAsk {
         by: Actor::Key(Uuid::now_v7()),
         person: true,

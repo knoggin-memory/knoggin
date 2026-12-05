@@ -72,7 +72,12 @@ pub enum StoreVerb {
     /// Opens the store, as a request would; a store that could not be opened is tried
     /// again at once.
     Open,
+    /// Opens the store and waits for a standalone full copy.
+    Compact,
 }
+
+/// Why this release refuses explicit hosted full copies.
+pub const HOSTED_FULL_COPY_UNAVAILABLE: &str = "Hosted full copy is unavailable in this release.";
 
 /// Where a mode keeps a store's snapshots, and how it saves, closes and opens one store.
 #[async_trait]
@@ -91,6 +96,18 @@ pub trait SnapshotPlace: Send + Sync {
     /// One call. Once `Save` or `Close` answers, the store's record names its newest
     /// snapshot.
     async fn call(&self, store: StoreId, verb: StoreVerb) -> Result<(), ApiError>;
+    /// Saves a standalone full copy and returns the exact point selected under the save lock.
+    async fn compact(&self, _store: StoreId) -> Result<SnapshotName, ApiError> {
+        Err(ApiError::invalid_argument(
+            "full",
+            HOSTED_FULL_COPY_UNAVAILABLE,
+        ))
+    }
+
+    /// Whether the store has a live writer and whether it is locked.
+    async fn cleanup_context(&self, _record: &StoreRecord) -> (bool, bool) {
+        (true, false)
+    }
     /// A restore of the store no longer waits: takes back a park a close of it asked for
     /// (a close with no answer), so that a park that then fails leaves nothing that stops
     /// the container with its unsaved changes later. Nothing locally.
@@ -168,6 +185,7 @@ pub(crate) struct SnapshotList {
     folded: Vec<FoldedHour>,
     /// The forget whose clean-up comes first, while one waits.
     pending_forget: Option<PendingForget>,
+    forget_cleanup: ForgetCleanup,
     /// The store's last restore.
     restore: Option<RestoreView>,
     limits: SnapshotLimits,
@@ -175,6 +193,52 @@ pub(crate) struct SnapshotList {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     people: Option<u64>,
+}
+
+/// When older snapshots go after a forget, and whether the work is delayed.
+#[derive(Debug, Default, Serialize, ToSchema, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ForgetCleanup {
+    pending: bool,
+    removes_older_at: Option<Timestamp>,
+    overdue: bool,
+    /// `upload_budget`, `storage_unavailable`, `store_locked`, `waiting_for_store` or `unknown`.
+    reason: Option<&'static str>,
+}
+
+pub async fn forget_cleanup(
+    edge: &EdgeState,
+    record: &StoreRecord,
+    now: i64,
+    live: bool,
+    locked: bool,
+) -> Result<ForgetCleanup, ApiError> {
+    let mut pending = false;
+    let mut armed_at = None;
+    for purge in record.pending_purges.iter().filter(|p| !p.due_by(now)) {
+        pending = true;
+        if let Some(at) = purge.due_ms {
+            armed_at = Some(armed_at.map_or(at, |current: i64| current.min(at)));
+        }
+    }
+    let wait = if record.rebase.is_some_and(|w| w.overdue(now)) {
+        edge.inner()
+            .stores
+            .snapshot_cleanup(record)
+            .await
+            .map_err(state_error)?
+            .wait(record)
+    } else {
+        None
+    };
+    Ok(ForgetCleanup {
+        pending,
+        removes_older_at: armed_at
+            .filter(|_| record.rebase.is_none())
+            .map(Timestamp::from_millis),
+        overdue: wait.is_some(),
+        reason: wait.map(|w| w.cleanup_reason(live, locked).as_str()),
+    })
 }
 
 /// A count of folded points.
@@ -371,6 +435,22 @@ pub(crate) struct SnapshotNow {
     /// Also keep it.
     #[ts(optional)]
     keep: Option<bool>,
+    /// On a local install, save a full copy.
+    #[ts(optional)]
+    full: Option<bool>,
+}
+
+fn snapshot_verb(edge: &EdgeState, full: Option<bool>) -> Result<StoreVerb, ApiError> {
+    if full != Some(true) {
+        return Ok(StoreVerb::Save);
+    }
+    if edge.inner().config.role != Role::Local {
+        return Err(ApiError::invalid_argument(
+            "full",
+            HOSTED_FULL_COPY_UNAVAILABLE,
+        ));
+    }
+    Ok(StoreVerb::Compact)
 }
 
 /// A field that may be sent as `null` (back to the default) or left out (unchanged).
@@ -653,7 +733,7 @@ impl EdgeState {
             Act::Look => StoreRole::Viewer,
             Act::Take | Act::Manage => StoreRole::Admin,
         };
-        let (store, role, operator) = self.access_as(c, id, least).await?;
+        let (mut store, role, operator) = self.access_as(c, id, least).await?;
         if act != Act::Look {
             owner_only(self, c)?;
         }
@@ -665,6 +745,11 @@ impl EdgeState {
             _ if local => (KeeperId::Local, Actor::Local, true),
             _ => (KeeperId::User(user), Actor::User(user), true),
         };
+        self.inner()
+            .stores
+            .load_snapshot_refusals(&mut store.value)
+            .await
+            .map_err(state_error)?;
         Ok(Acting {
             operator,
             store,
@@ -1120,17 +1205,16 @@ async fn check_kept_path(
     admitted: &[SnapshotObject],
 ) -> Result<(), ApiError> {
     let now = edge.now();
-    let floor = after.floor_at(now).and_then(Newest::name);
     let first = place.files(after.id).await;
     if first
         .as_ref()
-        .is_ok_and(|files| complete_restore_point(&restore_files(files), name, floor))
+        .is_ok_and(|files| complete_restore_point(after, &restore_files(files), name, now))
     {
         return Ok(());
     }
     let current = place.files(after.id).await;
     let paths = restore_files(current.as_deref().unwrap_or_default());
-    if complete_restore_point(&paths, name, floor) {
+    if complete_restore_point(after, &paths, name, now) {
         return Ok(());
     }
     if let Some(error) = current.as_ref().err().or_else(|| first.as_ref().err()) {
@@ -1165,7 +1249,7 @@ async fn check_kept_path(
             after.id,
             |old, new| mark_events(edge, None, name, old, new),
             |r| {
-                if complete_restore_point(&paths, name, r.floor_at(now).and_then(Newest::name)) {
+                if complete_restore_point(r, &paths, name, now) {
                     return Ok(true);
                 }
                 if r.marks
@@ -1515,7 +1599,7 @@ impl<'a> Listing<'a> {
             .ok_or_else(no_snapshot)
     }
 
-    fn list(&self, hour: Option<i64>) -> SnapshotList {
+    fn list(&self, hour: Option<i64>, forget_cleanup: ForgetCleanup) -> SnapshotList {
         let mut order: Vec<usize> = (0..self.files.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.files[i].name));
         let hour_of = |i: usize| {
@@ -1526,13 +1610,12 @@ impl<'a> Listing<'a> {
                 .saturating_mul(HOUR_MS)
         };
         let files = restore_files(self.files);
-        let floor = self.record.floor_at(self.now).and_then(Newest::name);
         order.retain(|&i| {
             let name = self.files[i].name;
             // A waiting entry stays visible while its path is incomplete. Restore
             // selection still requires a complete path.
             (self.labels[i] == Some(RetainedBecause::Waiting)
-                || complete_restore_point(&files, name, floor))
+                || complete_restore_point(self.record, &files, name, self.now))
                 && !self.record.snapshot_removed(name.into(), self.now)
         });
         let folded = |i: &usize| self.labels[*i] == Some(RetainedBecause::Chain);
@@ -1571,6 +1654,7 @@ impl<'a> Listing<'a> {
             items,
             folded: hours,
             pending_forget,
+            forget_cleanup,
             restore: record
                 .last_restore
                 .as_ref()
@@ -1726,9 +1810,15 @@ async fn list(edge: &EdgeState, c: &Caller, id: StoreId, mut q: QueryMap) -> Ans
             .map_err(state_error)?;
     }
     texts.retain(|(n, _)| !gone.contains(n));
+    let now = edge.now();
+    let (live, locked) = if record.rebase.is_some_and(|w| w.overdue(now)) {
+        place.cleanup_context(record).await
+    } else {
+        (true, false)
+    };
     let mut list = Listing::new(edge, record, &files, &texts, &a)
         .await
-        .list(hour);
+        .list(hour, forget_cleanup(edge, record, now, live, locked).await?);
     if record.shared && a.person && hour.is_none() {
         let members = edge
             .inner()
@@ -1826,10 +1916,11 @@ async fn force_save(
     edge: &EdgeState,
     place: &dyn SnapshotPlace,
     id: StoreId,
-) -> Result<(), ApiError> {
+    verb: StoreVerb,
+) -> Result<Option<SnapshotName>, ApiError> {
     // A save is forced at most once a minute per store; with nothing unsaved the newest
     // snapshot already is the store.
-    let forced = place.unsaved(id).await?;
+    let forced = verb == StoreVerb::Compact || place.unsaved(id).await?;
     if forced {
         let now = edge.now();
         let last = edge
@@ -1849,13 +1940,18 @@ async fn force_save(
             .with_retry_after(seconds(wait)));
         }
     }
-    place.call(id, StoreVerb::Save).await?;
+    let captured = if verb == StoreVerb::Compact {
+        Some(place.compact(id).await?)
+    } else {
+        place.call(id, verb).await?;
+        None
+    };
     if forced && let Ok(mut m) = edge.inner().forced.lock() {
         let now = edge.now();
         m.retain(|_, t| now - *t < FORCED_SAVE_GAP_MS);
         m.insert(id, now);
     }
-    Ok(())
+    Ok(captured)
 }
 
 /// Snapshot now.
@@ -1882,7 +1978,8 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
         .map(|n| checked_text("note", n))
         .transpose()?;
     let place = edge.place()?;
-    force_save(edge, &*place, id).await?;
+    let verb = snapshot_verb(edge, body.full)?;
+    let captured = force_save(edge, &*place, id, verb).await?.map(Newest::from);
     let now = edge.now();
     let until = now.saturating_add(edge.retention_ms());
     let keeper = a.keeper(now);
@@ -1891,7 +1988,8 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
     let kept_max = edge.inner().config.kept_snapshots_per_store;
     // A keep made with the snapshot is in the app's changes; making one is not.
     let kept = |old: &StoreRecord, new: &StoreRecord| {
-        new.newest
+        captured
+            .or(new.newest)
             .and_then(Newest::name)
             .map(|n| mark_events(edge, Some(&a), n, old, new))
             .unwrap_or_default()
@@ -1904,9 +2002,16 @@ async fn take(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Snap
         kept,
         &[],
         |r, files| {
-            let newest = r
-                .newest
+            let newest = captured
+                .or(r.newest)
                 .ok_or_else(|| conflict("This store has no snapshot yet."))?;
+            if let Some(captured) = captured
+                && !files
+                    .iter()
+                    .any(|f| Some(f.name) == captured.name() && f.prev.is_none())
+            {
+                return Err(MarkRefused::StaleListing);
+            }
             let created = r.mark_of(newest, now).map_err(marks_full)?.kind != MarkKind::Manual;
             if created {
                 if by_key {
@@ -2049,11 +2154,7 @@ async fn change_marks(
     if kept.is_none() && deleted.is_none() {
         let files = place.files(record.id).await?;
         if record.snapshot_removed(name.into(), edge.now())
-            || !complete_restore_point(
-                &restore_files(&files),
-                name,
-                record.floor_at(edge.now()).and_then(Newest::name),
-            )
+            || !complete_restore_point(record, &restore_files(&files), name, edge.now())
         {
             return Err(no_snapshot());
         }
@@ -2072,11 +2173,7 @@ async fn change_marks(
         |old, new| mark_events(edge, Some(a), name, old, new),
         &[],
         |r, files| {
-            if !complete_restore_point(
-                &restore_files(files),
-                name,
-                r.floor_at(now).and_then(Newest::name),
-            ) {
+            if !complete_restore_point(r, &restore_files(files), name, now) {
                 return Err(no_snapshot().into());
             }
             if r.snapshot_removed(at, now) && (kept == Some(true) || deleted == Some(false)) {
@@ -2230,8 +2327,7 @@ async fn restore_to(
             let name: SnapshotName = s
                 .parse()
                 .map_err(|_| ApiError::invalid_argument("snapshot", "not a snapshot ID"))?;
-            let floor = record.floor_at(edge.now()).and_then(Newest::name);
-            (complete_restore_point(&restore_files(&files), name, floor)
+            (complete_restore_point(record, &restore_files(&files), name, edge.now())
                 && !record.snapshot_removed(name.into(), edge.now()))
             .then_some(name)
             .ok_or_else(no_snapshot)?
@@ -2272,12 +2368,16 @@ fn restore_files(files: &[SnapshotObject]) -> Vec<SnapshotFile> {
 /// A retained file may still be waiting for part of its path. Leave the checks on
 /// targets below the forget floor to the restore record.
 fn complete_restore_point(
+    record: &StoreRecord,
     files: &[SnapshotFile],
     target: SnapshotName,
-    floor: Option<SnapshotName>,
+    now: i64,
 ) -> bool {
-    path(files, target)
-        .is_some_and(|path| floor.is_none_or(|floor| target < floor || path[0].name >= floor))
+    let floor = record.floor_at(now).and_then(Newest::name);
+    path(files, target).is_some_and(|path| {
+        floor.is_none_or(|floor| target < floor || path[0].name >= floor)
+            && !record.snapshot_path_rejected(path.iter().map(|file| file.name))
+    })
 }
 
 /// The newest point at or before `at`.
@@ -2290,7 +2390,6 @@ fn pick_at(
 ) -> Result<SnapshotName, ApiError> {
     let labels = labels(record, files, retention_days, now);
     let paths = restore_files(files);
-    let floor = record.floor_at(now).and_then(Newest::name);
     let mut retained: Vec<&SnapshotObject> = files
         .iter()
         .zip(&labels)
@@ -2299,7 +2398,7 @@ fn pick_at(
         .collect();
     retained.sort_unstable_by_key(|o| (o.last_modified, o.name));
     let (before, after) = retained.split_at(retained.partition_point(|o| o.last_modified <= at));
-    let complete = |o: &&SnapshotObject| complete_restore_point(&paths, o.name, floor);
+    let complete = |o: &&SnapshotObject| complete_restore_point(record, &paths, o.name, now);
     if let Some(o) = before.iter().copied().rev().find(complete) {
         return Ok(o.name);
     }
@@ -2428,8 +2527,7 @@ async fn begin(
     };
     // Written first, then the listing: a removal that raced the request is seen here.
     let files = place.files(record.id).await?;
-    let floor = after.value.floor_at(now).and_then(Newest::name);
-    if !complete_restore_point(&restore_files(&files), target, floor) {
+    if !complete_restore_point(&after.value, &restore_files(&files), target, now) {
         return end(snapshot_gone()).await;
     }
     if undo_forgets && after.value.holds_forgotten(target.into()) {
@@ -2770,8 +2868,7 @@ async fn undo(edge: &EdgeState, c: &Caller, id: StoreId, q: QueryMap, body: Undo
         .and_then(Newest::name)
         .ok_or_else(|| conflict("Only the store's last finished restore can be undone."))?;
     let files = place.files(record.id).await?;
-    let floor = record.floor_at(edge.now()).and_then(Newest::name);
-    if !complete_restore_point(&restore_files(&files), before, floor) {
+    if !complete_restore_point(record, &restore_files(&files), before, edge.now()) {
         return Err(snapshot_gone());
     }
     begin(

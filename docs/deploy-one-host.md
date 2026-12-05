@@ -60,12 +60,12 @@ Every secret is a file in `./secrets`, mounted read-only into only the services 
 
 ## Your own bucket
 
-The bundled SeaweedFS is for trials: its internal interfaces have no sign-in, so it sits on a network of its own, `bucket`, which only the lifecycle task and `s3-gate` join. The router reaches the bundled bucket only through that gate, which refuses deletes and overwrites (`s3-gate.Caddyfile`), so the router's self-test finds that its key cannot delete. Only the lifecycle task deletes snapshots. A snapshot from before a forget waits 24 to 25 hours before it goes, so that a restore can undo the forget for a day; the bundled bucket keeps no old versions, so after that the delete is final. For real use:
+The bundled SeaweedFS is for trials: its internal interfaces have no sign-in, so it sits on a network of its own, `bucket`, which only the lifecycle task and `s3-gate` join. The router reaches the bundled bucket only through that gate, which refuses deletes and overwrites (`s3-gate.Caddyfile`), so the router's self-test finds that its key cannot delete. Only the lifecycle task deletes snapshots. The bundled bucket keeps current objects only. Older snapshots become eligible for deletion after the [undo window](operations.md#forgets). For real use:
 
 1. Point `[storage]` in `config.toml` at your S3-compatible bucket (`bucket`, `region`, `endpoint_url`, `force_path_style`).
 2. Remove the `KNOGGIN_STORAGE__ENDPOINT_URL` line from the router in `compose.yaml`, so that the router uses that bucket and not the gate.
 3. Give the router a key that can read, list and create objects but not delete them, in `secrets/s3_credentials`. Give the lifecycle task a key that can also delete, in `secrets/s3_credentials_lifecycle`. The router refuses to start with a key that can delete.
-4. A bucket-side undelete (versioning with an expiry for old versions) is optional: it adds its days to how long a forgotten memory or an erased store stays in the bucket. The bucket's own backups do the same for as long as they keep its objects.
+4. Bucket versioning and bucket-side backups can retain copies of forgotten memories or erased stores after the lifecycle task deletes the current objects.
 
    Knoggin thins snapshots by their restore paths. Leave current objects under `stores/` free of age-based expiration rules so a change file can still reach its full copy.
 5. Drop `local-s3` from `COMPOSE_PROFILES` in `.env`.
@@ -77,11 +77,11 @@ The bundled SeaweedFS is for trials: its internal interfaces have no sign-in, so
 docker compose pull && docker compose up -d
 ```
 
-Set the new image digest in `.env` first. On stop the router parks every user, so users see `unavailable` for about a minute; the next request starts a container of the new build. Do not skip a release whose notes say it changes the internal protocol.
+Set the new image digest in `.env` first. On stop the router parks user containers. Requests can see `unavailable` while the router restarts, and the next request starts a container of the new build. This server continues to save full snapshots for forgets. For separate database preparation and runtime identities, see [Startup with prepared state](operations.md#startup-with-prepared-state). Do not skip a release whose notes say it changes the internal protocol.
 
 ## Backups
 
-- **Snapshots** in the bucket are encrypted. The lifecycle task keeps the newest one, then one per 10 minutes for an hour, one per hour for a day, and one per day for `retention.days` (7) days. After a forget, every older snapshot goes 24 to 25 hours later, so a forgotten memory can be brought back by a restore for a day and then leaves the bucket.
+- **Snapshots** in the bucket are encrypted. The lifecycle task keeps the newest one, then one per 10 minutes for an hour, one per hour for a day, and one per day for `retention.days` (7) days. A forget gives older snapshots their own removal schedule. See [Forgets](operations.md#forgets).
 - **The database** is dumped every night to `./backups/knoggin-<weekday>.sql`. A dump shows only record keys (IDs and hashes), version numbers and expiry times; every document in it is sealed. Keep the folder private all the same, and copy it off the host.
 - **The keys:** keep copies of `secrets/master_key` and `secrets/state_key` away from the host. A dump without the state key, or a snapshot without the master key, is unreadable.
 

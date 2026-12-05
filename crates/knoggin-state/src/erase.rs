@@ -18,8 +18,8 @@ use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::lease_deletes;
 use crate::record::{
-    AbandonedRange, ForgetFields, Holder, Mark, Newest, PendingPurge, Restore, Slot, SnapshotGrant,
-    SnapshotWriter, thin_marks,
+    AbandonedRange, ForgetFields, FullCopyRequest, Holder, Mark, Newest, PendingPurge, RebaseDue,
+    Restore, Slot, SnapshotGrant, SnapshotWriter, thin_marks,
 };
 use crate::sessions::delete_session_pairs;
 use crate::stores::read_snapshot_grants;
@@ -79,6 +79,19 @@ pub struct ThinTarget {
     /// A restore that waits.
     #[serde(default)]
     pub restore: Option<Restore>,
+    /// A forget waiting for its full copy.
+    #[serde(default)]
+    pub rebase: Option<RebaseDue>,
+    /// The last time a router took the store's hourly clean-up alert.
+    #[serde(default)]
+    pub cleanup_alerted_ms: Option<i64>,
+    /// The operator's most recent full-copy request.
+    #[serde(default)]
+    pub full_copy_request: Option<FullCopyRequest>,
+    #[serde(default)]
+    shared: bool,
+    #[serde(default)]
+    isolated: bool,
     #[serde(default)]
     purge_below: Option<Newest>,
     #[serde(default)]
@@ -95,10 +108,21 @@ pub struct ThinTarget {
     grants: Vec<SnapshotGrant>,
     #[serde(default)]
     snapshot_writer: Option<SnapshotWriter>,
+    #[serde(skip)]
+    refused_snapshots: std::collections::BTreeSet<Newest>,
     deleted_at_ms: Option<i64>,
 }
 
 impl ThinTarget {
+    /// The routing slot of the store, including apps served in a separate container.
+    pub fn slot(&self) -> Slot {
+        if self.shared || self.isolated {
+            Slot::Store(self.store)
+        } else {
+            Slot::User(self.user)
+        }
+    }
+
     fn fields(&self) -> ForgetFields<'_> {
         ForgetFields {
             newest: self.newest,
@@ -107,6 +131,7 @@ impl ThinTarget {
             pending: &self.pending_purges,
             floor_again: self.floor_again,
             abandoned: &self.abandoned,
+            refused: &self.refused_snapshots,
         }
     }
 
@@ -160,6 +185,7 @@ impl ThinTarget {
                 && current.holder == self.holder
                 && current.grants == self.grants
                 && current.snapshot_writer == self.snapshot_writer
+                && current.refused_snapshots == self.refused_snapshots
         }))
     }
 
@@ -173,11 +199,15 @@ impl ThinTarget {
             return Ok(None);
         };
         let mut target: Self = marks(&item)?;
+        if target.deleted_at_ms.is_some() {
+            return Ok(None);
+        }
+        target.refused_snapshots = crate::cleanup::rejected_changes(db, target.store).await?;
         if let Some((holder, writer)) = target.holder.zip(target.snapshot_writer.as_ref()) {
             target.grants = read_snapshot_grants(db, target.store, holder, writer.first).await?;
         }
 
-        Ok(target.deleted_at_ms.is_none().then_some(target))
+        Ok(Some(target))
     }
 }
 
@@ -206,6 +236,18 @@ pub async fn thin_targets(db: &dyn StateDb) -> Result<Vec<ThinTarget>, StateErro
             _ => return Ok(out),
         }
     }
+}
+
+/// Store IDs to re-read through the current ownership index before maintenance.
+pub async fn maintenance_store_ids(db: &dyn StateDb) -> Result<Vec<StoreId>, StateError> {
+    let mut ids: Vec<_> = thin_targets(db)
+        .await?
+        .into_iter()
+        .map(|r| r.store)
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
 }
 
 #[derive(Deserialize)]

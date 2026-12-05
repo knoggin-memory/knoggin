@@ -35,6 +35,12 @@ pub mod paths {
     pub const STATUS: &str = "/internal/v1/status";
     /// `POST` [`super::StoreCall`]; answers [`super::StoreCallAnswer`].
     pub const STORE: &str = "/internal/v1/store";
+    /// `GET` for one admission on this worker. 200 means active, 204 means settled.
+    pub(crate) const SYSTEM_JOB: &str = "/internal/v1/system-jobs/{job}/{store}";
+
+    pub(crate) fn system_job(job: uuid::Uuid, store: knoggin_core::StoreId) -> String {
+        format!("/internal/v1/system-jobs/{job}/{store}")
+    }
     /// The value of `Knoggin-Internal-Status` on the 503 of a parking container.
     pub const PARKING: &str = "parking";
 }

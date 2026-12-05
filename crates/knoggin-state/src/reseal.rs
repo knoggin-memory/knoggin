@@ -128,6 +128,7 @@ const TABLE: &[Row] = &[
     row("active-leases", "{}", Action::Rewrite),
     row("containers", "Container", Action::Rewrite),
     row("leader", "Leader", Action::Drop),
+    meta(keys::SYSTEM_JOBS, "SystemJobs", Action::Rewrite),
     meta(keys::ROLLOUT, "Rollout", Action::Rewrite),
     meta(keys::PROVIDER_EVENTS, "ProviderCursor", Action::Rewrite),
     meta(keys::FIELD_KEY, "FieldKeyRecord", Action::Last),

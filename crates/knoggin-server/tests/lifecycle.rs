@@ -349,7 +349,7 @@ async fn forgotten(w: &World) -> (UserId, StoreId, Vec<String>) {
     w.stores
         .update(user, store, |r| {
             r.newest = Some(at(1, 6));
-            r.note_forget(at(1, 6), 1, now);
+            r.note_forget(at(1, 6), 1, now, true);
             Ok::<_, StateError>(())
         })
         .await

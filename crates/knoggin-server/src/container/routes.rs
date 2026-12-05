@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, HttpBody};
-use axum::extract::{Query, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -58,6 +58,7 @@ pub(super) fn app(shared: Arc<Shared>) -> Router {
         .route(paths::PARK, post(park))
         .route(paths::STATUS, get(status))
         .route(paths::STORE, post(store_call))
+        .route(paths::SYSTEM_JOB, get(system_job))
         .route_layer(middleware::from_fn_with_state(shared.clone(), router_call));
     Router::new()
         .route(paths::HELLO, get(hello))
@@ -195,6 +196,11 @@ async fn claim(State(s): S, body: Body) -> Response {
         idle,
         body_bytes: settings.limits.body_bytes,
     });
+    let mut phase = lock(&s.phase);
+    if *phase == Phase::Parking {
+        claim.host.shutdown();
+        return parking();
+    }
     if let Err(extra) = s.claim.set(claim) {
         // Another claim won the race.
         extra.host.shutdown();
@@ -204,7 +210,7 @@ async fn claim(State(s): S, body: Body) -> Response {
     // that waited in the pool longer than `idleSeconds` must not park before the request
     // it was claimed for arrives.
     crate::lock(&s.activity).last = tokio::time::Instant::now();
-    s.set_phase(Phase::Claimed);
+    *phase = Phase::Claimed;
     s.wake.notify_one();
     tracing::info!(
         container_id = %s.env.container_id,
@@ -229,9 +235,24 @@ async fn park(State(s): S, body: Body) -> Response {
     StatusCode::ACCEPTED.into_response()
 }
 
-/// The store call: one verb on one store of the claim, which nothing else in the
-/// container waits for. `compact` opens the store: every save writes a full copy.
-async fn store_call(State(s): S, body: Body) -> Response {
+#[derive(Deserialize)]
+struct StoreCallQuery {
+    job: Option<Uuid>,
+    request: Option<Uuid>,
+    #[serde(default)]
+    cold: bool,
+}
+
+async fn system_job(State(s): S, Path((job, store)): Path<(Uuid, StoreId)>) -> StatusCode {
+    match lock(&s.activity).jobs.get(&job) {
+        Some(&active) if active == store => StatusCode::OK,
+        Some(_) => StatusCode::CONFLICT,
+        None => StatusCode::NO_CONTENT,
+    }
+}
+
+/// The store call: one verb on one store of the claim.
+async fn store_call(State(s): S, Query(query): Query<StoreCallQuery>, body: Body) -> Response {
     let call: StoreCall = match json_body(body).await {
         Ok(c) => c,
         Err(e) => return e.into_response(),
@@ -255,34 +276,108 @@ async fn store_call(State(s): S, body: Body) -> Response {
     let host = &claim.host;
     let id = call.store_id;
     let (saved, state) = match call.verb {
-        StoreVerb::Save => {
-            let state = if host.is_open(id) {
-                StoreCallState::Open
-            } else {
-                StoreCallState::Closed
-            };
-            (host.save(id).await, state)
-        }
-        StoreVerb::Close => (host.close(id).await, StoreCallState::Closed),
-        StoreVerb::Open | StoreVerb::Compact => {
-            // A restore opens the store: why it could not be opened before (an unreadable
-            // or too large snapshot) may not hold for the snapshot the restore loads.
-            if call.verb == StoreVerb::Open {
-                host.clear_lock(id);
+        StoreVerb::Save | StoreVerb::Close => {
+            let _guard = s.begin();
+            if s.phase() == Phase::Parking {
+                return parking();
             }
-            return match host.open(id).await {
-                Ok(committed) => json(&answer(StoreCallState::Open, committed, None)),
-                Err(e) => match host.lock_of(id) {
-                    Some(reason) => json(&answer(StoreCallState::Locked, None, Some(reason))),
-                    None => e.into_response(),
-                },
+            let mut cut = s.cut.subscribe();
+            tokio::select! {
+                biased;
+                _ = cut.wait_for(|c| *c) => return parking(),
+                result = async {
+                    if call.verb == StoreVerb::Close {
+                        return (host.close(id).await, StoreCallState::Closed);
+                    }
+                    let state = if host.is_open(id) {
+                        StoreCallState::Open
+                    } else {
+                        StoreCallState::Closed
+                    };
+                    (host.save(id).await, state)
+                } => result,
+            }
+        }
+        StoreVerb::Open | StoreVerb::Compact => {
+            if query.job.is_none() && (query.request.is_some() || query.cold) {
+                return ApiError::unavailable(2).into_response();
+            }
+            let Some(guard) = s.begin_maintenance(query.job, id) else {
+                return ApiError::unavailable(2).into_response();
             };
+            // Even an ordinary open can outlive its request. Count it before checking for
+            // parking. A job ID also requires an admission from the broker.
+            if s.phase() == Phase::Parking {
+                return parking();
+            }
+            // Keep the operation and its activity guard alive if the router disconnects.
+            return tokio::spawn(async move {
+                let _guard = guard;
+                open_or_compact(&s, &claim, call, query).await
+            })
+            .await
+            .unwrap_or_else(|e| ApiError::from_join(&e).into_response());
         }
     };
     match saved {
         Ok(committed) => json(&answer(state, committed, None)),
         // The storage allowance and the upload budget answer as such: the caller says why.
         Err(e) => host.save_error(id, e).await.into_response(),
+    }
+}
+
+async fn open_or_compact(
+    s: &Shared,
+    claim: &Claim,
+    call: StoreCall,
+    query: StoreCallQuery,
+) -> Response {
+    use crate::broker::api::paths::{system_job_finished, system_job_start};
+    use knoggin_http::host::BackendError;
+
+    let id = call.store_id;
+    if let Some(job) = query.job
+        && s.link
+            .call(
+                claim.slot,
+                &system_job_start(job, id),
+                Vec::new(),
+                BackendError::Unavailable,
+            )
+            .await
+            .is_err()
+    {
+        return ApiError::unavailable(2).into_response();
+    }
+    let host = &claim.host;
+    // The snapshot a restore loads may be readable even if the previous one was locked.
+    if call.verb == StoreVerb::Open {
+        host.clear_lock(id);
+    }
+    let opened = match (call.verb, query.cold, query.job) {
+        (StoreVerb::Compact, true, Some(_)) => host.compact_if_cold(id).await,
+        (StoreVerb::Compact, false, Some(_)) => host.compact_for(id, query.request).await.map(Some),
+        _ => host.open(id).await,
+    };
+    if let Some(job) = query.job
+        && s.link
+            .call(
+                claim.slot,
+                &system_job_finished(job),
+                Vec::new(),
+                BackendError::Unavailable,
+            )
+            .await
+            .is_err()
+    {
+        tracing::debug!(job_id = %job, "the system job completion could not be reported");
+    }
+    match opened {
+        Ok(committed) => json(&answer(StoreCallState::Open, committed, None)),
+        Err(e) => match host.lock_of(id) {
+            Some(reason) => json(&answer(StoreCallState::Locked, None, Some(reason))),
+            None => e.into_response(),
+        },
     }
 }
 
@@ -310,6 +405,7 @@ async fn status(State(s): S, Query(query): Query<StatusQuery>) -> Response {
     let claim = s.claim.get();
     if let (Some(claim), Some(id)) = (claim, query.store)
         && let Ok(id) = Uuid::parse_str(&id)
+        && *lock(&s.phase) != Phase::Parking
     {
         // Retries a stale lock in the background; not waited for.
         claim.host.store_status(StoreId::from_uuid(id));

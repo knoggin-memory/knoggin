@@ -51,6 +51,7 @@ pub fn timings() -> ServeTimings {
     ServeTimings {
         drain: Duration::from_millis(500),
         park_retry: Duration::from_millis(500),
+        ..ServeTimings::default()
     }
 }
 
@@ -126,7 +127,10 @@ impl Deployment {
 
     /// The same, whose launcher starts containers of `build`.
     pub async fn with_build(oauth: bool, build: &str) -> Self {
-        let clock = system_clock();
+        Self::with_clock(oauth, build, system_clock()).await
+    }
+
+    pub async fn with_clock(oauth: bool, build: &str, clock: Clock) -> Self {
         let flaky = FlakyDb::new(Arc::new(LocalFileDb::in_memory(clock.clone())));
         let db: Arc<dyn StateDb> = flaky.clone();
         let storage = Arc::new(MemoryStorage::start(clock.clone()).await.unwrap());
@@ -342,6 +346,8 @@ impl Deployment {
             public: public_addr,
         });
         let start = RouterStart {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
+            initialized_fields: None,
             edge,
             settings,
             one_host,
@@ -395,6 +401,7 @@ impl Deployment {
             .await
             .unwrap();
         let mut config = FleetConfig {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
             router_id: Uuid::now_v7(),
             build: BuildInfo::new(build),
             spec: if one_host {
@@ -515,6 +522,27 @@ pub async fn json(r: reqwest::Response) -> (u16, Value) {
     let status = r.status().as_u16();
     let text = r.text().await.unwrap();
     (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+/// Waits for the fixture's vectors so the next save holds all of their bookkeeping.
+pub async fn settle_embeddings(d: &Deployment, fleet: &Fleet, slot: Slot, store: StoreId) {
+    let id = d.lease_of(slot).await.container_id.unwrap();
+    let c = d.containers().get(id).await.unwrap().unwrap().value;
+    let limit = Duration::from_secs(20);
+    assert!(
+        eventually(limit, || async {
+            fleet
+                .status(id, peer(&c), Some(store), limit)
+                .await
+                .is_some_and(|s| {
+                    s.stores
+                        .iter()
+                        .any(|r| r.store_id == store && r.pending_embeddings == 0)
+                })
+        })
+        .await,
+        "the fixture's embeddings did not finish"
+    );
 }
 
 /// Saves one memory with `auth` (a bearer value, or none); the status and answer.

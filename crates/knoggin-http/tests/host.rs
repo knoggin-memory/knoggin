@@ -1200,6 +1200,7 @@ async fn a_forget_keeps_older_snapshot_files_for_a_day() {
     let env = Env::new(false).await;
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     let undo = forgotten_marker(&env, &ctx, 3).await;
+    env.t.backend.thin_all(env.t.clock.now()).await;
     let files = snapshot_files(&env);
     // The file from before the forget is the undo point; the file older than it goes now,
     // and so do the later saves the windows do not keep: the forget's own snapshot stays
@@ -1220,9 +1221,10 @@ async fn a_forget_removes_older_snapshot_files_after_a_day() {
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     let undo = forgotten_marker(&env, &ctx, 0).await;
     env.t.clock.advance(25 * HOUR_MS);
-    // The next save thins by the record: nothing from before the forget is left.
+    // The minute pass thins by the record: nothing from before the forget is left.
     save(&env, &ctx, "a day later").await;
     assert!(env.t.host.save_all().await.is_empty());
+    env.t.backend.thin_all(env.t.clock.now()).await;
     let files = snapshot_files(&env);
     assert!(!files.contains(&undo), "{files:?}");
     assert!(!files.is_empty());
@@ -1545,6 +1547,300 @@ async fn chain_env(base_records: u32) -> (Env, SnapshotName) {
     (env, base)
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_forget_in_fifteen_thousand_memories_writes_kilobytes_and_compacts_on_both_timers() {
+    use knoggin_core::snapshot::WRITE_CONTENT_FORMAT;
+    use knoggin_core::transfer::{ImportOutcome, OnConflict};
+    use knoggin_core::{MemoryId, Store, Timestamp};
+    use knoggin_crypto::container::Header;
+    use tokio::time::{advance, timeout};
+
+    let mut config = fake_config();
+    config.timing.quiet = Duration::from_secs(3600);
+    config.timing.longest = config.timing.quiet;
+    let model = config.model.clone();
+    let env = Env::with_config(config, false).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let now = Timestamp::from_millis(env.t.clock.now());
+    let store = env.t.store;
+    let name = SnapshotName::new(1, 1).unwrap();
+    let mut seed = Store::create(store, model, now);
+    let text = "x".repeat(1024);
+    let mut ids = Vec::new();
+    for i in 0..15_000 {
+        let id = MemoryId::from_uuid(uuid::Uuid::from_u128(i + 1));
+        // Import preserves the shape of an existing store. Saving all the fixtures in
+        // one timestamp would give the oldest IDs thousands of automatic temporal edges.
+        let memory = serde_json::from_value(json!({
+            "type": "memory", "id": id, "namespace": "default", "createdAt": now,
+            "summary": "seed memory", "fullText": text, "phase": "full",
+        }))
+        .unwrap();
+        assert_eq!(
+            seed.import_record(memory, OnConflict::Error, now).unwrap(),
+            ImportOutcome::Imported
+        );
+        if i < 22 {
+            ids.push(id);
+        }
+    }
+    assert_eq!(seed.summary().memory_count, 15_000);
+    let (key, wrapped) = env
+        .t
+        .keys
+        .generate(knoggin_crypto::KeyScope {
+            store,
+            generation: 1,
+        })
+        .await
+        .unwrap();
+    let header = Header::new(
+        store,
+        1,
+        1,
+        now.millis() as u64,
+        WRITE_CONTENT_FORMAT,
+        wrapped,
+    );
+    let bytes = knoggin_crypto::testing::seal_to_vec(header, key, seed.encode_full().0);
+    assert!(bytes.len() > 12 * 1024 * 1024);
+    let dir = env.t.backend.store_dir(store);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name.file_name()), bytes).unwrap();
+    drop(seed);
+    env.t.host.open(store).await.unwrap();
+
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(ids[0]), None)
+        .await
+        .unwrap();
+    let first = env.counting.saves.lock().unwrap()[0];
+    assert_eq!(first.2.prev, Some(name));
+    let bytes = std::fs::metadata(dir.join(first.2.file_name()))
+        .unwrap()
+        .len();
+    eprintln!("First forget in a 15,000-memory store wrote {bytes} bytes");
+    assert!(bytes < 4 * 1024, "the forget uploaded {bytes} bytes");
+    let record = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(record.forget_epoch, 1);
+    assert_eq!(record.newest, Some(first.2.name.into()));
+    assert_eq!(record.pending_purges[0].due_ms, None);
+    assert!(record.rebase.is_some());
+    env.counting.save_finished.notified().await;
+    advance(Duration::from_millis(29_999)).await;
+    assert_eq!(env.counting.count(), 1);
+    advance(Duration::from_millis(1)).await;
+    timeout(
+        Duration::from_secs(1),
+        env.counting.save_finished.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env.counting.count(), 2);
+    assert_eq!(env.counting.saves.lock().unwrap()[1].2.prev, None);
+    assert!(env.counting.times()[1] - first.0 <= Duration::from_millis(30_001));
+    let armed = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert!(armed.rebase.is_none());
+    assert!(armed.pending_purges[0].due_ms.is_some());
+
+    let first_forget = Instant::now();
+    for (i, id) in ids[1..].iter().enumerate() {
+        if i != 0 {
+            advance(Duration::from_secs(29)).await;
+        }
+        env.t
+            .host
+            .forget_memory(&ctx, forget_req(*id), None)
+            .await
+            .unwrap();
+        assert_eq!(env.counting.count(), 3 + i);
+        assert!(
+            env.counting
+                .saves
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .2
+                .prev
+                .is_some()
+        );
+        env.counting.save_finished.notified().await;
+    }
+    advance(Duration::from_millis(599_999).saturating_sub(first_forget.elapsed())).await;
+    assert_eq!(env.counting.count(), 23);
+    advance(Duration::from_millis(1)).await;
+    timeout(
+        Duration::from_secs(1),
+        env.counting.save_finished.notified(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(env.counting.count(), 24);
+    assert!(env.counting.saves.lock().unwrap()[23].2.prev.is_none());
+    assert!(env.counting.times()[23] - first_forget <= Duration::from_millis(600_001));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daemons_minute_pass_recovers_a_crash_and_purges_the_old_chain_when_due() {
+    let (env, base) = chain_env(26).await;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let id = save(&env, &ctx, "the forgotten marker").await;
+    let before = env.t.host.save(env.t.store).await.unwrap().unwrap();
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(id), None)
+        .await
+        .unwrap();
+    let change = env.counting.saves.lock().unwrap().last().unwrap().2;
+    assert_eq!(change.prev, Some(before));
+    let r = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(r.pending_purges[0].due_ms, None);
+    env.t.host.shutdown();
+
+    env.t.clock.advance(60_000);
+    let restarted = restarted_host(&env);
+    env.t.backend.maintain(env.t.clock.now(), &restarted).await;
+    let r = env.t.stores.get(env.t.store).await.unwrap().unwrap().value;
+    assert_eq!(r.rebase, None);
+    let purge = r.pending_purges[0];
+    assert_eq!(purge.first, change.name.into());
+    assert_eq!(purge.below, r.newest.unwrap());
+    assert!(r.newest.unwrap() > change.name.into());
+    let file = purge.below.name().unwrap();
+    assert!(!file_holds(&env, file, "the forgotten marker"));
+    let due = purge.due_ms.unwrap();
+    assert!(due > env.t.clock.now() + 24 * HOUR_MS);
+    env.t.backend.thin_all(due - 1).await;
+    assert!(snapshot_files(&env).contains(&base));
+    env.t.backend.thin_all(due).await;
+    assert_eq!(snapshot_files(&env), [file]);
+    assert_eq!(
+        std::fs::read_dir(env.t.backend.store_dir(env.t.store))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_small_forget_checks_current_sibling_and_kept_usage_after_ack() {
+    use knoggin_core::{Sensitive, StoreId};
+    use knoggin_state::{NewStore, StateError};
+
+    let (env, _) = chain_env(26).await;
+    let store = env.t.store;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let marker = save(&env, &ctx, "low-cost forget").await;
+    let parent = env.t.host.save(store).await.unwrap().unwrap();
+    env.t.host.close(store).await.unwrap();
+    env.t.backend.flush_store(store).await.unwrap();
+    let path = env
+        .t
+        .stores
+        .get(store)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .snapshot_bytes;
+    let sibling = StoreId::from_uuid(uuid::Uuid::now_v7());
+    env.t
+        .stores
+        .create_app(
+            env.t.user,
+            NewStore {
+                id: sibling,
+                name: Sensitive::new("sibling".into()),
+            },
+            env.t.clock.now(),
+        )
+        .await
+        .unwrap();
+    // The opened store has no fresh allowance sample when its sibling grows.
+    let sibling_bytes = 2_000_000;
+    let kept = 1_000_000;
+    env.t
+        .backend
+        .set_quota(Some(path + sibling_bytes + kept + 1));
+    env.t.host.open(store).await.unwrap();
+    env.t
+        .stores
+        .update(env.t.user, sibling, |r| {
+            r.snapshot_bytes = sibling_bytes;
+            r.kept_bytes = kept;
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    env.counting.fail_full.store(true, Ordering::SeqCst);
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(marker), None)
+        .await
+        .unwrap();
+    let waiting = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert!(waiting.rebase.is_some());
+    assert_eq!(
+        env.counting.saves.lock().unwrap().last().unwrap().2.prev,
+        Some(parent)
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while env.counting.failures.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(env.counting.reserves.lock().unwrap().contains(&0));
+
+    env.counting.fail_full.store(false, Ordering::SeqCst);
+    env.t.host.save(store).await.unwrap();
+    let clean = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(clean.rebase, None);
+    assert!(clean.pending_purges[0].due_ms.is_some());
+}
+
+#[tokio::test]
+async fn close_compacts_when_an_ordinary_change_does_not_fit() {
+    use knoggin_http::host::BackendError;
+
+    let (env, _) = chain_env(26).await;
+    let store = env.t.store;
+    let ctx = env.t.ctx(Permissions::READ_WRITE);
+    let marker = save(&env, &ctx, "a marker to forget").await;
+    env.t.host.save(store).await.unwrap();
+    env.t
+        .host
+        .forget_memory(&ctx, forget_req(marker), None)
+        .await
+        .unwrap();
+    let waiting = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert!(waiting.rebase.is_some());
+    save(&env, &ctx, "buffered change").await;
+    let expected = exported_records(&env.t.host, &ctx).await;
+
+    *env.counting.fail_with.lock().unwrap() = BackendError::OverQuota;
+    env.counting.fail_next.store(1, Ordering::SeqCst);
+    let full = env.t.host.close(store).await.unwrap().unwrap();
+    assert_eq!(env.counting.failures.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        env.counting.saves.lock().unwrap().last().unwrap().2,
+        SnapshotFile {
+            name: full,
+            prev: None
+        }
+    );
+    let done = env.t.stores.get(store).await.unwrap().unwrap().value;
+    assert_eq!(done.rebase, None);
+    assert_eq!(done.pending_purges[0].below, full.into());
+    assert_eq!(
+        exported_records(&restarted_host(&env), &ctx).await,
+        expected
+    );
+}
+
 async fn append_change(env: &Env, prev: SnapshotName, summary: &str) -> SnapshotFile {
     save(env, &env.t.ctx(Permissions::READ_WRITE), summary).await;
     let name = env.t.host.save(env.t.store).await.unwrap().unwrap();
@@ -1604,7 +1900,8 @@ async fn a_full_copy_and_changes_reopen_equal_after_a_crash_before_record_flush(
 
 #[tokio::test]
 async fn a_cold_restore_can_undo_to_a_change_saved_before_the_record_flush() {
-    let (env, base) = chain_env(26).await;
+    // Leave room for the forget itself and both of the changes after it.
+    let (env, base) = chain_env(40).await;
     let store = env.t.store;
     let ctx = env.t.ctx(Permissions::READ_WRITE);
     let forgotten = save(&env, &ctx, "before forgetting").await;

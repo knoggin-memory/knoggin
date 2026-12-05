@@ -141,13 +141,16 @@ export function restoreFailed(reason: string | null): string {
 
 /** Why the clean-up after a forget is delayed (`forgetCleanup.reason`). */
 export function cleanupDelayed(reason: string | null): string {
+  const delayed = 'Clean-up after a forget is delayed.';
+  if (reason === 'waiting_for_store') {
+    return `${delayed} The store is closed. The undo window starts when the full copy is saved. Older snapshots become eligible for removal when the window ends.`;
+  }
   const why: Record<string, string> = {
     upload_budget: 'This server has used its upload allowance for this hour.',
     storage_unavailable: 'Snapshot storage cannot be reached.',
     store_locked: 'This store cannot be opened.',
-    waiting_for_store: 'The store is closed. Knoggin opens it within the hour to finish.',
   };
-  return `Clean-up after a forget is delayed. ${why[reason ?? ''] ?? 'Knoggin keeps trying.'} Older snapshots still hold the forgotten memory until it finishes.`;
+  return `${delayed} ${why[reason ?? ''] ?? 'Knoggin keeps trying.'} Older snapshots still hold the forgotten memory until it finishes.`;
 }
 
 /** A sentence whose odd parts are names, shown in italics. Joined, it is the plain text. */
@@ -166,8 +169,10 @@ export const SNAPSHOTS = {
       ? ['Restored to ', name, ` (${time}) by ${who}. What was saved after that point is in the snapshot `, before.name, ` until ${before.until}.`]
       : ['Restored to ', name, ` (${time}) by ${who}.`],
   expired: (name: string): Named => ['The restore to ', name, ' was dropped because that snapshot was removed first. The store is unchanged.'],
-  forgetWaiting: (at: string | null, removes: string) =>
-    `A memory was forgotten ${at ? `on ${at}` : 'recently'}. Snapshots from before then are removed on ${removes}, kept ones too. Restoring one before then brings the forgotten memory back.`,
+  forgetWaiting: (at: string | null, removes: string | null) =>
+    `A memory was forgotten ${at ? `on ${at}` : 'recently'}. ${removes
+      ? `Snapshots from before then are removed on ${removes}, kept ones too. Restoring one before then brings the forgotten memory back.`
+      : 'After a new snapshot is saved, older snapshots stay for the undo window, kept ones too. Restoring an older snapshot brings the forgotten memory back.'}`,
   manualLimit: (max: number, date: string) => `This store already has ${max} manual snapshots. Delete one, or wait until ${date} when the oldest expires.`,
   unchanged: (name: string): Named => ['Nothing has changed since ', name, '. No new snapshot was made.'],
   stopKeeping: (time: string) => `Nothing else holds this snapshot. It will be removed on ${time}. You can keep it again until then.`,

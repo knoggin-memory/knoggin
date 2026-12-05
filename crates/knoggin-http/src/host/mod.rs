@@ -211,6 +211,8 @@ struct Timers {
     bookkeeping_first: Option<Instant>,
     /// When a forget began to wait: save now (a failed snapshot's retry wait still holds).
     urgent: Option<Instant>,
+    /// The separate deadline for compacting already committed forgets.
+    forget_full: Option<Instant>,
 }
 
 /// How far the saved snapshots of an open store reach, for the forgets that wait on them.
@@ -230,6 +232,7 @@ struct SaveState {
     restored: Option<RestoreRef>,
     chain: Option<SavedChain>,
     rebase: bool,
+    forget_wait: Option<schedule::ForgetWait>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -685,7 +688,11 @@ impl StoreHost {
     }
 
     async fn open_store(&self, id: StoreId) -> Result<Arc<OpenStore>, ApiError> {
-        let mut state = self.start_open(id)?.state.clone();
+        Self::finish_open(self.start_open(id)?).await
+    }
+
+    async fn finish_open(entry: Arc<Entry>) -> Result<Arc<OpenStore>, ApiError> {
+        let mut state = entry.state.clone();
         let loaded = state
             .wait_for(Option::is_some)
             .await
@@ -705,6 +712,11 @@ impl StoreHost {
 
     /// The store's entry, starting its load when there is none.
     fn start_open(&self, id: StoreId) -> Result<Arc<Entry>, ApiError> {
+        self.start_open_if(id, false)?
+            .ok_or_else(ApiError::internal)
+    }
+
+    fn start_open_if(&self, id: StoreId, only_cold: bool) -> Result<Option<Arc<Entry>>, ApiError> {
         if self.closing.load(Ordering::Relaxed) {
             return Err(ApiError::unavailable(2));
         }
@@ -713,7 +725,7 @@ impl StoreHost {
         }
         let mut entries = lock(&self.entries);
         if let Some(entry) = entries.get(&id) {
-            return Ok(entry.clone());
+            return Ok((!only_cold).then(|| entry.clone()));
         }
         let host = self.me.upgrade().ok_or_else(|| ApiError::unavailable(2))?;
         let (tx, state) = watch::channel(None);
@@ -735,7 +747,7 @@ impl StoreHost {
             tx.send_replace(Some(result));
         });
         self.own(task);
-        Ok(entry)
+        Ok(Some(entry))
     }
 
     /// Keeps a spawned task's handle, so that `shutdown` can stop it.
@@ -928,6 +940,7 @@ impl StoreHost {
                 restored,
                 chain,
                 rebase,
+                forget_wait: None,
             }),
             saved: Mutex::new(saved),
             current: Mutex::new(current),
@@ -1320,7 +1333,7 @@ impl StoreHost {
     }
 
     // The store call's verbs on one store (the router's on a server, the daemon's
-    // locally): `save`, `close` and `open`. Nothing else in the host pauses.
+    // locally): `save`, `close`, `open` and `compact`. Nothing else in the host pauses.
 
     /// Saves one open store now if it has unsaved changes and waits for the commit; a store
     /// that is not open is left alone. A load in flight is waited for first. Returns the
@@ -1350,6 +1363,38 @@ impl StoreHost {
     /// `store_locked` (`lock_of` says why).
     pub async fn open(&self, id: StoreId) -> Result<Option<SnapshotName>, ApiError> {
         Ok(self.open_store(id).await?.committed())
+    }
+
+    /// Opens one store and waits for its full copy. A clean standalone copy can be reused.
+    pub async fn compact(&self, id: StoreId) -> Result<SnapshotName, ApiError> {
+        self.compact_for(id, None).await
+    }
+
+    /// Writes a full copy and records the proof for an explicit hosted request while
+    /// the save lock still protects the selected point.
+    pub async fn compact_for(
+        &self,
+        id: StoreId,
+        request: Option<Uuid>,
+    ) -> Result<SnapshotName, ApiError> {
+        let open = self.open_store(id).await?;
+        match schedule::compact(self, &open, request).await {
+            Ok(name) => Ok(name),
+            Err(e) => Err(self.save_error(id, e).await),
+        }
+    }
+
+    /// Starts maintenance only if the store has no open or opening entry. If a
+    /// regular request won the open race, its store timer owns cleanup.
+    pub async fn compact_if_cold(&self, id: StoreId) -> Result<Option<SnapshotName>, ApiError> {
+        let Some(entry) = self.start_open_if(id, true)? else {
+            return Ok(None);
+        };
+        let open = Self::finish_open(entry).await?;
+        match schedule::compact(self, &open, None).await {
+            Ok(name) => Ok(Some(name)),
+            Err(e) => Err(self.save_error(id, e).await),
+        }
     }
 
     /// The open store once its load in flight, if any, has ended; `None` when it is not
@@ -1434,15 +1479,38 @@ impl StoreHost {
     pub async fn save_all(&self) -> Vec<(StoreId, BackendError)> {
         let mut failed = Vec::new();
         for open in self.open_list() {
-            match schedule::final_snapshot(self, &open).await {
-                Ok(()) => {}
-                Err(BackendError::OverQuota) if self.only_bookkeeping_unsaved(&open) => {
-                    self.drop_open(&open);
-                }
-                Err(e) => failed.push((open.id, e)),
+            if let Err(e) = self.save_for_exit(&open).await {
+                failed.push((open.id, e));
             }
         }
         failed
+    }
+
+    /// Saves the stores already open, independently retrying each failed save with
+    /// backoff. The caller bounds the time available and can take another pass for
+    /// stores that were still loading.
+    pub async fn save_all_retrying(&self) {
+        futures_util::future::join_all(self.open_list().into_iter().map(|open| async move {
+            let mut pause = Duration::from_secs(1);
+            while !matches!(
+                self.save_for_exit(&open).await,
+                Ok(()) | Err(BackendError::Deleted)
+            ) {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(60));
+            }
+        }))
+        .await;
+    }
+
+    async fn save_for_exit(&self, open: &Arc<OpenStore>) -> Result<(), BackendError> {
+        match schedule::final_snapshot(self, open).await {
+            Err(BackendError::OverQuota) if self.only_bookkeeping_unsaved(open) => {
+                self.drop_open(open);
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     /// Stops taking requests and stops every task the host started. Call `save_all`

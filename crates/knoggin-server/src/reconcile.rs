@@ -2,7 +2,7 @@
 //! The reconcile loop: one router at a time leads,
 //! through the record `leader/reconcile`, taken when absent or expired or when this
 //! router's build is newer than the holder's, and renewed every 10 seconds. Every 30
-//! seconds the leader runs one pass of fourteen steps, each safe to repeat, and then, with
+//! seconds the leader runs one pass of fifteen steps, each safe to repeat, and then, with
 //! a WorkOS API key, the identity provider's event sync. When the launcher cannot be
 //! reached, the steps that need it are skipped.
 
@@ -12,10 +12,15 @@ use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream;
+use knoggin_core::StoreId;
+use knoggin_core::snapshot::HOUR_MS;
 use knoggin_http::edge::EdgeState;
 use knoggin_http::edge::snapshots::drive_waiting_restores;
+use knoggin_http::error::Code;
+use knoggin_state::erase::maintenance_store_ids;
 use knoggin_state::record::{
-    Container, ContainerState, Leader, Lease, LeaseState, ParkReason, Slot, StopReason,
+    CleanupReason, Container, ContainerState, FullCopyResult, Leader, Lease, LeaseState,
+    ParkReason, Slot, StopReason,
 };
 use knoggin_state::{Cond, StateError, Versioned};
 use tokio::task::JoinHandle;
@@ -23,8 +28,11 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 use crate::launcher::{BuildInfo, ContainerInfo};
-use crate::lease::{Caller, Fleet, peer_of, reason_str, runs};
-use crate::link::api::{ContainerPhase, Counters};
+use crate::lease::{
+    Caller, Fleet, STORE_CALL_UNANSWERED, SYSTEM_JOB_BUSY, SYSTEM_JOBS, StoreCallFailed, peer_of,
+    reason_str, runs,
+};
+use crate::link::api::{ContainerPhase, Counters, StoreCallState, StoreVerb};
 use crate::provider_events::ProviderEvents;
 use crate::rollout::batch;
 use crate::storage::names;
@@ -84,6 +92,8 @@ pub struct Reconciler {
     counters: Option<JoinHandle<()>>,
     /// When step 14 last looked for undone hand-overs.
     repaired_ms: Option<i64>,
+    full_copy_scan_ms: Option<i64>,
+    full_copy_jobs_ms: Option<i64>,
 }
 
 impl Drop for Reconciler {
@@ -96,6 +106,10 @@ impl Drop for Reconciler {
 
 /// How often the leader looks for restores that still wait.
 const RESTORES_EVERY: Duration = Duration::from_secs(5 * 60);
+
+fn clear_full_copy_gauge() {
+    metrics::gauge!("knoggin_forget_cleanup_overdue").set(0.0);
+}
 
 /// Runs the loop until `stop` resolves. Leadership is renewed every 10 seconds also while
 /// a pass runs; a pass ends at once when a renewal fails (another router may lead from
@@ -118,9 +132,12 @@ pub async fn run(
     loop {
         tokio::select! {
             _ = tick.tick() => {}
-            () = &mut stop => return,
+            () = &mut stop => { clear_full_copy_gauge(); return; },
         }
         if !leads(&fleet).await {
+            if last_pass.is_some() {
+                clear_full_copy_gauge();
+            }
             state = Reconciler::default();
             last_pass = None;
             continue;
@@ -164,12 +181,13 @@ pub async fn run(
                             break;
                         }
                     }
-                    () = &mut stop => return,
+                    () = &mut stop => { clear_full_copy_gauge(); return; },
                 }
             }
         }
         metrics::histogram!("knoggin_reconcile_seconds").record(started.elapsed().as_secs_f64());
         if lost {
+            clear_full_copy_gauge();
             state = Reconciler::default();
             last_pass = None;
         }
@@ -250,7 +268,7 @@ impl Fleet {
     /// run; (3) strays; (4) stuck starts; (5) stuck claims; (6) leases without a
     /// container; (7) park requests; (8) lifetime; (9) draining hosts; (10) rollout;
     /// (11) the pool; (12) counters; (13) cleanup; (14) once an hour, the shared apps of
-    /// removed people that were not handed on. The step docs below use these numbers.
+    /// removed people that were not handed on; (15) forget clean-up status and full-copy jobs.
     pub async fn pass(self: &Arc<Self>, state: &mut Reconciler) -> Result<(), StateError> {
         // 1. List.
         let pass = self.read_pass().await?;
@@ -351,6 +369,242 @@ impl Fleet {
                 Err(e) => step_failed("hand_over", &e),
             }
         }
+        if self.config.maintenance.enabled()
+            && state
+                .full_copy_scan_ms
+                .is_none_or(|t| now.saturating_sub(t) >= 30_000)
+        {
+            match self.full_copy_pass(state, up, now).await {
+                Ok(()) => state.full_copy_scan_ms = Some(now),
+                Err(e) => step_failed("full_copy", &e),
+            }
+        }
+        Ok(())
+    }
+
+    async fn full_copy_pass(
+        self: &Arc<Self>,
+        state: &mut Reconciler,
+        launcher_up: bool,
+        now: i64,
+    ) -> Result<(), StateError> {
+        let due = launcher_up
+            && state
+                .full_copy_jobs_ms
+                .is_none_or(|t| now.saturating_sub(t) >= HOUR_MS);
+        if let Err(e) = self.reap_system_jobs().await {
+            step_failed("system_jobs", &e);
+        }
+        let mut overdue = 0;
+        let mut jobs = Vec::new();
+        for id in maintenance_store_ids(&*self.db).await? {
+            let target = match self.stores.get(id).await {
+                Ok(Some(target)) if target.value.deleted_at_ms.is_none() => target.value,
+                Ok(_) => continue,
+                Err(e) => {
+                    step_failed("full_copy_record", &e);
+                    continue;
+                }
+            };
+            let cleanup = match self.stores.snapshot_cleanup(&target).await {
+                Ok(cleanup) => cleanup,
+                Err(e) => {
+                    step_failed("full_copy_record", &e);
+                    continue;
+                }
+            };
+            let manual = cleanup
+                .full_copy
+                .map(|copy| copy.request)
+                .filter(|r| r.result.is_none());
+            let automatic = due && target.rebase.is_some_and(|r| r.job_due(now));
+            let late = target.rebase.filter(|r| r.overdue(now));
+            if late.is_none() && manual.is_none() && !automatic {
+                continue;
+            }
+            let (live, locked) = match self.observe_store(&target, false).await {
+                Ok(observation) => observation.context(id),
+                Err(e) => {
+                    step_failed("full_copy_status", &e);
+                    (true, false)
+                }
+            };
+            if let Some(late) = late {
+                overdue += 1;
+                if cleanup
+                    .notice(&target)
+                    .and_then(|note| note.alerted_ms)
+                    .is_none_or(|t| now.saturating_sub(t) >= HOUR_MS)
+                {
+                    let outcome = self
+                        .stores
+                        .update_current_cleanup(id, |r, cleanup| {
+                            let waiting = cleanup
+                                .wait(r)
+                                .filter(|w| w.overdue(now))
+                                .filter(|w| {
+                                    r.deleted_at_ms.is_none()
+                                        && target.forget_epoch == r.forget_epoch
+                                        && late.since_ms == w.since_ms
+                                        && target.holder == r.holder
+                                        && target.slot() == r.slot()
+                                })
+                                .filter(|_| {
+                                    cleanup
+                                        .notice(r)
+                                        .and_then(|n| n.alerted_ms)
+                                        .is_none_or(|t| now.saturating_sub(t) >= HOUR_MS)
+                                });
+                            if let Some(wait) = waiting {
+                                cleanup.notice_mut(r.forget_epoch, wait.since_ms).alerted_ms =
+                                    Some(now);
+                            }
+                            Ok(waiting.map(|w| w.cleanup_reason(live, locked)))
+                        })
+                        .await;
+                    match outcome {
+                        Ok(Some(Some(reason))) => tracing::error!(kind = "forget_cleanup_overdue",
+                            store_id = %id, reason = reason.as_str(), "clean-up after a forget is delayed"),
+                        Ok(_) => {}
+                        Err(e) => step_failed("full_copy_alert", &e),
+                    }
+                }
+            }
+            if (manual.is_some() && (launcher_up || live)) || (automatic && !live) {
+                jobs.push((id, manual.map(|r| r.id), automatic));
+            }
+        }
+        metrics::gauge!("knoggin_forget_cleanup_overdue").set(overdue as f64);
+        if due {
+            state.full_copy_jobs_ms = Some(now);
+        }
+        stream::iter(jobs)
+            .for_each_concurrent(SYSTEM_JOBS, |(id, request, automatic)| async move {
+                if let Err(e) = self.full_copy(id, request, automatic).await {
+                    step_failed("full_copy", &e);
+                }
+            })
+            .await;
+        Ok(())
+    }
+
+    async fn full_copy(
+        self: &Arc<Self>,
+        id: StoreId,
+        request: Option<Uuid>,
+        automatic: bool,
+    ) -> Result<(), StateError> {
+        let Some(found) = self.stores.get(id).await? else {
+            return Ok(());
+        };
+        let r = found.value;
+        let now = self.now();
+        if r.deleted_at_ms.is_some() {
+            return Ok(());
+        }
+        let cleanup = self.stores.snapshot_cleanup(&r).await?;
+        let manual = request.is_some_and(|id| {
+            cleanup
+                .full_copy
+                .is_some_and(|p| p.request.id == id && p.request.result.is_none())
+        });
+        if !manual {
+            if !automatic || !r.rebase.is_some_and(|w| w.job_due(now)) {
+                return Ok(());
+            }
+            if self.observe_store(&r, false).await?.context(id).0 {
+                return Ok(());
+            }
+        }
+        let request = request.filter(|_| manual);
+        let failure = match self
+            .system_store_call(
+                r.slot(),
+                r.user_id,
+                id,
+                StoreVerb::Compact,
+                request,
+                !manual,
+            )
+            .await
+        {
+            Ok(answer) if answer.state == StoreCallState::Locked => {
+                Some(CleanupReason::StoreLocked)
+            }
+            Ok(_) if manual => None,
+            Ok(_) => Some(CleanupReason::Unknown),
+            Err(StoreCallFailed::Refused(e))
+                if matches!(e.reason, Some(SYSTEM_JOB_BUSY | STORE_CALL_UNANSWERED)) =>
+            {
+                return Ok(());
+            }
+            Err(StoreCallFailed::Refused(e))
+                if e.reason == Some(crate::broker::api::UPLOAD_BUDGET) =>
+            {
+                Some(CleanupReason::UploadBudget)
+            }
+            Err(StoreCallFailed::Refused(e)) if e.code == Code::StoreLocked => {
+                Some(CleanupReason::StoreLocked)
+            }
+            Err(StoreCallFailed::Refused(e)) if e.code == Code::Unavailable && manual => None,
+            Err(StoreCallFailed::Refused(e)) if e.code == Code::Unavailable => {
+                Some(CleanupReason::StorageUnavailable)
+            }
+            _ => Some(CleanupReason::Unknown),
+        };
+        let now = self.now();
+        let outcome = self
+            .stores
+            .update_current_cleanup(id, |current, cleanup| {
+                if current.deleted_at_ms.is_some() || current.slot() != r.slot() {
+                    return Ok("skipped");
+                }
+                let same_wait = current
+                    .rebase
+                    .zip(r.rebase)
+                    .is_some_and(|(a, b)| a.since_ms == b.since_ms)
+                    && current.forget_epoch == r.forget_epoch;
+                if let Some(reason) = failure
+                    && same_wait
+                    && let Some(wait) = cleanup.wait(current)
+                {
+                    let notice = cleanup.notice_mut(current.forget_epoch, wait.since_ms);
+                    let reason = if reason == CleanupReason::Unknown {
+                        wait.reason.unwrap_or(reason)
+                    } else {
+                        reason
+                    };
+                    notice.reason = Some(reason);
+                    if let Some(current_wait) = current.rebase.as_mut() {
+                        current_wait.back_off(now, reason);
+                    }
+                }
+                if let Some(p) = cleanup
+                    .full_copy
+                    .as_mut()
+                    .filter(|p| request == Some(p.request.id))
+                {
+                    // Only the broker proof can succeed an explicit request. An older
+                    // worker can answer Open without making a full copy.
+                    if p.request.result.is_none()
+                        && let Some(reason) = failure
+                    {
+                        p.finish(FullCopyResult::Failed(reason), now);
+                    }
+                    return Ok(match p.request.result {
+                        Some(FullCopyResult::Done {
+                            committed: Some(_),
+                            verified: true,
+                        }) => "done",
+                        Some(_) => "failed",
+                        None => "pending",
+                    });
+                }
+                Ok(if same_wait { "failed" } else { "done" })
+            })
+            .await?
+            .unwrap_or("skipped");
+        metrics::counter!("knoggin_full_copy_jobs_total", "outcome" => outcome).increment(1);
         Ok(())
     }
 

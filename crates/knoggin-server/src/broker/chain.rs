@@ -70,6 +70,11 @@ impl Listing {
         }
     }
 
+    pub(super) fn eligible_path(&self, record: &StoreRecord, tip: SnapshotName) -> Option<Path> {
+        self.path(tip)
+            .filter(|path| !record.snapshot_path_rejected(path.iter().map(|object| object.name)))
+    }
+
     /// A normal open may adopt an exact, uncommitted upload of the previous writer.
     /// Once an open picks its path, the previous writer's other grants stop being
     /// candidates, even if a signed upload lands later. The recovered path stays
@@ -84,7 +89,9 @@ impl Listing {
         let newest = record.newest.and_then(Newest::name);
         let floor = record.floor_at(now_ms).and_then(Newest::name);
         let abandoned = |name: SnapshotName| record.abandoned(name.into());
-        let committed = newest.map(|n| self.path(n).ok_or(())).transpose()?;
+        let committed = newest
+            .map(|n| self.eligible_path(record, n).ok_or(()))
+            .transpose()?;
         if committed
             .as_ref()
             .is_some_and(|path| path.iter().any(|o| abandoned(o.name)))
@@ -125,7 +132,7 @@ impl Listing {
             if !eligible {
                 continue;
             }
-            let Some(path) = self.path(name) else {
+            let Some(path) = self.eligible_path(record, name) else {
                 continue;
             };
             if floor.is_some_and(|f| path[0].name < f) || path.iter().any(|o| abandoned(o.name)) {
@@ -220,6 +227,53 @@ pub(super) fn parent(writer: &SnapshotWriter, prev: SnapshotName) -> Option<Chai
 mod tests {
     use super::*;
     use knoggin_core::Timestamp;
+    use knoggin_state::record::StoreKind;
+
+    #[test]
+    fn normal_recovery_keeps_independent_grants_on_both_sides_of_a_refused_change() {
+        let name = |g, s| SnapshotName::new(g, s).unwrap();
+        let (base, earlier, rejected, dependent, later) =
+            (name(1, 1), name(2, 1), name(2, 2), name(2, 3), name(2, 4));
+        let object = |name, prev| SnapshotObject {
+            name,
+            prev,
+            last_modified: Timestamp::from_millis(0),
+            size_bytes: 1,
+        };
+        let objects = [
+            object(base, None),
+            object(earlier, Some(base)),
+            object(rejected, Some(base)),
+            object(dependent, Some(rejected)),
+            object(later, Some(base)),
+        ];
+        let mut record = StoreRecord::new(
+            knoggin_core::StoreId::default(),
+            knoggin_core::UserId::default(),
+            StoreKind::Personal,
+            "personal".into(),
+            0,
+        );
+        record.newest = Some(base.into());
+        record.snapshot_writer = Some(SnapshotWriter {
+            first: earlier.into(),
+            head: figures(&objects[..1]),
+            previous: None,
+            must_full: false,
+            recovered: None,
+            recovered_verified: false,
+            candidates: Vec::new(),
+            rejected_change: Some(rejected.into()),
+        });
+        record.remember_rejected_change(rejected.into());
+        let grants: Vec<_> = objects[1..].iter().copied().map(file).map(grant).collect();
+        let listing = Listing::new(&objects);
+        let (path, candidates) = listing.normal(&record, &grants, None, 0).unwrap();
+        assert_eq!(path, [objects[0], objects[4]]);
+        assert_eq!(candidates, [grants[3], grants[0]]);
+        let (path, _) = listing.normal(&record, &grants, Some(later), 0).unwrap();
+        assert_eq!(path, [objects[0], objects[1]]);
+    }
 
     #[test]
     fn paths_stop_at_the_generation_and_file_bounds() {

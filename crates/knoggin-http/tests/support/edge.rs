@@ -82,6 +82,7 @@ impl KeyProvider for CountingKeys {
 pub struct HookedPlace {
     inner: LocalPlace,
     pub after_files: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub after_compact: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     pub after_listing: Mutex<Option<futures_util::future::BoxFuture<'static, ()>>>,
     pub fail_listing: std::sync::atomic::AtomicBool,
     pub listing_omissions: Mutex<VecDeque<Vec<SnapshotName>>>,
@@ -108,6 +109,7 @@ impl HookedPlace {
                 backend: backend.clone(),
             },
             after_files: Mutex::new(None),
+            after_compact: Mutex::new(None),
             after_listing: Mutex::new(None),
             fail_listing: std::sync::atomic::AtomicBool::new(false),
             listing_omissions: Mutex::new(VecDeque::new()),
@@ -179,6 +181,15 @@ impl SnapshotPlace for HookedPlace {
             }
         }
         self.inner.call(store, verb).await
+    }
+
+    async fn compact(&self, store: StoreId) -> Result<SnapshotName, ApiError> {
+        let name = self.inner.compact(store).await?;
+        let hook = self.after_compact.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook.await;
+        }
+        Ok(name)
     }
 
     async fn restore_ended(&self, store: StoreId) {

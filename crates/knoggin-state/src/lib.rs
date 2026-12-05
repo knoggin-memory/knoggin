@@ -4,6 +4,7 @@
 //! key layouts. It never holds memory content.
 
 pub mod api_keys;
+pub mod cleanup;
 pub mod db;
 pub mod dynamodb;
 pub mod erase;

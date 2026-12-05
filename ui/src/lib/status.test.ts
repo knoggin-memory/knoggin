@@ -4,7 +4,7 @@ import { pick, pollDelay, status } from './status.svelte';
 import { ApiError } from './api/client';
 import type { StoreStatus } from './api/shapes';
 
-const ready: StoreStatus = { state: 'ready', lockedReason: null, full: false, model: { state: 'ready', identity: 'fake-64', name: 'Fake model' }, embedding: { pending: 0, total: 3 }, restore: null };
+const ready: StoreStatus = { state: 'ready', lockedReason: null, full: false, model: { state: 'ready', identity: 'fake-64', name: 'Fake model' }, embedding: { pending: 0, total: 3 }, restore: null, forgetCleanup: { pending: false, removesOlderAt: null, overdue: false, reason: null } };
 const base = { notRunning: false, remote: false, locked: null, upgrading: undefined, unavailable: null, waking: false, full: false, status: ready };
 
 describe('one waiting indicator at a time, in order', () => {
@@ -41,8 +41,8 @@ describe('one waiting indicator at a time, in order', () => {
 });
 
 describe('store status polling', () => {
-  it('every 2 s while waking or downloading, 5 s while catching up, 60 s while locked, else not at all', () => {
-    expect(pollDelay(ready, false)).toBeNull();
+  it('every 2 s while waking or downloading, 5 s while catching up, and 60 s for clean-up', () => {
+    expect(pollDelay(ready, false)).toBe(60_000);
     expect(pollDelay(ready, true)).toBe(2_000);
     expect(pollDelay({ ...ready, state: 'waking' }, false)).toBe(2_000);
     expect(pollDelay({ ...ready, model: { state: 'downloading', identity: 'x', name: 'x' } }, false)).toBe(2_000);

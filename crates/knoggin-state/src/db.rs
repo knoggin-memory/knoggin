@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use knoggin_crypto::KeyError;
+use knoggin_crypto::{KeyError, KeyProvider};
 
 /// Most writes in one call of `StateDb::write` (DynamoDB's transaction limit is higher, but
 /// the records never need more).
@@ -234,6 +234,12 @@ pub enum StateError {
 /// The state database. Used as `Arc<dyn StateDb>`; reads are strongly consistent.
 #[async_trait]
 pub trait StateDb: Send + Sync + fmt::Debug {
+    /// Revalidates a backend-managed state key for initialized-only operation.
+    /// Backends that take their item key from a file have no state key row.
+    async fn validate_state_key(&self, _keys: &dyn KeyProvider) -> Result<(), StateError> {
+        Ok(())
+    }
+
     /// One item, or `None` if it is missing or expired.
     async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError>;
     /// Up to `limit` live items of partition `pk` whose sort key starts with `sk_prefix`,

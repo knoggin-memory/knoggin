@@ -80,6 +80,7 @@ pub(crate) fn lease(slot: crate::record::Slot) -> String {
 }
 pub(crate) const ACTIVE_LEASES: &str = "active-leases";
 pub(crate) const CONTAINERS: &str = "containers";
+pub(crate) const SYSTEM_JOBS: &str = "system-jobs";
 pub(crate) const LEADER: (&str, &str) = ("leader", "reconcile");
 pub(crate) const META: &str = "meta";
 pub(crate) const ROLLOUT: &str = "rollout";

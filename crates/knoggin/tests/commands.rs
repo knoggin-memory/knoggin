@@ -608,6 +608,66 @@ fn newer_snapshot(home: &Home, app: &[&str], than: &str) -> String {
     panic!("no newer snapshot was saved");
 }
 
+fn seed_snapshot_chain(home: &Home) -> String {
+    let seeds: Vec<_> = (0..18)
+        .map(|i| json!({ "summary": format!("memory {i}"), "fullText": "x".repeat(50_000) }))
+        .collect();
+    let saved = home.sock(
+        "POST",
+        "/v1/memories/batch",
+        &[],
+        Some(&json!({"memories": seeds})),
+    );
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let base = newer_snapshot(home, &[], "");
+    assert_eq!(
+        home.sock(
+            "POST",
+            "/v1/memories",
+            &[],
+            Some(&json!({"summary": "new"}))
+        )
+        .status,
+        201
+    );
+    let change = newer_snapshot(home, &[], &base);
+    let before = home.json(&["snapshots", "list"]);
+    assert_eq!(before["items"][0]["id"], change);
+    assert_eq!(before["items"][0]["storage"]["kind"], "changes");
+    change
+}
+
+#[test]
+fn snapshots_now_full_replaces_a_chain_with_a_standalone_point() {
+    let home = Home::new();
+    let _d = home.daemon();
+    let change = seed_snapshot_chain(&home);
+    let copy = home.json(&["snapshots", "now", "--full"]);
+    assert_ne!(copy["id"], change);
+    assert_eq!(copy["storage"]["kind"], "full");
+    assert_eq!(copy["storage"]["basedOn"], Value::Null);
+    assert_eq!(memories(&home, None).len(), 19);
+}
+
+#[test]
+fn snapshots_now_all_full_keeps_a_standalone_point() {
+    let home = Home::new();
+    let _d = home.daemon();
+    let change = seed_snapshot_chain(&home);
+    let set = home.json(&["snapshots", "now", "--all", "--full", "--keep"]);
+    assert_eq!(set["stores"], 1);
+    assert_eq!(set["failed"], 0);
+    assert_eq!(set["kept"], true);
+    let list = home.json(&["snapshots", "list"]);
+    let point = &list["items"][0];
+    assert_ne!(point["id"], change);
+    assert_eq!(point["storage"]["kind"], "full");
+    assert_eq!(point["storage"]["basedOn"], Value::Null);
+    assert_eq!(point["kept"], true);
+    let preview = home.json(&["restore", set["id"].as_str().unwrap(), "--all", "--dry-run"]);
+    assert_eq!(preview["stores"][0]["snapshot"]["id"], point["id"]);
+}
+
 #[test]
 fn snapshots_and_restore_from_the_command_line() {
     let home = Home::new();

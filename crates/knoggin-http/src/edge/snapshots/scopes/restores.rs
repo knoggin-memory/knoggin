@@ -694,7 +694,7 @@ impl ScopeSelection {
                     let name = m.name.name()?;
                     (floor.is_none_or(|f| name >= f)
                         && !record.snapshot_removed(m.name, now)
-                        && complete_restore_point(&restore_files(files), name, floor))
+                        && complete_restore_point(record, &restore_files(files), name, now))
                     .then_some((name, *held_by))
                 }) else {
                     return skipped(id, "not_in_set");
@@ -741,7 +741,7 @@ struct ScopedStore<'a> {
 impl ScopedStore<'_> {
     async fn process(&self, work: &Work) -> Result<ScopePick, ApiError> {
         let result = match work {
-            Work::Preview => self.current_pick().await.map(|(_, p, _)| p),
+            Work::Preview => self.current_pick().await.map(|(_, p, _, _)| p),
             Work::Execute(preview) => self.execute(*preview).await,
             Work::Undo(original) => self.undo(*original).await,
         };
@@ -751,7 +751,9 @@ impl ScopedStore<'_> {
         }
     }
 
-    async fn current_pick(&self) -> Result<(Acting, ScopePick, bool), ApiError> {
+    async fn current_pick(
+        &self,
+    ) -> Result<(Acting, ScopePick, bool, Vec<SnapshotObject>), ApiError> {
         for _ in 0..2 {
             let before = self.access.store(self.edge, self.id).await?.store.value;
             let unsaved = self.place.unsaved(self.id).await?;
@@ -769,7 +771,7 @@ impl ScopedStore<'_> {
                 now_ms: self.edge.now(),
             };
             let p = selection.pick(&a.store.value, &files, unsaved);
-            return Ok((a, p, unsaved));
+            return Ok((a, p, unsaved, files));
         }
         Err(ApiError::unavailable(2))
     }
@@ -779,7 +781,7 @@ impl ScopedStore<'_> {
             return Ok(pick);
         }
         let expected = self.db.pick(preview, self.id).await.map_err(state_error)?;
-        let (a, mut pick, unsaved) = match self.current_pick().await {
+        let (a, mut pick, unsaved, files) = match self.current_pick().await {
             Ok(found) => found,
             Err(e) => {
                 let p = error_pick(self.id, e);
@@ -799,6 +801,8 @@ impl ScopedStore<'_> {
             return Ok(pick);
         }
         let target = pick.point.ok_or_else(ApiError::internal)?;
+        let name = target.name().ok_or_else(ApiError::internal)?;
+        let paths = restore_files(&files);
         let id = Uuid::now_v7();
         let ask = RestoreAsk {
             id,
@@ -840,6 +844,7 @@ impl ScopedStore<'_> {
                         || record.holder != a.store.value.holder
                         || (record.newest == Some(target) && !unsaved)
                         || record.holds_forgotten(target) != pick.forgotten
+                        || !complete_restore_point(record, &paths, name, now)
                     {
                         return Err(changed());
                     }
@@ -1106,17 +1111,15 @@ impl ScopedStore<'_> {
                 return Ok(());
             }
             let files = self.place.files(self.id).await?;
-            let floor = a
-                .store
-                .value
-                .floor_at(self.edge.now())
-                .and_then(Newest::name);
+            let record = &a.store.value;
+            let now = self.edge.now();
+            let floor = record.floor_at(now).and_then(Newest::name);
             let target = pick
                 .point
                 .and_then(Newest::name)
                 .ok_or_else(snapshot_gone)?;
             if floor.is_some_and(|f| target < f)
-                || !complete_restore_point(&restore_files(&files), target, floor)
+                || !complete_restore_point(record, &restore_files(&files), target, now)
             {
                 return Err(snapshot_gone());
             }

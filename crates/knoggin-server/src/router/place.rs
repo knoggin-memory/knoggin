@@ -189,6 +189,13 @@ impl RouterPlace {
 
 #[async_trait]
 impl SnapshotPlace for RouterPlace {
+    async fn cleanup_context(&self, record: &StoreRecord) -> (bool, bool) {
+        self.fleet
+            .observe_store(record, true)
+            .await
+            .map_or((true, false), |observation| observation.context(record.id))
+    }
+
     async fn restore_ended(&self, store: StoreId) {
         let Ok(record) = self.record(store).await else {
             return;
@@ -261,6 +268,10 @@ impl SnapshotPlace for RouterPlace {
         let record = self.record(store).await?;
         match verb {
             StoreVerb::Save => self.save(&record, record.slot()).await,
+            StoreVerb::Compact => Err(ApiError::invalid_argument(
+                "full",
+                knoggin_http::edge::snapshots::HOSTED_FULL_COPY_UNAVAILABLE,
+            )),
             // In the middle of a slot change the old holder may still have the store open:
             // it is closed there too, as the broker lets nobody open the store before. A
             // container that parks closes it with its park; the open waits for that.

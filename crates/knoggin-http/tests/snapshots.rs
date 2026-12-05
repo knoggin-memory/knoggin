@@ -649,6 +649,103 @@ async fn snapshot_now_saves_unsaved_changes_at_once() {
     assert_eq!(list(&env).await["limits"]["manual"], 1);
 }
 
+async fn seed_full_copy_with_a_concurrent_save(env: &Arc<EdgeEnv>) {
+    for i in 0..26 {
+        let r = env
+            .local(
+                Method::POST,
+                "/v1/memories",
+                Some(
+                    json!({"summary": format!("large entry {i}"), "fullText": "x".repeat(63 * 1024)}),
+                ),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while env
+            .host
+            .report()
+            .stores
+            .iter()
+            .any(|s| s.pending_embeddings != 0)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let e = env.clone();
+    *env.place.after_compact.lock().unwrap() = Some(Box::pin(async move {
+        remember(&e, "a concurrent save").await;
+        e.host.save(e.personal).await.unwrap().unwrap();
+        e.backend.flush_store(e.personal).await.unwrap();
+    }));
+}
+
+#[tokio::test]
+async fn a_full_copy_keeps_the_selected_point_after_another_save() {
+    let env = Arc::new(env().await);
+    seed_full_copy_with_a_concurrent_save(&env).await;
+    let r = snapshot_now(&env, json!({"full": true, "keep": true})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    let captured: SnapshotName = r.json["id"].as_str().unwrap().parse().unwrap();
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    let tip = record.newest.and_then(Newest::name).unwrap();
+    assert!(tip > captured);
+    let files = env.backend.files(env.personal).await.unwrap();
+    assert!(files.iter().any(|f| f.name == captured && f.prev.is_none()));
+    assert!(
+        files
+            .iter()
+            .any(|f| f.name == tip && f.prev == Some(captured))
+    );
+    assert!(
+        record
+            .marks
+            .iter()
+            .any(|m| m.name == captured.into() && !m.keepers.is_empty())
+    );
+    assert!(!record.marks.iter().any(|m| m.name == tip.into()));
+}
+
+#[tokio::test]
+async fn a_full_snapshot_set_keeps_the_copy_even_when_a_newer_change_was_saved() {
+    let env = Arc::new(env().await);
+    seed_full_copy_with_a_concurrent_save(&env).await;
+    let started = scope_call(
+        &env,
+        Method::POST,
+        "snapshots",
+        Some(json!({"full": true, "keep": true})),
+    )
+    .await;
+    assert_eq!(started.status, StatusCode::ACCEPTED, "{}", started.json);
+    let set = finished_scope(&env, "snapshots", &started.json["id"]).await;
+    assert_eq!(set["stores"], 1);
+    assert_eq!(set["failed"], 0);
+    assert_eq!(set["kept"], true);
+    let keeper = KeeperId::Set(set["id"].as_str().unwrap().parse().unwrap());
+    let record = env.stores.get(env.personal).await.unwrap().unwrap().value;
+    let tip = record.newest.and_then(Newest::name).unwrap();
+    let files = env.backend.files(env.personal).await.unwrap();
+    let copy = files.iter().find(|f| f.name == tip).unwrap().prev.unwrap();
+    assert!(files.iter().any(|f| f.name == copy && f.prev.is_none()));
+    let held: Vec<_> = record
+        .marks
+        .iter()
+        .filter(|m| {
+            m.keepers
+                .iter()
+                .any(|k| k.by == keeper && k.until_ms.is_none())
+        })
+        .map(|m| m.name.name().unwrap())
+        .collect();
+    assert_eq!(held, [copy]);
+    let preview = set_preview(&env, &set["id"]).await;
+    assert_eq!(preview["stores"][0]["snapshot"]["id"], copy.to_string());
+}
+
 #[tokio::test]
 async fn snapshot_now_with_no_change_returns_the_last_one() {
     let env = env().await;

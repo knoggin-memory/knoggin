@@ -16,7 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use http::{HeaderValue, StatusCode, header};
-use knoggin_core::snapshot::SnapshotObject;
+use knoggin_core::snapshot::{SnapshotName, SnapshotObject};
 use knoggin_core::time::{MILLIS_PER_DAY, Timestamp};
 use knoggin_core::{Sensitive, StoreId, UserId};
 use knoggin_crypto::token::{hash_secret, random_token};
@@ -204,6 +204,7 @@ impl SnapshotPlace for LocalPlace {
         let saved = match verb {
             StoreVerb::Save => self.host.save(store).await,
             StoreVerb::Close => self.host.close(store).await,
+            StoreVerb::Compact => return self.compact(store).await.map(|_| ()),
             StoreVerb::Open => {
                 self.host.clear_lock(store);
                 self.host.open(store).await?;
@@ -217,6 +218,23 @@ impl SnapshotPlace for LocalPlace {
             tracing::warn!(store_id = %store, error = %e, "the store record could not be written");
             ApiError::unavailable(1)
         })
+    }
+
+    async fn compact(&self, store: StoreId) -> Result<SnapshotName, ApiError> {
+        let name = self.host.compact(store).await?;
+        self.backend.flush_store(store).await.map_err(|e| {
+            tracing::warn!(store_id = %store, error = %e, "the store record could not be written");
+            ApiError::unavailable(1)
+        })?;
+        Ok(name)
+    }
+
+    async fn cleanup_context(&self, record: &knoggin_state::record::StoreRecord) -> (bool, bool) {
+        let state = self.host.store_status(record.id).state;
+        (
+            state != crate::host::StoreState::Parked,
+            matches!(state, crate::host::StoreState::Locked(_)),
+        )
     }
 }
 
@@ -257,6 +275,14 @@ pub(crate) async fn store_status(
     let status = s.host.store_status(id);
     let mut view = StoreStatusView::new(&status, Some(s.host.model_state()));
     view.restore = crate::edge::snapshots::last_restore(&s.edge, &record.value).await?;
+    view.forget_cleanup = crate::edge::snapshots::forget_cleanup(
+        &s.edge,
+        &record.value,
+        s.edge.now(),
+        status.state != crate::host::StoreState::Parked,
+        matches!(status.state, crate::host::StoreState::Locked(_)),
+    )
+    .await?;
     ok(&view)
 }
 
@@ -309,6 +335,7 @@ pub(crate) struct AdminStatus {
     rollout: Option<serde_json::Value>,
     users: UserCounts,
     retire_before: Option<Timestamp>,
+    forget_cleanup_overdue: u64,
 }
 
 #[utoipa::path(get, path = "/v1/admin/status", tag = "admin",
@@ -337,6 +364,7 @@ pub(crate) async fn admin_status(
             deleting: u64::from(c.user.value.deleted_at_ms.is_some()),
         },
         retire_before: None,
+        forget_cleanup_overdue: 0,
     })
 }
 

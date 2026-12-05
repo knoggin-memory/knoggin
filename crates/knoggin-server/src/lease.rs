@@ -29,12 +29,14 @@ use http_body_util::{BodyExt, Limited};
 use knoggin_core::{StoreId, UserId};
 use knoggin_http::ApiError;
 use knoggin_http::Code;
+use knoggin_state::meta::{SystemJob, SystemJobs};
 use knoggin_state::record::{
-    BuildSpec, Container, ContainerState, EndKind, LEASE_WINDOW_MS, Lease, LeaseState, ParkReason,
-    Slot, StopReason, cond_of,
+    BuildSpec, Container, ContainerState, EndKind, Holder, LEASE_WINDOW_MS, Lease, LeaseState,
+    ParkReason, Slot, StopReason, StoreRecord, cond_of,
 };
 use knoggin_state::{
-    Clock, Containers, FieldKeys, Leases, Meta, Removal, StateDb, StateError, Stores, Versioned,
+    Clock, Cond, Containers, FieldKeys, Leases, Meta, Removal, StateDb, StateError, Stores,
+    Versioned,
 };
 use serde::Serialize;
 use tokio::task::JoinSet;
@@ -68,6 +70,8 @@ pub const CLAIM_LIMIT: Duration = Duration::from_secs(10);
 /// launcher.
 #[derive(Debug, Clone)]
 pub struct FleetConfig {
+    /// Hosted maintenance authority for this router.
+    pub maintenance: crate::maintenance::HostedMaintenance,
     /// This router's ID, a UUIDv7 made when the process starts.
     pub router_id: Uuid,
     /// This router's build.
@@ -135,8 +139,7 @@ pub struct Fleet {
     pub(crate) reported: Mutex<crate::reconcile::Reported>,
     /// Set once the router's shutdown has begun: from then on nothing is claimed.
     stopping: std::sync::atomic::AtomicBool,
-    /// The store call's system jobs that may run at once.
-    system_jobs: tokio::sync::Semaphore,
+    mixed_store_jobs: tokio::sync::Semaphore,
 }
 
 impl std::fmt::Debug for Fleet {
@@ -259,11 +262,34 @@ impl From<ApiError> for StoreCallFailed {
     }
 }
 
-/// At most this many system jobs (the store call's `open` and `compact`) run at once on
-/// one router.
-// ponytail: per router, not per server; a count in the state database if several routers
-// ever run them at once
+/// Deployment-wide bound for system opens and full copies.
 pub const SYSTEM_JOBS: usize = 4;
+const JOB_RESERVATION_MS: i64 = 180_000;
+const JOB_EXECUTION_MS: i64 = 300_000;
+
+pub(crate) const STORE_CALL_UNANSWERED: &str = "store_call_unanswered";
+pub(crate) const SYSTEM_JOB_BUSY: &str = "system_job_busy";
+
+/// A target-aware view of the current claim.
+pub(crate) enum StoreObservation {
+    Cold,
+    Uncertain,
+    Report(Box<StatusAnswer>),
+}
+
+impl StoreObservation {
+    pub(crate) fn context(&self, store: StoreId) -> (bool, bool) {
+        match self {
+            Self::Cold => (false, false),
+            Self::Uncertain => (true, false),
+            Self::Report(status) => (
+                status.opening.contains(&store)
+                    || status.stores.iter().any(|s| s.store_id == store),
+                status.locks.iter().any(|lock| lock.store_id == store),
+            ),
+        }
+    }
+}
 
 /// What the request loop does next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,7 +363,7 @@ impl Fleet {
             delivered_moves: Mutex::default(),
             reported: Mutex::default(),
             stopping: std::sync::atomic::AtomicBool::new(false),
-            system_jobs: tokio::sync::Semaphore::new(SYSTEM_JOBS),
+            mixed_store_jobs: tokio::sync::Semaphore::new(SYSTEM_JOBS),
             config,
         }))
     }
@@ -1228,15 +1254,174 @@ impl Fleet {
         }
     }
 
-    /// The store call: `verb` on `store`, sent to the container whose lease `slot` is warm,
-    /// within `StoreVerb::limit`. With no such container, `save` and `close` are done
-    /// already. `open` and `compact` claim one first as a system job: through the slot's own
-    /// routing like a request of `owner`'s, at most `SYSTEM_JOBS` at once per router, and
-    /// not refused by `owner`'s bounds on app containers (the container is charged to
-    /// `owner`, so what it serves afterwards counts toward them). A `close` that gets no
-    /// answer in time asks the container to park (`ask_park(slot, Restore)`), which saves
-    /// and closes every store it holds: `StoreCallFailed::Parking`, as is a `save` or
-    /// `close` answered by a container that parks already.
+    /// Checks the current slot and holder, then asks that exact claim about this store.
+    pub(crate) async fn observe_store(
+        &self,
+        record: &StoreRecord,
+        retry_lock: bool,
+    ) -> Result<StoreObservation, StateError> {
+        let slot = record.slot();
+        let Some(lease) = self.leases.get(slot).await? else {
+            return Ok(StoreObservation::Cold);
+        };
+        let l = &lease.value;
+        if l.state == LeaseState::Parked {
+            return Ok(StoreObservation::Cold);
+        }
+        let (Some(id), Some(peer)) = (
+            l.container_id,
+            peer_of(l.address.as_deref(), l.cert_sha256.as_deref()),
+        ) else {
+            return Ok(StoreObservation::Uncertain);
+        };
+        if l.state != LeaseState::Warm || l.park_requested().is_some() {
+            return Ok(StoreObservation::Uncertain);
+        }
+        let Some(status) = self
+            .status(
+                id,
+                peer,
+                retry_lock.then_some(record.id),
+                Duration::from_secs(2),
+            )
+            .await
+        else {
+            return Ok(StoreObservation::Uncertain);
+        };
+        if status.slot != Some(slot)
+            || status.generation != Some(l.generation)
+            || status.state != api::ContainerPhase::Claimed
+            || self
+                .leases
+                .get(slot)
+                .await?
+                .is_none_or(|current| current.version != lease.version)
+        {
+            return Ok(StoreObservation::Uncertain);
+        }
+        if status.stores.iter().any(|s| s.store_id == record.id)
+            && self.stores.get(record.id).await?.is_none_or(|r| {
+                r.value.slot() != slot
+                    || r.value.holder
+                        != Some(Holder {
+                            slot,
+                            generation: l.generation,
+                        })
+            })
+        {
+            // A stale report cannot establish a live writer or permit a new dispatch.
+            return Ok(StoreObservation::Uncertain);
+        }
+        Ok(StoreObservation::Report(Box::new(status)))
+    }
+
+    async fn edit_system_jobs<R>(
+        &self,
+        mut edit: impl FnMut(&mut SystemJobs) -> Option<R>,
+    ) -> Result<Option<R>, StateError> {
+        for _ in 0..12 {
+            let read = self.meta.system_jobs().await?;
+            let (mut jobs, cond) = match read {
+                Some(r) => (r.value.clone(), r.cond()),
+                None => (SystemJobs::default(), Cond::Absent),
+            };
+            let Some(result) = edit(&mut jobs) else {
+                return Ok(None);
+            };
+            match self.meta.put_system_jobs(&jobs, cond).await {
+                Ok(()) => return Ok(Some(result)),
+                Err(StateError::Conflict) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable(
+            "the system jobs kept changing".into(),
+        ))
+    }
+
+    async fn release_system_job(&self, id: Uuid) -> Result<(), StateError> {
+        self.edit_system_jobs(|r| {
+            let i = r.jobs.iter().position(|j| j.id == id)?;
+            r.jobs.remove(i);
+            Some(())
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn reap_system_jobs(&self) -> Result<(), StateError> {
+        let Some(read) = self.meta.system_jobs().await? else {
+            return Ok(());
+        };
+        for job in read.value.jobs {
+            if job.until_ms > self.now() {
+                continue;
+            }
+            let container = if job.reaping {
+                job.container
+            } else {
+                self.edit_system_jobs(|r| {
+                    let i = r
+                        .jobs
+                        .iter()
+                        .position(|j| j.id == job.id && j.until_ms <= self.now())?;
+                    let container = r.jobs[i].container;
+                    if container.is_some() {
+                        r.jobs[i].reaping = true;
+                    } else {
+                        r.jobs.remove(i);
+                    }
+                    Some(container)
+                })
+                .await?
+                .flatten()
+            };
+            if let Some(container) = container
+                && self.system_job_settled(container, job).await?
+            {
+                self.release_system_job(job.id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn system_job_settled(
+        &self,
+        container: Uuid,
+        job: SystemJob,
+    ) -> Result<bool, StateError> {
+        // The admission is already fenced in state. A delayed call must register locally
+        // before it can receive permission to run, so absence now settles the exact job.
+        if let Some(record) = self.containers.get(container).await?
+            && record.value.state == ContainerState::Claimed
+            && let Some(peer) = peer_of(
+                record.value.address.as_deref(),
+                record.value.cert_sha256.as_deref(),
+            )
+        {
+            let path = api::paths::system_job(job.id, job.store);
+            match self
+                .call::<()>(container, peer, Method::GET, &path, None, CLAIM_LIMIT, true)
+                .await
+            {
+                Ok((StatusCode::NO_CONTENT, _, _)) => return Ok(true),
+                Ok((StatusCode::OK, _, _)) => return Ok(false),
+                _ => {}
+            }
+        }
+        match self.mark_gone(container, None, Caller::Request).await {
+            Ok(marked) => Ok(matches!(marked, Marked::Gone)),
+            Err(e) => {
+                tracing::warn!(container_id = %container, error = %e,
+                    "the expired system job's worker could not be checked");
+                Ok(false)
+            }
+        }
+    }
+
+    /// The store call: save and close use an existing claim. An open or compact
+    /// reserves a deployment-wide job before claiming, and runs independently of the
+    /// caller so a cancelled request cannot free a job that still runs.
     pub async fn store_call(
         self: &Arc<Self>,
         slot: Slot,
@@ -1244,32 +1429,194 @@ impl Fleet {
         store: StoreId,
         verb: StoreVerb,
     ) -> Result<StoreCallAnswer, StoreCallFailed> {
-        let _job;
-        let lease = match verb {
-            StoreVerb::Save | StoreVerb::Close => {
-                let read = self.leases.get(slot).await.map_err(db_error)?;
-                match read {
-                    Some(l) if l.value.state == LeaseState::Warm => l.value,
-                    _ => {
-                        return Ok(StoreCallAnswer {
-                            state: StoreCallState::Closed,
-                            committed: None,
-                            reason: None,
-                        });
-                    }
-                }
-            }
-            StoreVerb::Open | StoreVerb::Compact => {
-                _job = self
-                    .system_jobs
+        if matches!(verb, StoreVerb::Open | StoreVerb::Compact) {
+            if !self.config.maintenance.enabled() {
+                let _permit = self
+                    .mixed_store_jobs
                     .acquire()
                     .await
                     .map_err(|_| ApiError::unavailable(2))?;
-                self.acquire_as(slot, owner, Instant::now() + verb.limit(), true)
-                    .await?
-                    .value
+                let lease = self
+                    .acquire_as(slot, owner, Instant::now() + verb.limit(), true)
+                    .await?;
+                return self
+                    .send_store_call(slot, store, verb, &lease.value, api::paths::STORE, None)
+                    .await;
             }
-        };
+            return match self
+                .system_store_call(slot, owner, store, verb, None, false)
+                .await
+            {
+                Err(StoreCallFailed::Refused(e))
+                    if matches!(e.reason, Some(SYSTEM_JOB_BUSY | STORE_CALL_UNANSWERED)) =>
+                {
+                    Err(ApiError::unavailable(2).into())
+                }
+                other => other,
+            };
+        }
+        let read = self.leases.get(slot).await.map_err(db_error)?;
+        match read {
+            Some(l) if l.value.state == LeaseState::Warm => {
+                self.send_store_call(slot, store, verb, &l.value, api::paths::STORE, None)
+                    .await
+            }
+            _ => Ok(StoreCallAnswer {
+                state: StoreCallState::Closed,
+                committed: None,
+                reason: None,
+            }),
+        }
+    }
+
+    pub(crate) async fn system_store_call(
+        self: &Arc<Self>,
+        slot: Slot,
+        owner: UserId,
+        store: StoreId,
+        verb: StoreVerb,
+        request: Option<Uuid>,
+        cold: bool,
+    ) -> Result<StoreCallAnswer, StoreCallFailed> {
+        if !self.config.maintenance.enabled() {
+            return Err(ApiError::unavailable(2).into());
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let fleet = self.clone();
+        self.spawn(async move {
+            if !tx.is_closed() {
+                let result = fleet
+                    .run_system_job(slot, owner, store, verb, request, cold)
+                    .await;
+                let _ = tx.send(result);
+            }
+        });
+        rx.await
+            .map_err(|_| ApiError::unavailable(2).with_reason(STORE_CALL_UNANSWERED))?
+    }
+
+    async fn run_system_job(
+        self: &Arc<Self>,
+        slot: Slot,
+        owner: UserId,
+        store: StoreId,
+        verb: StoreVerb,
+        request: Option<Uuid>,
+        cold: bool,
+    ) -> Result<StoreCallAnswer, StoreCallFailed> {
+        let id = Uuid::now_v7();
+        let busy = || ApiError::unavailable(2).with_reason(SYSTEM_JOB_BUSY);
+        self.reap_system_jobs().await.map_err(db_error)?;
+        self.edit_system_jobs(|r| {
+            if r.jobs.len() >= SYSTEM_JOBS || r.jobs.iter().any(|j| j.store == store) {
+                return None;
+            }
+            r.jobs.push(SystemJob {
+                id,
+                store,
+                container: None,
+                until_ms: self.now().saturating_add(JOB_RESERVATION_MS),
+                started: false,
+                reaping: false,
+            });
+            Some(())
+        })
+        .await
+        .map_err(db_error)?
+        .ok_or_else(busy)?;
+        let mut path = format!("{}?job={id}", api::paths::STORE);
+        if let Some(request) = request {
+            path.push_str(&format!("&request={request}"));
+        } else if cold {
+            path.push_str("&cold=true");
+        }
+        let mut dispatched = false;
+        let run = async {
+            let lease = self
+                .acquire_as(slot, owner, Instant::now() + verb.limit(), true)
+                .await?;
+            let Some(record) = self
+                .stores
+                .get(store)
+                .await
+                .map_err(db_error)?
+                .map(|r| r.value)
+            else {
+                return Err(busy().into());
+            };
+            if record.user_id != owner
+                || record.slot() != slot
+                || record.deleted_at_ms.is_some()
+                || (cold
+                    && self
+                        .observe_store(&record, false)
+                        .await
+                        .map_err(db_error)?
+                        .context(store)
+                        .0)
+            {
+                return Err(busy().into());
+            }
+            if let Some(req) = request
+                && self
+                    .stores
+                    .snapshot_cleanup(&record)
+                    .await
+                    .map_err(db_error)?
+                    .full_copy
+                    .is_none_or(|copy| copy.request.id != req || copy.request.result.is_some())
+            {
+                return Err(busy().into());
+            }
+            let worker = lease
+                .value
+                .container_id
+                .ok_or_else(|| ApiError::unavailable(2))?;
+            self.edit_system_jobs(|r| {
+                let j = r
+                    .jobs
+                    .iter_mut()
+                    .find(|j| j.id == id && j.until_ms > self.now())?;
+                j.container = Some(worker);
+                j.until_ms = self.now().saturating_add(JOB_EXECUTION_MS);
+                Some(())
+            })
+            .await
+            .map_err(db_error)?
+            .ok_or_else(busy)?;
+            if self
+                .leases
+                .get(slot)
+                .await
+                .map_err(db_error)?
+                .is_none_or(|l| l.version != lease.version)
+            {
+                return Err(busy().into());
+            }
+            dispatched = true;
+            self.send_store_call(slot, store, verb, &lease.value, &path, Some(id))
+                .await
+        }
+        .await;
+        // An ordinary store answer also settles legacy workers. Without that answer,
+        // the bound worker or the reaper must determine what actually happened.
+        if (!dispatched || run.is_ok())
+            && let Err(e) = self.release_system_job(id).await
+        {
+            tracing::warn!(store_id = %store, error = %e, "the system job could not be released");
+        }
+        run
+    }
+
+    async fn send_store_call(
+        self: &Arc<Self>,
+        slot: Slot,
+        store: StoreId,
+        verb: StoreVerb,
+        lease: &Lease,
+        path: &str,
+        job: Option<Uuid>,
+    ) -> Result<StoreCallAnswer, StoreCallFailed> {
         let (Some(id), Some(peer)) = (
             lease.container_id,
             peer_of(lease.address.as_deref(), lease.cert_sha256.as_deref()),
@@ -1285,7 +1632,7 @@ impl Fleet {
                 id,
                 peer,
                 Method::POST,
-                api::paths::STORE,
+                path,
                 Some(&call),
                 verb.limit(),
                 false,
@@ -1306,13 +1653,22 @@ impl Fleet {
             // A save refused for the storage allowance or the upload budget: the caller
             // learns why.
             Ok((status, h, body))
-                if matches!(verb, StoreVerb::Save | StoreVerb::Close)
-                    && matches!(
-                        status,
-                        StatusCode::INSUFFICIENT_STORAGE | StatusCode::TOO_MANY_REQUESTS
-                    ) =>
+                if matches!(
+                    verb,
+                    StoreVerb::Save | StoreVerb::Close | StoreVerb::Compact
+                ) && matches!(
+                    status,
+                    StatusCode::INSUFFICIENT_STORAGE | StatusCode::TOO_MANY_REQUESTS
+                ) =>
             {
-                Err(save_refused(status, &h, &body).into())
+                let error = save_refused(status, &h, &body);
+                let error = if verb == StoreVerb::Compact && status == StatusCode::TOO_MANY_REQUESTS
+                {
+                    error.with_reason(crate::broker::api::UPLOAD_BUDGET)
+                } else {
+                    error
+                };
+                Err(error.into())
             }
             Ok((status, _, _)) => {
                 tracing::warn!(
@@ -1330,6 +1686,9 @@ impl Fleet {
                     Err(ApiError::unavailable(2).into())
                 }
             }
+            Err(CallFailed::Link) if job.is_some() => Err(ApiError::unavailable(2)
+                .with_reason(STORE_CALL_UNANSWERED)
+                .into()),
             Err(CallFailed::Link) => Err(ApiError::unavailable(2).into()),
         }
     }

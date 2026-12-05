@@ -10,16 +10,18 @@
   import WaitState from './WaitState.svelte';
   import { status, WHOLE_SCREEN } from '$lib/status.svelte';
   import { session } from '$lib/session.svelte';
-  import { containersPerUser, lockSentence, modelCause, plural } from '$lib/sentences';
+  import { cleanupDelayed, containersPerUser, lockSentence, modelCause, plural } from '$lib/sentences';
   import { count } from '$lib/format';
   import { queryClient } from '$lib/query';
   import { store } from '$lib/store.svelte';
   import { lostAppAccess } from '$lib/sharing';
   import type { Store } from '$lib/api/shapes';
+  import type { ForgetCleanup } from '$lib/api/types/ForgetCleanup';
 
-  let { title, loose = false, children }: { title: string; loose?: boolean; children: Snippet } = $props();
+  let { title, loose = false, forgetCleanup, children }: { title: string; loose?: boolean; forgetCleanup?: ForgetCleanup | null; children: Snippet } = $props();
 
   const ind = $derived(status.indicator);
+  const cleanup = $derived(forgetCleanup === undefined ? status.status?.forgetCleanup : forgetCleanup);
   const whole = $derived(ind !== null && WHOLE_SCREEN.has(ind.kind));
   let now = $state(Date.now());
   $effect(() => {
@@ -86,6 +88,9 @@
     {:else}
       <Banner warn title="Too many requests. Try again in {limitedFor} {plural(limitedFor, 'second', 'seconds')}." />
     {/if}
+  {/if}
+  {#if cleanup?.overdue}
+    <Banner warn text={cleanupDelayed(cleanup.reason)} />
   {/if}
 
   {#if whole}

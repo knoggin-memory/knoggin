@@ -58,13 +58,14 @@ fn ndjson(req: &mut http::Request<Body>) {
     );
 }
 
-fn gateway(rig: &Rig) -> Router {
+fn fixture_fleet(rig: &Rig) -> Arc<Fleet> {
     let launcher = FakeLauncher::new(
         stub_runner("0.1.0", true, Arc::default()),
         rig.clock.clock(),
     );
-    let fleet = Fleet::new(
+    Fleet::new(
         FleetConfig {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
             router_id: uuid::Uuid::now_v7(),
             build: BuildInfo::new("0.1.0"),
             spec: String::new(),
@@ -89,8 +90,15 @@ fn gateway(rig: &Rig) -> Router {
         Arc::new(rig.storage.without_delete()),
         rig.clock.clock(),
     )
-    .unwrap();
-    forwarder(fleet, Duration::from_secs(30), Timing::default())
+    .unwrap()
+}
+
+fn gateway(rig: &Rig) -> Router {
+    forwarder(
+        fixture_fleet(rig),
+        Duration::from_secs(30),
+        Timing::default(),
+    )
 }
 
 async fn through_gateway(
@@ -451,6 +459,62 @@ async fn links_point_straight_at_the_bucket_without_one_host() {
             .iter()
             .any(|p| p.starts_with(knoggin_server::broker::api::paths::BLOB_PREFIX))
     );
+}
+
+#[tokio::test]
+async fn refused_standalone_uploads_report_to_the_broker_only_with_maintenance_enabled() {
+    for mixed in [true, false] {
+        let rig = Rig::start(Options {
+            mixed,
+            one_host: false,
+            ..Options::default()
+        })
+        .await;
+        let a = rig.account().await;
+        let c = rig.container(quick()).await;
+        let g = rig.generation();
+        rig.lease(a.slot(), &c, g).await;
+        c.claim(a.slot(), g, settings(600, GIB)).await;
+        let (status, _, saved) = c
+            .forward(
+                a.user,
+                a.store,
+                Method::POST,
+                "/v1/memories",
+                r#"{"summary":"to forget"}"#,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+        let memory = saved["id"].as_str().unwrap();
+        rig.storage.set_fault(Fault::Answer(503)).await.unwrap();
+        let (status, headers, body) = c
+            .forward(
+                a.user,
+                a.store,
+                Method::DELETE,
+                &format!("/v1/memories/{memory}"),
+                Body::empty(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers["retry-after"], "1");
+        assert_eq!(reason(&body), ("unavailable".into(), "not_saved".into()));
+        assert!(snapshots(&rig, a.store).is_empty());
+        let record = rig.stores.get(a.store).await.unwrap().unwrap().value;
+        assert!(record.newest.is_none());
+        assert_eq!(record.forget_epoch, 0);
+        assert!(record.rebase.is_none());
+        assert!(
+            knoggin_state::Meta::new(rig.db.clone())
+                .system_jobs()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let path = knoggin_server::broker::api::paths::full_copy_write_failed(a.store);
+        assert_eq!(rig.broker_calls.lock().unwrap().contains(&path), !mixed);
+    }
 }
 
 #[tokio::test]
@@ -830,6 +894,7 @@ async fn a_park_refuses_new_requests_ends_streams_and_cuts_what_outlives_the_wai
         .container(ServeTimings {
             drain: Duration::from_millis(800),
             park_retry: Duration::from_millis(300),
+            ..ServeTimings::default()
         })
         .await;
     let g = rig.generation();
@@ -1355,6 +1420,87 @@ async fn store_call(
     (status, body)
 }
 
+#[tokio::test]
+async fn ordinary_park_retries_until_a_queryless_mixed_restore_finishes() {
+    use knoggin_server::link::api::StoreVerb;
+    use knoggin_state::record::RestoreState;
+
+    let rig = Rig::start(Options {
+        mixed: true,
+        ..Options::default()
+    })
+    .await;
+    let sibling = rig.account().await;
+    let target = Account {
+        user: sibling.user,
+        store: rig.app(sibling.user, "Restore target").await,
+    };
+    let mut c = rig.container(quick()).await;
+    let g = rig.generation();
+    rig.lease(sibling.slot(), &c, g).await;
+    c.claim(sibling.slot(), g, settings(600, GIB)).await;
+    assert_eq!(c.save(target, "restore me").await, StatusCode::CREATED);
+    assert_eq!(
+        store_call(&c, target.store, StoreVerb::Close).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(c.save(sibling, "warm sibling").await, StatusCode::CREATED);
+    rig.stores
+        .update(target.user, target.store, |r| {
+            r.ask_restore(r.newest.unwrap(), false, false, rig.clock.now())
+                .unwrap();
+            Ok::<_, knoggin_state::StateError>(())
+        })
+        .await
+        .unwrap();
+
+    rig.storage.set_fault(Fault::Stall).await.unwrap();
+    {
+        let opening = store_call(&c, target.store, StoreVerb::Open);
+        tokio::pin!(opening);
+        tokio::select! {
+            result = &mut opening => panic!("the held open answered: {result:?}"),
+            held = eventually(SECONDS, || async {
+                rig.storage.stalled() > 0 && c.status().await.opening.contains(&target.store)
+            }) => assert!(held),
+        }
+        // Let the request disappear while its background load is still in flight.
+    }
+    assert_eq!(c.status().await.idle_seconds, 0);
+    assert_eq!(
+        c.save(sibling, "served during the restore").await,
+        StatusCode::CREATED
+    );
+    assert_eq!(c.park(ParkReason::Drain).await, StatusCode::ACCEPTED);
+    assert!(
+        eventually(SECONDS, || async {
+            c.status().await.state == ContainerPhase::Parking
+        })
+        .await
+    );
+    assert!(
+        eventually(SECONDS, || async {
+            c.status().await.state == ContainerPhase::Claimed
+        })
+        .await
+    );
+    assert!(!c.ended());
+    rig.storage.set_fault(Fault::None).await.unwrap();
+    assert_eq!(c.end(SECONDS).await.reason, EndReason::Parked);
+
+    let record = rig.stores.get(target.store).await.unwrap().unwrap().value;
+    assert_eq!(record.last_restore.unwrap().state, RestoreState::Done);
+    let record = rig.stores.get(sibling.store).await.unwrap().unwrap().value;
+    assert_eq!(record.memory_count, 2);
+    assert!(
+        knoggin_state::Meta::new(rig.db.clone())
+            .system_jobs()
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
 /// A store locked because its newest snapshot does not fit the memory budget is restored to
 /// an older one that does: the restore's open loads it instead of answering the lock again.
 #[tokio::test]
@@ -1810,6 +1956,559 @@ async fn a_standalone_container_cannot_reopen_but_can_save_and_park_its_loaded_s
         .newest
         .unwrap();
     assert_eq!((newest.generation, newest.sequence), (generation, 1));
+}
+
+#[tokio::test]
+async fn a_forget_change_fenced_at_commit_leaves_room_for_the_full_copy() {
+    use knoggin_core::Timestamp;
+    use knoggin_core::snapshot::SnapshotFile;
+    use knoggin_http::edge::{
+        Arrival, AuthMode, ClientAddr, EdgeConfig, EdgeParts, EdgeState, Role, edge_layer,
+    };
+    use knoggin_server::admin::{Admin, AdminError, RestoreFlags};
+    use knoggin_server::broker::api::{COMMIT_REJECTED, OpenAnswer, paths as broker_paths};
+    use knoggin_server::broker::hard_line;
+    use knoggin_server::lifecycle::Lifecycle;
+    use knoggin_server::router::place::RouterPlace;
+    use knoggin_server::settings::RetentionSettings;
+    use knoggin_state::StateError;
+    use serde_json::json;
+
+    let limit = 8 << 20;
+    let rig = Rig::start(Options {
+        stored_bytes_per_user: Some(limit),
+        ..Options::default()
+    })
+    .await;
+    let user = knoggin_http::local::ensure_local_user(&rig.users, rig.clock.now())
+        .await
+        .unwrap();
+    let a = Account {
+        user,
+        store: rig
+            .users
+            .get(user)
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .personal_store_id,
+    };
+    let mut config = EdgeConfig::local(None, "0.1.0".into());
+    config.role = Role::Server;
+    config.auth_mode = AuthMode::None;
+    config.public_url = Some("http://127.0.0.1:1".into());
+    let edge = EdgeState::new(
+        config,
+        EdgeParts {
+            db: rig.db.clone(),
+            field_keys: Arc::new(test_field_keys()),
+            clock: rig.clock.clock(),
+            host: None,
+            local: None,
+        },
+    )
+    .await
+    .unwrap();
+    edge.set_snapshot_place(Arc::new(RouterPlace::new(fixture_fleet(&rig))));
+    let router = edge_layer(edge, Router::new(), Router::new());
+    let admin = Admin::new(
+        rig.db.clone(),
+        Arc::new(test_field_keys()),
+        rig.storage.clone(),
+        rig.clock.clock(),
+    );
+    let snapshots_at = format!("/v1/stores/{}/snapshots", a.store);
+    let restore_at = format!("/v1/stores/{}/restore", a.store);
+    let scope_restores = "/v1/account/restores";
+    let scope_point = |result: &serde_json::Value| {
+        result["stores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["storeId"] == a.store.to_string())
+            .unwrap()
+            .clone()
+    };
+    let select = |method, path: &str, body: serde_json::Value| {
+        let router = router.clone();
+        let req = http::Request::builder()
+            .method(method)
+            .uri(path)
+            .extension(Arrival::Public)
+            .extension(ClientAddr("127.0.0.1".parse().unwrap()))
+            .header(http::header::HOST, "127.0.0.1:1")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        async move {
+            let response = router.oneshot(req).await.unwrap();
+            let status = response.status();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            )
+        }
+    };
+    let sibling = rig.app(a.user, "other store").await;
+    let c = rig.container(quick()).await;
+    let generation = rig.generation();
+    rig.lease(a.slot(), &c, generation).await;
+    assert_eq!(
+        c.claim(a.slot(), generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let call = |verb| serde_json::json!({"storeId": a.store, "verb": verb}).to_string();
+    let mut forget = String::new();
+    for i in 0..12 {
+        let (status, body) = save_big(&c, a.user, a.store, i).await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+        forget = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    assert_eq!(
+        c.call(Method::POST, paths::STORE, call("save"), None)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let before = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(before.memory_count, 12);
+    assert_eq!(before.newest.unwrap().sequence, 1);
+    let base = before.newest.unwrap().name().unwrap();
+    let rejected = SnapshotName::new(generation, 2).unwrap();
+    let dependent = SnapshotName::new(generation, 4).unwrap();
+    let rejected_key = names::file_key(
+        a.store,
+        SnapshotFile {
+            name: rejected,
+            prev: Some(base),
+        },
+    );
+    let dependent_key = names::file_key(
+        a.store,
+        SnapshotFile {
+            name: dependent,
+            prev: Some(rejected),
+        },
+    );
+    let (refused, answer_change) = rig.pause_next_commit_answer();
+    let (change, commit_change) = rig.pause_next_commit();
+    rig.clock.advance(1000);
+    let hit_quota = async {
+        tokio::time::timeout(SECONDS, change)
+            .await
+            .unwrap()
+            .unwrap();
+        let uploaded = snapshots(&rig, a.store);
+        assert_eq!(uploaded.len(), 2);
+        assert!(uploaded.iter().any(|key| key.ends_with(".kgc")));
+        assert_eq!(
+            rig.commits.lock().unwrap().last().unwrap()["prev"]["sequence"],
+            1
+        );
+        let at = Timestamp::from_millis(rig.clock.now())
+            .to_rfc3339()
+            .unwrap();
+        let (status, prior) = select(
+            Method::POST,
+            scope_restores,
+            json!({"at": at, "dryRun": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{prior}");
+        assert_eq!(scope_point(&prior)["snapshot"]["id"], rejected.to_string());
+        // Model a reservation released after the link was granted and consumed by a sibling.
+        rig.stores
+            .update(a.user, a.store, |r| {
+                r.reserved_bytes = 0;
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+        rig.stores
+            .update(a.user, sibling, |r| {
+                r.snapshot_bytes = hard_line(limit) - before.snapshot_bytes;
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+
+        let (full, commit_full) = rig.pause_next_commit();
+        commit_change.send(()).unwrap();
+        tokio::time::timeout(SECONDS, refused)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(rig.storage.get(&rejected_key).is_some());
+        // Exercise path eligibility as well as the refused tip. The payload is never
+        // read: the object names are what the real catalog and broker walk.
+        rig.storage.insert(
+            &dependent_key,
+            Bytes::from_static(b"dependent"),
+            Timestamp::from_millis(rig.clock.now()),
+        );
+        let (status, list) = select(Method::GET, &snapshots_at, json!(null)).await;
+        assert_eq!(status, StatusCode::OK, "{list}");
+        assert_eq!(list["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list["items"][0]["id"], base.to_string());
+        assert_eq!(list["folded"], json!([]));
+        let (status, picked) =
+            select(Method::POST, &restore_at, json!({"at": at, "dryRun": true})).await;
+        assert_eq!(status, StatusCode::OK, "{picked}");
+        assert_eq!(picked["target"]["snapshot"], base.to_string());
+        assert_eq!(
+            admin
+                .pick_at(a.store, Timestamp::from_millis(rig.clock.now()), 7)
+                .await
+                .unwrap(),
+            base
+        );
+        let (status, preview) = select(
+            Method::POST,
+            scope_restores,
+            json!({"at": at, "dryRun": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{preview}");
+        assert_eq!(scope_point(&preview)["snapshot"]["id"], base.to_string());
+        let (status, started) = select(
+            Method::POST,
+            scope_restores,
+            json!({"at": at, "preview": prior["id"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+        let execution = format!("{scope_restores}/{}", started["id"].as_str().unwrap());
+        let done = tokio::time::timeout(SECONDS, async {
+            loop {
+                let (status, result) = select(Method::GET, &execution, json!(null)).await;
+                assert_eq!(status, StatusCode::OK, "{result}");
+                if result["state"] != "running" {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(done["state"], "done", "{done}");
+        assert_eq!(scope_point(&done)["reason"], "changed_since_preview");
+        assert!(
+            rig.stores
+                .get(a.store)
+                .await
+                .unwrap()
+                .unwrap()
+                .value
+                .restore
+                .is_none()
+        );
+        for name in [rejected, dependent] {
+            let (status, picked) = select(
+                Method::POST,
+                &restore_at,
+                json!({"snapshot": name.to_string(), "dryRun": true}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{picked}");
+            assert!(matches!(
+                admin
+                    .restore(
+                        a.store,
+                        name,
+                        RestoreFlags {
+                            undo_forgets: true,
+                            below_floor: true
+                        },
+                        Duration::ZERO
+                    )
+                    .await,
+                Err(AdminError::Refused(_))
+            ));
+        }
+        answer_change.send(()).unwrap();
+        tokio::time::timeout(SECONDS, full).await.unwrap().unwrap();
+        let fenced = rig.stores.get(a.store).await.unwrap().unwrap().value;
+        assert_eq!(fenced.newest, before.newest);
+        assert_eq!(fenced.chain, before.chain);
+        assert_eq!(fenced.forget_epoch, before.forget_epoch);
+        assert_eq!(fenced.pending_purges, before.pending_purges);
+        assert_eq!(fenced.memory_count, before.memory_count);
+        assert_eq!(fenced.counted_bytes(), before.snapshot_bytes);
+        assert!(fenced.snapshot_path_rejected([rejected]));
+        assert!(!fenced.snapshot_path_rejected([base]));
+        assert!(rig.commits.lock().unwrap().last().unwrap()["prev"].is_null());
+        commit_full.send(()).unwrap();
+    };
+    let memory = format!("/v1/memories/{forget}");
+    let (forgot, ()) = tokio::join!(
+        c.forward(a.user, a.store, Method::DELETE, &memory, Body::empty()),
+        hit_quota
+    );
+    assert_eq!(forgot.0, StatusCode::OK, "{:?}", forgot.2);
+    let saved = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(saved.newest.unwrap().sequence, 3);
+    assert_eq!(saved.chain.unwrap().change_files, 0);
+    assert_eq!(saved.memory_count, 11);
+    assert!(saved.snapshot_bytes <= before.snapshot_bytes);
+    assert_eq!(saved.forget_epoch, before.forget_epoch + 1);
+    assert_eq!(saved.rebase, None);
+    let refused = rig.commits.lock().unwrap()[1].to_string();
+    let (status, headers, _) = rig
+        .broker_call(
+            c.id,
+            a.slot(),
+            Method::POST,
+            &broker_paths::commit(a.store, 2),
+            refused,
+        )
+        .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(headers[COMMIT_REJECTED], "quota");
+    assert_eq!(
+        rig.broker_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| **path == broker_paths::open(a.store))
+            .count(),
+        1
+    );
+
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.ask_restore(dependent.into(), true, false, rig.clock.now())
+                .unwrap();
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    rig.clock.advance(5000);
+    let successor = rig.container(quick()).await;
+    rig.lease(a.slot(), &successor, rig.generation()).await;
+    let (status, _, body) = rig
+        .broker_call(
+            successor.id,
+            a.slot(),
+            Method::POST,
+            &broker_paths::open(a.store),
+            json!({"chainOpen": true}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let answer: OpenAnswer = serde_json::from_slice(&body).unwrap();
+    assert!(answer.restore.is_none());
+    assert_eq!(answer.chain.len(), 1);
+    let after = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(
+        after.last_restore.as_ref().unwrap().reason.as_deref(),
+        Some("snapshot_missing")
+    );
+    assert_eq!(
+        after.snapshot_writer.as_ref().unwrap().head.unwrap().tip,
+        saved.newest.unwrap()
+    );
+    assert_eq!(
+        after.snapshot_writer.as_ref().unwrap().rejected_change,
+        None
+    );
+    assert!(after.snapshot_path_rejected([rejected]));
+    assert!(rig.storage.get(&rejected_key).is_some());
+    let (status, picked) = select(
+        Method::POST,
+        &restore_at,
+        json!({"snapshot": dependent.to_string(), "dryRun": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{picked}");
+
+    let rejected_body = rig.storage.get(&rejected_key).unwrap();
+    let dependent_body = rig.storage.get(&dependent_key).unwrap();
+    let lifecycle = Lifecycle {
+        db: rig.db.clone(),
+        postgres: None,
+        storage: rig.storage.clone(),
+        retention: RetentionSettings::default(),
+    };
+    lifecycle
+        .run_once(Timestamp::from_millis(rig.clock.now()))
+        .await
+        .unwrap();
+    assert!(rig.storage.get(&rejected_key).is_none());
+    assert!(rig.storage.get(&dependent_key).is_none());
+    let saved_key = names::file_key(
+        a.store,
+        SnapshotFile {
+            name: saved.newest.unwrap().name().unwrap(),
+            prev: None,
+        },
+    );
+    assert!(rig.storage.get(&saved_key).is_some());
+    rig.clock.advance(6 * 60_000 + 1);
+    let (status, _, body) = rig
+        .broker_call(
+            successor.id,
+            a.slot(),
+            Method::POST,
+            &broker_paths::open(a.store),
+            json!({"chainOpen": true}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let swept = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(swept.newest, saved.newest);
+    assert!(swept.snapshot_path_rejected([rejected]));
+
+    // Model a bucket recovery late in the supported 30-day versioning window.
+    // A different, approved full copy is restored from its prior bytes too.
+    rig.clock.advance(29 * knoggin_core::time::MILLIS_PER_DAY);
+    let now = Timestamp::from_millis(rig.clock.now());
+    let approved = saved.newest.unwrap().name().unwrap();
+    let approved_body = rig.storage.get(&saved_key).unwrap();
+    rig.storage.remove(&saved_key);
+    assert!(rig.storage.get(&saved_key).is_none());
+    rig.storage.insert(&saved_key, approved_body, now);
+    rig.storage.insert(&rejected_key, rejected_body, now);
+    rig.storage.insert(&dependent_key, dependent_body, now);
+    let (status, list) = select(Method::GET, &snapshots_at, json!(null)).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let points = list["items"].as_array().unwrap();
+    assert!(
+        points
+            .iter()
+            .any(|point| point["id"] == approved.to_string())
+    );
+    let inventory = admin.snapshots(a.store, 30).await.unwrap();
+    for name in [rejected, dependent] {
+        assert!(!points.iter().any(|point| point["id"] == name.to_string()));
+        let row = inventory["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|point| point["name"] == name.to_string())
+            .unwrap();
+        assert_eq!(row["removeBecause"], "commit_refused");
+        let (status, picked) = select(
+            Method::POST,
+            &restore_at,
+            json!({"snapshot": name.to_string(), "dryRun": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{picked}");
+        assert!(matches!(
+            admin.restore(a.store, name, RestoreFlags { undo_forgets: true, below_floor: true },
+                Duration::ZERO).await,
+            Err(AdminError::Refused(error)) if error.contains("has no snapshot")
+        ));
+    }
+    assert_eq!(admin.pick_at(a.store, now, 30).await.unwrap(), approved);
+    let (status, picked) = select(
+        Method::POST,
+        &restore_at,
+        json!({"at": now.to_rfc3339(), "dryRun": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{picked}");
+    assert_eq!(picked["target"]["snapshot"], approved.to_string());
+    assert!(
+        admin
+            .restore(a.store, approved, RestoreFlags::default(), Duration::ZERO)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn a_store_at_its_refusal_budget_saves_an_ordinary_write_as_a_full_copy() {
+    use knoggin_server::broker::api::paths as broker_paths;
+    use knoggin_state::StateError;
+    use knoggin_state::cleanup::CHANGE_REFUSAL_BUDGET;
+    use knoggin_state::record::Newest;
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let c = rig.container(quick()).await;
+    let generation = rig.generation();
+    rig.lease(a.slot(), &c, generation).await;
+    assert_eq!(
+        c.claim(a.slot(), generation, settings(600, GIB)).await,
+        StatusCode::OK
+    );
+    let mut memory = String::new();
+    for i in 0..12 {
+        let (status, body) = save_big(&c, a.user, a.store, i).await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+        memory = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+    }
+    assert_eq!(
+        c.call(
+            Method::POST,
+            paths::STORE,
+            serde_json::json!({"storeId": a.store, "verb": "save"}).to_string(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    let before = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(before.newest.unwrap().sequence, 1);
+    let points = (1..=CHANGE_REFUSAL_BUDGET as u64).collect::<Vec<_>>();
+    for batch in points.chunks(16) {
+        rig.stores
+            .update(a.user, a.store, |r| {
+                for seq in batch {
+                    r.remember_rejected_change(Newest {
+                        generation: generation - 1,
+                        sequence: *seq,
+                    });
+                }
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    rig.clock.advance(1000);
+    let (status, _, body) = c
+        .forward(
+            a.user,
+            a.store,
+            Method::DELETE,
+            &format!("/v1/memories/{memory}"),
+            Body::empty(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let after = rig.stores.get(a.store).await.unwrap().unwrap().value;
+    assert_eq!(after.memory_count, before.memory_count - 1);
+    assert_eq!(after.forget_epoch, before.forget_epoch + 1);
+    assert_eq!(after.rebase, None);
+    assert_eq!(after.chain.unwrap().change_files, 0);
+    assert!(after.newest > before.newest);
+    assert!(
+        rig.broker_calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|path| **path == broker_paths::snapshots(a.store))
+            .count()
+            >= 3,
+        "the broker receives both the change and fallback link requests"
+    );
+    assert!(
+        snapshots(&rig, a.store)
+            .iter()
+            .all(|object| object.ends_with(".kgs"))
+    );
 }
 
 #[tokio::test]

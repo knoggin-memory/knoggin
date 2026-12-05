@@ -60,9 +60,10 @@ use knoggin_crypto::{DataKey, KeyError, KeyProvider, KeyScope, container};
 use knoggin_http::error::{Code, LockReason, QUOTA};
 use knoggin_http::host::{ROOM_CHUNK, header_key};
 use knoggin_state::record::{
-    Account, ChainFigures, Holder, Lease, LeaseState, Newest, NotCommitted, ParkReason, Slot,
-    SnapshotWriter, StoreRecord,
+    Account, ChainFigures, CleanupReason, Holder, Lease, LeaseState, Newest, NotCommitted,
+    ParkReason, Slot, SnapshotWriter, StoreRecord,
 };
+use knoggin_state::stores::SnapshotGrantResult;
 use knoggin_state::{Clock, Leases, Meta, StateError, Stores, Versioned};
 use serde::Serialize;
 use uuid::Uuid;
@@ -119,6 +120,8 @@ pub type AskPark =
 
 /// What the broker is built with.
 pub struct BrokerConfig {
+    /// Hosted maintenance authority for this broker.
+    pub maintenance: crate::maintenance::HostedMaintenance,
     /// `internal.secret`: every container token is recomputed from it.
     pub secret: Arc<InternalSecret>,
     /// Lease records.
@@ -373,6 +376,13 @@ pub fn broker_router(mut config: BrokerConfig) -> Result<Router, LinkError> {
         .route(paths::ROOM, post(room))
         .route(paths::RESTORE_FAILED, post(restore_failed))
         .route(paths::PARKED, post(parked));
+    if broker.config.maintenance.enabled() {
+        router = router
+            .route(paths::FULL_COPY, post(full_copy))
+            .route(paths::FULL_COPY_WRITE_FAILED, post(full_copy_write_failed))
+            .route(paths::SYSTEM_JOB_FINISHED, post(system_job_finished))
+            .route(paths::SYSTEM_JOB_START, post(system_job_start));
+    }
     if broker.config.one_host {
         router = router.route(&format!("{}{{*key}}", paths::BLOB_PREFIX), any(blob::blob));
     }
@@ -539,10 +549,10 @@ async fn open(
     };
     let generation = checked.lease.value.generation;
     let store_id = record.value.id;
-    let grants = broker
+    let (grants, grant_check) = broker
         .config
         .stores
-        .snapshot_grants(&record.value)
+        .guarded_snapshot_grants(&record.value)
         .await
         .map_err(state_failed)?;
     let prefix = names::snapshot_prefix(store_id);
@@ -579,7 +589,7 @@ async fn open(
     let floor = record.value.floor_at(now_ms).and_then(Newest::name);
     let restore_path = |n: Newest| {
         listing
-            .path(n.name()?)
+            .eligible_path(&record.value, n.name()?)
             .filter(|path| floor.is_none_or(|f| path[0].name >= f))
     };
     let is_listed = |n: Newest| restore_path(n).is_some();
@@ -629,6 +639,9 @@ async fn open(
     if let Some(why) = dropped {
         next.drop_restore(why, Some(now_ms));
     }
+    if broker.config.maintenance.enabled() {
+        next.separate_rejected_changes();
+    }
     let names: Vec<SnapshotName> = listed.iter().map(|o| o.name).collect();
     let link_ttl_ms = i64::try_from(broker.config.link_ttl.as_millis()).unwrap_or(i64::MAX);
     next.drop_evicted(&names, now_ms, link_ttl_ms);
@@ -677,13 +690,14 @@ async fn open(
         recovered,
         recovered_verified,
         candidates,
+        rejected_change: None,
     });
     let limit = broker.limit_of(record.value.account());
     let committed = record
         .value
         .newest
         .and_then(name_of)
-        .and_then(|n| listing.path(n));
+        .and_then(|n| listing.eligible_path(&record.value, n));
     let committed_bytes = committed
         .as_deref()
         .map_or(record.value.snapshot_bytes, chain::bytes);
@@ -761,7 +775,9 @@ async fn open(
     } else {
         None
     };
-    let rebase = next.snapshot_writer.as_ref().is_some_and(|w| w.must_full)
+    let deferred_forget = broker.config.maintenance.enabled();
+    let rebase = (deferred_forget && next.rebase.is_some())
+        || next.snapshot_writer.as_ref().is_some_and(|w| w.must_full)
         || base_header.is_some_and(|h| {
             h.kek_id != wrapped.kek_id
                 || cutoff.is_some_and(|before| {
@@ -779,13 +795,18 @@ async fn open(
         broker
             .config
             .stores
-            .update(read.user_id, read.id, |r| {
-                if *r != read {
-                    return Err(OpenError::Changed);
-                }
-                *r = next.clone();
-                Ok(())
-            })
+            .update_with(
+                read.user_id,
+                read.id,
+                |r| {
+                    if *r != read {
+                        return Err(OpenError::Changed);
+                    }
+                    *r = next.clone();
+                    Ok(())
+                },
+                |_, _| Ok(grant_check.iter().cloned().collect()),
+            )
             .await
             .map_err(|e| match e {
                 OpenError::Changed => BrokerError::unavailable(),
@@ -822,6 +843,7 @@ async fn open(
         kek_id: wrapped.kek_id,
         keys,
         rebase,
+        deferred_forget,
         confirm_recovered,
         restore: restore.map(|(id, from)| RestoreLink {
             id,
@@ -900,7 +922,7 @@ async fn refresh(
         .filter_map(|o| names::listed(&prefix, o))
         .collect();
     let path = chain::Listing::new(&objects)
-        .path(tip)
+        .eligible_path(&record.value, tip)
         .ok_or_else(BrokerError::unavailable)?;
     if chain::figures(&path) != writer.head {
         return Err(BrokerError::unavailable());
@@ -1077,7 +1099,7 @@ fn write_parent(
             .and_then(Newest::name)
             .is_some_and(|f| prev < f)
         || record
-            .newest_forget()
+            .newest_forget_full_copy()
             .and_then(Newest::name)
             .is_some_and(|f| prev < f)
     {
@@ -1099,6 +1121,32 @@ fn write_parent(
         return Err(require_full());
     }
     Ok(Some(parent))
+}
+
+/// Records an observable failure only for the same writer and outstanding cleanup.
+async fn note_rebase_refusal(broker: &Broker, record: &StoreRecord, reason: CleanupReason) {
+    if !broker.config.maintenance.enabled() {
+        return;
+    }
+    let Some(waiting) = record.rebase else { return };
+    if let Err(e) = broker
+        .config
+        .stores
+        .update_cleanup(record.user_id, record.id, |r, cleanup| {
+            if r.holder == record.holder
+                && r.snapshot_writer.as_ref().map(|w| w.first)
+                    == record.snapshot_writer.as_ref().map(|w| w.first)
+                && r.forget_epoch == record.forget_epoch
+                && r.rebase.is_some_and(|w| w.since_ms == waiting.since_ms)
+            {
+                cleanup.notice_mut(r.forget_epoch, waiting.since_ms).reason = Some(reason);
+            }
+            Ok::<_, StateError>(())
+        })
+        .await
+    {
+        tracing::warn!(store_id = %record.id, error = %e, "the full-copy failure could not be recorded");
+    }
 }
 
 fn named_conflict(reason: &'static str) -> BrokerError {
@@ -1132,12 +1180,25 @@ async fn snapshots(
             .map_err(|_| BrokerError::invalid())?,
     };
     let prefix = names::snapshot_prefix(record.value.id);
-    if broker
+    if record.value.snapshot_path_rejected([name]) {
+        return Err(named_conflict(NAME_TAKEN));
+    }
+    let names = match broker
         .config
         .storage
         .list(&format!("{prefix}{name}."))
         .await
-        .map_err(storage_failed)?
+    {
+        Ok(names) => names,
+        Err(e) => {
+            if file.prev.is_none() {
+                note_rebase_refusal(&broker, &record.value, CleanupReason::StorageUnavailable)
+                    .await;
+            }
+            return Err(storage_failed(e));
+        }
+    };
+    if names
         .iter()
         .any(|o| names::name_in(&prefix, &o.key).is_some_and(|f| f.name == name))
     {
@@ -1145,6 +1206,45 @@ async fn snapshots(
     }
     let now_ms = broker.now().millis();
     let parent = write_parent(&record.value, file, request.size_bytes, now_ms)?;
+    let register = || async {
+        let Some(writer) = &record.value.snapshot_writer else {
+            return Ok(());
+        };
+        let grant = chain::grant(file);
+        if grant.name < writer.first {
+            return Err(named_conflict(NAME_TAKEN));
+        }
+        let current = held_store(&broker, &checked, &store).await?;
+        if current
+            .value
+            .snapshot_writer
+            .as_ref()
+            .is_none_or(|w| w.first != writer.first)
+            || write_parent(&current.value, file, request.size_bytes, now_ms)? != parent
+        {
+            return Err(BrokerError::unavailable());
+        }
+        let stores = &broker.config.stores;
+        let registered = if broker.config.maintenance.enabled() {
+            stores
+                .register_snapshot_grant(record.value.id, checked.me(), writer.first, grant)
+                .await?
+        } else {
+            stores
+                .register_legacy_snapshot_grant(record.value.id, checked.me(), writer.first, grant)
+                .await?
+        };
+        match registered {
+            SnapshotGrantResult::Granted => Ok(()),
+            SnapshotGrantResult::NameTaken => Err(named_conflict(NAME_TAKEN)),
+            SnapshotGrantResult::NeedsFullCopy => Err(named_conflict(REBASE_REQUIRED)),
+        }
+    };
+    let reserve_refusal = broker.config.maintenance.enabled() && file.prev.is_some();
+    if reserve_refusal {
+        // A refusal slot must exist before charging quota, budget or a change link.
+        register().await?;
+    }
     let needed = parent
         .map_or(0, |f| f.base_bytes.saturating_add(f.change_bytes))
         .saturating_add(request.size_bytes);
@@ -1159,13 +1259,16 @@ async fn snapshots(
     }
     // The hourly budget belongs to the store's account, whichever container saves.
     if !broker.uploads.take(account, request.size_bytes) {
+        if file.prev.is_none() {
+            note_rebase_refusal(&broker, &record.value, CleanupReason::UploadBudget).await;
+        }
         return Err(BrokerError {
             code: BrokerCode::Api(Code::RateLimited),
             reason: Some(UPLOAD_BUDGET),
         });
     }
     let object = names::file_key(record.value.id, file);
-    let signed = broker
+    let signed = match broker
         .config
         .storage
         .presign_put_new(
@@ -1175,31 +1278,18 @@ async fn snapshots(
             broker.now(),
         )
         .await
-        .map_err(storage_failed)?;
-    let grant = chain::grant(file);
-    if let Some(writer) = &record.value.snapshot_writer {
-        if grant.name < writer.first {
-            return Err(named_conflict(NAME_TAKEN));
+    {
+        Ok(signed) => signed,
+        Err(e) => {
+            if file.prev.is_none() {
+                note_rebase_refusal(&broker, &record.value, CleanupReason::StorageUnavailable)
+                    .await;
+            }
+            return Err(storage_failed(e));
         }
-        let current = held_store(&broker, &checked, &store).await?;
-        if current
-            .value
-            .snapshot_writer
-            .as_ref()
-            .is_none_or(|w| w.first != writer.first)
-            || write_parent(&current.value, file, request.size_bytes, now_ms)? != parent
-        {
-            return Err(BrokerError::unavailable());
-        }
-        if !broker
-            .config
-            .stores
-            .register_snapshot_grant(record.value.id, checked.me(), writer.first, grant)
-            .await
-            .map_err(state_failed)?
-        {
-            return Err(named_conflict(NAME_TAKEN));
-        }
+    };
+    if !reserve_refusal {
+        register().await?;
     }
     let method = signed.method.clone();
     let expires_at = Timestamp::from_millis(signed.expires_ms)
@@ -1212,6 +1302,141 @@ async fn snapshots(
         headers,
         expires_at,
     }))
+}
+
+async fn system_job_finished(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path(job): Path<Uuid>,
+    req: Request,
+) -> Result<StatusCode, BrokerError> {
+    let checked = check_call(&broker, peer, req.headers(), false).await?;
+    broker
+        .config
+        .meta
+        .finish_system_job(job, checked.caller.container_id)
+        .await
+        .map_err(state_failed)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn system_job_start(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path((job, store)): Path<(Uuid, StoreId)>,
+    req: Request,
+) -> Result<StatusCode, BrokerError> {
+    let checked = check_call(&broker, peer, req.headers(), false).await?;
+    if !broker
+        .config
+        .meta
+        .start_system_job(job, checked.caller.container_id, store)
+        .await
+        .map_err(state_failed)?
+    {
+        return Err(BrokerError::api(Code::Conflict));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn full_copy(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path(store): Path<String>,
+    req: Request,
+) -> Result<StatusCode, BrokerError> {
+    use knoggin_state::record::FullCopyResult;
+
+    let (parts, request_body) = req.into_parts();
+    let checked = check(&broker, peer, &parts.headers).await?;
+    let record = held_store(&broker, &checked, &store).await?;
+    let proof: api::FullCopyProof = body(request_body).await?;
+    if record.value.slot() != checked.me().slot {
+        return Err(commit_failed(CommitError::NotHolder));
+    }
+    let writer = record
+        .value
+        .snapshot_writer
+        .as_ref()
+        .map(|writer| writer.first);
+    let name = SnapshotName::try_from(proof.name).map_err(|_| BrokerError::invalid())?;
+    let point = Newest::from(name);
+    let result = FullCopyResult::Done {
+        committed: Some(point),
+        verified: true,
+    };
+    let stores = &broker.config.stores;
+    let cleanup = stores.snapshot_cleanup(&record.value).await?;
+    match cleanup
+        .full_copy
+        .filter(|copy| copy.request.id == proof.request)
+    {
+        Some(copy) if copy.request.result.is_none() => {}
+        Some(copy) if copy.request.result == Some(result) => return Ok(StatusCode::OK),
+        None if stores
+            .completed_full_copy(record.value.id, proof.request)
+            .await?
+            == Some(result) =>
+        {
+            return Ok(StatusCode::OK);
+        }
+        _ => return Err(BrokerError::invalid()),
+    }
+    let file = SnapshotFile { name, prev: None };
+    let Some(bytes) = listed_size(&broker, record.value.id, file).await? else {
+        return Err(BrokerError::unavailable());
+    };
+    let now = (broker.config.clock)();
+    stores
+        .update_cleanup(record.value.user_id, record.value.id, |r, cleanup| {
+            if r.deleted_at_ms.is_some() {
+                return Err(CommitError::Deleted);
+            }
+            if r.holder != Some(checked.me())
+                || r.slot() != checked.me().slot
+                || r.snapshot_writer.as_ref().map(|w| w.first) != writer
+            {
+                return Err(CommitError::NotHolder);
+            }
+            let Some(request) = cleanup
+                .full_copy
+                .as_mut()
+                .filter(|p| p.request.id == proof.request)
+            else {
+                return Err(CommitError::Rejected(BrokerError::invalid()));
+            };
+            if request.request.result == Some(result) {
+                return Ok(());
+            }
+            if request.request.result.is_some() {
+                return Err(CommitError::Rejected(BrokerError::invalid()));
+            }
+            // An exact full object is insufficient on its own: a crashed upload can
+            // leave an object that never became the committed base.
+            if r.chain
+                .is_none_or(|chain| chain.base != point || chain.base_bytes != bytes)
+                || r.rebase.is_some()
+            {
+                return Err(CommitError::Rejected(named_conflict(REBASE_REQUIRED)));
+            }
+            request.finish(result, now);
+            Ok(())
+        })
+        .await
+        .map_err(commit_failed)?;
+    Ok(StatusCode::OK)
+}
+
+async fn full_copy_write_failed(
+    State(broker): State<Arc<Broker>>,
+    Extension(peer): Extension<PeerAddr>,
+    Path(store): Path<String>,
+    req: Request,
+) -> Result<StatusCode, BrokerError> {
+    let checked = check(&broker, peer, req.headers()).await?;
+    let record = held_store(&broker, &checked, &store).await?;
+    note_rebase_refusal(&broker, &record.value, CleanupReason::StorageUnavailable).await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn commit(
@@ -1269,17 +1494,26 @@ async fn commit(
         return Err(BrokerError::invalid());
     }
     // Count the exact object as stored, never the size in the body.
-    let real = listed_size(&broker, record.value.id, file).await?;
+    let real = match listed_size(&broker, record.value.id, file).await {
+        Ok(real) => real,
+        Err(e) => {
+            if file.prev.is_none() {
+                note_rebase_refusal(&broker, &record.value, CleanupReason::StorageUnavailable)
+                    .await;
+            }
+            return Err(e);
+        }
+    };
     let limit = broker.limit_of(record.value.account());
-    let grants = if file.prev.is_some() {
+    let (grants, grant_check) = if file.prev.is_some() {
         broker
             .config
             .stores
-            .snapshot_grants(&record.value)
+            .guarded_snapshot_grants(&record.value)
             .await
             .map_err(state_failed)?
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
     let restore_bytes = record
         .value
@@ -1288,155 +1522,226 @@ async fn commit(
         .and_then(|w| w.head)
         .filter(|head| restored.is_some_and(|(_, from)| head.tip.name() == Some(from)))
         .map_or(0, |head| head.base_bytes.saturating_add(head.change_bytes));
-    // Under a cap a commit without its object is refused: an object uploaded after its
-    // commit would never be counted.
-    if (limit.is_some() || file.prev.is_some()) && real.is_none() {
-        return Err(BrokerError::invalid());
-    }
+    // A change has a registered upload. Under a cap, a commit without its object
+    // would never count it. A purge also needs proof of a durable object.
+    let present = real.is_some();
     let real = real.unwrap_or(0);
     let now_ms = (broker.config.clock)();
     let retention_days = broker.config.retention_days;
+    let deferred_forget = broker.config.maintenance.enabled();
     // An object larger than the store counts can only come from a link granted before the
     // store's counted size fell: it is checked against the hard line like a larger link,
     // then the record is written again. The update decides on the record it writes, so a
     // commit held open while the store's counted size falls is still checked.
     let mut raised = false;
-    let outcome = loop {
+    let (outcome, rebase) = loop {
         let updated = broker
             .config
             .stores
-            .update(record.value.user_id, record.value.id, |r| {
-                if r.deleted_at_ms.is_some() {
-                    return Err(CommitError::Deleted);
-                }
-                if r.holder != Some(me) {
-                    return Err(CommitError::NotHolder);
-                }
-                // What a restore cleared without its commit uploaded is never the store's, even
-                // for a later restore of the same target.
-                if r.abandoned(Newest::from(name)) {
-                    return Err(CommitError::RestoreChanged);
-                }
-                let outcome = 'commit: {
-                    match restored {
-                        Some((id, from)) => match r.restore_commit_check(id, from.into(), now_ms) {
-                            Ok(()) => {}
-                            // Cancelled, ended or replaced since this open, even by a restore
-                            // of the same target.
-                            Err(NotCommitted::Changed) => return Err(CommitError::RestoreChanged),
-                            // Its day is over (its first save retried through an outage past
-                            // the purge), or a forget came after it: the restore ends, and
-                            // what was uploaded for it is abandoned.
-                            Err(NotCommitted::Dropped(why)) => {
-                                r.drop_restore(why, Some(now_ms));
-                                break 'commit Committed::Dropped(why.as_str());
-                            }
-                        },
-                        // Even when the name is not above `newest`: a late commit still holds
-                        // the forget it carries.
-                        None => r.note_forget(Newest::from(name), request.forget_epoch, now_ms),
+            .update_with(
+                record.value.user_id,
+                record.value.id,
+                |r| {
+                    if r.deleted_at_ms.is_some() {
+                        return Err(CommitError::Deleted);
                     }
-                    // Only ever raise `newest`; a lower name is answered as done.
-                    if r.newest.and_then(name_of).is_some_and(|n| n >= name) {
-                        break 'commit Committed::Done(false);
+                    if r.holder != Some(me) {
+                        return Err(CommitError::NotHolder);
                     }
-                    let parent =
-                        write_parent(r, file, real, now_ms).map_err(CommitError::Rejected)?;
-                    let signed = chain::grant(file);
-                    if let Some(writer) = &r.snapshot_writer
-                        && (signed.name < writer.first
+                    let point = Newest::from(name);
+                    if r.snapshot_path_rejected([name]) {
+                        return if file.prev.is_some() {
+                            Ok(Committed::QuotaRejected)
+                        } else {
+                            Err(CommitError::Rejected(named_conflict(NAME_TAKEN)))
+                        };
+                    }
+                    // What a restore cleared without its commit uploaded is never the store's, even
+                    // for a later restore of the same target.
+                    if r.abandoned(point) {
+                        return Err(CommitError::RestoreChanged);
+                    }
+                    let replay = r.newest.and_then(name_of).is_some_and(|n| n >= name);
+                    if !present
+                        && restored.is_none()
+                        && (limit.is_some()
                             || file.prev.is_some()
-                                && (!grants.contains(&signed)
-                                    || record
-                                        .value
-                                        .snapshot_writer
-                                        .as_ref()
-                                        .is_none_or(|w| w.first != writer.first)))
+                            || r.rebase.is_some()
+                            || request.forget_epoch > r.forget_epoch)
                     {
                         return Err(CommitError::Rejected(BrokerError::invalid()));
                     }
-                    let figures = chain::appended(parent, name, real);
-                    let path_bytes = figures.base_bytes.saturating_add(figures.change_bytes);
-                    // A matching restore has room for its old path and new full copy.
-                    let spared = match restored {
-                        Some(_) => r
-                            .counted_bytes()
-                            .max(restore_bytes)
-                            .saturating_add(ROOM_CHUNK),
-                        None => r.counted_bytes(),
+                    let outcome = 'commit: {
+                        if let Some((id, from)) = restored {
+                            match r.restore_commit_check(id, from.into(), now_ms) {
+                                Ok(()) if present => {}
+                                Ok(()) => {
+                                    return Err(CommitError::Rejected(BrokerError::unavailable()));
+                                }
+                                // Cancelled, ended or replaced since this open, even by a restore
+                                // of the same target.
+                                Err(NotCommitted::Changed) => {
+                                    return Err(CommitError::RestoreChanged);
+                                }
+                                // Its day is over (its first save retried through an outage past
+                                // the purge), or a forget came after it: the restore ends, and
+                                // what was uploaded for it is abandoned.
+                                Err(NotCommitted::Dropped(why)) => {
+                                    r.drop_restore(why, Some(now_ms));
+                                    break 'commit Committed::Dropped(why.as_str());
+                                }
+                            }
+                        }
+                        if !deferred_forget && restored.is_none() {
+                            // As before, a new purge makes its change parent ineligible.
+                            // A refused change leaves this purge unwritten.
+                            r.note_legacy_forget(point, request.forget_epoch, now_ms);
+                        }
+                        // Only ever raise `newest`; a lower name is answered as done.
+                        if replay {
+                            if deferred_forget && restored.is_none() {
+                                r.note_forget(
+                                    point,
+                                    request.forget_epoch,
+                                    now_ms,
+                                    file.prev.is_none(),
+                                );
+                            }
+                            break 'commit Committed::Done(false);
+                        }
+                        let parent =
+                            write_parent(r, file, real, now_ms).map_err(CommitError::Rejected)?;
+                        let signed = chain::grant(file);
+                        if let Some(writer) = &r.snapshot_writer
+                            && (signed.name < writer.first
+                                || file.prev.is_some()
+                                    && (!grants.contains(&signed)
+                                        || record
+                                            .value
+                                            .snapshot_writer
+                                            .as_ref()
+                                            .is_none_or(|w| w.first != writer.first)))
+                        {
+                            return Err(CommitError::Rejected(BrokerError::invalid()));
+                        }
+                        let figures = chain::appended(parent, name, real);
+                        let path_bytes = figures.base_bytes.saturating_add(figures.change_bytes);
+                        // A matching restore has room for its old path and new full copy.
+                        let spared = match restored {
+                            Some(_) => r
+                                .counted_bytes()
+                                .max(restore_bytes)
+                                .saturating_add(ROOM_CHUNK),
+                            None => r.counted_bytes(),
+                        };
+                        if limit.is_some() && path_bytes > spared {
+                            if deferred_forget
+                                && raised
+                                && file.prev.is_some()
+                                && r.snapshot_writer.is_some()
+                            {
+                                r.remember_rejected_change(point);
+                                return Ok(Committed::QuotaRejected);
+                            }
+                            return Err(CommitError::Grew(path_bytes));
+                        }
+                        if deferred_forget && restored.is_none() {
+                            r.note_forget(point, request.forget_epoch, now_ms, file.prev.is_none());
+                        }
+                        let before = r
+                            .snapshot_writer
+                            .as_ref()
+                            .filter(|w| w.recovered_verified)
+                            .and_then(|w| w.recovered)
+                            .map(|g| g.name)
+                            .filter(|n| !r.abandoned(*n))
+                            .max(r.newest);
+                        if let Some(writer) = &mut r.snapshot_writer {
+                            writer.head = Some(figures);
+                            writer.previous = parent;
+                            writer.must_full = false;
+                            writer.recovered = None;
+                            writer.recovered_verified = false;
+                            writer.candidates.clear();
+                        }
+                        r.chain = Some(figures);
+                        r.newest = Some(Newest::from(name));
+                        // Rule 4: the store counts at the object's size and keeps reserved at most
+                        // the room it held beyond it. Without a cap nothing stays reserved.
+                        let counted = r.counted_bytes();
+                        r.snapshot_bytes = path_bytes;
+                        r.reserved_bytes = match limit {
+                            Some(_) => request.keep_bytes.min(counted.saturating_sub(path_bytes)),
+                            None => 0,
+                        };
+                        // Abandoned ranges now below `newest` may no longer matter.
+                        r.fold_due(now_ms);
+                        r.memory_count = request.memory_count;
+                        r.namespace_count = request.namespace_count;
+                        if let Some(ms) = last_write_ms {
+                            r.last_write_ms = Some(ms);
+                            r.last_write_client = request
+                                .last_write_client
+                                .clone()
+                                .map(knoggin_core::Sensitive::new);
+                        }
+                        // The restore's steps, in this same update: `before` marked
+                        // before-restore, the restore done, the undo rules.
+                        let undid = match restored {
+                            Some((id, _)) => r
+                                .finish_restore(
+                                    id,
+                                    Newest::from(name),
+                                    before,
+                                    request.forget_epoch,
+                                    now_ms,
+                                    retention_days,
+                                )
+                                .map_err(|_| CommitError::RestoreChanged)?,
+                            None => false,
+                        };
+                        Committed::Done(undid)
                     };
-                    if limit.is_some() && path_bytes > spared {
-                        return Err(CommitError::Grew(path_bytes));
-                    }
-                    let before = r
-                        .snapshot_writer
-                        .as_ref()
-                        .filter(|w| w.recovered_verified)
-                        .and_then(|w| w.recovered)
-                        .map(|g| g.name)
-                        .filter(|n| !r.abandoned(*n))
-                        .max(r.newest);
-                    if let Some(writer) = &mut r.snapshot_writer {
-                        writer.head = Some(figures);
-                        writer.previous = parent;
-                        writer.must_full = false;
-                        writer.recovered = None;
-                        writer.recovered_verified = false;
-                        writer.candidates.clear();
-                    }
-                    r.chain = Some(figures);
-                    r.newest = Some(Newest::from(name));
-                    // Rule 4: the store counts at the object's size and keeps reserved at most
-                    // the room it held beyond it. Without a cap nothing stays reserved.
-                    let counted = r.counted_bytes();
-                    r.snapshot_bytes = path_bytes;
-                    r.reserved_bytes = match limit {
-                        Some(_) => request.keep_bytes.min(counted.saturating_sub(path_bytes)),
-                        None => 0,
-                    };
-                    // Abandoned ranges now below `newest` may no longer matter.
-                    r.fold_due(now_ms);
-                    r.memory_count = request.memory_count;
-                    r.namespace_count = request.namespace_count;
-                    if let Some(ms) = last_write_ms {
-                        r.last_write_ms = Some(ms);
-                        r.last_write_client = request
-                            .last_write_client
-                            .clone()
-                            .map(knoggin_core::Sensitive::new);
-                    }
-                    // The restore's steps, in this same update: `before` marked
-                    // before-restore, the restore done, the undo rules.
-                    let undid = match restored {
-                        Some((id, _)) => r
-                            .finish_restore(
-                                id,
-                                Newest::from(name),
-                                before,
-                                request.forget_epoch,
-                                now_ms,
-                                retention_days,
-                            )
-                            .map_err(|_| CommitError::RestoreChanged)?,
-                        None => false,
-                    };
-                    Committed::Done(undid)
-                };
-                // Last, at every commit: marks that protect nothing go.
-                r.drop_spent_marks(now_ms);
-                Ok(outcome)
-            })
+                    // Last, at every commit: marks that protect nothing go.
+                    r.drop_spent_marks(now_ms);
+                    Ok(outcome)
+                },
+                |before, after| {
+                    let decided_change = after.newest != before.value.newest
+                        || (!before.value.snapshot_path_rejected([name])
+                            && after.snapshot_path_rejected([name]));
+                    Ok(grant_check
+                        .iter()
+                        .filter(|_| decided_change)
+                        .cloned()
+                        .collect())
+                },
+            )
             .await;
         match (updated, limit) {
             // Raised once and lowered again since by the holder itself: refused.
             (Err(CommitError::Grew(needed)), Some(limit)) if !raised => {
-                raise_counted(&broker, &record.value, me, needed, limit).await?;
+                match raise_counted(&broker, &record.value, me, needed, limit).await {
+                    Err(e) if deferred_forget && file.prev.is_some() && e.reason == Some(QUOTA) => {
+                    }
+                    other => other?,
+                }
                 raised = true;
             }
-            (updated, _) => break updated.map_err(commit_failed)?.0,
+            (updated, _) => {
+                let (outcome, after) = updated.map_err(commit_failed)?;
+                break (outcome, after.value.rebase.is_some());
+            }
         }
     };
     let undid = match outcome {
+        Committed::QuotaRejected => {
+            let mut response = over_quota().into_response();
+            response
+                .headers_mut()
+                .insert(api::COMMIT_REJECTED, HeaderValue::from_static(QUOTA));
+            return Ok(response);
+        }
         Committed::Done(undid) => {
             if restored.is_some() {
                 counted_restore("done");
@@ -1466,7 +1771,14 @@ async fn commit(
             "a restore brought forgotten memories back"
         );
     }
-    Ok(StatusCode::OK.into_response())
+    let mut response = StatusCode::OK.into_response();
+    if deferred_forget {
+        response.headers_mut().insert(
+            api::FORGET_REBASE,
+            HeaderValue::from_static(if rebase { "pending" } else { "clear" }),
+        );
+    }
+    Ok(response)
 }
 
 /// The size the bucket lists for one snapshot of a store, `None` when it is not there.
@@ -1510,6 +1822,8 @@ fn commit_failed(e: CommitError) -> BrokerError {
 
 /// What a commit's record update did.
 enum Committed {
+    /// The update fenced an uploaded change without committing it.
+    QuotaRejected,
     /// Done; `true` when it completed a restore that undid a forget.
     Done(bool),
     /// A restore commit dropped (`expired`, `forgot_meanwhile`): written, and answered
@@ -1587,6 +1901,13 @@ async fn room(
             limit_bytes: 0,
         }));
     };
+    if request.bytes == 0 {
+        return Ok(json(&RoomAnswer {
+            granted_bytes: 0,
+            used_bytes: broker.used(account).await?,
+            limit_bytes: limit,
+        }));
+    }
     let me = checked.me();
     let bytes = request.bytes;
     broker
@@ -1703,6 +2024,7 @@ mod chain_write_tests {
             recovered: None,
             recovered_verified: false,
             candidates: Vec::new(),
+            rejected_change: None,
         };
         record.snapshot_writer = Some(writer);
         let change = SnapshotFile {

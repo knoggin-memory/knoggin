@@ -92,6 +92,7 @@ impl World {
     ) -> Arc<Fleet> {
         let pin = ServerIdentity::for_container(Uuid::now_v7()).unwrap().pin();
         let mut config = FleetConfig {
+            maintenance: knoggin_server::testing::hosted_maintenance(),
             router_id: Uuid::now_v7(),
             build: BuildInfo::new(build),
             spec: String::new(),

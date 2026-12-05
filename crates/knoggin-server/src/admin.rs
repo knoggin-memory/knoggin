@@ -16,9 +16,11 @@ use knoggin_core::time::MILLIS_PER_DAY;
 use knoggin_core::{Sensitive, StoreId, Timestamp, UserId};
 use knoggin_crypto::source::{FileRule, SourceError, read_key_file, replace_key_file};
 use knoggin_crypto::{KeyProvider, LocalKeyProvider, MasterKeySet};
+use knoggin_state::cleanup::CopyRequest;
 use knoggin_state::record::{
-    Actor, AppAction, AppEvent, BeginRefused, ContainerState, LeaseState, Newest, ParkReason,
-    RestoreAsk, RestoreRefused, RestoreState, Rollout, Slot, StoreRecord,
+    Actor, AppAction, AppEvent, BeginRefused, CleanupReason, ContainerState, FullCopyRequest,
+    FullCopyResult, LeaseState, Newest, ParkReason, RestoreAsk, RestoreRefused, RestoreState,
+    Rollout, Slot, StoreRecord,
 };
 use knoggin_state::{
     Clock, Containers, FieldKeys, Leases, Members, Meta, StateDb, StateError, Stores, reseal,
@@ -40,6 +42,12 @@ pub const RETIRE_POLL: Duration = Duration::from_secs(2);
 
 /// How long `retire-before --stop-all` waits for the stopped user containers to go.
 pub const STOP_ALL_WAIT: Duration = Duration::from_secs(150);
+
+/// The CLI polls through a bounded wait for each batch of admitted full-copy jobs.
+pub fn full_copy_poll_seconds(count: usize) -> u64 {
+    let batches = u64::try_from(count.div_ceil(crate::lease::SYSTEM_JOBS)).unwrap_or(u64::MAX);
+    batches.max(1).saturating_mul(180).saturating_add(30)
+}
 
 /// The refusal of a second restore.
 pub const RESTORE_WAITING: &str =
@@ -142,6 +150,7 @@ pub struct Admin {
     /// The time.
     pub clock: Clock,
     scopes: knoggin_state::snapshots::SnapshotScopes,
+    maintenance: crate::maintenance::HostedMaintenance,
 }
 
 impl std::fmt::Debug for Admin {
@@ -175,7 +184,14 @@ impl Admin {
             db,
             storage,
             clock,
+            maintenance: Default::default(),
         }
+    }
+
+    /// Uses the same maintenance authority as the router.
+    pub fn with_maintenance(mut self, maintenance: crate::maintenance::HostedMaintenance) -> Self {
+        self.maintenance = maintenance;
+        self
     }
 
     fn now(&self) -> i64 {
@@ -252,6 +268,101 @@ impl Admin {
             .value)
     }
 
+    /// Asks the reconcile leader to compact one store, or all active stores. The same
+    /// request survives a disconnected CLI and is joined by a retry while in progress.
+    pub async fn request_full_copies(
+        &self,
+        store: Option<StoreId>,
+    ) -> Result<Vec<(StoreId, Uuid)>, AdminError> {
+        if !self.maintenance.enabled() {
+            return Err(AdminError::Refused(
+                knoggin_http::edge::snapshots::HOSTED_FULL_COPY_UNAVAILABLE.into(),
+            ));
+        }
+        let ids = match store {
+            Some(id) => vec![id],
+            None => knoggin_state::erase::maintenance_store_ids(&*self.db).await?,
+        };
+        let retention = full_copy_poll_seconds(ids.len()).saturating_mul(1000);
+        let retain_until_ms = self
+            .now()
+            .saturating_add(i64::try_from(retention).unwrap_or(i64::MAX))
+            .saturating_add(MILLIS_PER_DAY);
+        let mut requests = Vec::new();
+        for id in ids {
+            let next = FullCopyRequest {
+                id: Uuid::now_v7(),
+                result: None,
+            };
+            let request = self
+                .stores
+                .update_current_cleanup(id, |r, cleanup| {
+                    if r.deleted_at_ms.is_some() {
+                        return Ok(None);
+                    }
+                    let mut request = cleanup
+                        .full_copy
+                        .filter(|p| p.request.result.is_none())
+                        .unwrap_or(CopyRequest {
+                            request: next,
+                            retain_until_ms,
+                        });
+                    request.retain_until_ms = request.retain_until_ms.max(retain_until_ms);
+                    cleanup.full_copy = Some(request);
+                    Ok(Some(request.request.id))
+                })
+                .await?;
+            match request {
+                Some(Some(request)) => requests.push((id, request)),
+                Some(None) if store.is_some() => {
+                    return Err(AdminError::Refused(RESTORE_DELETED.into()));
+                }
+                None if store.is_some() => {
+                    return Err(AdminError::Refused(format!("there is no store {id}")));
+                }
+                _ => {}
+            }
+        }
+        Ok(requests)
+    }
+
+    /// The durable answer to a full-copy request, if the router has finished it.
+    pub async fn full_copy_result(
+        &self,
+        store: StoreId,
+        request: Uuid,
+    ) -> Result<Option<FullCopyResult>, AdminError> {
+        let r = self.record(store).await?;
+        if r.deleted_at_ms.is_some() {
+            return Err(AdminError::Refused(RESTORE_DELETED.into()));
+        }
+        let cleanup = self.stores.snapshot_cleanup(&r).await?;
+        let result = match cleanup.full_copy.filter(|p| p.request.id == request) {
+            Some(current) => current.request.result,
+            None => Some(
+                self.stores
+                    .completed_full_copy(store, request)
+                    .await?
+                    .ok_or_else(|| {
+                        AdminError::Refused(format!(
+                            "there is no retained result for request {request} of {store}"
+                        ))
+                    })?,
+            ),
+        };
+        Ok(match result {
+            Some(
+                FullCopyResult::Done {
+                    verified: false, ..
+                }
+                | FullCopyResult::Done {
+                    committed: None, ..
+                },
+            ) => Some(FullCopyResult::Failed(CleanupReason::Unknown)),
+            result => result,
+        })
+    }
+
     /// `admin restore --store <id> --snapshot <name>`, the operator's part of a restore:
     /// checks the object exists, writes the restore after the checks of [`restore_checks`]
     /// in the same record update, asks the container that serves the store to park, and
@@ -318,8 +429,10 @@ impl Admin {
             .into_iter()
             .filter(|(o, label)| {
                 label.is_some()
-                    && path(&files, o.name)
-                        .is_some_and(|chain| floor.is_none_or(|f| chain[0].name >= f))
+                    && path(&files, o.name).is_some_and(|chain| {
+                        floor.is_none_or(|f| chain[0].name >= f)
+                            && !record.snapshot_path_rejected(chain.iter().map(|file| file.name))
+                    })
                     && !record.snapshot_removed(o.name.into(), self.now())
             })
             .map(|(o, _)| o)
@@ -397,6 +510,11 @@ impl Admin {
             record.user_id,
             store,
             |r| {
+                if r.snapshot_path_rejected(chain.iter().map(|file| file.name)) {
+                    return Err(AdminError::Refused(format!(
+                        "the store {store} has no snapshot {snapshot}"
+                    )));
+                }
                 restore_checks(r, &ask, now)?;
                 if ask.below_floor && ask.undo_forgets {
                     r.lower_floor(base, now);
@@ -789,10 +907,17 @@ pub async fn snapshot_list(
     let items: Vec<Value> = labelled.into_iter()
         .map(|(o, retained)| {
             let name = Newest::from(o.name);
+            let chain = path(&files, o.name);
+            let refused = record.snapshot_path_rejected([o.name])
+                || chain.as_ref().is_some_and(|files| {
+                    record.snapshot_path_rejected(files.iter().map(|file| file.name))
+                });
             // Below a due floor it goes at the next lifecycle pass; below a forget that is
             // not due, when that purge falls due. The highest name never goes. An upload of
             // an abandoned restore counts as that restore's target.
-            let remove_at = if retained == Some(RetainedBecause::Newest) {
+            let remove_at = if refused {
+                Some(now_ms)
+            } else if retained == Some(RetainedBecause::Newest) {
                 None
             } else {
                 record.remove_at(name, now_ms)
@@ -802,7 +927,7 @@ pub async fn snapshot_list(
                 "generation": o.name.generation(),
                 "sequence": o.name.sequence(),
                 "path": names::file_key(record.id, SnapshotFile { name: o.name, prev: o.prev }),
-                "chain": path(&files, o.name).map(|files| {
+                "chain": chain.map(|files| {
                     files.into_iter().map(|file| names::file_key(record.id, file)).collect::<Vec<_>>()
                 }),
                 "storage": if o.prev.is_some() { "changes" } else { "full" },
@@ -811,7 +936,7 @@ pub async fn snapshot_list(
                 "lastModified": o.last_modified.to_rfc3339(),
                 "retainedBecause": retained,
                 "removeAt": remove_at.and_then(|t| Timestamp::from_millis(t).to_rfc3339()),
-                "removeBecause": remove_at.map(|_| "forget"),
+                "removeBecause": remove_at.map(|_| if refused { "commit_refused" } else { "forget" }),
                 "holdsForgotten": record.holds_forgotten(name),
             })
         })
@@ -1328,7 +1453,7 @@ impl SelftestReport {
     }
 }
 
-/// `admin selftest`: the state database (one read), the key provider and the bucket.
+/// `admin selftest`: the state database, the key provider and the bucket.
 /// `router_may_delete` is `storage.router_may_delete`.
 pub async fn selftest(
     db: Arc<dyn StateDb>,
@@ -1337,28 +1462,42 @@ pub async fn selftest(
     http: &reqwest::Client,
     now: Timestamp,
     router_may_delete: bool,
+    initialized_only: bool,
 ) -> SelftestReport {
-    // The schema read is the health check.
-    let database = Meta::new(db)
-        .check_schema()
-        .await
-        .map_err(|e| e.to_string());
-    let key_provider = async {
-        let (key, wrapped) = keys
-            .generate(knoggin_crypto::KeyScope::STATE)
-            .await
-            .map_err(|e| e.to_string())?;
-        let back = keys
-            .unwrap(knoggin_crypto::KeyScope::STATE, &wrapped)
-            .await
-            .map_err(|e| e.to_string())?;
-        if knoggin_crypto::token::eq(key.expose(), back.expose()) {
-            Ok(())
-        } else {
-            Err("the key did not unwrap to itself".to_owned())
-        }
+    let meta = Meta::new(db);
+    let database = if initialized_only {
+        meta.require_initialized().await
+    } else {
+        meta.check_schema().await
     }
-    .await;
+    .map_err(|e| e.to_string());
+    let key_provider = if initialized_only {
+        match &database {
+            Ok(()) => meta
+                .initialized_field_keys(keys)
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.clone()),
+        }
+    } else {
+        async {
+            let (key, wrapped) = keys
+                .generate(knoggin_crypto::KeyScope::STATE)
+                .await
+                .map_err(|e| e.to_string())?;
+            let back = keys
+                .unwrap(knoggin_crypto::KeyScope::STATE, &wrapped)
+                .await
+                .map_err(|e| e.to_string())?;
+            if knoggin_crypto::token::eq(key.expose(), back.expose()) {
+                Ok(())
+            } else {
+                Err("the key did not unwrap to itself".to_owned())
+            }
+        }
+        .await
+    };
     let bucket = bucket_selftest(storage, http, now, router_may_delete).await;
     SelftestReport {
         database,

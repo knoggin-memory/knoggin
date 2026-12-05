@@ -1883,6 +1883,259 @@ async fn a_restore_commit_from_below_a_forget_removes_its_purge_and_a_changed_on
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
+#[tokio::test]
+async fn an_uncapped_undo_into_a_remembered_range_waits_for_the_full_object() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 1), 0, None).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 2), 1, None).await.0,
+        StatusCode::OK
+    );
+    let now = rig.clock.now();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            waiting(
+                r,
+                Restore {
+                    undo_forgets: true,
+                    forget_epoch: 1,
+                    ..restore_of(g, 1, now)
+                },
+            );
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let (_, body) = open(&rig, id, a, "").await;
+    assert!(opened(&body).restore.is_some());
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 3), 2, Some((g, 1))).await.0,
+        StatusCode::OK
+    );
+    let restored = record_of(&rig, a).await;
+    assert_eq!(restored.left_behind.len(), 1);
+    assert!(restored.pending_purges.is_empty());
+
+    rig.stores
+        .update(a.user, a.store, |r| {
+            waiting(
+                r,
+                Restore {
+                    forget_epoch: 2,
+                    ..restore_of(g, 2, now)
+                },
+            );
+            r.last_restore.as_mut().unwrap().undoes = restored.last_restore.as_ref().map(|r| r.id);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let (_, body) = open(&rig, id, a, "").await;
+    assert!(opened(&body).restore.is_some());
+    let before = record_of(&rig, a).await;
+    assert_eq!(
+        before.last_restore.as_ref().unwrap().state,
+        RestoreState::Running
+    );
+    let key = names::snapshot_key(a.store, SnapshotName::new(g, 4).unwrap());
+    rig.storage.omit_from_next_listing(&key, &key);
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 4), 3, Some((g, 2))).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(record_of(&rig, a).await, before);
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 4), 3, Some((g, 2))).await.0,
+        StatusCode::OK
+    );
+    let after = record_of(&rig, a).await;
+    assert_eq!(after.last_restore.unwrap().state, RestoreState::Done);
+    assert_eq!(after.newest, Some(at(g, 4)));
+    assert_eq!(after.pending_purges[0].below, at(g, 4));
+    assert!(after.pending_purges[0].due_ms.is_some());
+}
+
+#[tokio::test]
+async fn replaying_a_full_commit_arms_the_wait_after_an_empty_legacy_reply() {
+    use knoggin_state::record::ChainFigures;
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let base = branch_base(&rig, a).await;
+    let id = warm_lease(&rig, a.slot(), g).await;
+    let (status, answer) = open(&rig, id, a, "").await;
+    assert_eq!(status, StatusCode::OK);
+    let (change, bytes) = make_change(a, &opened(&answer), 1, base);
+    assert_eq!(
+        change_link(&rig, id, a, 1, base, bytes.len() as u64)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    rig.storage.insert(
+        &names::file_key(a.store, change),
+        bytes,
+        Timestamp::from_millis(rig.clock.now()),
+    );
+    let (status, headers, _) = rig
+        .broker_call(
+            id,
+            a.slot(),
+            Method::POST,
+            &paths::commit(a.store, 1),
+            serde_json::json!({"memoryCount": 1, "namespaceCount": 1, "sizeBytes": 1,
+            "forgetEpoch": 1, "prev": NameParts::from(base)})
+            .to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-knoggin-forget-rebase"], "pending");
+
+    // The earlier broker advanced newest on a standalone commit but did not run
+    // arming when the already-acknowledged epoch was unchanged.
+    put(&rig, a.store, g, 2, b"clean");
+    let full = at(g, 2);
+    rig.stores
+        .update(a.user, a.store, |r| {
+            let figures = ChainFigures {
+                base: full,
+                tip: full,
+                base_bytes: 5,
+                change_bytes: 0,
+                change_files: 0,
+                generations: 1,
+            };
+            r.newest = Some(full);
+            r.chain = Some(figures);
+            r.snapshot_bytes = 5;
+            r.snapshot_writer.as_mut().unwrap().head = Some(figures);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let before = record_of(&rig, a).await;
+    assert_eq!(before.forget_epoch, 1);
+    assert!(before.rebase.is_some());
+    assert_eq!(before.pending_purges[0].due_ms, None);
+
+    let body = serde_json::json!({"memoryCount": 1, "namespaceCount": 1,
+        "sizeBytes": 5, "forgetEpoch": 1})
+    .to_string();
+    let (status, headers, _) = rig
+        .broker_call(id, a.slot(), Method::POST, &paths::commit(a.store, 2), body)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-knoggin-forget-rebase"], "clear");
+    let after = record_of(&rig, a).await;
+    assert_eq!(after.newest, Some(full));
+    assert_eq!(after.forget_epoch, 1);
+    assert_eq!(after.rebase, None);
+    assert_eq!(after.pending_purges[0].below, full);
+    assert!(after.pending_purges[0].due_ms.is_some());
+}
+
+#[tokio::test]
+async fn a_full_copy_proof_requires_both_the_committed_base_and_its_object() {
+    use knoggin_state::record::{FullCopyRequest, FullCopyResult};
+
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let id = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, id, a, "").await.0, StatusCode::OK);
+    assert_eq!(
+        commit_epoch(&rig, id, a, (g, 1), 0, None).await.0,
+        StatusCode::OK
+    );
+    let request = Uuid::now_v7();
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.full_copy_request = Some(FullCopyRequest {
+                id: request,
+                result: None,
+            });
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let fields = knoggin_state::testing::test_field_keys();
+    let admin = knoggin_server::admin::Admin::new(
+        rig.db.clone(),
+        std::sync::Arc::new(fields),
+        rig.storage.clone(),
+        rig.clock.clock(),
+    )
+    .with_maintenance(knoggin_server::testing::hosted_maintenance());
+    let prove = |request, sequence| {
+        let rig = &rig;
+        async move {
+            rig.broker_call(id, a.slot(), Method::POST, &paths::full_copy(a.store),
+            serde_json::json!({"request": request, "name": {"generation": g, "sequence": sequence}}).to_string()).await.0
+        }
+    };
+    put(&rig, a.store, g, 2, b"orphan");
+    assert_eq!(prove(request, 2).await, StatusCode::CONFLICT);
+    let key = names::snapshot_key(a.store, SnapshotName::new(g, 1).unwrap());
+    rig.storage.omit_from_next_listing(&key, &key);
+    assert_eq!(prove(request, 1).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        admin.full_copy_result(a.store, request).await.unwrap(),
+        None
+    );
+
+    // Drop the broker response after the endpoint has recorded the proof.
+    rig.lose_full_copy_reply
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut lost = http::Request::post(format!("{}{}", rig.router_url, paths::full_copy(a.store)))
+        .body(Body::from(
+            serde_json::json!({
+                "request": request, "name": {"generation": g, "sequence": 1}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    write_container_call(
+        lost.headers_mut(),
+        &rig.secret.launch_secret(id),
+        a.slot(),
+        id,
+    );
+    if let Ok(response) = rig.broker_client().request(lost).await {
+        assert!(response.into_body().collect().await.is_err());
+    }
+    let expected = Some(FullCopyResult::Done {
+        committed: Some(at(g, 1)),
+        verified: true,
+    });
+    assert_eq!(
+        admin.full_copy_result(a.store, request).await.unwrap(),
+        expected
+    );
+    assert_eq!(prove(request, 1).await, StatusCode::OK);
+    assert_eq!(record_of(&rig, a).await.newest, Some(at(g, 1)));
+    assert_eq!(
+        admin.full_copy_result(a.store, request).await.unwrap(),
+        expected
+    );
+    let next = admin.request_full_copies(Some(a.store)).await.unwrap()[0].1;
+    assert_ne!(next, request);
+    assert_eq!(
+        admin.full_copy_result(a.store, request).await.unwrap(),
+        expected
+    );
+    assert_eq!(prove(request, 1).await, StatusCode::OK);
+    assert_eq!(prove(request, 2).await, StatusCode::BAD_REQUEST);
+    assert_eq!(admin.full_copy_result(a.store, next).await.unwrap(), None);
+}
+
 /// Every commit ends by dropping the marks that protect nothing, and keeps the others.
 #[tokio::test]
 async fn a_commit_drops_the_marks_that_protect_nothing() {
@@ -2998,6 +3251,205 @@ async fn a_commit_held_while_the_counted_size_falls_is_still_checked() {
     );
     let r = record(&rig, a.store).await;
     assert_eq!((r.newest.is_none(), r.counted_bytes()), (true, 10));
+}
+
+#[tokio::test]
+async fn change_receipts_reserve_refusal_capacity_across_writers() {
+    use knoggin_server::broker::api::{COMMIT_REJECTED, REBASE_REQUIRED};
+    use knoggin_server::broker::hard_line;
+    use knoggin_state::cleanup::CHANGE_REFUSAL_BUDGET;
+    use serde_json::json;
+
+    let rig = capped(MIB, MIB).await;
+    let a = rig.account().await;
+    let sibling = rig.app(a.user, "sibling").await;
+    let g = rig.generation();
+    let writer = warm_lease(&rig, a.slot(), g).await;
+    assert_eq!(open(&rig, writer, a, "").await.0, StatusCode::OK);
+    let payload = vec![0; 2 * knoggin_core::snapshot::PER_FILE_BYTES as usize];
+    put_sealed(&rig, a.store, g, 1, payload.clone()).await;
+    assert_eq!(
+        commit_sized(&rig, writer, a.slot(), a.store, (g, 1), None, MIB, 0)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let base_bytes = record_of(&rig, a).await.snapshot_bytes;
+    let names = (1..=CHANGE_REFUSAL_BUDGET as u64 - 2).collect::<Vec<_>>();
+    for batch in names.chunks(16) {
+        rig.stores
+            .update(a.user, a.store, |r| {
+                for seq in batch {
+                    r.remember_rejected_change(at(g - 1, *seq));
+                }
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+    let link = |worker, sequence, parent: Newest| {
+        let rig = &rig;
+        async move {
+            let (status, _, bytes) = rig
+                .broker_call(
+                    worker,
+                    a.slot(),
+                    Method::POST,
+                    &paths::snapshots(a.store),
+                    json!({"sequence": sequence, "sizeBytes": 8, "prev": parent}).to_string(),
+                )
+                .await;
+            (status, bytes)
+        }
+    };
+    let check_rebase = |answer: (StatusCode, Bytes)| {
+        assert_eq!(answer.0, StatusCode::CONFLICT, "{:?}", answer.1);
+        assert_eq!(code(&answer.1).1.as_deref(), Some(REBASE_REQUIRED));
+    };
+    let parent = at(g, 1);
+    let first = link(writer, 2, parent).await;
+    assert_eq!(first.0, StatusCode::OK, "{:?}", first.1);
+    let offers = tokio::join!(link(writer, 3, parent), link(writer, 4, parent));
+    let last = if offers.0.0 == StatusCode::OK {
+        check_rebase(offers.1);
+        3
+    } else {
+        assert_eq!(offers.1.0, StatusCode::OK, "{:?}", offers.1.1);
+        check_rebase(offers.0);
+        4
+    };
+    // No delivery is necessary to occupy the slot. Link renewal and a full-copy
+    // receipt must both leave the two previously granted change receipts intact.
+    rig.clock.advance(6 * 60_000);
+    assert_eq!(link(writer, 2, parent).await.0, StatusCode::OK);
+    check_rebase(link(writer, 5, parent).await);
+    assert_eq!(
+        link_as(&rig, writer, a.slot(), a.store, 6, 2048).await.0,
+        StatusCode::OK
+    );
+    sizes(&rig, a.store, base_bytes, 0).await;
+    sizes(&rig, sibling, hard_line(MIB) - base_bytes, 0).await;
+    for sequence in [2, last] {
+        let point = at(g, sequence);
+        let file = SnapshotFile {
+            name: point.name().unwrap(),
+            prev: parent.name(),
+        };
+        rig.storage.insert(
+            &names::file_key(a.store, file),
+            Bytes::from_static(b"uploaded"),
+            Timestamp::from_millis(rig.clock.now()),
+        );
+        let body = json!({"sizeBytes": 8, "memoryCount": 0, "namespaceCount": 0, "prev": parent})
+            .to_string();
+        // Replay the exact request to exercise a terminal result whose reply was lost.
+        for _ in 0..2 {
+            let path = paths::commit(a.store, sequence);
+            let commit = rig.broker_call(writer, a.slot(), Method::POST, &path, body.clone());
+            let ((status, headers, answer), denied) = tokio::join!(commit, link(writer, 7, parent));
+            check_rebase(denied);
+            assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{answer:?}");
+            assert_eq!(headers[COMMIT_REJECTED], "quota");
+        }
+        assert!(record_of(&rig, a).await.snapshot_path_rejected([file.name]));
+    }
+    assert_eq!(record_of(&rig, a).await.newest, Some(parent));
+    sizes(&rig, sibling, 0, 0).await;
+
+    let mut newest = parent;
+    for _ in 0..3 {
+        rig.clock.advance(1000);
+        let generation = rig.generation();
+        let successor = warm_lease(&rig, a.slot(), generation).await;
+        let (status, answer) = open(&rig, successor, a, "").await;
+        assert_eq!(status, StatusCode::OK, "{answer:?}");
+        assert!(
+            !opened(&answer).rebase,
+            "the new writer has a usable parent"
+        );
+        check_rebase(link(successor, 1, newest).await);
+        assert_eq!(
+            link_as(&rig, successor, a.slot(), a.store, 2, MIB).await.0,
+            StatusCode::OK
+        );
+        put_sealed(&rig, a.store, generation, 2, payload.clone()).await;
+        assert_eq!(
+            commit_sized(
+                &rig,
+                successor,
+                a.slot(),
+                a.store,
+                (generation, 2),
+                None,
+                MIB,
+                0
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        newest = at(generation, 2);
+        let r = record_of(&rig, a).await;
+        assert_eq!(r.newest, Some(newest));
+        for sequence in [2, last] {
+            assert!(r.snapshot_path_rejected([at(g, sequence).name().unwrap()]));
+        }
+    }
+    let rows = rig
+        .db
+        .query(
+            &format!("snapshots#{}", a.store),
+            "cleanup-refused#",
+            CHANGE_REFUSAL_BUDGET + 1,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), CHANGE_REFUSAL_BUDGET);
+}
+
+#[tokio::test]
+async fn an_open_preserves_a_legacy_refusal_after_the_version_returns() {
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.account().await;
+    let g = rig.generation();
+    let writer = warm_lease(&rig, a.slot(), g).await;
+    let refused = at(g, 3);
+    let legacy = AbandonedRange {
+        from: at(g, 2),
+        to: Some(at(g, 4)),
+        target: refused,
+        evicted: true,
+        evicted_ms: Some(rig.clock.now()),
+    };
+    rig.stores
+        .update(a.user, a.store, |r| {
+            r.abandoned.push(legacy);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let (status, body) = open(&rig, writer, a, "").await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(opened(&body).next_sequence > refused.sequence);
+    let r = record_of(&rig, a).await;
+    assert!(!r.abandoned(refused));
+    assert!(r.snapshot_path_rejected([refused.name().unwrap()]));
+    rig.clock.advance(29 * knoggin_core::time::MILLIS_PER_DAY);
+    let file = SnapshotFile {
+        name: refused.name().unwrap(),
+        prev: at(g, 1).name(),
+    };
+    rig.storage.insert(
+        &names::file_key(a.store, file),
+        Bytes::from_static(b"recovered old object"),
+        Timestamp::from_millis(rig.clock.now()),
+    );
+    let successor = warm_lease(&rig, a.slot(), rig.generation()).await;
+    let (status, body) = open(&rig, successor, a, "").await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert!(opened(&body).chain.is_empty());
+    assert!(record_of(&rig, a).await.snapshot_path_rejected([file.name]));
 }
 
 /// An upload granted while the store counted more and never committed: opening the store

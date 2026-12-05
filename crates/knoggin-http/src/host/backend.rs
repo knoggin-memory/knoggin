@@ -25,6 +25,12 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
         None
     }
 
+    /// Whether a forget can be saved in a change before its standalone copy.
+    /// Local backends support it. Hosted workers use the rule of their open.
+    fn deferred_forget(&self, _store: StoreId) -> bool {
+        true
+    }
+
     /// Held by the host across snapshot selection, authentication and any fallback,
     /// for backends that reconcile a pending record write before it can be flushed.
     async fn lock_open(&self, _store: StoreId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -64,6 +70,16 @@ pub trait StoreBackend: Send + Sync + fmt::Debug {
     /// the snapshot is saved for good: on the server uploaded and recorded as the newest,
     /// locally linked under its name with the folder synced.
     async fn save(&self, store: StoreId, snapshot: SealedSnapshot) -> Result<(), BackendError>;
+
+    /// Proves the selected standalone point and completes the named hosted request.
+    async fn record_full_copy(
+        &self,
+        _store: StoreId,
+        _request: Uuid,
+        _name: SnapshotName,
+    ) -> Result<(), BackendError> {
+        Err(BackendError::Unavailable)
+    }
 
     /// Reserves up to `bytes` more for `store` with whoever counts its account. Answers what
     /// was granted, which may be less or nothing. Called only for a store opened with a

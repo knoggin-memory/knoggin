@@ -120,6 +120,7 @@ pub async fn conformance(db: Arc<dyn StateDb>, clock: &TestClock) {
     a_store_record_names_its_slot(&db, &keys, clock).await;
     marks_restores_and_chain_figures_round_trip(&db, &keys, clock).await;
     a_snapshot_name_and_note_are_sealed(&db, &keys, clock).await;
+    a_full_copy_preserves_the_eight_change_receipts_from_an_older_writer(&db, &keys, clock).await;
     leader_and_rollout(&db, clock).await;
     // Before the shared-app cases: its erase runs count every store that is due.
     erase_cases(&db, &keys, clock).await;
@@ -2029,6 +2030,7 @@ async fn marks_restores_and_chain_figures_round_trip(
         since_ms: now,
         attempts: 2,
         next_try_ms: now + 1000,
+        reason: Some(crate::record::CleanupReason::UploadBudget),
     });
     // A purge that waits for its full copy has no due time yet.
     expected.pending_purges.push(PendingPurge {
@@ -2529,20 +2531,22 @@ async fn erasing_a_store_removes_members_events_and_snapshot_text(
                 recovered: None,
                 recovered_verified: false,
                 candidates: Vec::new(),
+                rejected_change: None,
             });
             Ok::<_, StateError>(())
         })
         .await
         .unwrap();
     let grant = SnapshotGrant { name, prev: None };
-    assert!(
+    assert_eq!(
         stores
             .register_snapshot_grant(app, holder, name, grant)
             .await
-            .unwrap()
+            .unwrap(),
+        crate::stores::SnapshotGrantResult::Granted
     );
-    assert!(
-        !stores
+    assert_eq!(
+        stores
             .register_snapshot_grant(
                 app,
                 holder,
@@ -2556,11 +2560,42 @@ async fn erasing_a_store_removes_members_events_and_snapshot_text(
                 }
             )
             .await
-            .unwrap()
+            .unwrap(),
+        crate::stores::SnapshotGrantResult::NameTaken
     );
     let opened = stores.get_of(owner, app).await.unwrap().unwrap().value;
     assert_eq!(stores.snapshot_grants(&opened).await.unwrap(), [grant]);
+    stores
+        .update(owner, app, |r| {
+            r.remember_rejected_change(name);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let request = retain_cleanup(&stores, owner, app, now).await;
     stores.mark_deleted(owner, app, now).await.unwrap();
+    assert!(matches!(
+        stores
+            .update_cleanup(owner, app, |_, cleanup| {
+                cleanup.full_copy = None;
+                Ok::<_, StateError>(())
+            })
+            .await,
+        Err(StateError::StoreDeleted)
+    ));
+    let deleted = stores.get(app).await.unwrap().unwrap().value;
+    assert_eq!(
+        stores
+            .snapshot_cleanup(&deleted)
+            .await
+            .unwrap()
+            .full_copy
+            .unwrap()
+            .request
+            .id,
+        request
+    );
+    assert!(deleted.snapshot_path_rejected([name.name().unwrap()]));
     erase(db.clone(), past_undo(now), 7, |_| async {
         Ok::<(), ()>(())
     })
@@ -3923,6 +3958,30 @@ async fn a_transfer_moves_the_store_and_swaps_the_roles(
     let members = Members::new(db.clone(), keys.clone());
     let now = clock.now();
     let (owner, app, ana) = shared_app(db, keys, now, "transfer").await;
+    let request = retain_cleanup(&stores, owner, app, now).await;
+    let refused = SnapshotName::new(1, 2).unwrap();
+    stores
+        .update(owner, app, |r| {
+            r.remember_rejected_change(refused.into());
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    // A typed write without knowledge of side fields rewrites the store.
+    let pk = keys::user_stores(owner);
+    let sk = app.to_string();
+    let item = db.get(&pk, &sk).await.unwrap().unwrap();
+    let mut doc = item.doc;
+    assert!(doc.get("full_copy_request").is_none());
+    assert!(doc.get("cleanup_alerted_ms").is_none());
+    assert!(doc.get("refused_snapshots").is_none());
+    doc["memory_count"] = json!(8);
+    db.write(vec![Write::put(
+        Item::new(pk, sk, doc),
+        Cond::Version(item.version),
+    )])
+    .await
+    .unwrap();
     let added = member_of(app, ana, MemberRole::Admin, owner, now);
     members
         .add(&added, &app_event(AppAction::MemberAdded, owner, ana, now))
@@ -3948,6 +4007,7 @@ async fn a_transfer_moves_the_store_and_swaps_the_roles(
         .await
         .unwrap();
     assert_eq!(after.value.user_id, ana);
+    assert_eq!(after.value.memory_count, 8);
     // The record, its ID index and its name moved.
     assert!(stores.get_of(owner, app).await.unwrap().is_none());
     assert_eq!(
@@ -3955,6 +4015,21 @@ async fn a_transfer_moves_the_store_and_swaps_the_roles(
         after.value
     );
     assert_eq!(stores.get(app).await.unwrap().unwrap().value.user_id, ana);
+    let cleanup = stores.snapshot_cleanup(&after.value).await.unwrap();
+    assert_eq!(cleanup.full_copy.unwrap().request.id, request);
+    assert_eq!(cleanup.notice(&after.value).unwrap().alerted_ms, Some(now));
+    assert_eq!(
+        cleanup.wait(&after.value).unwrap().reason,
+        Some(crate::record::CleanupReason::UploadBudget)
+    );
+    assert!(after.value.snapshot_path_rejected([refused]));
+    assert!(stores.snapshot_texts(app).await.unwrap().is_empty());
+    assert!(matches!(
+        stores
+            .update_cleanup(owner, app, |_, _| Ok::<_, StateError>(()))
+            .await,
+        Err(StateError::NotFound)
+    ));
     let sealed = raw(&**db, &keys::user_stores(ana), &app.to_string()).await;
     assert!(
         !sealed["name"].as_str().unwrap().contains("marker-app"),
@@ -3978,6 +4053,179 @@ async fn a_transfer_moves_the_store_and_swaps_the_roles(
         stores.create_app(ana, clash, now).await,
         Err(StateError::AlreadyExists)
     ));
+}
+
+async fn retain_cleanup(stores: &Stores, owner: UserId, store: StoreId, now: i64) -> Uuid {
+    use crate::cleanup::CopyRequest;
+    use crate::record::{CleanupReason, FullCopyRequest};
+
+    let request = Uuid::now_v7();
+    stores
+        .update_cleanup(owner, store, |record, cleanup| {
+            record.note_forget(
+                Newest {
+                    generation: 1,
+                    sequence: 1,
+                },
+                1,
+                now,
+                false,
+            );
+            cleanup.full_copy = Some(CopyRequest {
+                request: FullCopyRequest {
+                    id: request,
+                    result: None,
+                },
+                retain_until_ms: now + MILLIS_PER_DAY,
+            });
+            let notice = cleanup.notice_mut(record.forget_epoch, now);
+            notice.alerted_ms = Some(now);
+            notice.reason = Some(CleanupReason::UploadBudget);
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    request
+}
+
+async fn a_full_copy_preserves_the_eight_change_receipts_from_an_older_writer(
+    db: &Arc<dyn StateDb>,
+    keys: &Arc<FieldKeys>,
+    clock: &TestClock,
+) {
+    use crate::cleanup::{CHANGE_REFUSAL_BUDGET, MAX_REJECTED_CHANGES, RECENT_SNAPSHOT_GRANTS};
+    use crate::record::{Holder, SnapshotGrant, SnapshotWriter};
+    use crate::stores::SnapshotGrantResult;
+
+    let users = Users::new(db.clone(), keys.clone());
+    let stores = Stores::new(db.clone(), keys.clone());
+    let user = make_user(
+        &users,
+        "https://issuer.example",
+        "older-grants",
+        clock.now(),
+    )
+    .await
+    .value;
+    let id = user.personal_store_id;
+    let holder = Holder {
+        slot: Slot::User(user.id),
+        generation: 2,
+    };
+    let base = Newest {
+        generation: 2,
+        sequence: 1,
+    };
+    stores
+        .update(user.id, id, |r| {
+            r.holder = Some(holder);
+            r.newest = Some(base);
+            r.snapshot_writer = Some(SnapshotWriter {
+                first: base,
+                head: None,
+                previous: None,
+                must_full: false,
+                recovered: None,
+                recovered_verified: false,
+                candidates: Vec::new(),
+                rejected_change: None,
+            });
+            Ok::<_, StateError>(())
+        })
+        .await
+        .unwrap();
+    let change = |sequence| SnapshotGrant {
+        name: Newest { sequence, ..base },
+        prev: Some(base),
+    };
+    let old: Vec<_> = (2..=RECENT_SNAPSHOT_GRANTS as u64 + 1)
+        .map(change)
+        .collect();
+    let pk = keys::store(id);
+    db.write(vec![Write::put(
+        Item::new(
+            pk.clone(),
+            keys::SNAPSHOT_GRANTS,
+            json!({ "holder": holder, "first": base, "grants": old }),
+        ),
+        Cond::Absent,
+    )])
+    .await
+    .unwrap();
+    let existing: Vec<_> = (1..=CHANGE_REFUSAL_BUDGET as u64).collect();
+    for batch in existing.chunks(16) {
+        stores
+            .update(user.id, id, |r| {
+                for &sequence in batch {
+                    r.remember_rejected_change(Newest {
+                        sequence,
+                        generation: 1,
+                    });
+                }
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+    let full = SnapshotGrant {
+        name: Newest {
+            sequence: 10,
+            ..base
+        },
+        prev: None,
+    };
+    for (grant, expected) in [
+        (change(11), SnapshotGrantResult::NeedsFullCopy),
+        (old[0], SnapshotGrantResult::Granted),
+        (full, SnapshotGrantResult::Granted),
+    ] {
+        assert_eq!(
+            stores
+                .register_snapshot_grant(id, holder, base, grant)
+                .await
+                .unwrap(),
+            expected
+        );
+    }
+    let raw = db
+        .get(&pk, keys::SNAPSHOT_GRANTS)
+        .await
+        .unwrap()
+        .unwrap()
+        .doc;
+    assert_eq!(
+        raw["grants"],
+        json!(old),
+        "the old typed vector stays at eight"
+    );
+    assert_eq!(raw["fallback_full"], json!(full));
+    let record = stores.get(id).await.unwrap().unwrap().value;
+    assert_eq!(
+        stores.snapshot_grants(&record).await.unwrap(),
+        [old.as_slice(), &[full]].concat()
+    );
+
+    for grant in &old {
+        stores
+            .update(user.id, id, |r| {
+                r.remember_rejected_change(grant.name);
+                Ok::<_, StateError>(())
+            })
+            .await
+            .unwrap();
+    }
+    let record = stores.get(id).await.unwrap().unwrap().value;
+    assert_eq!(record.refused_change_count(), MAX_REJECTED_CHANGES);
+    assert!(matches!(
+        stores
+            .update(user.id, id, |r| {
+                r.remember_rejected_change(change(11).name);
+                Ok::<_, StateError>(())
+            })
+            .await,
+        Err(StateError::Corrupt(_))
+    ));
+    assert_eq!(stores.get(id).await.unwrap().unwrap().value, record);
 }
 
 async fn a_transfer_refuses_a_taken_name(
@@ -4528,7 +4776,15 @@ async fn a_hand_over_carries_every_field_of_the_store_record(
         since_ms: now,
         attempts: 2,
         next_try_ms: now + 1000,
+        reason: Some(crate::record::CleanupReason::UploadBudget),
     });
+    full.full_copy_request = Some(crate::record::FullCopyRequest {
+        id: Uuid::now_v7(),
+        result: Some(crate::record::FullCopyResult::Failed(
+            crate::record::CleanupReason::UploadBudget,
+        )),
+    });
+    full.cleanup_alerted_ms = Some(now);
     full.deleted_at_ms = Some(now);
     stores
         .update(owner, app, |r| {

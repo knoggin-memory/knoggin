@@ -51,3 +51,4 @@ pub(crate) fn json(value: &impl serde::Serialize) -> axum::response::Response {
     )
         .into_response()
 }
+pub mod maintenance;

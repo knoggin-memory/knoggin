@@ -488,11 +488,7 @@ pub(crate) async fn healthz(State(edge): Edge) -> Answer {
 #[utoipa::path(get, path = "/readyz", tag = "status",
     responses((status = 200, body = Ready), (status = 503, body = Ready)))]
 pub(crate) async fn readyz(State(edge): Edge) -> Answer {
-    if edge
-        .inner()
-        .ready
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if edge.is_ready().await {
         ok(&Ready { status: "ready" })
     } else {
         json(

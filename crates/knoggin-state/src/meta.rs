@@ -7,8 +7,10 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use knoggin_core::StoreId;
 use knoggin_crypto::{KeyProvider, KeyScope, WrappedKey};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::db::{Cond, StateDb, StateError};
 use crate::keys;
@@ -35,6 +37,30 @@ pub struct ProviderCursor {
 }
 
 impl Record for ProviderCursor {}
+
+/// One admission that is reserved before its container is known, then bound before
+/// execution. An expired bound job holds its permit until it is settled or the worker
+/// is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemJob {
+    pub id: Uuid,
+    pub store: StoreId,
+    pub container: Option<Uuid>,
+    pub until_ms: i64,
+    /// The worker claimed this admission before starting the store operation.
+    #[serde(default)]
+    pub started: bool,
+    /// Once set, an undelivered call can no longer start.
+    pub reaping: bool,
+}
+
+/// The deployment-wide admissions for store maintenance.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemJobs {
+    pub jobs: Vec<SystemJob>,
+}
+
+impl Record for SystemJobs {}
 
 /// Typed access to the `meta` partition and the reconcile leader.
 #[derive(Debug, Clone)]
@@ -72,33 +98,36 @@ impl Meta {
         Ok(self.field_key_record().await?.map(|r| r.value.key.kek_id))
     }
 
-    /// Writes the schema record if it is missing, and refuses a newer schema. This read
-    /// is also the health check.
+    async fn schema_exists(&self) -> Result<bool, StateError> {
+        match read::<Schema>(&*self.db, None, keys::META, keys::SCHEMA).await? {
+            Some(s) if s.value.version > SCHEMA_VERSION => {
+                Err(StateError::SchemaTooNew(s.value.version))
+            }
+            schema => Ok(schema.is_some()),
+        }
+    }
+
+    /// Writes the schema record if it is missing, and refuses a newer schema.
     pub async fn check_schema(&self) -> Result<(), StateError> {
         for _ in 0..2 {
-            match read::<Schema>(&*self.db, None, keys::META, keys::SCHEMA).await? {
-                Some(s) if s.value.version > SCHEMA_VERSION => {
-                    return Err(StateError::SchemaTooNew(s.value.version));
-                }
-                Some(_) => return Ok(()),
-                None => {
-                    let w = put(
-                        None,
-                        keys::META.into(),
-                        keys::SCHEMA.into(),
-                        &Schema {
-                            version: SCHEMA_VERSION,
-                        },
-                        None,
-                        Cond::Absent,
-                        None,
-                    )?;
-                    match self.db.write(vec![w]).await {
-                        Ok(()) => return Ok(()),
-                        Err(StateError::Conflict) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+            if self.schema_exists().await? {
+                return Ok(());
+            }
+            let w = put(
+                None,
+                keys::META.into(),
+                keys::SCHEMA.into(),
+                &Schema {
+                    version: SCHEMA_VERSION,
+                },
+                None,
+                Cond::Absent,
+                None,
+            )?;
+            match self.db.write(vec![w]).await {
+                Ok(()) => return Ok(()),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e),
             }
         }
         Err(StateError::Unavailable(
@@ -113,10 +142,7 @@ impl Meta {
     pub async fn field_keys(&self, provider: &dyn KeyProvider) -> Result<FieldKeys, StateError> {
         for _ in 0..2 {
             if let Some(r) = self.field_key_record().await? {
-                if r.value.previous.is_some() {
-                    return Err(StateError::RotationUnfinished);
-                }
-                let wrapped = field_wrapped(&r.value.key)?;
+                let wrapped = current_field_key(&r.value)?;
                 let key = provider.unwrap(KeyScope::STATE, &wrapped).await?;
                 return Ok(FieldKeys::new(&key));
             }
@@ -142,6 +168,41 @@ impl Meta {
         Err(StateError::Unavailable(
             "the field key record kept changing".into(),
         ))
+    }
+
+    /// Checks the existing schema and field-key records and refuses unfinished rotation.
+    /// Lifecycle can do this without permission to unwrap the field key.
+    pub async fn require_initialized(&self) -> Result<(), StateError> {
+        self.initialized_field_key().await.map(drop)
+    }
+
+    /// Opens the current field key after validating existing state. Never generates keys
+    /// or writes metadata. For a backend-managed state key, also checks its current row.
+    pub async fn initialized_field_keys(
+        &self,
+        provider: &dyn KeyProvider,
+    ) -> Result<FieldKeys, StateError> {
+        let wrapped = self.initialized_field_key().await?;
+        self.db.validate_state_key(provider).await?;
+        let key = provider.unwrap(KeyScope::STATE, &wrapped).await?;
+        Ok(FieldKeys::new(&key))
+    }
+
+    async fn initialized_field_key(&self) -> Result<WrappedKey, StateError> {
+        if !self.schema_exists().await? {
+            return Err(StateError::SchemaMissing);
+        }
+        if read::<RotationMarker>(&*self.db, None, keys::META, keys::ROTATION)
+            .await?
+            .is_some_and(|r| !r.value.targets.is_empty())
+        {
+            return Err(StateError::RotationUnfinished);
+        }
+        let record = self
+            .field_key_record()
+            .await?
+            .ok_or(StateError::FieldKeyMissing)?;
+        current_field_key(&record.value)
     }
 
     async fn field_key_record(&self) -> Result<Option<Versioned<FieldKeyRecord>>, StateError> {
@@ -287,6 +348,83 @@ impl Meta {
         self.db.write(vec![w]).await
     }
 
+    /// The deployment-wide maintenance admissions, absent in older databases.
+    pub async fn system_jobs(&self) -> Result<Option<Versioned<SystemJobs>>, StateError> {
+        read(&*self.db, None, keys::META, keys::SYSTEM_JOBS).await
+    }
+
+    /// Replaces admissions conditionally. No database TTL is used: a bound worker may
+    /// still run after its deadline until the launcher confirms it is gone.
+    pub async fn put_system_jobs(&self, jobs: &SystemJobs, cond: Cond) -> Result<(), StateError> {
+        let w = put(
+            None,
+            keys::META.into(),
+            keys::SYSTEM_JOBS.into(),
+            jobs,
+            None,
+            cond,
+            None,
+        )?;
+        self.db.write(vec![w]).await
+    }
+
+    /// Claims an exact bound admission before its worker starts the store operation.
+    pub async fn start_system_job(
+        &self,
+        id: Uuid,
+        container: Uuid,
+        store: StoreId,
+    ) -> Result<bool, StateError> {
+        for _ in 0..crate::typed::RETRIES {
+            let Some(read) = self.system_jobs().await? else {
+                return Ok(false);
+            };
+            let mut jobs = read.value.clone();
+            let Some(job) = jobs
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == id && j.container == Some(container) && j.store == store)
+            else {
+                return Ok(false);
+            };
+            if job.started || job.reaping {
+                return Ok(false);
+            }
+            job.started = true;
+            match self.put_system_jobs(&jobs, read.cond()).await {
+                Ok(()) => return Ok(true),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable(
+            "the system jobs kept changing".into(),
+        ))
+    }
+
+    /// Releases a bound job only when its authenticated worker has completed the call.
+    pub async fn finish_system_job(&self, id: Uuid, container: Uuid) -> Result<(), StateError> {
+        for _ in 0..crate::typed::RETRIES {
+            let Some(read) = self.system_jobs().await? else {
+                return Ok(());
+            };
+            let mut jobs = read.value.clone();
+            jobs.jobs
+                .retain(|j| j.id != id || j.container != Some(container));
+            if jobs == read.value {
+                return Ok(());
+            }
+            match self.put_system_jobs(&jobs, read.cond()).await {
+                Ok(()) => return Ok(()),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable(
+            "the system jobs kept changing".into(),
+        ))
+    }
+
     /// The reconcile leader; `None` once its `until_ms` has passed.
     pub async fn leader(&self) -> Result<Option<Versioned<Leader>>, StateError> {
         read(&*self.db, None, keys::LEADER.0, keys::LEADER.1).await
@@ -319,6 +457,13 @@ pub struct FieldKeyRotation {
     pub kek_id: String,
 }
 
+fn current_field_key(record: &FieldKeyRecord) -> Result<WrappedKey, StateError> {
+    if record.previous.is_some() {
+        return Err(StateError::RotationUnfinished);
+    }
+    field_wrapped(&record.key)
+}
+
 fn field_wrapped(r: &WrappedFieldKey) -> Result<WrappedKey, StateError> {
     Ok(WrappedKey {
         kek_id: r.kek_id.clone(),
@@ -345,4 +490,80 @@ fn field_write(record: &FieldKeyRecord, cond: Cond) -> Result<crate::db::Write, 
         cond,
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LocalFileDb, Write, system_clock, testing::StopsAfter};
+    use knoggin_crypto::{LocalKeyProvider, MasterKeySet, testing::test_provider};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn initialized_state_requires_the_schema_key_and_finished_rotation_without_writes() {
+        let db: Arc<dyn StateDb> = Arc::new(LocalFileDb::in_memory(system_clock()));
+        let meta = Meta::new(db.clone());
+        let read_only = Meta::new(StopsAfter::new(db.clone(), 0));
+        let provider = test_provider();
+        assert!(matches!(
+            read_only.initialized_field_keys(&provider).await,
+            Err(StateError::SchemaMissing)
+        ));
+        assert!(db.get(keys::META, keys::SCHEMA).await.unwrap().is_none());
+
+        meta.check_schema().await.unwrap();
+        assert!(matches!(
+            read_only.initialized_field_keys(&provider).await,
+            Err(StateError::FieldKeyMissing)
+        ));
+        assert!(db.get(keys::META, keys::FIELD_KEY).await.unwrap().is_none());
+        meta.field_keys(&provider).await.unwrap();
+        read_only.initialized_field_keys(&provider).await.unwrap();
+
+        let wrong = LocalKeyProvider::new(MasterKeySet::generate().unwrap());
+        assert!(matches!(
+            read_only.initialized_field_keys(&wrong).await,
+            Err(StateError::Key(_))
+        ));
+
+        db.write(vec![Write::put(
+            crate::Item::new(
+                keys::META,
+                keys::ROTATION,
+                json!({ "targets": ["pending"] }),
+            ),
+            Cond::Absent,
+        )])
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_only.require_initialized().await,
+            Err(StateError::RotationUnfinished)
+        ));
+        db.write(vec![Write::delete(keys::META, keys::ROTATION, Cond::Any)])
+            .await
+            .unwrap();
+        meta.replace_field_key(&provider).await.unwrap();
+        assert!(matches!(
+            read_only.initialized_field_keys(&provider).await,
+            Err(StateError::RotationUnfinished)
+        ));
+        meta.end_field_key_rotation().await.unwrap();
+        read_only.initialized_field_keys(&provider).await.unwrap();
+
+        db.write(vec![Write::put(
+            crate::Item::new(
+                keys::META,
+                keys::SCHEMA,
+                json!({ "version": SCHEMA_VERSION + 1 }),
+            ),
+            Cond::Any,
+        )])
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_only.require_initialized().await,
+            Err(StateError::SchemaTooNew(version)) if version == SCHEMA_VERSION + 1
+        ));
+    }
 }

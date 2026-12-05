@@ -206,6 +206,9 @@ enum SnapshotsCommand {
         /// Also keep it until you release it.
         #[arg(long)]
         keep: bool,
+        /// On a local install, write a standalone full copy.
+        #[arg(long)]
+        full: bool,
     },
     /// Keep a snapshot until you release it.
     Keep {
@@ -379,6 +382,11 @@ enum AdminCommand {
         user: Option<uuid::Uuid>,
         #[arg(long)]
         all: bool,
+    },
+    /// Request a hosted full copy (unavailable in this release).
+    FullCopy {
+        #[arg(long)]
+        store: Option<String>,
     },
     /// Restore a store from one of its snapshots, undo its last restore, or cancel a
     /// restore. Not held to the store's restore rate.
@@ -764,6 +772,7 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     }
     let keys = server::keys_setting(config)?;
     let state = server::state_setting(config, Role::Admin)?;
+    let initialized_only = state.initialized_only();
     let storage_settings = server::storage_settings(config)?;
     let provider = server::key_provider(&keys).await?;
     let connected = server::connect_state(&state, clock.clone(), false, Some(&*provider)).await;
@@ -787,6 +796,7 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
             &http,
             knoggin_core::Timestamp::from_millis(clock()),
             storage_settings.router_may_delete,
+            initialized_only,
         )
         .await;
         let show = |r: Result<(), String>| r.err().unwrap_or_else(|| "ok".into());
@@ -799,11 +809,14 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
         ctx.print(&v, || flat_text(&v));
         return Ok(u8::from(!report.passed()));
     }
+    let meta = knoggin_state::Meta::new(db.clone());
     let fields = Arc::new(
-        knoggin_state::Meta::new(db.clone())
-            .field_keys(&*provider)
-            .await
-            .map_err(|e| anyhow!("the field key: {e}"))?,
+        if initialized_only {
+            meta.initialized_field_keys(&*provider).await
+        } else {
+            meta.field_keys(&*provider).await
+        }
+        .map_err(|e| anyhow!("the field key: {e}"))?,
     );
     if let AdminCommand::Users(UsersCommand::Remove { subject, email }) = &c {
         return remove_users(
@@ -818,6 +831,55 @@ async fn admin(ctx: &Ctx<'_>, config: &Config, c: AdminCommand) -> anyhow::Resul
     }
     let admin = Admin::new(db, fields, storage, clock);
     match c {
+        AdminCommand::FullCopy { store } => {
+            use knoggin_state::record::FullCopyResult;
+
+            let requests = admin
+                .request_full_copies(store.as_deref().map(store_id).transpose()?)
+                .await?;
+            let deadline = tokio::time::Instant::now()
+                + Duration::from_secs(knoggin_server::admin::full_copy_poll_seconds(
+                    requests.len(),
+                ));
+            let mut items = Vec::new();
+            let mut failed = false;
+            for (id, request) in requests {
+                let result = loop {
+                    if let Some(result) = admin.full_copy_result(id, request).await? {
+                        break result;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        bail!("The full copy for {id} is still waiting for the router.");
+                    }
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                };
+                items.push(match result {
+                    FullCopyResult::Done { committed, .. } => json!({
+                        "storeId": id, "state": "done",
+                        "snapshot": committed.and_then(|n| n.name()).map(|n| n.to_string()),
+                        "reason": null,
+                    }),
+                    FullCopyResult::Failed(reason) => {
+                        failed = true;
+                        json!({ "storeId": id, "state": "failed", "snapshot": null, "reason": reason.as_str() })
+                    }
+                });
+            }
+            ctx.print(&json!({ "items": items }), || {
+                items
+                    .iter()
+                    .map(|item| {
+                        let id = item["storeId"].as_str().unwrap_or_default();
+                        match item["reason"].as_str() {
+                            Some(reason) => format!("{id}: Full copy failed ({reason})."),
+                            None => format!("{id}: Full copy ready."),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            Ok(u8::from(failed))
+        }
         AdminCommand::Snapshots { store, user, all } => {
             if let Some(scope) = operator_scope(user, all) {
                 let v = admin.scope_snapshots(scope, config.retention.days).await?;
@@ -2174,9 +2236,13 @@ async fn snapshots(ctx: &Ctx<'_>, c: SnapshotsCommand) -> anyhow::Result<u8> {
             (v, text)
         }
         SnapshotsCommand::Now {
-            name, note, keep, ..
+            name,
+            note,
+            keep,
+            full,
+            ..
         } => {
-            let body = json!({ "name": name, "note": note, "keep": keep });
+            let body = json!({ "name": name, "note": note, "keep": keep, "full": full });
             let v = client.json(Method::POST, &base, Some(&body)).await?;
             if all {
                 let v = wait_for_scope(&client, &base, v).await?;
@@ -2910,6 +2976,23 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn admin_full_copy_selects_one_store_or_all_stores() {
+        use clap::Parser as _;
+
+        let parse = |args: &[&str]| {
+            let mut words = vec!["knoggin", "admin", "full-copy"];
+            words.extend_from_slice(args);
+            match super::Cli::try_parse_from(words).unwrap().command {
+                super::Command::Admin(super::AdminCommand::FullCopy { store }) => store,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(parse(&[]), None);
+        let id = uuid::Uuid::now_v7().to_string();
+        assert_eq!(parse(&["--store", &id]), Some(id));
     }
 
     #[test]

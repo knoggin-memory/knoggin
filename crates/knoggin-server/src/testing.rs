@@ -900,10 +900,27 @@ pub fn body_of(n: usize) -> Body {
 #[derive(Debug)]
 pub struct FlakyDb {
     inner: Arc<dyn StateDb>,
-    /// The partition prefix whose writes fail, if any.
+    /// The partition prefix whose mutations fail, if any.
     pub fail: Mutex<Option<&'static str>>,
     /// How many queries (listings) were made.
     pub queries: AtomicUsize,
+    pause_query: Mutex<Option<PausedQuery>>,
+    pause_item: Mutex<Option<PausedItem>>,
+}
+
+#[derive(Debug)]
+struct PausedQuery {
+    partition: String,
+    read: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
+}
+
+#[derive(Debug)]
+struct PausedItem {
+    key: (String, String),
+    writes: Option<usize>,
+    reached: oneshot::Sender<()>,
+    resume: oneshot::Receiver<()>,
 }
 
 impl FlakyDb {
@@ -913,14 +930,67 @@ impl FlakyDb {
             inner,
             fail: Mutex::new(None),
             queries: AtomicUsize::new(0),
+            pause_query: Mutex::new(None),
+            pause_item: Mutex::new(None),
         })
+    }
+
+    /// Pauses once after taking a particular partition listing.
+    pub fn pause_after_query(
+        &self,
+        partition: String,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (read, reached) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.pause_query.lock().unwrap() = Some(PausedQuery {
+            partition,
+            read,
+            resume,
+        });
+        (reached, release)
+    }
+
+    /// Pauses after an item read (`None`) or the given number of successful item writes.
+    pub fn pause_after_item(
+        &self,
+        pk: impl Into<String>,
+        sk: impl Into<String>,
+        writes: Option<usize>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (reached, wait) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.pause_item.lock().unwrap() = Some(PausedItem {
+            key: (pk.into(), sk.into()),
+            writes,
+            reached,
+            resume,
+        });
+        (wait, release)
+    }
+
+    async fn pause_item(&self, written: bool, contains: impl FnOnce(&str, &str) -> bool) {
+        let pause = self.pause_item.lock().unwrap().take_if(|p| {
+            if !contains(&p.key.0, &p.key.1) || written != p.writes.is_some() {
+                return false;
+            }
+            if let Some(n) = &mut p.writes {
+                *n = n.saturating_sub(1);
+            }
+            p.writes.is_none_or(|n| n == 0)
+        });
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.resume.await;
+        }
     }
 }
 
 #[async_trait]
 impl StateDb for FlakyDb {
     async fn get(&self, pk: &str, sk: &str) -> Result<Option<Item>, StateError> {
-        self.inner.get(pk, sk).await
+        let item = self.inner.get(pk, sk).await?;
+        self.pause_item(false, |p, s| p == pk && s == sk).await;
+        Ok(item)
     }
 
     async fn query(
@@ -931,16 +1001,41 @@ impl StateDb for FlakyDb {
         after: Option<&str>,
     ) -> Result<Vec<Item>, StateError> {
         self.queries.fetch_add(1, Ordering::Relaxed);
-        self.inner.query(pk, sk_prefix, limit, after).await
+        let listed = self.inner.query(pk, sk_prefix, limit, after).await?;
+        let pause = {
+            let mut pause = self.pause_query.lock().unwrap();
+            pause.take_if(|p| p.partition == pk)
+        };
+        if let Some(pause) = pause {
+            let _ = pause.read.send(());
+            let _ = pause.resume.await;
+        }
+        Ok(listed)
     }
 
     async fn write(&self, writes: Vec<Write>) -> Result<(), StateError> {
         let fail = *self.fail.lock().unwrap();
         if let Some(prefix) = fail
-            && writes.iter().any(|w| w.key().0.starts_with(prefix))
+            && writes
+                .iter()
+                .any(|w| !matches!(w, Write::Check { .. }) && w.key().0.starts_with(prefix))
         {
             return Err(StateError::Unavailable("a test's fault".into()));
         }
-        self.inner.write(writes).await
+        let key = self.pause_item.lock().unwrap().as_ref().and_then(|p| {
+            let key = (p.key.0.as_str(), p.key.1.as_str());
+            (p.writes.is_some() && writes.iter().any(|w| w.key() == key)).then(|| p.key.clone())
+        });
+        self.inner.write(writes).await?;
+        if let Some(key) = key {
+            self.pause_item(true, |p, s| (key.0.as_str(), key.1.as_str()) == (p, s))
+                .await;
+        }
+        Ok(())
     }
+}
+/// Exercises the new work in an isolated, in-process fixture. Hosted binaries
+/// have no configuration path to this value.
+pub fn hosted_maintenance() -> crate::maintenance::HostedMaintenance {
+    crate::maintenance::HostedMaintenance::for_fixture()
 }

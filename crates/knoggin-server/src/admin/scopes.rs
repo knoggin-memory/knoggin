@@ -370,6 +370,18 @@ impl Admin {
         let Some(file) = files.iter().find(|f| Some(f.name) == target.name()) else {
             return Ok(Some(skipped(id, "snapshot_gone")));
         };
+        let paths: Vec<_> = files
+            .iter()
+            .map(|f| SnapshotFile {
+                name: f.name,
+                prev: f.prev,
+            })
+            .collect();
+        let Some(chain) = path(&paths, file.name)
+            .filter(|chain| !record.snapshot_path_rejected(chain.iter().map(|f| f.name)))
+        else {
+            return Ok(Some(skipped(id, "snapshot_gone")));
+        };
         pick.taken_ms = Some(file.last_modified.millis());
         pick.forgotten = record.holds_forgotten(target);
         if pick.forgotten && !job.undo_forgets {
@@ -400,7 +412,10 @@ impl Admin {
             AppAction::RestoreStarted
         };
         self.write_scope(job, &record, &pick, action, |r| {
-            if r.newest != record.newest || r.forget_epoch != record.forget_epoch {
+            if r.newest != record.newest
+                || r.forget_epoch != record.forget_epoch
+                || r.snapshot_path_rejected(chain.iter().map(|f| f.name))
+            {
                 return Err(AdminError::Refused(
                     "The store changed while choosing its restore point.".into(),
                 ));

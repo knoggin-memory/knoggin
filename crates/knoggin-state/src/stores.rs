@@ -5,15 +5,17 @@ use std::sync::Arc;
 
 use knoggin_core::snapshot::SnapshotName;
 use knoggin_core::{Sensitive, StoreId, UserId};
+use uuid::Uuid;
 
+use crate::cleanup::{self, CHANGE_REFUSAL_BUDGET, RECENT_SNAPSHOT_GRANTS, SnapshotCleanup};
 use crate::db::{Cond, Item, StateDb, StateError, Write};
 use crate::keys::{self, ONE};
 use crate::leases::Leases;
 use crate::members::Members;
 use crate::record::{
-    Account, AppEvent, Holder, Lease, LeaseState, Member, Newest, ParkReason, Slot, SnapshotGrant,
-    SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef, Versioned,
-    decode,
+    Account, AppEvent, FullCopyResult, Holder, Lease, LeaseState, Member, Newest, ParkReason, Slot,
+    SnapshotGrant, SnapshotGrants, SnapshotText, StoreKind, StoreRecord, StoreRef, User, UserRef,
+    Versioned, cond_of, decode,
 };
 use crate::seal::FieldKeys;
 use crate::typed::{RETRIES, after_put, put, read, read_all, write_update};
@@ -24,6 +26,17 @@ pub const MAX_APPS: usize = 1000;
 
 /// Maximum number of characters in an app name.
 pub const MAX_APP_NAME_CHARS: usize = 64;
+
+/// Admission for an exact snapshot upload link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotGrantResult {
+    /// The receipt is registered.
+    Granted,
+    /// The name already identifies a different or refused upload.
+    NameTaken,
+    /// A full copy can be issued without spending change-refusal capacity.
+    NeedsFullCopy,
+}
 
 /// Typed access to stores.
 #[derive(Debug, Clone)]
@@ -52,6 +65,18 @@ impl Stores {
 
     /// A store by ID through its ID index. Retry if it moved while being read.
     pub async fn get(&self, id: StoreId) -> Result<Option<Versioned<StoreRecord>>, StateError> {
+        let mut store = self.get_for_access(id).await?;
+        if let Some(store) = &mut store {
+            self.load_snapshot_refusals(&mut store.value).await?;
+        }
+        Ok(store)
+    }
+
+    /// The store document by ID for authorization, which only needs its owner and marks.
+    pub async fn get_for_access(
+        &self,
+        id: StoreId,
+    ) -> Result<Option<Versioned<StoreRecord>>, StateError> {
         Ok(self.get_with_index(id).await?.map(|(store, _)| store))
     }
 
@@ -63,7 +88,7 @@ impl Stores {
             return Ok(None);
         };
         for _ in 0..RETRIES {
-            if let Some(store) = self.get_of(index.value.user_id, id).await? {
+            if let Some(store) = self.get_of_for_access(index.value.user_id, id).await? {
                 return Ok(Some((store, index)));
             }
             match self.index(id).await? {
@@ -99,8 +124,21 @@ impl Stores {
         }))
     }
 
-    /// A store of a known user (one read).
+    /// A store of a known user, with any exact snapshot refusals.
     pub async fn get_of(
+        &self,
+        user: UserId,
+        id: StoreId,
+    ) -> Result<Option<Versioned<StoreRecord>>, StateError> {
+        let mut store = self.get_of_for_access(user, id).await?;
+        if let Some(store) = &mut store {
+            self.load_snapshot_refusals(&mut store.value).await?;
+        }
+        Ok(store)
+    }
+
+    /// The store document for authorization when its owner is known.
+    pub async fn get_of_for_access(
         &self,
         user: UserId,
         id: StoreId,
@@ -114,6 +152,12 @@ impl Stores {
         .await
     }
 
+    /// Loads exact refusals after access was authorized using only the store document.
+    pub async fn load_snapshot_refusals(&self, record: &mut StoreRecord) -> Result<(), StateError> {
+        record.refused_snapshots = cleanup::rejected_changes(&*self.db, record.id).await?;
+        Ok(())
+    }
+
     /// The upload receipts belonging to this exact store open.
     pub async fn snapshot_grants(
         &self,
@@ -125,16 +169,56 @@ impl Stores {
         read_snapshot_grants(&*self.db, record.id, holder, writer.first).await
     }
 
-    /// Registers an exact object before its link is returned. A name already granted
-    /// with a different predecessor returns false. An older open cannot replace a
-    /// newer open's receipts, and the ID-index condition fences erasure and moves.
+    /// The grants and their condition for an open that may replace the writer.
+    pub async fn guarded_snapshot_grants(
+        &self,
+        record: &StoreRecord,
+    ) -> Result<(Vec<SnapshotGrant>, Option<Write>), StateError> {
+        let Some((holder, writer)) = record.holder.zip(record.snapshot_writer.as_ref()) else {
+            return Ok((Vec::new(), None));
+        };
+        let pk = keys::store(record.id);
+        let read = read::<SnapshotGrants>(&*self.db, None, &pk, keys::SNAPSHOT_GRANTS).await?;
+        let check = Write::check(pk, keys::SNAPSHOT_GRANTS, cond_of(read.as_ref()));
+        let grants = read
+            .filter(|r| r.value.holder == holder && r.value.first == writer.first)
+            .map_or_else(Vec::new, |r| r.value.into_grants());
+        Ok((grants, Some(check)))
+    }
+
+    /// Registers an exact object before its link is returned. Change receipts that
+    /// could still commit reserve a refusal slot until the writer or newest advances.
     pub async fn register_snapshot_grant(
         &self,
         store: StoreId,
         holder: Holder,
         first: Newest,
         grant: SnapshotGrant,
-    ) -> Result<bool, StateError> {
+    ) -> Result<SnapshotGrantResult, StateError> {
+        self.register_grant(store, holder, first, grant, true).await
+    }
+
+    /// Uses the ordinary writer's recent-receipt window while older routers can
+    /// still write. No change-refusal capacity is spent in this mode.
+    pub async fn register_legacy_snapshot_grant(
+        &self,
+        store: StoreId,
+        holder: Holder,
+        first: Newest,
+        grant: SnapshotGrant,
+    ) -> Result<SnapshotGrantResult, StateError> {
+        self.register_grant(store, holder, first, grant, false)
+            .await
+    }
+
+    async fn register_grant(
+        &self,
+        store: StoreId,
+        holder: Holder,
+        first: Newest,
+        grant: SnapshotGrant,
+        reserve_refusal: bool,
+    ) -> Result<SnapshotGrantResult, StateError> {
         let pk = keys::store(store);
         let sk = keys::SNAPSHOT_GRANTS;
         for _ in 0..RETRIES {
@@ -169,19 +253,57 @@ impl Stores {
                         holder,
                         first,
                         grants: Vec::new(),
+                        fallback_full: None,
                     },
                     |r| r.value.clone(),
                 );
-            if let Some(old) = next.grants.iter().find(|g| g.name == grant.name) {
-                return Ok(*old == grant);
+            let record = &current.value;
+            if record.snapshot_rejected(grant.name) {
+                return Ok(SnapshotGrantResult::NameTaken);
             }
-            // A host saves one snapshot at a time. Keep a few additional grants while
-            // broker calls are in flight, with a bounded record on disk.
-            const RECENT: usize = 8;
-            if next.grants.len() == RECENT {
-                next.grants.remove(0);
+            if let Some(old) = next
+                .grants
+                .iter()
+                .chain(next.fallback_full.iter())
+                .find(|g| g.name == grant.name)
+            {
+                return Ok(if *old == grant {
+                    SnapshotGrantResult::Granted
+                } else {
+                    SnapshotGrantResult::NameTaken
+                });
             }
-            next.grants.push(grant);
+            if reserve_refusal {
+                next.grants.retain(|g| {
+                    g.prev.is_none()
+                        || (record.newest.is_none_or(|n| g.name > n)
+                            && !record.snapshot_rejected(g.name))
+                });
+                let changes = next.grants.iter().filter(|g| g.prev.is_some()).count();
+                if grant.prev.is_some()
+                    && (changes >= RECENT_SNAPSHOT_GRANTS - 1
+                        || record.refused_change_count() + changes >= CHANGE_REFUSAL_BUDGET)
+                {
+                    return Ok(SnapshotGrantResult::NeedsFullCopy);
+                }
+                if changes == RECENT_SNAPSHOT_GRANTS {
+                    // Leave the legacy writer's eight live receipts intact.
+                    next.fallback_full = Some(grant);
+                } else {
+                    next.grants.extend(next.fallback_full.take());
+                    if next.grants.len() >= RECENT_SNAPSHOT_GRANTS
+                        && let Some(oldest) = next.grants.iter().position(|g| g.prev.is_none())
+                    {
+                        next.grants.remove(oldest);
+                    }
+                    next.grants.push(grant);
+                }
+            } else {
+                if next.grants.len() == RECENT_SNAPSHOT_GRANTS {
+                    next.grants.remove(0);
+                }
+                next.grants.push(grant);
+            }
             let cond = before.as_ref().map_or(Cond::Absent, Versioned::cond);
             let write = put(
                 None,
@@ -194,10 +316,18 @@ impl Stores {
             )?;
             match self
                 .db
-                .write(vec![Write::check(&pk, ONE, index.cond()), write])
+                .write(vec![
+                    Write::check(&pk, ONE, index.cond()),
+                    Write::check(
+                        keys::user_stores(current.value.user_id),
+                        store.to_string(),
+                        current.cond(),
+                    ),
+                    write,
+                ])
                 .await
             {
-                Ok(()) => return Ok(true),
+                Ok(()) => return Ok(SnapshotGrantResult::Granted),
                 Err(StateError::Conflict) => {}
                 Err(error) => return Err(error),
             }
@@ -328,6 +458,130 @@ impl Stores {
             .await
     }
 
+    /// Updates a maintenance target through its current owner. A transfer is retried
+    /// from the ID index, and erasure is reported as absence.
+    pub async fn update_current<R>(
+        &self,
+        id: StoreId,
+        mut decide: impl FnMut(&mut StoreRecord) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        for _ in 0..RETRIES {
+            let Some(before) = self.index(id).await? else {
+                return Ok(None);
+            };
+            match self.update(before.value.user_id, id, &mut decide).await {
+                Ok((value, _)) => return Ok(Some(value)),
+                Err(e @ (StateError::NotFound | StateError::Unavailable(_))) => {
+                    let Some(after) = self.index(id).await? else {
+                        return Ok(None);
+                    };
+                    if before.version == after.version {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable("the app kept moving".into()))
+    }
+
+    /// Maintenance state for this store, with legacy fields read until the first
+    /// maintenance write separates them from the store document.
+    pub async fn snapshot_cleanup(
+        &self,
+        record: &StoreRecord,
+    ) -> Result<SnapshotCleanup, StateError> {
+        let side = cleanup::read_cleanup(&*self.db, record.id).await?;
+        Ok(SnapshotCleanup::from_store(record, side.as_ref()))
+    }
+
+    /// The result of an earlier, completed request while its polling window is open.
+    pub async fn completed_full_copy(
+        &self,
+        store: StoreId,
+        request: Uuid,
+    ) -> Result<Option<FullCopyResult>, StateError> {
+        cleanup::read_result(&*self.db, store, request).await
+    }
+
+    /// Updates maintenance state and the matching store under one owner and store
+    /// version guard. The callback checks the request, holder or wait it is settling.
+    pub async fn update_cleanup<R, E: From<StateError>>(
+        &self,
+        user: UserId,
+        id: StoreId,
+        mut decide: impl FnMut(&mut StoreRecord, &mut SnapshotCleanup) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let pk = keys::user_stores(user);
+        let sk = id.to_string();
+        for _ in 0..RETRIES {
+            let index = self.owned_index(user, id).await?;
+            let current = self.get_of(user, id).await?.ok_or(StateError::NotFound)?;
+            let prior = cleanup::read_cleanup(&*self.db, id).await?;
+            let old = SnapshotCleanup::from_store(&current.value, prior.as_ref());
+            let mut next = old.clone();
+            let mut store = current.value.clone();
+            let result = decide(&mut store, &mut next)?;
+            if store == current.value && old == next {
+                return Ok(result);
+            }
+            if store.deleted_at_ms.is_some() || current.value.deleted_at_ms.is_some() {
+                return Err(StateError::StoreDeleted.into());
+            }
+            let mut writes = cleanup::writes(id, prior.as_ref(), &old, &next)?;
+            store.full_copy_request = None;
+            store.cleanup_alerted_ms = None;
+            if let Some(wait) = &mut store.rebase {
+                wait.reason = None;
+            }
+            writes.push(Write::check(keys::store(id), ONE, index.cond()));
+            match write_update(
+                &*self.db,
+                Some(&self.keys),
+                (&pk, &sk),
+                &current,
+                store,
+                writes,
+            )
+            .await
+            {
+                Ok(_) => return Ok(result),
+                Err(StateError::Conflict) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(StateError::Unavailable("the cleanup record kept changing".into()).into())
+    }
+
+    /// Updates a maintenance target through its current owner after a transfer.
+    pub async fn update_current_cleanup<R>(
+        &self,
+        id: StoreId,
+        mut decide: impl FnMut(&mut StoreRecord, &mut SnapshotCleanup) -> Result<R, StateError>,
+    ) -> Result<Option<R>, StateError> {
+        for _ in 0..RETRIES {
+            let Some(before) = self.index(id).await? else {
+                return Ok(None);
+            };
+            match self
+                .update_cleanup(before.value.user_id, id, &mut decide)
+                .await
+            {
+                Ok(result) => return Ok(Some(result)),
+                Err(e @ (StateError::NotFound | StateError::Unavailable(_))) => {
+                    let Some(after) = self.index(id).await? else {
+                        return Ok(None);
+                    };
+                    if before.version == after.version {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(StateError::Unavailable("the app kept moving".into()))
+    }
+
     /// [`Self::update`], with the writes `extra` makes from the record as read (with its
     /// version, which the write is made over) and as decided (an entry of a shared app's
     /// changes) in the same write. An error of `extra` ends the update.
@@ -373,6 +627,7 @@ impl Stores {
             }
             let allowance = allowance(old, &new);
             let mut writes = extra(&current, &new)?;
+            writes.extend(cleanup::rejection_writes(old, &new)?);
             writes.push(Write::check(keys::store(id), ONE, index.cond()));
             writes.extend(
                 self.owner_growth_guard(old, &new, allowance.is_some())
@@ -775,6 +1030,6 @@ pub(crate) async fn read_snapshot_grants(
         read::<SnapshotGrants>(db, None, &keys::store(store), keys::SNAPSHOT_GRANTS)
             .await?
             .filter(|r| r.value.holder == holder && r.value.first == first)
-            .map_or_else(Vec::new, |r| r.value.grants),
+            .map_or_else(Vec::new, |r| r.value.into_grants()),
     )
 }

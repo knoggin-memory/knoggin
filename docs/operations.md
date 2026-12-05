@@ -32,6 +32,8 @@ Alert when the lifecycle task has not logged `a lifecycle pass ended` for an hou
 | `knoggin_state_items_refused_total` | Records in the state database that do not open with the state key. Any at all means a record was changed outside Knoggin |
 | `knoggin_provider_events_lag_seconds` | With the WorkOS event sync on: how old the last event the router handled was, set at every pass. It grows while nobody is deleted at WorkOS, and when the router cannot read the events; the logs then say `provider_events_failed` |
 
+`knoggin_forget_cleanup_overdue` and `knoggin_full_copy_jobs_total` are for hosted background maintenance, which is off in this release. The reconcile loop can expose a zero gauge. Use the snapshot-failure and upload-budget counters above to monitor hosted forget saves.
+
 Route labels are route patterns, never real paths, so no ID reaches a metric.
 
 ## Containers per user
@@ -77,6 +79,7 @@ Admin commands run where the router runs, with its config, and act on the state 
 | --- | --- |
 | `admin selftest` | Checks the database, the key and the bucket |
 | `admin snapshots --store <id>` | Lists a store's snapshots with the path of each in the bucket, how it is stored (`storage`, `prev`), why it is retained (`retainedBecause`), when it is removed (`removeAt`, `removeBecause`) and whether it is from before a forget (`holdsForgotten`) |
+| `admin full-copy [--store <id>]` | Unavailable on the hosted server in this release. The command exits 1. On a local install use `knoggin snapshots now --full` or `knoggin snapshots now --all --full` |
 | `admin restore --store <id> --snapshot <generation>-<sequence>` | Restores a store from a snapshot; `--at <time>` picks the newest at or before a time (RFC 3339, or `YYYY-MM-DD HH:MM` in UTC). `--undo <restore id>` undoes the store's last restore. `--undo-forgets` confirms that forgotten memories come back. `--cancel` takes a restore back |
 | `admin retire-before now` | Parks the containers started before now, a few at a time. Also an RFC 3339 time, or `clear` |
 | `admin retire-before clear` | Removes the time, and lets the routers launch user containers again after `--stop-all` (for example after a failed uninstall). Before any router has started against the state database it has nothing to clear: it says so, writes nothing and exits 0 |
@@ -113,7 +116,7 @@ One host has no compute rows of its own: its user containers take `containers.me
 
 A user's container never changes build in place. It parks, and the user's next request gets a container of the new build.
 
-- **One host:** set the new digest in `.env`, then `docker compose pull && docker compose up -d`. Everyone is parked; users see `unavailable` for about a minute.
+- **One host:** set the new digest in `.env`, then `docker compose pull && docker compose up -d`. Containers park and requests can see `unavailable` while the router restarts.
 - **AWS:** copy the new image into ECR, set `image` and apply the module. Routers roll one at a time. New claims switch to the new build as soon as one of its containers is ready. Containers of the old build park when idle, and at the latest after `containers.max_lifetime_hours` (24).
 - **Kubernetes:** run `helm upgrade` with the new chart, then `helm test`. Routers roll one at a time, and containers of the old build park as on AWS ([Deploy on Kubernetes](deploy-kubernetes.md#upgrades-admin-commands-uninstall)).
 
@@ -121,11 +124,28 @@ During a rollout on AWS, watch `knoggin_claims_total` with a failed `outcome`. A
 
 Do not skip a release whose notes say it changes the internal protocol.
 
+During a rolling upgrade, old and new routers continue to serve ordinary snapshots, forgets and restores. Use the worker image and launch settings for each router's build. Deferred hosted forgets, their background jobs and explicit full-copy requests stay off after the roll as well. This applies to one-host and Kubernetes servers and to direct AWS and Google deployments. The local daemon supports [deferred forgets and manual full copies](local-install.md#snapshots-and-restore).
+
+### Startup with prepared state
+
+The default router initializes state. For a new deployment that separates preparation from runtime, first start a default router with the privileged preparation identity, the configured keys and the usual bucket, sign-in and launcher settings. It migrates the PostgreSQL database or creates the wrapped state key in an empty DynamoDB table, then initializes the schema record and field key. Wait for readiness and stop that router before handing off to the runtime identity.
+
+On builds that support initialized-only startup, set the option for your backend under `[state]`.
+
+| Backend | TOML setting | Environment override |
+| --- | --- | --- |
+| PostgreSQL | `postgres_migrate = false` | `KNOGGIN_STATE__POSTGRES_MIGRATE=false` |
+| DynamoDB | `dynamodb_initialize = false` | `KNOGGIN_STATE__DYNAMODB_INITIALIZE=false` |
+
+Use the prepared database and keys with the router, lifecycle task and ordinary admin commands. The router checks existing state before startup and on `/readyz`. Missing or unreadable metadata, a newer schema or unfinished key rotation prevents strict startup. The runtime still needs its ordinary state and bucket access. For rotation, stop the router and lifecycle task and use the privileged [offline command](#rotating-keys).
+
 ## Forgets
 
-When a forget answers, it has been saved: a snapshot without the memory has been written (on a server, uploaded and recorded as the store's newest), so a crash cannot bring the memory back. This holds for forgetting one memory, a batch forget, and deleting a namespace with its memories. If saving fails, the forget answers `unavailable` with reason `not_saved` and a `Retry-After`; send it again with the same idempotency key. The memory stays removed meanwhile, and the store keeps trying to save. While a store's hourly upload budget is used up, forgets answer `rate_limited`, like every other write.
+A hosted forget that removes memories reports success after a standalone snapshot without those memories commits. This applies to a single memory, a batch, or the memories in a deleted namespace. Ordinary saves can still write incremental snapshots. The hosted router schedules no follow-up full copy or hourly recovery job for a forget. On a [local install](local-install.md#snapshots-and-restore), a forget can save a change file first, and the daemon writes the full copy separately.
 
-The older snapshots that still hold the memory stay for a day, so a forget can be undone by restoring one of them, and then go: every snapshot below the forget's own is removed 24 to 25 hours after the forget was saved, kept ones included, at the lifecycle task's next pass. Forgets of the same hour share one removal time. The store's newest saved snapshot is never removed. The day is counted from the forget's commit: if a container stops between its upload and its commit, the next container's first save starts the day, and nothing older goes before that store is saved again. Deleting an app is not a forget (it has its own undo period), and neither is a memory that fades away.
+If the forget cannot be saved, it can answer `unavailable` with reason `not_saved` and `Retry-After`. Retry with the same idempotency key. When the hourly upload allowance is used up, writes and forgets can answer `rate_limited`.
+
+The full copy starts the undo window. Older snapshots, including kept ones, become eligible for removal at the end of the UTC hour containing the 24-hour mark after that commit. Check the scheduled removal in **Snapshots** or `knoggin admin snapshots`. The lifecycle task removes eligible objects on a successful pass. Bucket versioning and backups can retain copies after that deletion. Deleting an app and memories fading over time follow their own schedules.
 
 Keep the clocks of the routers and the lifecycle task in sync, for example with NTP. A router sets the removal time by its clock, and the lifecycle task carries it out by its own: a lifecycle clock that runs ahead removes the snapshots earlier by as much, and shortens the day to undo a forget; one that runs behind keeps them longer.
 
@@ -139,7 +159,7 @@ People restore their own stores from the web UI and the API (`POST /v1/stores/<i
 
 A restore takes effect when the store is next opened. Only one waits at a time; `--cancel` takes it back and leaves every scheduled removal in place. A waiting restore is dropped, and the store opens from its newest snapshot, when its snapshot was removed first, when it waited longer than `retention.days`, or when a forget was accepted after it was asked for, even with `--undo-forgets`; ask for it again then. A restore that is cancelled or dropped after a container has already loaded it never takes effect, and neither does one whose first save lands only after the snapshot it restores has fallen behind a forget's day: that container's save of the restored copy is refused, and the store opens again from its newest saved snapshot, never from that copy. The copy is kept apart and counts as the snapshot it was restored from: `admin snapshots` shows it as holding forgotten memories when that snapshot does, restoring it needs `--undo-forgets` within the day, and it is removed together with that snapshot, at the next lifecycle pass if that day is already over. A copy whose container stopped before its save landed is set apart when the store is next opened. A store keeps the copies of at most eight such restores apart: when a ninth is set apart, the oldest copy is removed at the lifecycle task's next pass, and `admin restore` refuses it from then on, with or without `--undo-forgets`. It holds what the snapshot its restore named holds, so restore that snapshot instead.
 
-**Undoing a forget.** A snapshot from before a forget (`holdsForgotten`) brings the forgotten memories back, so the command refuses it without `--undo-forgets`. Within the day that is the undo: the removal of the snapshots that forget scheduled is called off. An undo covers the forgets accepted before it was asked for. If a forget is accepted after that, the undo is dropped before it takes effect and nothing comes back; ask for it again, and the new restore undoes that forget too. After the day the snapshot is gone, and the command refuses it either way. Going back and forth cannot keep a forgotten memory: a later restore to a snapshot from the time the memory was forgotten counts as a new forget, and every snapshot made while the memory was back is removed a day later, kept ones included. Only a person can undo a forget: an API key or an access token never can.
+**Undoing a forget.** A snapshot from before a forget (`holdsForgotten`) brings the forgotten memories back, so the command refuses it without `--undo-forgets`. A restore completed within the undo window calls off the removal that forget scheduled. An undo covers the forgets accepted before it was asked for. If a forget is accepted after that, the undo is dropped before it takes effect and nothing comes back. Ask for it again and the new restore undoes that forget too. Once the window ends, the ordinary restore refuses the older point even if the lifecycle task has yet to remove the file. A later restore to a snapshot from the time the memory was forgotten counts as a new forget. Snapshots made while the memory was back follow the new removal schedule, including kept ones. Only a person can undo a forget.
 
 A restore itself deletes nothing, so you can undo it: `admin restore --store <id> --undo <restore id>` (the ID of the store's last restore) restores what the store held before it, unless that brings a forget back into force. That is the snapshot the store was opened from or last saved, also an upload a stopped container never committed and the next open loaded. It is kept for `retention.days` after the restore (`retainedBecause` `before_restore`), for the three most recent restores of a store. If the chosen snapshot cannot be read (`snapshot_unreadable`), is too large for the container (`out_of_memory`), is from a newer build (`format_too_new`) or its master key is gone (`key_unavailable`), the restore fails with that reason and the store opens from its newest snapshot; pick another.
 
@@ -149,6 +169,8 @@ A restore itself deletes nothing, so you can undo it: `admin restore --store <id
 
 A set saves each store within the seconds the pass takes. Before restoring a set or a time, review the preview's actual point for each store and confirm within an hour. The run skips any store whose pick changed after the preview. Closed stores normally wait until they next open. If the router stops during the restore or its undo, use **Resume** in **Restores**. A confirmed run can resume with the same plan after the preview's confirmation window closes.
 
+The hosted routers in this release refuse `full: true` for both a single store and a scope with HTTP 400 `invalid_argument`, field `full`, and the message “Hosted full copy is unavailable in this release.” During a roll, an older router can reject the field when it parses the request. Ordinary snapshot capture remains available.
+
 If the router is down, use `knoggin admin snapshots --user <id>` or `--all` to inspect the stored points and see which stores were skipped. `knoggin admin restore --user <id> --at <time>` and `knoggin admin restore --all --at <time>` schedule a restore for each eligible store. Use `--undo <restore id>` in place of `--at` to cancel waiting restores and undo completed ones that have had no later restore. The requests take effect when the stores next open. A scope restore that brings forgotten memories back needs to open the store immediately. The offline command reports those stores individually and directs you to the running server's Snapshots screen.
 
 ## Bring a deleted snapshot back from bucket versions
@@ -157,7 +179,7 @@ Only on AWS with `undelete_days` above 0 ([Deploy on AWS](deploy-aws.md#restore)
 
 1. **Find the delete markers** for every file on the snapshot’s path. `knoggin admin snapshots` shows the full copy followed by its changes while the point is listed. To find removed files, run `aws s3api list-object-versions --bucket <bucket> --prefix stores/<store id>/snap/`. Each absent file has a `DeleteMarkers` entry with `IsLatest: true`. A change file’s name identifies its predecessor.
 2. **Remove each marker, full copy first:** `aws s3api delete-object --bucket <bucket> --key <key> --version-id <the marker's VersionId>`. That file becomes the current object again.
-3. **Restore the store** from it, as in [Restoring a store](#restoring-a-store). The lifecycle task keeps a snapshot that a restore waits on, so do this right away. If the snapshot was removed because it was older than a forget, add both flags: `admin restore --store <id> --snapshot <name> --below-floor --undo-forgets`. They move the store’s removal line down to the full copy on that snapshot’s path, so the lifecycle task keeps it, and the forgotten memories come back with it. The old line comes back a day later either way: the restored store keeps the memories, and if the restore is cancelled or dropped instead, that snapshot is removed again then. For a store that was erased, there is no store to restore: read the snapshot as in [Recovering a store from the bucket](#recovering-a-store-from-the-bucket).
+3. **Restore the store** from it, as in [Restoring a store](#restoring-a-store). A path recorded in state as definitively refused stays ineligible after bucket recovery. The operator's inventory lists those points with `removeBecause: commit_refused`. The lifecycle task keeps a snapshot that a restore waits on, so do this right away. If the snapshot was removed because it was older than a forget, add both flags: `admin restore --store <id> --snapshot <name> --below-floor --undo-forgets`. They move the store’s removal line down to the full copy on that snapshot’s path, so the lifecycle task keeps it, and the forgotten memories come back with it. The old line comes back a day later either way: the restored store keeps the memories, and if the restore is cancelled or dropped instead, that snapshot is removed again then. For a store that was erased, there is no store to restore: read the snapshot as in [Recovering a store from the bucket](#recovering-a-store-from-the-bucket).
 
 ## Rotating keys
 
